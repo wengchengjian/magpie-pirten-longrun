@@ -1,0 +1,54 @@
+{
+  "name": "magpie-pirten-longrun",
+  "version": "0.1.1",
+  "description": "Magpie provider plugin for continuing Pirten Responses conversations past its 100-call, 100-turn, and 250K-context limits.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "src",
+    "README.md",
+    "LICENSE",
+    "NOTICE.md",
+    "CHANGELOG.md",
+    "registry-entry.json"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "opencode-auth",
+    "provider",
+    "pirten-longrun",
+    "pirten",
+    "longrun",
+    "responses"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wengchengjian/magpie-pirten-longrun.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wengchengjian/magpie-pirten-longrun/issues"
+  },
+  "homepage": "https://github.com/wengchengjian/magpie-pirten-longrun#readme",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "magpie": {
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTcyNTU0Ii8+PGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjOTNjNWZkIiBzdHJva2Utd2lkdGg9IjEwIiBzdHJva2UtbGluZWNhcD0icm91bmQiPjxwYXRoIGQ9Ik0zMCA0NWg1OGExOCAxOCAwIDAgMSAwIDM2SDQwYTE3IDE3IDAgMCAwIDAgMzRoNTgiLz48cGF0aCBkPSJNNzQgMzBsMTYgMTUtMTYgMTUiLz48L2c+PC9zdmc+",
+    "maxConcurrency": 4,
+    "name": "Magpie Pirten 长程 LongRun"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs",
+    "check:errors": "node scripts/check-error-codes.mjs .",
+    "check:ua": "node scripts/check-ua.mjs .",
+    "score": "node scripts/score.mjs",
+    "publish:npm": "node scripts/publish-npm.mjs"
+  }
+}

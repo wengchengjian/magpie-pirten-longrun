@@ -1,0 +1,242 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { existsSync } from "node:fs"
+import { lstat, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import {
+  classifyErrorBody, classifyLimit, createAliasStore, identityKey, rewriteRequestForAlias,
+} from "../src/continuity.mjs"
+
+test("三类 Pirten 限制识别准确", () => {
+  assert.equal(classifyLimit("Pirten: 本会话累计调用已达 100 次上限，请新开会话继续"), "call_100")
+  assert.equal(classifyLimit("Pirten: 当前会话已达 100 轮上限，请新开会话继续"), "turn_100")
+  assert.equal(classifyLimit("Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"), "context_250k")
+  assert.equal(classifyLimit("Pirten: 今日免费额度已用完"), null)
+  assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } })), "turn_100")
+})
+
+test("classifyErrorBody 只在结构化 error.message 与允许状态码上识别限制", () => {
+  assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } }), { status: 400 }), "turn_100")
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { message: "invalid field" },
+    echoed_prompt: "当前会话已达 100 轮上限，请新开会话继续",
+  }), { status: 400 }), null)
+  assert.equal(classifyErrorBody("当前会话已达 100 轮上限", { status: 400 }), null)
+  assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } }), { status: 500 }), null)
+})
+
+test("会话身份优先 Magpie 根会话，并有首条用户输入 fallback", () => {
+  const headers = new Headers({ "x-magpie-session": "root", "x-client-request-id": "request-only" })
+  assert.equal(identityKey(headers, { prompt_cache_key: "cache" }), "root")
+  assert.equal(identityKey(new Headers({ "x-client-request-id": "request-only" }), {
+    model: "gpt-6.3-astra",
+    input: [{ role: "user", content: "stable opening" }],
+  }).startsWith("fallback:"), true)
+})
+
+test("完整改写 Codex 头、正文与嵌套 turn metadata，不残留旧会话 ID", () => {
+  const original = "01a2b104-64ad-79f0-9f27-90d5a5fb1ec4"
+  const parent = "01a2b104-1111-7000-8000-000000000010"
+  const turnId = "01a2b104-2222-7000-8000-000000000002"
+  const rootTurn = "01a2b104-3333-7000-8000-000000000003"
+  const installation = "90c12379-d93f-4173-8000-111111111111"
+  const alias = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+  const turnMeta = {
+    installation_id: installation,
+    session_id: original,
+    thread_id: original,
+    parent_thread_id: parent,
+    window_id: `${original}:0`,
+    context_window_id: `${original}:0`,
+    turn_id: turnId,
+    root_turn_id: rootTurn,
+  }
+  const headers = new Headers({
+    authorization: "Bearer old",
+    "x-magpie-session": original,
+    "session-id": original,
+    "thread-id": original,
+    "x-client-request-id": original,
+    "x-codex-window-id": `${original}:0`,
+    "x-codex-parent-thread-id": parent,
+    "x-codex-turn-state": "old-state",
+    "x-codex-turn-metadata": JSON.stringify(turnMeta),
+  })
+  const body = {
+    model: "gpt-6.3-astra",
+    prompt_cache_key: original,
+    input: [{ role: "user", content: "hi" }],
+    metadata: { session_id: original, thread_id: original, "x-codex-turn-state": "old-state", keep: true },
+    client_metadata: {
+      originator: "codex_exec",
+      session_id: original,
+      thread_id: original,
+      parent_thread_id: parent,
+      turn_id: turnId,
+      root_turn_id: rootTurn,
+      "x-codex-installation-id": installation,
+      "x-codex-window-id": `${original}:0`,
+      "x-codex-turn-state": "old-state",
+      "x-codex-turn-metadata": JSON.stringify(turnMeta),
+    },
+  }
+  const rewritten = rewriteRequestForAlias({ headers, body, alias, clearTurnState: true })
+  const out = new Headers(rewritten.headers)
+  assert.equal(out.get("session_id"), alias)
+  assert.equal(out.get("x-session-id"), alias)
+  assert.equal(out.get("session-id"), alias)
+  assert.equal(out.get("thread-id"), alias)
+  assert.equal(out.get("x-client-request-id"), alias)
+  assert.equal(out.get("x-codex-window-id"), `${alias}:0`)
+  assert.equal(out.get("x-codex-turn-state"), null)
+  const headerParent = out.get("x-codex-parent-thread-id")
+  assert.match(headerParent, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.notEqual(headerParent, alias)
+  assert.notEqual(headerParent, original)
+  const headerMeta = JSON.parse(out.get("x-codex-turn-metadata"))
+  assert.equal(headerMeta.installation_id, installation)
+  assert.equal(headerMeta.session_id, alias)
+  assert.equal(headerMeta.thread_id, alias)
+  assert.equal(headerMeta.window_id, `${alias}:0`)
+  assert.match(headerMeta.context_window_id, /^[0-9a-f-]{36}$/)
+  assert.notEqual(headerMeta.context_window_id, `${alias}:0`)
+  assert.equal(headerMeta.parent_thread_id, headerParent)
+  assert.notEqual(headerMeta.turn_id, turnId)
+  assert.notEqual(headerMeta.root_turn_id, rootTurn)
+
+  const clientMeta = rewritten.body.client_metadata
+  assert.equal(clientMeta.originator, "codex_exec")
+  assert.equal(clientMeta.session_id, alias)
+  assert.equal(clientMeta.thread_id, alias)
+  assert.equal(clientMeta.parent_thread_id, headerParent)
+  assert.equal(clientMeta["x-codex-installation-id"], installation)
+  assert.equal(clientMeta["x-codex-window-id"], `${alias}:0`)
+  assert.equal(clientMeta["x-codex-turn-state"], undefined)
+  assert.deepEqual(JSON.parse(clientMeta["x-codex-turn-metadata"]), headerMeta)
+  assert.equal(rewritten.body.prompt_cache_key, alias)
+  assert.equal(rewritten.body.metadata.session_id, alias)
+  assert.equal(rewritten.body.metadata.keep, true)
+  assert.equal(rewritten.body.metadata["x-codex-turn-state"], undefined)
+  const outboundHeaders = Object.fromEntries([...out].filter(([name]) => !name.startsWith("x-magpie-")))
+  const serialized = JSON.stringify({ headers: outboundHeaders, body: rewritten.body })
+  assert.equal(serialized.includes(original), false)
+  assert.equal(serialized.includes(parent), false)
+  assert.equal(serialized.includes(turnId), false)
+  assert.equal(serialized.includes(rootTurn), false)
+})
+
+test("未轮换时可保留 turn state，独立 request id 不被改写，仅有 Magpie session 也会生成载体", () => {
+  const headers = new Headers({
+    "x-magpie-session": "root",
+    "x-client-request-id": "request-only",
+    "x-codex-turn-state": "keep-state",
+  })
+  const rewritten = rewriteRequestForAlias({
+    headers,
+    body: { model: "m", input: [{ role: "user", content: "hi" }] },
+    alias: "alias-uuid",
+    clearTurnState: false,
+  })
+  const out = new Headers(rewritten.headers)
+  assert.equal(out.get("session_id"), "alias-uuid")
+  assert.equal(out.get("x-session-id"), "alias-uuid")
+  assert.equal(out.get("x-client-request-id"), "request-only")
+  assert.equal(out.get("x-codex-turn-state"), "keep-state")
+  assert.equal(rewritten.body.prompt_cache_key, "alias-uuid")
+})
+
+test("别名池每 90 次轮换、强制轮换支持并发去重且不泄露原始 ID", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-store-"))
+  try {
+    let clock = 10_000
+    const store = createAliasStore({ stateDir: dir, rotateEvery: 3, now: () => clock })
+    const identity = "account-hash\nsession-original-secret"
+    const first = store.reserve(identity)
+    assert.equal(first.rotated, true)
+    for (let index = 0; index < 2; index++) {
+      clock++
+      assert.equal(store.reserve(identity).alias, first.alias)
+    }
+    clock++
+    const rotated = store.reserve(identity)
+    assert.notEqual(rotated.alias, first.alias)
+    assert.equal(rotated.rotated, true)
+
+    const folded = store.reserve(identity, { force: true, previousAlias: rotated.alias })
+    assert.notEqual(folded.alias, rotated.alias)
+    const concurrent = store.reserve(identity, { force: true, previousAlias: rotated.alias })
+    assert.equal(concurrent.alias, folded.alias)
+    assert.equal(concurrent.rotated, true)
+
+    const raw = await readFile(join(dir, "sessions.json"), "utf8")
+    const state = JSON.parse(raw)
+    assert.equal(state.version, 1)
+    assert.equal(raw.includes("session-original-secret"), false)
+    assert.equal(raw.includes("account-hash"), false)
+    for (const [key, row] of Object.entries(state.sessions)) {
+      assert.match(key, /^[a-f0-9]{64}$/)
+      assert.match(row.alias, /^[0-9a-f-]{36}$/)
+      assert.equal(typeof row.count, "number")
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("损坏的状态文件不会被覆盖", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-corrupt-"))
+  try {
+    const file = join(dir, "sessions.json")
+    await writeFile(file, "{not-json", "utf8")
+    const store = createAliasStore({ stateDir: dir })
+    const first = store.reserve("session")
+    const second = store.reserve("session", { force: true, previousAlias: first.alias })
+    assert.notEqual(first.alias, second.alias)
+    assert.equal(await readFile(file, "utf8"), "{not-json")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("状态文件是符号链接时拒绝跟随，内存别名仍可工作", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-symlink-"))
+  try {
+    const target = join(dir, "target.json")
+    await writeFile(target, JSON.stringify({ version: 1, sessions: {} }), "utf8")
+    const link = join(dir, "sessions.json")
+    try {
+      await symlink(target, link)
+    } catch {
+      return
+    }
+    const store = createAliasStore({ stateDir: dir })
+    const first = store.reserve("session")
+    assert.match(first.alias, /^[0-9a-f-]{36}$/)
+    assert.equal((await lstat(link)).isSymbolicLink(), true)
+    assert.equal(await readFile(target, "utf8"), JSON.stringify({ version: 1, sessions: {} }))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("新鲜锁文件阻止落盘，过期锁文件会被回收", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-lock-"))
+  try {
+    const file = join(dir, "sessions.json")
+    const lock = `${file}.lock`
+    await writeFile(lock, "9999\n123456\n", "utf8")
+    const store = createAliasStore({ stateDir: dir })
+    store.reserve("session")
+    assert.equal(existsSync(file), false)
+
+    await utimes(lock, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000))
+    const second = createAliasStore({ stateDir: dir })
+    second.reserve("session")
+    assert.equal(existsSync(file), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
