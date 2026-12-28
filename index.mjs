@@ -4,10 +4,7 @@ import { createLoader } from "./src/loader.mjs"
 
 export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
   const stateDir = typeof options?.stateDir === "string" && options.stateDir.trim() ? options.stateDir : undefined
-  const store = createAliasStore({
-    ...(stateDir ? { stateDir } : {}),
-    ...(Number.isSafeInteger(options?.rotateEvery) ? { rotateEvery: options.rotateEvery } : {}),
-  })
+  const store = createAliasStore({ stateDir })
   const loader = createLoader({ store, options })
 
   return {

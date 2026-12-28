@@ -27,10 +27,12 @@ test("config 声明 Responses provider、Magpie 前缀名称和静态模型", as
   for (const model of Object.values(provider.models)) {
     assert.equal(model.api.npm, "@ai-sdk/openai")
     assert.equal(model.provider.npm, "@ai-sdk/openai")
-    assert.equal(model.limit.context, 200_000)
+    assert.equal(model.limit.context, 256_000)
+    assert.equal(model.limit.input, 256_000)
     assert.equal(model.limit.output, 128_000)
     assert.equal(model.reasoning, true)
     assert.equal(model.tool_call, true)
+    assert.equal(model.multiAgentVersion, "v1")
     assert.deepEqual(model.modalities, { input: ["text"], output: ["text"] })
     assert.deepEqual(model.capabilities.input, { text: true, image: false, audio: false, video: false, pdf: false })
   }
@@ -47,7 +49,13 @@ test("登录只有 API key，loader 按账号返回 Responses 基址与 fetch", 
     assert.equal(plugin.auth.methods[0].authorize, undefined)
     assert.equal(plugin.provider.id, _internal.PROVIDER)
     assert.equal(plugin.provider.localModels, true)
-    assert.deepEqual(Object.keys(await plugin.provider.models({}, {})), ["gpt-6.3-astra", "gpt-6.2-sol"])
+    const listed = await plugin.provider.models({}, {})
+    assert.deepEqual(Object.keys(listed), ["gpt-6.3-astra", "gpt-6.2-sol"])
+    for (const model of Object.values(listed)) {
+      assert.equal(model.limit.context, 256_000)
+      assert.equal(model.limit.input, 256_000)
+      assert.equal(model.multiAgentVersion, "v1")
+    }
 
     assert.deepEqual(await plugin.auth.loader(async () => null), {})
     const loader = await plugin.auth.loader(async () => ({ type: "api", key: "sk-key" }))

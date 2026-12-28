@@ -5,7 +5,7 @@
     "pirten-longrun"
   ],
   "summary": {
-    "en": "An independent Magpie provider for Pirten with lossless long-session folding, session-alias rotation, and zero-output retry.",
-    "zh": "独立的 Magpie Pirten 供应商插件，提供无损长会话折叠、会话别名轮换与零输出重试。"
+    "en": "An independent Magpie provider for Pirten with lossless long-session folding, session-alias rotation, context-compaction fallback, and zero-output retry.",
+    "zh": "独立的 Magpie Pirten 供应商插件，提供无损长会话折叠、会话别名轮换、上下文压缩兜底与零输出重试。"
   }
 }
