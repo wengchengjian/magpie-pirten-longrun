@@ -17,6 +17,35 @@ test("三类 Pirten 限制识别准确", () => {
   assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } })), "turn_100")
 })
 
+test("上游敏感内容拦截可识别，普通 invalid_request 不误判", () => {
+  const blocked = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
+  assert.equal(classifyLimit(blocked), "sensitive_blocked")
+  assert.equal(classifyLimit("invalid field"), null)
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: blocked },
+  }), { status: 400 }), "sensitive_blocked")
+})
+
+test("无效历史引用、上下文压缩和推理完整性错误可识别", () => {
+  assert.equal(classifyLimit("Pirten: 历史上下文引用无效", "invalid_vault_reference"), "vault_invalid")
+  assert.equal(classifyLimit("历史上下文引用无效"), "vault_invalid")
+  assert.equal(classifyLimit("Pirten: 本站不支持上下文压缩，请直接新开一个会话继续"), "compaction_unsupported")
+  assert.equal(classifyLimit("The response lacks the encrypted reasoning data needed for verification"), "reasoning_incomplete")
+  assert.equal(classifyLimit("invalid field"), null)
+
+  assert.equal(classifyErrorBody(JSON.stringify({
+    code: "invalid_vault_reference",
+    error: { code: "invalid_vault_reference", message: "历史上下文引用无效", type: "invalid_request_error" },
+    message: "历史上下文引用无效",
+  }), { status: 400 }), "vault_invalid")
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { code: "compaction_unsupported", message: "本站不支持上下文压缩" },
+  }), { status: 400 }), "compaction_unsupported")
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { code: "incomplete_reasoning", message: "The response lacks the encrypted reasoning data needed for verification" },
+  }), { status: 400 }), "reasoning_incomplete")
+})
+
 test("classifyErrorBody 只在结构化 error.message 与允许状态码上识别限制", () => {
   assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } }), { status: 400 }), "turn_100")
   assert.equal(classifyErrorBody(JSON.stringify({
@@ -147,26 +176,22 @@ test("未轮换时可保留 turn state，独立 request id 不被改写，仅有
   assert.equal(rewritten.body.prompt_cache_key, "alias-uuid")
 })
 
-test("别名池每 90 次轮换、强制轮换支持并发去重且不泄露原始 ID", async () => {
+test("主会话超过 90 次仍复用原别名，真实触界才轮换，并发去重且不泄露原始 ID", async () => {
   const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-store-"))
   try {
     let clock = 10_000
-    const store = createAliasStore({ stateDir: dir, rotateEvery: 3, now: () => clock })
+    const store = createAliasStore({ stateDir: dir, now: () => clock })
     const identity = "account-hash\nsession-original-secret"
     const first = store.reserve(identity)
     assert.equal(first.rotated, true)
-    for (let index = 0; index < 2; index++) {
+    for (let index = 0; index < 99; index++) {
       clock++
       assert.equal(store.reserve(identity).alias, first.alias)
     }
     clock++
-    const rotated = store.reserve(identity)
-    assert.notEqual(rotated.alias, first.alias)
-    assert.equal(rotated.rotated, true)
-
-    const folded = store.reserve(identity, { force: true, previousAlias: rotated.alias })
-    assert.notEqual(folded.alias, rotated.alias)
-    const concurrent = store.reserve(identity, { force: true, previousAlias: rotated.alias })
+    const folded = store.reserve(identity, { force: true, previousAlias: first.alias })
+    assert.notEqual(folded.alias, first.alias)
+    const concurrent = store.reserve(identity, { force: true, previousAlias: first.alias })
     assert.equal(concurrent.alias, folded.alias)
     assert.equal(concurrent.rotated, true)
 

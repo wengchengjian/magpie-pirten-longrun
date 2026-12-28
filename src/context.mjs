@@ -35,21 +35,16 @@ export const ICON =
 
 // ── 模型表 ────────────────────────────────────────────────────────────
 //
-// ⚠ context 必须实测，不要凭印象填。这个数字会被转给 agent（DSH 等），
-//   决定它什么时候压缩对话：填小了浪费容量、还会把路由组整体的窗口拉低；
-//   填大了 agent 以为有余量，请求超了上游才报错。
-//   别把「最大输出」当「上下文」—— DeepSeek 系常见 128K 输出 / 1M 上下文。
-//
-// ⚠ 这里只是**未登录时的兜底**。一旦能拉到账号自己的列表，
-//   hooks/models.mjs 会把它整份换掉 —— 所以别把它当权威。
+// Pirten 返回过“接近 250K 上限”。客户端窗口沿用 Magpie 目录的 256,000，
+// 实际出站输入另由 loader 按 170K 估算预算裁剪。
 
-/** [id, 显示名, 上下文窗口, reasoning 档位] */
+/** [id, 显示名, 上下文窗口, 最大输出, reasoning 档位] */
 export const MODELS = [
-  ["gpt-6.3-astra", "GPT-6.3 Astra", 200_000, 128_000, ["low", "medium", "high", "xhigh", "max", "persistent"]],
-  ["gpt-6.2-sol", "GPT-6.2 Sol", 200_000, 128_000, ["low", "medium", "high", "xhigh", "max"]],
+  ["gpt-6.3-astra", "GPT-6.3 Astra", 256_000, 128_000, ["low", "medium", "high", "xhigh", "max", "persistent"]],
+  ["gpt-6.2-sol", "GPT-6.2 Sol", 256_000, 128_000, ["low", "medium", "high", "xhigh", "max"]],
 ]
 
-/** 静态模型表（未登录 / 拉取失败时兜底，必须有内容） */
+/** 配置和模型列表共用的静态模型表。 */
 export function staticModels() {
   const out = {}
   for (const [id, name, context, output, efforts] of MODELS) {
@@ -60,10 +55,11 @@ export function staticModels() {
       provider: { npm: SDK, api: BASE },
       status: "active",
       cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-      limit: { context, input: 200_000, output },
+      limit: { context, input: context, output },
       reasoning: Array.isArray(efforts) && efforts.length > 0,
       attachment: false,
       tool_call: true,
+      multiAgentVersion: "v1",
       // config 钩子的静态模型走 modalities；capabilities.input 是 provider.models 路径的字段。
       // 两个都写，避免「只写 capabilities 而 config 路径读不到模态」。
       modalities: { input: ["text"], output: ["text"] },

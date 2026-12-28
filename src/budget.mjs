@@ -1,12 +1,13 @@
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER } from "./continuation.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, historyRanges, redactRefs, safeFoldCut } from "./continuation.mjs"
 
 const MAX_ARCHIVE_DEPTH = 6
-const TOOL_HEAD = 400
-const TOOL_TAIL = 400
+const TOOL_HEAD = 250
+const TOOL_TAIL = 250
 const MEDIA_TYPES = new Set(["input_image", "input_file", "input_audio", "input_video"])
 const MODEL_TYPES = new Set([
   "reasoning", "function_call", "custom_tool_call", "local_shell_call",
-  "web_search_call", "file_search_call", "mcp_call", "image_generation_call", "code_interpreter_call",
+  "web_search_call", "file_search_call", "mcp_call", "image_generation_call",
+  "code_interpreter_call", "tool_search_call",
 ])
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -17,7 +18,7 @@ export function estimateTokens(value) {
   for (let index = 0; index < text.length; index++) {
     if (text.charCodeAt(index) >= 0x2e80) cjk++
   }
-  return Math.ceil(cjk * 1.1 + (text.length - cjk) * 0.29)
+  return Math.ceil(cjk * 1.5 + (text.length - cjk) * 0.33)
 }
 
 function isCheckpoint(item) {
@@ -32,17 +33,202 @@ function isModel(item) {
 }
 
 function isToolOutput(item) {
-  return isObject(item) && (item.role === "tool" || (typeof item.type === "string" && item.type.endsWith("_call_output")))
+  return isObject(item) && (item.role === "tool" || item.type === "tool_search_output"
+    || (typeof item.type === "string" && item.type.endsWith("_call_output")))
 }
 
-function excerpt(text) {
-  if (typeof text !== "string" || text.length <= TOOL_HEAD + TOOL_TAIL + 120) return text
-  return `${text.slice(0, TOOL_HEAD)}\n...[older tool output excerpted for context budget]...\n${text.slice(-TOOL_TAIL)}`
+function compactTool(tool) {
+  if (!isObject(tool)) return tool
+  const out = { type: tool.type, name: tool.name }
+  if (Array.isArray(tool.tools)) out.tools = tool.tools.map(compactTool)
+  return out
+}
+
+function excerpt(text, head = TOOL_HEAD, tail = TOOL_TAIL) {
+  if (typeof text !== "string" || text.length <= head + tail + 120) return text
+  return `${sliceHead(text, head)}\n...[older tool output excerpted for context budget]...\n${sliceTail(text, tail)}`
+}
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+function sliceHead(text, length) {
+  if (length <= 0) return ""
+  if (length >= text.length) return text
+  return text.slice(0, length - (isHighSurrogate(text.charCodeAt(length - 1)) && isLowSurrogate(text.charCodeAt(length)) ? 1 : 0))
+}
+
+function sliceTail(text, length) {
+  if (length <= 0) return ""
+  if (length >= text.length) return text
+  const start = text.length - length
+  return text.slice(start + (isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1)) ? 1 : 0))
+}
+
+function truncate(text, head = 300, tail = 200, marker = "older content truncated for context budget") {
+  if (typeof text !== "string" || text.length <= head + tail + 40) return text
+  return `${sliceHead(text, head)}\n...[${marker}]...\n${sliceTail(text, tail)}`
+}
+
+function truncateBlocks(blocks, head, tail, marker) {
+  if (!Array.isArray(blocks)) return blocks
+  if (blocks.length > 1 && blocks.every((block) => block?.type === "input_text" && typeof block.text === "string")) {
+    const text = blocks.map((block) => block.text).join("\n")
+    if (text.length > head + tail + 40) return [{ type: "input_text", text: truncate(text, head, tail, marker) }]
+  }
+  return blocks.map((block) => isObject(block) && typeof block.text === "string"
+    ? { ...block, text: truncate(block.text, head, tail, marker) } : block)
+}
+
+function firstText(value) {
+  if (typeof value === "string") return value
+  if (!Array.isArray(value)) return ""
+  for (const block of value) {
+    if (isObject(block) && typeof block.text === "string" && block.text) return block.text
+  }
+  return ""
+}
+
+function truncateContent(content, head, tail, marker) {
+  if (typeof content === "string") return truncate(content, head, tail, marker)
+  if (Array.isArray(content)) return truncateBlocks(content, head, tail, marker)
+  return content
+}
+
+function successfulToolText(item) {
+  if (item.isError || item.error || (item.status && item.status !== "completed")) return null
+  let text = item.output
+  if (Array.isArray(text)) {
+    if (!text.every(block => block?.type === "input_text" && typeof block.text === "string"
+      && Object.keys(block).length === 2)) return null
+    text = text.map(block => block.text).join("\n")
+  }
+  if (typeof text !== "string") return null
+  const head = text.slice(0, 4096)
+  if (!/(?:^|\n)(?:Script completed\b|Process exited with code 0\b|Exit code: 0\b)/i.test(head)) return null
+  if (/(?:^|\n)[ \t]*(?:Script failed|Script completed with errors|(?:Process exited with code|exit code:?)\s*-?[1-9]|\w*Error:|fatal:|panic:|Traceback \()/im.test(text)) return null
+  if (text.includes("omitted: Pirten accepts text only]") || text.includes("pirten_ref:")) return null
+  return text
+}
+
+function crossInstructionRanges(input) {
+  const ranges = []
+  let groupStart = -1
+  let pending = new Set()
+  let sawInstruction = false
+  for (let index = 0; index < input.length; index++) {
+    const item = input[index]
+    if (!isObject(item)) continue
+    const id = item?.call_id || item?.id
+    const isCall = ["function_call", "custom_tool_call", "local_shell_call", "tool_search_call"].includes(item.type)
+    const isOutput = isToolOutput(item)
+    if (isCall && !pending.size) {
+      groupStart = index
+      sawInstruction = false
+    }
+    if (isCall && id) pending.add(id)
+    if (isOutput && id) pending.delete(id)
+    if (item.role === "developer" && pending.size) sawInstruction = true
+    if (!pending.size) {
+      if (groupStart >= 0 && sawInstruction) ranges.push({ start: groupStart, end: index + 1 })
+      groupStart = -1
+      sawInstruction = false
+    }
+  }
+  if (pending.size && groupStart >= 0 && sawInstruction) ranges.push({ start: groupStart, end: input.length })
+  return ranges
+}
+
+// Only the suffix after a rebuilt checkpoint already has to be sent again.
+export function planToolPreviews(input, original, protectedRanges = []) {
+  const checkpoint = input.findIndex((item, index) => item !== original[index] && isCheckpoint(item))
+  if (checkpoint < 0) return []
+  const end = safeFoldCut(input, 3)
+  const protectedIndexes = new Set()
+  for (const { start, end: stop } of protectedRanges) {
+    for (let index = start; index < stop; index++) protectedIndexes.add(index)
+  }
+  const previews = []
+  let savings = 0
+  for (let index = checkpoint + 1; index < end; index++) {
+    if (protectedIndexes.has(index)) continue
+    const item = input[index]
+    if (item.type !== "function_call_output" && item.type !== "custom_tool_call_output"
+      && item.type !== "local_shell_call_output") continue
+    const text = successfulToolText(item)
+    if (!text || estimateTokens(text) < 4000) continue
+    const excerpt = truncate(text, 1500, 1000, "older tool output excerpted for context budget")
+    const output = Array.isArray(item.output) ? [{ type: "input_text", text: excerpt }] : excerpt
+    const saved = estimateTokens([item.output]) - estimateTokens([output])
+    if (saved <= 0) continue
+    previews.push({ index, output })
+    savings += saved
+  }
+  return savings >= 8000 ? previews : []
+}
+
+function archiveItem(copy) {
+  const type = copy.type || (copy.role === "user" || copy.role === "assistant" ? "message" : "")
+  if (type === "reasoning") {
+    const summary = firstText(copy.summary) || firstText(copy.content)
+    return { type: "reasoning", summary: [{ type: "summary_text", text: truncate(summary, 160, 60) }] }
+  }
+  if (type === "message") {
+    const content = copy.role === "user"
+      ? truncateContent(copy.content, 20000, 5000)
+      : truncateContent(copy.content, 300, 120)
+    return { type: "message", role: copy.role, content }
+  }
+  if (type === "agent_message") {
+    return {
+      type: "agent_message", author: copy.author, recipient: copy.recipient,
+      content: truncateContent(copy.content, 300, 120),
+    }
+  }
+  if (type === "function_call" || type === "custom_tool_call" || type === "local_shell_call") {
+    const out = { type: copy.type, call_id: copy.call_id, name: copy.name }
+    if (typeof copy.arguments === "string") out.arguments = truncate(copy.arguments, 140, 60)
+    if (typeof copy.input === "string") out.input = truncate(copy.input, 140, 60)
+    if (copy.action !== undefined) out.action = truncate(JSON.stringify(copy.action), 160, 60)
+    return out
+  }
+  if (type === "function_call_output" || type === "custom_tool_call_output" || type === "local_shell_call_output") {
+    const output = typeof copy.output === "string"
+      ? excerpt(copy.output, 140, 60)
+      : truncateContent(copy.output, 140, 60, "older tool output excerpted for context budget")
+    return { type: copy.type, call_id: copy.call_id, output }
+  }
+  if (type === "tool_search_call") {
+    return {
+      type: "tool_search_call", call_id: copy.call_id,
+      arguments: truncate(JSON.stringify(copy.arguments ?? ""), 140, 60),
+    }
+  }
+  if (type === "tool_search_output") {
+    return {
+      type: "tool_search_output", call_id: copy.call_id,
+      tools: Array.isArray(copy.tools) ? copy.tools.map(compactTool) : undefined,
+    }
+  }
+  if (type === "web_search_call") {
+    return {
+      type: "web_search_call",
+      action: copy.action !== undefined ? truncate(JSON.stringify(copy.action), 160, 60) : undefined,
+    }
+  }
+  return { type: copy.type || "item", name: copy.name, data: truncate(JSON.stringify(copy), 180, 60) }
 }
 
 function compactDataUrls(value, depth = 0) {
-  if (depth > MAX_ARCHIVE_DEPTH) return value
-  if (typeof value === "string") return value.startsWith("data:") && value.length > 512 ? "[media omitted in archive]" : value
+  if (typeof value === "string") {
+    if (value.startsWith("data:") && value.length > 512) return "[media omitted in archive]"
+    return redactRefs(value)
+  }
   if (Array.isArray(value)) return value.map((entry) => compactDataUrls(entry, depth + 1))
   if (isObject(value)) {
     if (MEDIA_TYPES.has(value.type)) {
@@ -53,9 +239,12 @@ function compactDataUrls(value, depth = 0) {
           : "[Older media was omitted here to keep this request within the context budget.]",
       }
     }
+    if (depth >= MAX_ARCHIVE_DEPTH) return "[deep archive value omitted]"
     const out = {}
     for (const [key, entry] of Object.entries(value)) {
-      if (key === "encrypted_content" || key === "installation_id" || key === "x-codex-installation-id") continue
+      if (key === "encrypted_content" || key === "encrypted_function_args"
+        || key === "installation_id" || key === "x-codex-installation-id"
+        || key === "internal_chat_message_metadata_passthrough") continue
       out[key] = compactDataUrls(entry, depth + 1)
     }
     return out
@@ -75,7 +264,7 @@ function restoreAttachments(value, attachments) {
   return out
 }
 
-function archiveLines(item) {
+function archiveLines(item, meta = null) {
   if (!isObject(item)) return [JSON.stringify({ item })]
   if (isCheckpoint(item)) {
     const inner = item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length)
@@ -83,84 +272,60 @@ function archiveLines(item) {
     for (const raw of inner.split("\n")) {
       try {
         const parsed = JSON.parse(raw)
-        lines.push(...archiveLines(parsed?.item ?? parsed))
+        if (isObject(parsed) && Object.hasOwn(parsed, "omitted_records")) {
+          lines.push(JSON.stringify(parsed))
+          continue
+        }
+        const nestedMeta = isObject(parsed) && (Object.hasOwn(parsed, "index") || Object.hasOwn(parsed, "source"))
+          ? { index: parsed.index, source: parsed.source }
+          : null
+        lines.push(...archiveLines(parsed?.item ?? parsed, nestedMeta))
       } catch {}
     }
     return lines
   }
   const copy = compactDataUrls(item)
-  if (isToolOutput(copy)) {
-    if (typeof copy.output === "string") copy.output = excerpt(copy.output)
-    if (typeof copy.content === "string") copy.content = excerpt(copy.content)
-    if (Array.isArray(copy.output)) copy.output = copy.output.map((block) => isObject(block) && typeof block.text === "string" ? { ...block, text: excerpt(block.text) } : block)
-  }
-  return [JSON.stringify({ item: copy })]
-}
-
-function hardBarrierEdges(items) {
-  let start = 0
-  let tail = -1
-  let tailStart = 0
-  let sawModelAfterTail = false
-  for (let index = 0; index < items.length; index++) {
-    const item = items[index]
-    if (!isObject(item)) continue
-    if (isCheckpoint(item)) {
-      start = index
-      tail = -1
-      continue
-    }
-    if (item.type === "additional_tools") {
-      start = index + 1
-      continue
-    }
-    if (item.type === "compaction" || item.role === "system") {
-      start = index + 1
-      tail = -1
-      continue
-    }
-    if (item.role === "developer" && (!item.type || item.type === "message") && !isVolatileDeveloper(item)) {
-      if (tail === -1 || sawModelAfterTail) {
-        tailStart = start
-        tail = index
-      }
-      start = index + 1
-      sawModelAfterTail = false
-      continue
-    }
-    if (isModel(item) && tail !== -1) sawModelAfterTail = true
-  }
-  return tail !== -1 && !sawModelAfterTail ? { start: tailStart, tail } : { start, tail: -1 }
-}
-
-function isVolatileDeveloper(item) {
-  const content = item?.content
-  const text = typeof content === "string"
-    ? content
-    : Array.isArray(content) ? content.map((block) => typeof block?.text === "string" ? block.text : "").join("") : ""
-  const trimmed = text.trim()
-  if (trimmed === "The previous reasoning budget and deadline no longer apply.") return true
-  return ["current_time_reminder", "command_sessions", "model_switch", "persistent_mode", "multi_agent_role", "multi_agent_mode"]
-    .some((tag) => trimmed.startsWith(`<${tag}>`) && trimmed.endsWith(`</${tag}>`))
+  const record = {}
+  if (meta && Number.isSafeInteger(meta.index)) record.index = meta.index
+  if (meta && typeof meta.source === "string" && meta.source) record.source = meta.source
+  record.item = archiveItem(copy)
+  return [redactRefs(JSON.stringify(record))]
 }
 
 function flatten(items) {
   const flat = []
+  const meta = []
+  let omitted = 0
+  let checkpointNumber = 0
   for (const item of items) {
     if (!isCheckpoint(item)) {
       flat.push(item)
+      meta.push(null)
       continue
     }
+    checkpointNumber++
     const inner = item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length)
     const attachments = item.content.slice(1)
+    let recordIndex = 0
     for (const raw of inner.split("\n")) {
       try {
         const parsed = JSON.parse(raw)
-        flat.push(restoreAttachments(parsed?.item ?? parsed, attachments))
+        const record = isObject(parsed) && Object.hasOwn(parsed, "item") ? parsed : { item: parsed }
+        const count = record.item?.omitted_records
+        if (Number.isSafeInteger(count) && count > 0) {
+          omitted += count
+          continue
+        }
+        flat.push(restoreAttachments(record.item, attachments))
+        meta.push({
+          index: Number.isSafeInteger(record.index) ? record.index : recordIndex,
+          source: typeof record.source === "string" && record.source ? record.source : `c${checkpointNumber}:${recordIndex}`,
+        })
+        recordIndex++
       } catch {}
     }
   }
-  return flat
+  return { flat, meta, omitted }
 }
 
 export function enforceTokenBudget(input, {
@@ -169,50 +334,75 @@ export function enforceTokenBudget(input, {
   targetTokens,
   maxTailTurns = 40,
 } = {}) {
-  if (!Array.isArray(input) || input.length < 2) return { input, changed: false, tokens: overheadTokens + estimateTokens(input) }
+  if (!Array.isArray(input)) return { input, changed: false, tokens: overheadTokens + estimateTokens(input), protectedRanges: [] }
   const max = Math.max(4000, Math.floor(Number(maxTokens) || 170_000))
   const total = overheadTokens + estimateTokens(input)
-  if (total <= max) return { input, changed: false, tokens: total }
+  const ranges = historyRanges(input)
+  const protectedRanges = crossInstructionRanges(input)
+  if (total <= max) return { input, changed: false, tokens: total, protectedRanges }
 
-  const { start, tail } = hardBarrierEdges(input)
-  const prefix = input.slice(0, start)
-  const flat = flatten(input.slice(start))
-  const n = flat.length
-  let tailEdge = n
-  if (tail !== -1) {
-    for (let index = n - 1; index >= 0; index--) {
-      if (flat[index]?.role === "developer" && (!flat[index].type || flat[index].type === "message")
-        && !isVolatileDeveloper(flat[index])) {
-        tailEdge = index
-        break
-      }
-    }
+  // Trim older ranges first, counting protected instructions and the other ranges against the same budget.
+  const next = []
+  let cursor = 0
+  let tokens = total
+  for (const { start, end } of ranges) {
+    const segment = input.slice(start, end)
+    const cost = estimateTokens(segment)
+    const room = Math.max(0, max - (tokens - cost))
+    if (cost <= room) continue
+    const trimmed = trimSegment(segment, room, targetTokens, maxTailTurns)
+    const savings = cost - estimateTokens(trimmed)
+    if (savings <= 0) continue
+    for (let index = cursor; index < start; index++) next.push(input[index])
+    for (const item of trimmed) next.push(item)
+    cursor = end
+    tokens -= savings
+    if (tokens <= max) break
   }
+  if (!cursor) return { input, changed: false, tokens: total, protectedRanges }
+  const result = next.concat(input.slice(cursor))
+  return { input: result, changed: true, tokens: overheadTokens + estimateTokens(result), protectedRanges: crossInstructionRanges(result) }
+}
+
+function trimSegment(input, max, targetTokens, maxTailTurns) {
+  const flattened = flatten(input)
+  const flat = flattened.flat
+  const meta = flattened.meta
+  const n = flat.length
   const lines = new Array(n)
   const itemTokens = new Array(n)
-  const modelFlags = new Array(n)
+  const archiveEnd = meta.findLastIndex(Boolean) + 1
+  const pending = new Set()
   const runStarts = []
-  for (let index = 0; index < n; index++) {
-    lines[index] = archiveLines(flat[index])
-    itemTokens[index] = estimateTokens(JSON.stringify(flat[index]))
-    modelFlags[index] = isModel(flat[index])
-    if (modelFlags[index] && (index === 0 || !modelFlags[index - 1])) runStarts.push(index)
-  }
   const prefixLines = new Float64Array(n + 1)
   const suffixItems = new Float64Array(n + 1)
-  const suffixTurns = new Int32Array(n + 1)
-  for (let index = n - 1; index >= 0; index--) {
-    suffixItems[index] = suffixItems[index + 1] + itemTokens[index]
-    suffixTurns[index] = suffixTurns[index + 1] + (modelFlags[index] && (index === 0 || !modelFlags[index - 1]) ? 1 : 0)
+  for (let index = 0; index < n; index++) {
+    const item = flat[index]
+    lines[index] = archiveLines(item, meta[index])
+    prefixLines[index + 1] = prefixLines[index]
+    for (const line of lines[index]) prefixLines[index + 1] += estimateTokens(JSON.stringify(line))
+    if (index < archiveEnd) continue
+    itemTokens[index] = estimateTokens([item])
+    if (!pending.size && isModel(item) && (index === archiveEnd || !isModel(flat[index - 1]))) {
+      runStarts.push(index)
+    }
+    const id = item?.call_id || item?.id
+    if (!id) continue
+    if (isToolOutput(item)) pending.delete(id)
+    else if (["function_call", "custom_tool_call", "local_shell_call", "tool_search_call"].includes(item.type)) pending.add(id)
   }
-  for (let index = 0; index < n; index++) prefixLines[index + 1] = prefixLines[index] + lines[index].reduce((sum, line) => sum + estimateTokens(line), 0) + 16
+  for (let index = n - 1; index >= archiveEnd; index--) suffixItems[index] = suffixItems[index + 1] + itemTokens[index]
 
-  const target = Math.min(Math.floor(max * 0.72), targetTokens ?? Infinity)
-  const targetInput = Math.max(Math.floor(max * 0.2), Math.floor(target - overheadTokens))
-  const wrapperTokens = estimateTokens(CHECKPOINT_HEADER + CHECKPOINT_FOOTER) + 32
-  const costAt = (cut) => Math.ceil(prefixLines[cut] * 1.06) + wrapperTokens + Math.ceil(suffixItems[cut] * 1.08)
-  const candidates = runStarts.filter((cut) => cut > 0 && cut < tailEdge && suffixTurns[cut] <= maxTailTurns)
-  if (!candidates.length) return { input, changed: false, tokens: total }
+  const targetInput = Math.min(Math.floor(max * 0.72), targetTokens ?? Infinity)
+  const makeCheckpoint = (text) => ({
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: CHECKPOINT_HEADER + text + CHECKPOINT_FOOTER }],
+  })
+  const wrapperTokens = estimateTokens([makeCheckpoint("")])
+  const costAt = (cut) => prefixLines[cut] + wrapperTokens + suffixItems[cut]
+  const candidates = runStarts.slice(-maxTailTurns)
+  if (!candidates.length) candidates.push(archiveEnd)
   let best = candidates[candidates.length - 1]
   for (const cut of candidates) {
     if (costAt(cut) <= targetInput) {
@@ -223,15 +413,77 @@ export function enforceTokenBudget(input, {
   if (costAt(best) > targetInput) {
     for (const cut of candidates) if (costAt(cut) < costAt(best)) best = cut
   }
-  if (best <= 0 || best >= tailEdge) return { input, changed: false, tokens: total }
-
-  const archive = []
-  for (let index = 0; index < best; index++) archive.push(...lines[index])
-  const checkpoint = {
-    type: "message",
-    role: "user",
-    content: [{ type: "input_text", text: CHECKPOINT_HEADER + archive.join("\n") + CHECKPOINT_FOOTER }],
+  const firstUser = flat.findIndex((item) => item?.role === "user")
+  const lastUser = flat.findLastIndex((item) => item?.role === "user")
+  const lineCost = (index) => prefixLines[index + 1] - prefixLines[index]
+  const omitted = {
+    omitted_records: flattened.omitted + best,
+    first_source: null,
+    last_source: null,
+    note: "Older archived records were omitted to stay within the context budget; inspect the workspace for their details.",
   }
-  const next = [...prefix, checkpoint, ...flat.slice(best)]
-  return { input: next, changed: true, tokens: overheadTokens + estimateTokens(next) }
+  let fixed = suffixItems[best] + (best ? wrapperTokens : 0)
+  let pinned = 0
+  if (firstUser >= 0 && firstUser < best) pinned += lineCost(firstUser)
+  if (lastUser > firstUser && lastUser < best) pinned += lineCost(lastUser)
+  if (flattened.omitted || (prefixLines[best] > pinned && fixed + prefixLines[best] > max)) {
+    let sourceCost = 0
+    for (let index = 0; index < best; index++) {
+      if (meta[index]) sourceCost = Math.max(sourceCost, estimateTokens(JSON.stringify(JSON.stringify(meta[index].source))))
+    }
+    fixed += estimateTokens(JSON.stringify(JSON.stringify(omitted))) + 2 * sourceCost
+  }
+  fixed += pinned
+  for (let index = best; index < n && fixed > max; index++) {
+    const item = flat[index]
+    if (!isToolOutput(item)) continue
+    const compact = item.type === "tool_search_output"
+      ? { ...item, tools: archiveItem(item).tools }
+      : { ...item, output: truncateContent(item.output, TOOL_HEAD, TOOL_TAIL, "tool output excerpted for context budget") }
+    const savings = itemTokens[index] - estimateTokens([compact])
+    if (savings <= 0) continue
+    flat[index] = compact
+    fixed -= savings
+  }
+  for (let index = 0; index < n && fixed > max; index++) {
+    const item = flat[index]
+    if (item?.role !== "user" || (index < best && index !== firstUser && index !== lastUser)) continue
+    const room = index < best ? 0 : max - (fixed - itemTokens[index])
+    const tail = Math.max(300, Math.floor((room - 128) / 6))
+    const compact = { ...item, content: truncateContent(item.content, 2 * tail, tail) }
+    if (index < best) {
+      lines[index] = archiveLines(compact, meta[index])
+      fixed += estimateTokens(JSON.stringify(lines[index][0])) - lineCost(index)
+    } else {
+      flat[index] = compact
+      fixed += estimateTokens([compact]) - itemTokens[index]
+    }
+  }
+  const archive = []
+  if (best) {
+    omitted.omitted_records = flattened.omitted
+    let remaining = max - fixed
+    const keep = new Set([firstUser, lastUser])
+    for (const user of [true, false]) {
+      for (let index = best - 1; index >= 0; index--) {
+        if (keep.has(index) || (flat[index]?.role === "user") !== user) continue
+        const cost = lineCost(index)
+        if (cost <= remaining) {
+          remaining -= cost
+          keep.add(index)
+        }
+      }
+    }
+    for (let index = 0; index < best; index++) {
+      if (keep.has(index)) archive.push(...lines[index])
+      else {
+        const source = meta[index]?.source ?? null
+        if (omitted.omitted_records === flattened.omitted) omitted.first_source = source
+        omitted.last_source = source
+        omitted.omitted_records++
+      }
+    }
+    if (omitted.omitted_records) archive.unshift(JSON.stringify(omitted))
+  }
+  return best ? [makeCheckpoint(archive.join("\n")), ...flat.slice(best)] : flat
 }

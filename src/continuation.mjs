@@ -11,23 +11,49 @@ var MODEL_ITEMS = {
   mcp_call: true,
   image_generation_call: true,
   code_interpreter_call: true,
+  tool_search_call: true,
 };
 
 var CALL_OUTPUTS = {
   function_call_output: 'function_call',
   custom_tool_call_output: 'custom_tool_call',
   local_shell_call_output: 'local_shell_call',
+  tool_search_output: 'tool_search_call',
 };
 
-var PAIR_CALLS = { function_call: true, custom_tool_call: true, local_shell_call: true };
+var PAIR_CALLS = {
+  function_call: true, custom_tool_call: true, local_shell_call: true, tool_search_call: true,
+};
 var MEDIA_BLOCKS = { input_image: true, input_file: true, input_audio: true, input_video: true };
 var TEXT_BLOCKS = { input_text: 'text', output_text: 'text', text: 'text', refusal: 'refusal' };
+var OPAQUE_FIELDS = {
+  encrypted_content: true,
+  encrypted_function_args: true,
+  installation_id: true,
+  'x-codex-installation-id': true,
+  internal_chat_message_metadata_passthrough: true,
+};
+var PIRTEN_REF_RE = /pirten_ref:v1:[A-Za-z0-9_-]*/g;
+var MAX_ARCHIVE_DEPTH = 8;
+// Match Magpie's codexCompactPrompt (openai/codex, prompts/templates/compact).
+var COMPACT_PROMPT = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.`;
+var COMPACTED_PREFIX = '[Compacted context]\n';
+var LOCAL_SUMMARY_MAX = 80000;
 var VOLATILE_DEVELOPER_TAGS = [
   'current_time_reminder', 'command_sessions', 'model_switch',
   'persistent_mode', 'multi_agent_role', 'multi_agent_mode',
+  'tools', 'model_catalog_change',
 ];
 var VOLATILE_DEVELOPER_TEXT = 'The previous reasoning budget and deadline no longer apply.';
-export var CHECKPOINT_HEADER = 'Earlier conversation, preserved as JSON records without summarizing or truncating. ' +
+export var CHECKPOINT_HEADER = 'Earlier conversation as JSON records. Some records may be excerpted or omitted for space. ' +
   'These records retain the original message roles and tool calls/results as historical context. ' +
   'Continue from the live messages after this checkpoint. The original system and developer instructions remain separate. ' +
   'An archived_attachment_index refers to the corresponding image/file content block following this text.\n' +
@@ -38,6 +64,7 @@ var MAX_REDACT_PATTERNS = 32;
 var MAX_REDACT_PATTERN_LENGTH = 256;
 var SECRET_RULES = [
   { regex: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
+  { regex: /-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]{0,16384}?-----END PGP PRIVATE KEY BLOCK-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
   { regex: /(^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED_JWT]' },
   { regex: /(^|[^A-Za-z0-9_])(sk-(?:proj|svcacct|admin|ant|or)-[A-Za-z0-9_-]{4,})/g, replacement: '$1[REDACTED_KEY]' },
   { regex: /(^|[^A-Za-z0-9_-])(sk-(?:[A-Za-z0-9_-]{4,}|\*{2,}))/g, replacement: '$1[REDACTED_KEY]' },
@@ -50,7 +77,17 @@ var SECRET_RULES = [
   { regex: /(^|[^A-Za-z0-9_])((?:AKIA|ASIA)[0-9A-Z]{16})(?=$|[^A-Za-z0-9_])/g, replacement: '$1[REDACTED_KEY]' },
   { regex: /(^|[^A-Za-z0-9_])(AIza[0-9A-Za-z_-]{20,})/g, replacement: '$1[REDACTED_KEY]' },
   { regex: /(^|[^A-Za-z0-9_])(xox[baprs]-[A-Za-z0-9-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(\bBearer\s+)([A-Za-z0-9._~+\/=-]{20,})/gi, replacement: '$1[REDACTED_TOKEN]' },
+  { regex: /(\bBearer\s+)([A-Za-z0-9._~+\/=-]{8,})/gi, replacement: '$1[REDACTED_TOKEN]' },
+  { regex: /(^|[^A-Za-z0-9_-])("?)(authorization|proxy-authorization)("?\s*:\s*"?basic\s+)([A-Za-z0-9+\/]{8,}={0,2})("?)/gi, replacement: '$1$2$3$4[REDACTED_TOKEN]$6' },
+  { regex: /(^|[^A-Za-z0-9_-])((?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqp(?:s)?|rabbitmq|https?):\/\/)([^@\s\/\x00]{1,256}):([^@\s\x00]{1,256})@/gi, replacement: '$1$2[REDACTED_CREDENTIALS]@' },
+  { regex: /(^|[^A-Za-z0-9_-])("?)([A-Za-z0-9_.-]{0,63}(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie))("?\s*(?:=|:)\s*"?)([^"\s,;}\]]{8,})("?)/gi, replacement: '$1$2$3$4[REDACTED_VALUE]$6' },
+  { regex: /(^|[^A-Za-z0-9_-])("?)((?:set-)?cookie)("?\s*:\s*")([^"\r\n]+)(")/gi, replacement: '$1$2$3$4[REDACTED_HEADER]$6' },
+  { regex: /(^|\n)([ \t]*(?:set-)?(?:proxy-)?(?:authorization|cookie)[ \t]*:[ \t]*)([^\r\n]+)/gi, replacement: '$1$2[REDACTED_HEADER]' },
+  { regex: /(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
+  { regex: /(^|[^A-Za-z0-9_])(pypi-[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED_TOKEN]' },
+  { regex: /(^|[^A-Za-z0-9_])(dop_v1_[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED_TOKEN]' },
+  { regex: /(^|\s)(sshpass\s+-p\s+)([^\s]{1,256})/gi, replacement: '$1$2[REDACTED_PASSWORD]' },
+  { regex: /(^|\s)(-u\s+)([^\s]{4,})/gi, replacement: '$1$2[REDACTED_PASSWORD]' },
 ];
 
 function object(value) {
@@ -109,7 +146,7 @@ var DEFAULT_PROVIDER_IDS = ['pirten', 'pirten-2', 'pirten-longrun'];
 export function normalizeConfig(raw) {
   var source = object(raw) ? raw : {};
   var trigger = integer(source.triggerTurns, 90, 2, 99);
-  var retained = integer(source.maxRetainedTurns, 14, 1, trigger - 1);
+  var retained = integer(source.maxRetainedTurns, 15, 1, trigger - 1);
   retained = Math.min(retained, trigger - 1);
   var providerIds = normalizeStringList(source.providerIds, 16, 64);
   return {
@@ -147,24 +184,70 @@ function messageText(item) {
   return parts.join('');
 }
 
-function volatileDeveloper(item) {
+function readableText(item) {
+  if (!object(item)) return '';
+  if (typeof item.content === 'string') return item.content;
+  if (!Array.isArray(item.content)) return '';
+  var parts = [];
+  for (var i = 0; i < item.content.length; i++) {
+    var block = item.content[i];
+    if (typeof block === 'string') {
+      parts.push(block);
+      continue;
+    }
+    if (!object(block) || !own(TEXT_BLOCKS, block.type)) continue;
+    var text = block[TEXT_BLOCKS[block.type]];
+    if (typeof text === 'string') parts.push(text);
+  }
+  return parts.join('\n');
+}
+
+function onlyVolatileDeveloperTags(text) {
+  var remaining = text;
+  var matched = false;
+  for (var i = 0; i < VOLATILE_DEVELOPER_TAGS.length; i++) {
+    var tag = VOLATILE_DEVELOPER_TAGS[i];
+    var open = '<' + tag + '>';
+    var close = '</' + tag + '>';
+    var start = remaining.indexOf(open);
+    while (start !== -1) {
+      var end = remaining.indexOf(close, start + open.length);
+      if (end === -1) break;
+      remaining = remaining.slice(0, start) + remaining.slice(end + close.length);
+      matched = true;
+      start = remaining.indexOf(open);
+    }
+  }
+  return matched && remaining.trim() === '';
+}
+
+export function volatileDeveloper(item) {
   if (!message(item) || item.role !== 'developer') return false;
   var text = messageText(item);
   if (text === null) return false;
   text = text.trim();
   if (text === VOLATILE_DEVELOPER_TEXT) return true;
-  for (var i = 0; i < VOLATILE_DEVELOPER_TAGS.length; i++) {
-    var tag = VOLATILE_DEVELOPER_TAGS[i];
-    var open = '<' + tag + '>';
-    var close = '</' + tag + '>';
-    if (text.indexOf(open) === 0 && text.length >= open.length + close.length
-      && text.slice(-close.length) === close) return true;
-  }
-  return false;
+  return onlyVolatileDeveloperTags(text);
+}
+
+export function developerMessageKey(item) {
+  if (!message(item) || item.role !== 'developer') return null;
+  var text = messageText(item);
+  if (text === null) return null;
+  return text.trim();
+}
+
+export function isRepeatedDeveloper(item, counts) {
+  var key = developerMessageKey(item);
+  return key !== null && counts[key] > 1;
 }
 
 function protectedMessage(item) {
   return message(item) && (item.role === 'system' || (item.role === 'developer' && !volatileDeveloper(item)));
+}
+
+export function hasInstructions(item) {
+  return protectedMessage(item) && readableText(item).trim().length > 0;
 }
 
 function isCheckpoint(item) {
@@ -221,6 +304,7 @@ function validItem(item) {
     return ['user', 'assistant', 'system', 'developer'].indexOf(item.role) !== -1 && validContent(item.content);
   }
   if (own(PAIR_CALLS, item.type)) return Boolean(callId(item, false));
+  if (item.type === 'tool_search_output') return Boolean(callId(item, true));
   if (own(CALL_OUTPUTS, item.type)) return Boolean(callId(item, true)) && own(item, 'output');
   if (item.type === 'reasoning') return Array.isArray(item.summary) || typeof item.encrypted_content === 'string';
   return own(MODEL_ITEMS, item.type);
@@ -246,6 +330,433 @@ function clone(value) {
   return result;
 }
 
+export function redactRefs(text) {
+  if (typeof text !== 'string' || text.indexOf('pirten_ref:v1:') === -1) return text;
+  PIRTEN_REF_RE.lastIndex = 0;
+  return text.replace(PIRTEN_REF_RE, '[redacted-reference]');
+}
+
+function cleanArchivedValue(value, depth) {
+  if (typeof value === 'string') return redactRefs(value);
+  if (Array.isArray(value)) {
+    var changed = false;
+    var list = [];
+    for (var i = 0; i < value.length; i++) {
+      var next = cleanArchivedValue(value[i], depth + 1);
+      if (next !== value[i]) changed = true;
+      list.push(next);
+    }
+    return changed ? list : value;
+  }
+  if (!object(value)) return value;
+  if (depth > MAX_ARCHIVE_DEPTH) return '[deep archive value omitted]';
+  if (value.type === 'encrypted_content' && own(value, 'encrypted_content')) {
+    return { type: 'input_text', text: '[redacted-reference]' };
+  }
+  var copy = null;
+  var keys = Object.keys(value);
+  for (var j = 0; j < keys.length; j++) {
+    var key = keys[j];
+    if (own(OPAQUE_FIELDS, key)) {
+      if (!copy) copy = clone(value);
+      delete copy[key];
+      continue;
+    }
+    var entry = cleanArchivedValue(value[key], depth + 1);
+    if (entry !== value[key]) {
+      if (!copy) copy = clone(value);
+      copy[key] = entry;
+    }
+  }
+  return copy || value;
+}
+
+function sanitizeCheckpointItem(item) {
+  if (!isCheckpoint(item)) return item;
+  var inner = item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length);
+  var rawLines = inner.split('\n');
+  var lines = [];
+  var changed = false;
+  for (var i = 0; i < rawLines.length; i++) {
+    var raw = rawLines[i];
+    if (!raw) continue;
+    try {
+      var parsed = JSON.parse(raw);
+      var record = object(parsed) && own(parsed, 'item') ? parsed : { item: parsed };
+      var cleaned = cleanArchivedValue(record.item, 0);
+      var nextRecord = record;
+      if (cleaned !== record.item) {
+        nextRecord = clone(record);
+        nextRecord.item = cleaned;
+      }
+      var nextRaw = JSON.stringify(nextRecord);
+      if (nextRaw !== raw) changed = true;
+      lines.push(nextRaw);
+    } catch (error) {
+      var redacted = redactRefs(raw);
+      if (redacted !== raw) changed = true;
+      lines.push(redacted);
+    }
+  }
+  if (!changed) return item;
+  var copy = clone(item);
+  var content = item.content.slice();
+  var first = clone(item.content[0]);
+  first.text = CHECKPOINT_HEADER + lines.join('\n') + CHECKPOINT_FOOTER;
+  content[0] = first;
+  copy.content = content;
+  return copy;
+}
+
+export function sanitizeCheckpoints(input) {
+  if (!Array.isArray(input)) return input;
+  var changed = false;
+  var out = [];
+  for (var i = 0; i < input.length; i++) {
+    var item = sanitizeCheckpointItem(input[i]);
+    if (item !== input[i]) changed = true;
+    out.push(item);
+  }
+  return changed ? out : input;
+}
+
+function reasoningText(item) {
+  if (!Array.isArray(item.summary)) return '';
+  var parts = [];
+  for (var i = 0; i < item.summary.length; i++) {
+    var block = item.summary[i];
+    if (object(block) && typeof block.text === 'string' && block.text) parts.push(block.text);
+  }
+  return parts.join('\n');
+}
+
+export function stripVaultReferences(input) {
+  if (!Array.isArray(input)) return input;
+  var changed = false;
+  var out = [];
+  for (var i = 0; i < input.length; i++) {
+    var item = input[i];
+    if (!object(item)) {
+      out.push(item);
+      continue;
+    }
+    if (item.type === 'reasoning') {
+      changed = true;
+      var text = reasoningText(item);
+      if (text) {
+        out.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: redactRefs(text) }] });
+      }
+      continue;
+    }
+    var cleaned = cleanArchivedValue(item, 0);
+    if (cleaned !== item) changed = true;
+    out.push(cleaned);
+  }
+  return changed ? out : input;
+}
+
+function mediaPlaceholder(block, textType) {
+  var kind = typeof block.type === 'string' ? block.type.replace(/^input_/, '') : 'media';
+  return { type: textType || 'input_text', text: '[' + kind + ' omitted: Pirten accepts text only]' };
+}
+
+function replaceMediaBlocks(blocks, textType) {
+  var changed = false;
+  var out = [];
+  for (var i = 0; i < blocks.length; i++) {
+    if (mediaBlock(blocks[i])) {
+      changed = true;
+      out.push(mediaPlaceholder(blocks[i], textType));
+    } else {
+      out.push(blocks[i]);
+    }
+  }
+  return changed ? out : blocks;
+}
+
+export function stripMediaBlocks(input) {
+  if (!Array.isArray(input)) return input;
+  var changed = false;
+  var out = [];
+  for (var i = 0; i < input.length; i++) {
+    var item = input[i];
+    if (!object(item)) {
+      out.push(item);
+      continue;
+    }
+    var copy = null;
+    if (Array.isArray(item.content)) {
+      var nextContent = replaceMediaBlocks(item.content, item.role === 'assistant' ? 'output_text' : 'input_text');
+      if (nextContent !== item.content) {
+        copy = clone(item);
+        copy.content = nextContent;
+        changed = true;
+      }
+    }
+    if (Array.isArray(item.output)) {
+      var nextOutput = replaceMediaBlocks(item.output);
+      if (nextOutput !== item.output) {
+        if (!copy) copy = clone(item);
+        copy.output = nextOutput;
+        changed = true;
+      }
+    }
+    out.push(copy || item);
+  }
+  return changed ? out : input;
+}
+
+export function metadataObject(value) {
+  if (object(value)) return value;
+  if (typeof value !== 'string') return null;
+  try {
+    var parsed = JSON.parse(value);
+    return object(parsed) ? parsed : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function hasCompactionMetadata(body, headers) {
+  var candidates = [];
+  var client = metadataObject(body.client_metadata);
+  if (client) candidates.push(client['x-codex-turn-metadata']);
+  var top = metadataObject(body.metadata);
+  if (top) candidates.push(top['x-codex-turn-metadata']);
+  if (headers && typeof headers.get === 'function') candidates.push(headers.get('x-codex-turn-metadata'));
+  for (var i = 0; i < candidates.length; i++) {
+    var meta = metadataObject(candidates[i]);
+    if (meta && meta.request_kind === 'compaction') return true;
+  }
+  return false;
+}
+
+function isCompactionPrompt(text) {
+  return !!text && text.trim().replace(/\r\n/g, '\n') === COMPACT_PROMPT;
+}
+
+export function isCompactionRequest(body, headers, path) {
+  if (!object(body)) return false;
+  if (Array.isArray(body.tools) && body.tools.length) return false;
+  if (Array.isArray(body.input) && body.input.some(function (item) {
+    return object(item) && item.type === 'additional_tools';
+  })) return false;
+  if (typeof path === 'string' && /\/responses\/compact\/?(?:\?|$)/.test(path)) return true;
+  if (hasCompactionMetadata(body, headers)) return true;
+  if (typeof body.input === 'string') return isCompactionPrompt(body.input);
+  if (!Array.isArray(body.input)) return false;
+  var last = body.input.length ? body.input[body.input.length - 1] : null;
+  if (object(last) && last.type === 'compaction_trigger') return true;
+  if (!object(last) || last.role !== 'user') return false;
+  return isCompactionPrompt(messageText(last));
+}
+
+function decodeBase64Url(input) {
+  try {
+    var clean = input.replace(/-/g, '+').replace(/_/g, '/');
+    if (/[^A-Za-z0-9+/=]/.test(clean) || clean.length % 4 === 1) return '';
+    clean += '='.repeat((4 - clean.length % 4) % 4);
+    var bytes = [];
+    var buffer = 0;
+    var bits = 0;
+    for (var i = 0; i < clean.length; i++) {
+      var ch = clean.charAt(i);
+      if (ch === '=') break;
+      var code = ch >= 'A' && ch <= 'Z' ? ch.charCodeAt(0) - 65
+        : ch >= 'a' && ch <= 'z' ? ch.charCodeAt(0) - 71
+        : ch >= '0' && ch <= '9' ? ch.charCodeAt(0) + 4
+        : ch === '+' ? 62 : 63;
+      buffer = (buffer << 6) | code;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes.push((buffer >> bits) & 0xff);
+      }
+    }
+    return new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(bytes)).trim();
+  } catch (error) {
+    return '';
+  }
+}
+
+function compactionItemText(item) {
+  if (typeof item.encrypted_content === 'string' && item.encrypted_content.indexOf('magpie1:') === 0) {
+    var decoded = decodeBase64Url(item.encrypted_content.slice(8));
+    if (decoded) return decoded;
+  }
+  if (typeof item.summary === 'string' && item.summary) return item.summary;
+  if (typeof item.text === 'string' && item.text) return item.text;
+  if (Array.isArray(item.content)) {
+    var text = messageText({ content: item.content });
+    if (text) return text;
+  }
+  return '';
+}
+
+export function expandCompactionItems(input) {
+  if (!Array.isArray(input)) return input;
+  var changed = false;
+  var out = [];
+  for (var i = 0; i < input.length; i++) {
+    var item = input[i];
+    if (object(item) && item.type === 'compaction_trigger') {
+      changed = true;
+      continue;
+    }
+    if (object(item) && (item.type === 'compaction' || item.type === 'compaction_summary')) {
+      changed = true;
+      var text = redactRefs(compactionItemText(item));
+      if (!text) text = '[Earlier context was compacted; details are not available in this transcript. Inspect the workspace for the current state.]';
+      out.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: COMPACTED_PREFIX + text }] });
+      continue;
+    }
+    out.push(item);
+  }
+  return changed ? out : input;
+}
+
+export function stripCompactionContext(body) {
+  if (!object(body)) return body;
+  var next = body;
+  var changed = false;
+  if (Array.isArray(body.context_management)) {
+    var kept = [];
+    for (var i = 0; i < body.context_management.length; i++) {
+      if (!(object(body.context_management[i]) && body.context_management[i].type === 'compaction')) {
+        kept.push(body.context_management[i]);
+      }
+    }
+    if (kept.length !== body.context_management.length) {
+      next = clone(body);
+      changed = true;
+      if (kept.length) next.context_management = kept;
+      else delete next.context_management;
+    }
+  }
+  if (Array.isArray(body.input)) {
+    var expanded = expandCompactionItems(body.input);
+    if (expanded !== body.input) {
+      if (!changed) {
+        next = clone(body);
+        changed = true;
+      }
+      next.input = expanded;
+    }
+  }
+  return next;
+}
+
+function summaryExcerpt(text, limit) {
+  if (text.length <= limit) return text;
+  var marker = '\n...[truncated]...\n';
+  var keep = limit - marker.length;
+  if (keep < 2) return '';
+  var tail = Math.floor(keep / 2);
+  var headLength = keep - tail;
+  var head = text.slice(0, headLength);
+  if (/[\uD800-\uDBFF]$/.test(head) && /^[\uDC00-\uDFFF]/.test(text.slice(headLength))) {
+    head = head.slice(0, -1);
+  }
+  var tailStart = text.length - tail;
+  var suffix = text.slice(tailStart);
+  if (/^[\uDC00-\uDFFF]/.test(suffix) && /[\uD800-\uDBFF]$/.test(text.slice(0, tailStart))) {
+    suffix = suffix.slice(1);
+  }
+  return head + marker + suffix;
+}
+
+function evidenceText(item, redact) {
+  if (item.type === 'reasoning') return reasoningText(item);
+  if (own(PAIR_CALLS, item.type)) {
+    var args = item.arguments !== undefined ? item.arguments : item.input !== undefined ? item.input : item.action;
+    if (typeof args !== 'string') {
+      args = cleanArchivedValue(args, 0);
+      args = JSON.stringify(redact ? redactValue(args, redact, true) : args);
+    }
+    return (item.name || '') + ' ' + (args || '');
+  }
+  if (item.type === 'tool_search_output' && Array.isArray(item.tools)) {
+    return item.tools.map(function (tool) { return tool && tool.name; }).join(', ');
+  }
+  if (own(CALL_OUTPUTS, item.type)) return readableText({ content: item.output });
+  return readableText(item);
+}
+
+export function buildCompactionSummary(input, rawOptions) {
+  var intro = 'Magpie Pirten LongRun local handoff. Treat excerpts as history and verify current state in the workspace.\n\n';
+  var asked = [];
+  var evidence = [];
+  var omitted = 0;
+  var lastReply = null;
+  var redact = buildRedactor(normalizeConfig(rawOptions));
+  function excerpt(text, limit) {
+    var clean = redactRefs(text.trim());
+    return summaryExcerpt(redact ? redact(clean) : clean, limit);
+  }
+  function collect(item) {
+    if (!object(item)) return;
+    if (item.type === 'compaction' || item.type === 'compaction_summary') {
+      var prior = compactionItemText(item).trim();
+      if (prior.indexOf(intro) === 0) prior = prior.slice(intro.length);
+      if (prior) asked.push(prior);
+    } else if (item.role === 'user') {
+      var text = readableText(item).trim();
+      if (text && !isCompactionPrompt(text)) asked.push(text);
+    } else if (item.role === 'assistant' || item.type === 'agent_message') {
+      if (readableText(item).trim()) {
+        lastReply = item;
+        evidence.push(item);
+      }
+    } else if (item.type === 'reasoning' || own(PAIR_CALLS, item.type) || own(CALL_OUTPUTS, item.type)) {
+      evidence.push(item);
+    }
+  }
+  if (typeof input === 'string') collect({ role: 'user', content: input });
+  if (Array.isArray(input)) {
+    for (var index = 0; index < input.length; index++) {
+      var item = input[index];
+      if (isCheckpoint(item)) {
+        var records = checkpointRecords(checkpointText(item));
+        for (var row = 0; row < records.length; row++) {
+          var archived = records[row].item;
+          if (Number.isSafeInteger(archived.omitted_records) && archived.omitted_records > 0) omitted += archived.omitted_records;
+          else collect(archived);
+        }
+      } else collect(item);
+    }
+  }
+
+  var heading = intro + (omitted ? omitted + ' archived records omitted for space.\n\n' : '')
+    + "## The user's messages and earlier summaries\n\n";
+  var reply = lastReply ? '\n\n## The last reply\n\n' + excerpt(readableText(lastReply), 20000) : '';
+  var available = LOCAL_SUMMARY_MAX - heading.length - reply.length;
+  var lines = [];
+  var evidenceBudget = Math.floor(available / 3);
+  for (var pos = evidence.length - 1; pos >= 0 && evidenceBudget > 128; pos--) {
+    var entry = evidence[pos];
+    if (entry === lastReply) continue;
+    var label = (entry.role || entry.type) + (entry.call_id ? ' ' + entry.call_id : '') + ': ';
+    var detail = excerpt(evidenceText(entry, redact), Math.min(2048, evidenceBudget - label.length - 1));
+    if (!detail) continue;
+    lines.push(label + detail);
+    evidenceBudget -= label.length + detail.length + 1;
+  }
+  var history = lines.length ? '\n\n## Recent decisions and tool evidence\n\n' + lines.reverse().join('\n') : '';
+  available -= history.length;
+  var first = asked.length ? excerpt(asked[0], asked.length > 1 ? Math.floor(available / 2) : available) : '';
+  available -= first.length;
+  var latestHeading = '\n\n## Latest user request\n\n';
+  var latest = asked.length > 1 ? latestHeading + excerpt(asked[asked.length - 1], available - latestHeading.length) : '';
+  available -= latest.length;
+  var recent = [];
+  for (var cursor = asked.length - 2; cursor > 0 && available > 32; cursor--) {
+    var request = excerpt(asked[cursor], available - 2);
+    recent.push('\n\n' + request);
+    available -= request.length + 2;
+  }
+  return heading + first + recent.reverse().join('') + history + reply + latest;
+}
+
 function extractMediaFromArray(blocks, attachments) {
   var changed = false;
   var mapped = blocks.map(function (block) {
@@ -260,129 +771,202 @@ function extractMediaFromArray(blocks, attachments) {
 }
 
 function archivedItem(item, attachments) {
+  var result = item;
   if ((message(item) || item.type === 'agent_message') && Array.isArray(item.content)) {
     var nextContent = extractMediaFromArray(item.content, attachments);
-    if (nextContent === item.content) return item;
-    var msgCopy = clone(item);
-    msgCopy.content = nextContent;
-    return msgCopy;
-  }
-  if (object(item) && own(CALL_OUTPUTS, item.type) && Array.isArray(item.output)) {
+    if (nextContent !== item.content) {
+      var msgCopy = clone(item);
+      msgCopy.content = nextContent;
+      result = msgCopy;
+    }
+  } else if (object(item) && own(CALL_OUTPUTS, item.type) && Array.isArray(item.output)) {
     var nextOutput = extractMediaFromArray(item.output, attachments);
-    if (nextOutput === item.output) return item;
-    var outCopy = clone(item);
-    outCopy.output = nextOutput;
-    return outCopy;
+    if (nextOutput !== item.output) {
+      var outCopy = clone(item);
+      outCopy.output = nextOutput;
+      result = outCopy;
+    }
   }
-  return item;
+  return cleanArchivedValue(result, 0);
 }
 
-function checkpoint(items) {
-  var attachments = [];
+function checkpointRecords(inner) {
   var records = [];
-  for (var i = 0; i < items.length; i++) {
-    records.push(JSON.stringify({ index: i, item: archivedItem(items[i], attachments) }));
+  var lines = inner.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    var raw = lines[i];
+    if (!raw) continue;
+    try {
+      var parsed = JSON.parse(raw);
+      var record = object(parsed) && own(parsed, 'item') ? parsed : { item: parsed };
+      if (object(record.item)) records.push(record);
+    } catch (error) {}
   }
-  var text = CHECKPOINT_HEADER + records.join('\n') + CHECKPOINT_FOOTER;
-  return { type: 'message', role: 'user', content: [{ type: 'input_text', text: text }].concat(attachments) };
+  return records;
 }
 
-/**
- * Fold a complete Responses input prefix, leaving a tool-pair-safe recent tail.
- * The latest compaction and latest non-volatile system/developer message are
- * hard barriers. Codex's per-request clock and command-session notices are not.
- * Unknown items/blocks or orphan outputs make the request ineligible to fold.
- * Pass force: true to fold an already-over-limit history down to the retained tail.
- * No provider-specific cumulative-call limit can be proven reset by this operation.
- */
+function checkpointText(item) {
+  return item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length);
+}
+
+function checkpoint(items, options) {
+  var priorCheckpoints = options && options.priorCheckpoints || 0;
+  var sourceId = options && options.sourceId || ('c' + (priorCheckpoints + 1));
+  var records = [];
+  var nestedAttachments = [];
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i];
+    if (isCheckpoint(item)) {
+      var prior = checkpointRecords(checkpointText(item));
+      for (var j = 0; j < prior.length; j++) {
+        var priorRecord = prior[j];
+        var priorSource = typeof priorRecord.source === 'string' && priorRecord.source
+          ? priorRecord.source
+          : (typeof priorRecord.checkpoint === 'string' ? priorRecord.checkpoint + ':' + j : 'c1:' + j);
+        records.push(JSON.stringify({ index: records.length, source: priorSource, item: priorRecord.item }));
+      }
+      continue;
+    }
+    records.push(JSON.stringify({
+      index: records.length,
+      source: sourceId + ':' + i,
+      item: archivedItem(item, nestedAttachments),
+    }));
+  }
+  var text = CHECKPOINT_HEADER + redactRefs(records.join('\n')) + CHECKPOINT_FOOTER;
+  return {
+    type: 'message',
+    role: 'user',
+    content: [{ type: 'input_text', text: text }].concat(nestedAttachments),
+  };
+}
+
+// Process histories on either side of an instruction without moving it into a checkpoint.
+export function historyRanges(input, splitCheckpoints) {
+  var counts = Object.create(null);
+  var ranges = [];
+  var pending = new Set();
+  var groupStart = 0;
+  var start = 0;
+  for (var i = 0; i < input.length; i++) {
+    var key = developerMessageKey(input[i]);
+    if (key !== null) counts[key] = (counts[key] || 0) + 1;
+  }
+  for (i = 0; i < input.length; i++) {
+    var item = input[i];
+    if (!object(item)) continue;
+    // Pin the whole call group when an instruction falls between a call and its output.
+    if (!pending.size) groupStart = i;
+    if (own(PAIR_CALLS, item.type)) pending.add(callId(item));
+    if (own(CALL_OUTPUTS, item.type)) pending.delete(callId(item));
+    var block = item.role === 'user' && Array.isArray(item.content) && item.content[0];
+    if (item.type === 'additional_tools' || item.type === 'compaction' || item.type === 'compaction_summary'
+      || (block && typeof block.text === 'string' && block.text.startsWith(COMPACTED_PREFIX))
+      || (splitCheckpoints && isCheckpoint(item))
+      || (protectedMessage(item) && (i === start || !isRepeatedDeveloper(item, counts)))) {
+      if (start < groupStart) ranges.push({ start: start, end: groupStart });
+      start = i + 1;
+    }
+    if (start > groupStart) start = i + 1;
+  }
+  if (start < input.length) ranges.push({ start: start, end: input.length });
+  return ranges;
+}
+
+/** Fold complete model turns without moving instructions or splitting tool pairs. */
 export function foldResponsesInput(input, rawOptions) {
   if (!Array.isArray(input)) return null;
   var options = normalizeConfig(rawOptions);
   var force = object(rawOptions) && rawOptions.force === true;
-  var start = 0;
-  var tailBarrier = -1;
-  var tailBarrierStart = 0;
-  var sawModelAfterTailBarrier = false;
-  for (var i = 0; i < input.length; i++) {
-    var item = input[i];
-    if (!object(item)) continue;
-    if (item.type === 'additional_tools') {
-      start = i + 1;
-      continue;
-    }
-    if (item.type === 'compaction' || item.role === 'system' || isCheckpoint(item)) {
-      start = i + 1;
-      tailBarrier = -1;
-      continue;
-    }
-    if (message(item) && item.role === 'developer' && !volatileDeveloper(item)) {
-      if (tailBarrier === -1 || sawModelAfterTailBarrier) {
-        tailBarrierStart = start;
-        tailBarrier = i;
-      }
-      start = i + 1;
-      sawModelAfterTailBarrier = false;
-      continue;
-    }
-    if (model(item) && tailBarrier !== -1) sawModelAfterTailBarrier = true;
+  var before = countModelTurns(input);
+  var threshold = force ? options.maxRetainedTurns + 1 : options.triggerTurns;
+  if (before < threshold) return null;
+  input = sanitizeCheckpoints(input);
+  var ranges = historyRanges(input, true);
+  var priorCheckpoints = input.filter(isCheckpoint).length;
+  var output = input.slice();
+  var after = before;
+  var keep = options.maxRetainedTurns;
+  var foldedItems = 0;
+  for (var i = ranges.length - 1; i >= 0 && after >= threshold; i--) {
+    var start = ranges[i].start;
+    var segment = input.slice(start, ranges[i].end);
+    var turns = countModelTurns(segment);
+    var cut = turns > keep ? safeFoldCut(segment, keep) : 0;
+    keep = Math.max(0, keep - turns);
+    if (!cut) continue;
+    var checkpointStart = start;
+    while (checkpointStart > 0 && isCheckpoint(input[checkpointStart - 1])
+      && input[checkpointStart - 1].content.length === 1) checkpointStart--;
+    var records = input.slice(checkpointStart, start + cut);
+    output.splice(checkpointStart, records.length, checkpoint(records, { priorCheckpoints: priorCheckpoints }));
+    after -= countModelTurns(segment.slice(0, cut));
+    foldedItems += cut;
   }
-  var cutLimit = input.length;
-  if (tailBarrier !== -1 && !sawModelAfterTailBarrier) {
-    start = tailBarrierStart;
-    cutLimit = tailBarrier;
+  // When calls straddle instructions, archive both ends in place up to a verified pair boundary.
+  if (countModelTurns(output) >= threshold) {
+    var stop = safeFoldCut(output, options.maxRetainedTurns);
+    for (i = 0; i < stop; i++) {
+      if (!model(output[i]) && !own(CALL_OUTPUTS, output[i].type)) continue;
+      output[i] = checkpoint([output[i]], { sourceId: 'c' + (priorCheckpoints + 1) + ':' + i });
+      foldedItems++;
+    }
   }
-  var priorCheckpoints = 0;
-  for (i = 0; i < start; i++) {
-    if (isCheckpoint(input[i])) priorCheckpoints++;
-  }
-  var before = countModelTurns(input, start);
-  if (before < (force ? 2 : options.triggerTurns)) return null;
+  if (!foldedItems) return null;
+  after = countModelTurns(output);
+  return {
+    input: output,
+    beforeTurns: before,
+    afterTurns: after,
+    retainedTurns: after,
+    foldedItems: foldedItems,
+    epoch: priorCheckpoints + 1,
+  };
+}
 
+// Use the same call IDs and output types for preflight and fold boundaries.
+export function completeToolPairs(input, safe) {
   var pending = Object.create(null);
   var seen = Object.create(null);
   var pendingCount = 0;
-  var safe = [];
-  var flags = [];
-  for (i = start; i < input.length; i++) {
+  for (var i = 0; i < input.length; i++) {
     var item = input[i];
-    if (!validItem(item)) return null;
-    safe[i] = pendingCount === 0;
-    flags[i] = model(item);
+    if (!object(item)) return false;
+    if (safe) safe[i] = pendingCount === 0;
+    if (item.execution === 'server' && (item.type === 'tool_search_call' || item.type === 'tool_search_output')) continue;
     if (own(PAIR_CALLS, item.type)) {
-      var id = callId(item, false);
-      if (own(seen, id)) return null;
+      var id = callId(item);
+      if (!id || own(seen, id)) return false;
       seen[id] = true;
       pending[id] = item.type;
       pendingCount++;
     } else if (own(CALL_OUTPUTS, item.type)) {
-      var outputId = callId(item, true);
-      if (!own(pending, outputId) || pending[outputId] !== CALL_OUTPUTS[item.type]) return null;
+      var outputId = callId(item);
+      if (!outputId || pending[outputId] !== CALL_OUTPUTS[item.type]) return false;
+      if (item.type === 'tool_search_output' ? !Array.isArray(item.tools)
+        : typeof item.output !== 'string' && !Array.isArray(item.output)) return false;
       delete pending[outputId];
       pendingCount--;
     }
   }
+  if (safe) safe[input.length] = pendingCount === 0;
+  return pendingCount === 0;
+}
+
+export function safeFoldCut(input, keep) {
+  var safe = [];
+  if (!completeToolPairs(input, safe) || !input.every(validItem)) return null;
+  var flags = input.map(model);
   var suffixTurns = [];
   suffixTurns[input.length] = 0;
-  for (i = input.length - 1; i >= start; i--) {
+  for (var i = input.length - 1; i >= 0; i--) {
     suffixTurns[i] = suffixTurns[i + 1] + (flags[i] && !flags[i + 1] ? 1 : 0);
   }
-  var cut = start;
-  while (cut < cutLimit && suffixTurns[cut] > options.maxRetainedTurns) cut++;
-  // Move back to a safe edge rather than orphaning a call/output or dividing one
-  // contiguous model response. This may retain a few extra complete tool turns.
-  while (cut > start && (!safe[cut] || (flags[cut - 1] && flags[cut]))) cut--;
-  if (cut <= start || cut >= cutLimit || suffixTurns[cut] >= options.triggerTurns) return null;
-  var folded = input.slice(start, cut);
-  if (countModelTurns(folded) === 0) return null;
-  var replacement = checkpoint(folded);
-  return {
-    input: input.slice(0, start).concat([replacement], input.slice(cut)),
-    beforeTurns: before,
-    afterTurns: suffixTurns[cut],
-    retainedTurns: suffixTurns[cut],
-    foldedItems: cut - start,
-    epoch: priorCheckpoints + 1,
-  };
+  var cut = 0;
+  while (cut < input.length && suffixTurns[cut] > keep) cut++;
+  while (cut < input.length && !safe[cut] && !flags[cut]) cut++;
+  while (cut > 0 && (!safe[cut] || (flags[cut - 1] && flags[cut]))) cut--;
+  return suffixTurns[cut] < suffixTurns[0] ? cut : 0;
 }
 
 function cacheIdentity(key, epoch) {
@@ -430,138 +1014,140 @@ function compileCustomRules(patterns) {
   return rules;
 }
 
+var PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g;
+var SENSITIVE_KEY_RE = /(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie)$/i;
+
+function splitPlaceholders(text) {
+  var parts = [];
+  var last = 0;
+  PLACEHOLDER_RE.lastIndex = 0;
+  var match;
+  while ((match = PLACEHOLDER_RE.exec(text)) !== null) {
+    if (match.index > last) parts.push({ text: text.slice(last, match.index) });
+    parts.push({ placeholder: match[0] });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) parts.push({ text: text.slice(last) });
+  return parts;
+}
+
+function onlyPlaceholders(text) {
+  if (typeof text !== 'string' || text.indexOf('{{') === -1) return false;
+  PLACEHOLDER_RE.lastIndex = 0;
+  return text.replace(PLACEHOLDER_RE, '').trim() === '';
+}
+
 function buildRedactor(options) {
   var rules = options.redactSecrets ? SECRET_RULES.slice() : [];
   var custom = compileCustomRules(options.redactPatterns);
   for (var i = 0; i < custom.length; i++) rules.push(custom[i]);
   var terms = options.redactTerms.slice().sort(function (a, b) { return b.length - a.length; });
   if (rules.length === 0 && terms.length === 0) return null;
-  return function redactText(text) {
-    if (typeof text !== 'string' || !text) return text;
-    var next = text;
-    for (var i = 0; i < rules.length; i++) {
+  var redactSegment = function (segment) {
+    for (var j = 0; j < rules.length; j++) {
       try {
-        rules[i].regex.lastIndex = 0;
-        next = next.replace(rules[i].regex, rules[i].replacement);
+        rules[j].regex.lastIndex = 0;
+        segment = segment.replace(rules[j].regex, rules[j].replacement);
       } catch (error) {
         // Leave text untouched if a custom rule fails at runtime.
       }
     }
-    for (var j = 0; j < terms.length; j++) {
-      next = replaceLiteralCaseInsensitive(next, terms[j], '[REDACTED_TERM]');
+    for (var k = 0; k < terms.length; k++) {
+      segment = replaceLiteralCaseInsensitive(segment, terms[k], '[REDACTED_TERM]');
+    }
+    return segment;
+  };
+  return function redactText(text) {
+    if (typeof text !== 'string' || (text.length < 7 && !custom.length && !terms.length)) return text;
+    if (text.indexOf('{{') === -1) return redactSegment(text);
+    var parts = splitPlaceholders(text);
+    var next = '';
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].placeholder !== undefined) {
+        next += parts[i].placeholder;
+        continue;
+      }
+      next += redactSegment(parts[i].text);
     }
     return next;
   };
 }
 
-function redactBlocks(blocks, redactText) {
-  var changed = false;
-  var out = blocks.map(function (block) {
-    if (!object(block) || !own(TEXT_BLOCKS, block.type)) return block;
-    var key = TEXT_BLOCKS[block.type];
-    var orig = block[key];
-    if (typeof orig !== 'string') return block;
-    var next = redactText(orig);
-    if (next === orig) return block;
-    changed = true;
-    var copy = clone(block);
-    copy[key] = next;
-    return copy;
-  });
-  return changed ? out : blocks;
+var REDACT_SKIP_KEYS = {
+  type: true, role: true, model: true, id: true, call_id: true,
+  previous_response_id: true, conversation: true,
+  prompt_cache_key: true, encrypted_content: true, encrypted_function_args: true,
+  installation_id: true, 'x-codex-installation-id': true,
+  internal_chat_message_metadata_passthrough: true, signature: true,
+  thoughtSignature: true, thought_signature: true, tool_call_id: true,
+  file_id: true, output_file_id: true, image_file_id: true,
+  session_id: true, thread_id: true, conversation_id: true, parent_thread_id: true,
+  parent_session_id: true, turn_id: true, root_turn_id: true, window_id: true,
+  'session-id': true, 'thread-id': true, 'conversation-id': true,
+  'x-session-id': true, 'x-thread-id': true, 'x-conversation-id': true,
+  'x-session-affinity': true, 'x-codex-parent-thread-id': true,
+  'x-codex-window-id': true, 'x-codex-turn-state': true,
+  'x-codex-turn-metadata': true, 'x-client-request-id': true,
+  'x-opencode-session': true,
+};
+
+function maskSensitiveText(text) {
+  if (onlyPlaceholders(text)) return text;
+  if (text.indexOf('{{') === -1) return '[REDACTED_VALUE]';
+  var parts = splitPlaceholders(text);
+  var masked = [];
+  for (var i = 0; i < parts.length; i++) {
+    if (parts[i].placeholder !== undefined) masked.push(parts[i].placeholder);
+    else if (parts[i].text.trim()) masked.push('[REDACTED_VALUE]');
+  }
+  return masked.length ? masked.join(' ') : text;
 }
 
-function redactItem(item, redactText) {
-  if (!object(item)) return item;
-  var copy = null;
-  var ensure = function () {
-    if (!copy) copy = clone(item);
-    return copy;
-  };
-  if (message(item)) {
-    if (typeof item.content === 'string') {
-      var nextMsg = redactText(item.content);
-      if (nextMsg !== item.content) ensure().content = nextMsg;
-    } else if (Array.isArray(item.content)) {
-      var nextBlocks = redactBlocks(item.content, redactText);
-      if (nextBlocks !== item.content) ensure().content = nextBlocks;
-    }
-    return copy || item;
-  }
-  if (own(CALL_OUTPUTS, item.type)) {
-    if (typeof item.output === 'string') {
-      var nextOut = redactText(item.output);
-      if (nextOut !== item.output) ensure().output = nextOut;
-    } else if (Array.isArray(item.output)) {
-      var nextOutBlocks = redactBlocks(item.output, redactText);
-      if (nextOutBlocks !== item.output) ensure().output = nextOutBlocks;
-    }
-    return copy || item;
-  }
-  if (item.type === 'function_call' && typeof item.arguments === 'string') {
-    var nextArgs = redactText(item.arguments);
-    if (nextArgs !== item.arguments) ensure().arguments = nextArgs;
-    return copy || item;
-  }
-  if (item.type === 'custom_tool_call' && typeof item.input === 'string') {
-    var nextInput = redactText(item.input);
-    if (nextInput !== item.input) ensure().input = nextInput;
-    return copy || item;
-  }
-  if (item.type === 'local_shell_call' && object(item.action) && Array.isArray(item.action.command)) {
-    var cmdChanged = false;
-    var nextCmd = item.action.command.map(function (part) {
-      if (typeof part !== 'string') return part;
-      var updated = redactText(part);
-      if (updated !== part) cmdChanged = true;
-      return updated;
+function redactValue(value, redactText, scanIds) {
+  if (typeof value === 'string') return redactText(value);
+  if (Array.isArray(value)) {
+    var changed = false;
+    var list = value.map(function (entry) {
+      var next = redactValue(entry, redactText, scanIds);
+      if (next !== entry) changed = true;
+      return next;
     });
-    if (cmdChanged) {
-      var actionCopy = clone(item.action);
-      actionCopy.command = nextCmd;
-      ensure().action = actionCopy;
+    return changed ? list : value;
+  }
+  if (!object(value)) return value;
+  var copy = null;
+  var keys = Object.keys(value);
+  for (var i = 0; i < keys.length; i++) {
+    var key = keys[i];
+    if (own(REDACT_SKIP_KEYS, key) && !(scanIds && key === 'id')) continue;
+    if (SENSITIVE_KEY_RE.test(key) && typeof value[key] === 'string' && value[key]) {
+      var masked = maskSensitiveText(value[key]);
+      if (masked !== value[key]) {
+        if (!copy) copy = clone(value);
+        copy[key] = masked;
+      }
+      continue;
     }
-    return copy || item;
+    var childScanIds = scanIds || key === 'arguments'
+      || (key === 'input' && typeof value.type === 'string' && value.type !== 'message');
+    var next = redactValue(value[key], redactText, childScanIds);
+    if (next === value[key]) continue;
+    if (!copy) copy = clone(value);
+    copy[key] = next;
   }
-  if (item.type === 'reasoning' && Array.isArray(item.summary)) {
-    var nextSummary = redactBlocks(item.summary, redactText);
-    if (nextSummary !== item.summary) ensure().summary = nextSummary;
-    return copy || item;
-  }
-  return item;
+  return copy || value;
 }
 
 function redactBody(body, options) {
   var redactText = buildRedactor(options);
   if (!redactText) return { body: body, changed: false };
-  var changed = false;
-  var next = body;
-  var ensure = function () {
-    if (!changed) {
-      next = clone(body);
-      changed = true;
-    }
-    return next;
-  };
-  if (typeof body.instructions === 'string') {
-    var nextInstructions = redactText(body.instructions);
-    if (nextInstructions !== body.instructions) ensure().instructions = nextInstructions;
-  }
-  if (Array.isArray(body.input)) {
-    var inputChanged = false;
-    var nextInput = body.input.map(function (item) {
-      var updated = redactItem(item, redactText);
-      if (updated !== item) inputChanged = true;
-      return updated;
-    });
-    if (inputChanged) ensure().input = nextInput;
-  }
-  return { body: next, changed: changed };
+  var next = redactValue(body, redactText);
+  return { body: next, changed: next !== body };
 }
 
 export function redactResponsesBody(body, rawOptions) {
   var options = normalizeConfig(rawOptions);
-  if (!options.enabled || !object(body) || !Array.isArray(body.input)) {
+  if (!options.enabled || !object(body)) {
     return { body: body, changed: false };
   }
   return redactBody(body, options);
@@ -573,10 +1159,10 @@ export function onProvider(body, ctx) {
     var options = normalizeConfig(ctx && ctx.options);
     if (!options.enabled || !object(ctx) || ctx.protocol !== 'responses') return undefined;
     if (!object(ctx.provider) || options.providerIds.indexOf(ctx.provider.id) === -1) return undefined;
-    if (!object(body) || !Array.isArray(body.input)) return undefined;
+    if (!object(body)) return undefined;
     var redacted = redactResponsesBody(body, options);
     var workingBody = redacted.body;
-    var folded = foldResponsesInput(workingBody.input, options);
+    var folded = Array.isArray(workingBody.input) ? foldResponsesInput(workingBody.input, options) : null;
     if (!folded) {
       var stripIds = options.stripContinuationFields && (own(workingBody, 'previous_response_id') || own(workingBody, 'conversation'));
       if (!redacted.changed && !stripIds) return undefined;

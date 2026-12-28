@@ -9,6 +9,10 @@ import { dirname, join, resolve } from "node:path"
 export const CALL_LIMIT_RE = /(?:本|当前|单个)?会话(?:的)?累计调用(?:次数)?已(?:达到?|超过)\s*\d+\s*次(?:上限|限制)|本会话累计调用已达\s*\d+\s*次上限/i
 export const TURN_LIMIT_RE = /(?:当前|本)?会话已达\s*\d+\s*轮\s*(?:上限|限制)|当前会话已达\s*\d+\s*轮上限/i
 export const CONTEXT_LIMIT_RE = /(?:当前会话)?上下文(?:已)?(?:接近|达到|超过|逼近)\s*\d+\s*[kK]\s*(?:tokens?\s*)?上限|context.{0,24}(?:approaching|reached|exceeded).{0,24}(?:limit|cap)/i
+export const VAULT_INVALID_RE = /invalid_vault_reference|历史上下文引用无效/i
+export const COMPACTION_UNSUPPORTED_RE = /本站不支持上下文压缩|不支持上下文压缩|context\s+compaction.{0,32}(?:not\s+supported|unsupported)|compaction.{0,16}(?:not\s+supported|unsupported)/i
+export const REASONING_INCOMPLETE_RE = /incomplete reasoning settings|encrypted reasoning data needed|reasoning settings are unsupported/i
+export const SENSITIVE_BLOCKED_RE = /检测到请求包含疑似真实密钥|疑似真实密钥|疑似真实(?:凭据|私钥)|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
 export const MAX_SESSIONS = 1024
 const STATE_TTL_MS = 24 * 60 * 60 * 1000
 const LOCK_STALE_MS = 30 * 1000
@@ -372,14 +376,12 @@ function atomicSave(file, state) {
 
 export function createAliasStore({
   stateDir = defaultStateDir(),
-  rotateEvery = 90,
   maxSessions = MAX_SESSIONS,
   now = Date.now,
   persist = true,
 } = {}) {
   const dir = resolve(stateDir)
   const file = join(dir, "sessions.json")
-  const limit = Math.max(1, Math.min(99, Math.floor(Number(rotateEvery)) || 90))
   let writable = persist
   let state = { version: 1, sessions: {} }
   if (persist) {
@@ -411,11 +413,9 @@ export function createAliasStore({
       if (!nonempty(identity)) throw new Error("cannot reserve an empty Pirten session identity")
       const key = sessionHash(identity)
       const old = state.sessions[key]
-      const created = !old
-      const alreadyRotated = Boolean(force && previousAlias && old && old.alias !== previousAlias)
-      const generated = created || (!alreadyRotated && Boolean(old && (force || old.count >= limit)))
-      const aliasChanged = created || alreadyRotated || Boolean(old && (force || old.count >= limit))
-      const row = created || generated
+      // Concurrent failures for one alias share the first replacement.
+      const generated = !old || (force && (!previousAlias || old.alias === previousAlias))
+      const row = generated
         ? { alias: randomUUID(), count: 1, lastSeen: now() }
         : { ...old, count: old.count + 1, lastSeen: now() }
       const sessions = { ...state.sessions }
@@ -431,15 +431,24 @@ export function createAliasStore({
         }
       }
       if (generated) rotations++
-      return { alias: row.alias, rotated: aliasChanged }
+      return { alias: row.alias, rotated: generated || force }
     },
     get rotations() { return rotations },
     get writes() { return writes },
   }
 }
 
-export function classifyLimit(message) {
+export function classifyLimit(message, code) {
   const text = typeof message === "string" ? message : ""
+  const codeText = typeof code === "string" ? code : ""
+  if (VAULT_INVALID_RE.test(text) || VAULT_INVALID_RE.test(codeText)) return "vault_invalid"
+  if (COMPACTION_UNSUPPORTED_RE.test(text) || /compaction/i.test(codeText) && /(unsupported|not_supported|blocked)/i.test(codeText)) {
+    return "compaction_unsupported"
+  }
+  if (REASONING_INCOMPLETE_RE.test(text) || /(incomplete|invalid|unsupported).{0,16}reasoning/i.test(codeText)) {
+    return "reasoning_incomplete"
+  }
+  if (SENSITIVE_BLOCKED_RE.test(text)) return "sensitive_blocked"
   if (CALL_LIMIT_RE.test(text)) return "call_100"
   if (TURN_LIMIT_RE.test(text)) return "turn_100"
   if (CONTEXT_LIMIT_RE.test(text)) return "context_250k"
@@ -457,8 +466,20 @@ export function classifyErrorBody(buffer, { status } = {}) {
   if (status !== undefined && !LIMIT_ERROR_STATUSES.has(Number(status))) return null
   try {
     const parsed = JSON.parse(text)
-    if (!isObject(parsed) || !isObject(parsed.error) || typeof parsed.error.message !== "string") return null
-    return classifyLimit(parsed.error.message)
+    if (!isObject(parsed)) return null
+    const candidates = []
+    const collect = (value, depth) => {
+      if (!isObject(value) || depth > 2) return
+      if (typeof value.code === "string") candidates.push({ code: value.code })
+      if (typeof value.message === "string") candidates.push({ message: value.message })
+      if (isObject(value.error)) collect(value.error, depth + 1)
+    }
+    collect(parsed, 0)
+    for (const candidate of candidates) {
+      const kind = classifyLimit(candidate.message, candidate.code)
+      if (kind) return kind
+    }
+    return null
   } catch {
     return null
   }

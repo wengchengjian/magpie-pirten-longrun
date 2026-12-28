@@ -5,13 +5,21 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { MagpiePirtenLongRunPlugin } from "../index.mjs"
-import { countModelTurns } from "../src/continuation.mjs"
+import { estimateTokens } from "../src/budget.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns } from "../src/continuation.mjs"
 
 const BASE = "https://free.pirten.com/v1"
 const MODEL = "gpt-6.3-astra"
 const CALL_LIMIT = "Pirten: 本会话累计调用已达 100 次上限，请新开会话继续"
 const TURN_LIMIT = "Pirten: 当前会话已达 100 轮上限，请新开会话继续"
 const CONTEXT_LIMIT = "Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"
+const SENSITIVE_BLOCK = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
+const COMPACT_PROMPT = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\n" +
+  "Include:\n- Current progress and key decisions made\n" +
+  "- Important context, constraints, or user preferences\n" +
+  "- What remains to be done (clear next steps)\n" +
+  "- Any critical data, examples, or references needed to continue\n\n" +
+  "Be concise, structured, and focused on helping the next LLM seamlessly continue the work."
 
 const event = (type, payload = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`
 
@@ -69,11 +77,13 @@ async function withPlugin(run, options = {}, initialKey = "sk-pirten-test-secret
   }
 }
 
+const codingTools = [{ type: "function", name: "exec_command", parameters: { type: "object" } }]
+
 function send(loader, input, headers = {}, extra = {}) {
   return loader.fetch(BASE + "/responses", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "session-root", ...headers },
-    body: JSON.stringify({ model: MODEL, stream: true, input, ...extra }),
+    body: JSON.stringify({ model: MODEL, stream: true, input, instructions: "Work as a coding assistant.", tools: codingTools, ...extra }),
   })
 }
 
@@ -93,7 +103,6 @@ test("请求发往正确 Responses 地址、使用最新 key 与 Codex UA，并�
       "x-client-request-id": root,
       "x-codex-window-id": `${root}:0`,
       "x-codex-turn-state": "old-state",
-      "x-magpie-subagent": "child",
       "x-magpie-work-dir": "/tmp/work",
       "user-agent": "codex_cli_rs/0.200.1 (Windows; x64)",
     }, {
@@ -220,6 +229,71 @@ test("100 次上限零输出换 alias 重试且保留原历史", async () => {
   })
 })
 
+test("敏感内容拦截原会话重试一次，并保持出站脱敏", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push({ headers: new Headers(init.headers), body: parseBody(init) })
+      return seen.length === 1 ? jsonError(SENSITIVE_BLOCK) : Response.json({ status: "completed", output: [] })
+    }
+    const apiSecret = ["api", "secret", "1234"].join("-")
+    const bearerSecret = ["bearer", "secret", "1234"].join("-")
+    const opaqueToken = "opaque" + "LongToken" + "abcdef" + "1234567890"
+    const response = await send(
+      loader,
+      [{ role: "user", content: "token=" + apiSecret + " and Bearer " + bearerSecret + " plus " + opaqueToken }],
+      { "session-id": "sensitive-session" },
+      { metadata: { note: "client_secret=" + apiSecret } },
+    )
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 2)
+    assert.equal(seen[0].headers.get("session-id"), seen[1].headers.get("session-id"))
+    assert.equal(JSON.stringify(seen[0].body).includes(opaqueToken), true)
+    assert.equal(JSON.stringify(seen[1].body).includes(opaqueToken), false)
+    for (const entry of seen) {
+      const text = JSON.stringify(entry.body)
+      assert.equal(text.includes(apiSecret), false)
+      assert.equal(text.includes(bearerSecret), false)
+    }
+  }, {}, "pirten-test-key")
+})
+
+test("连续报错后重新压缩仍保留已执行的脱敏和引用清理", async () => {
+  await withPlugin(async ({ loader }) => {
+    const marker = "sampleLongToken" + "ab1".repeat(5)
+    const failures = [SENSITIVE_BLOCK, "历史上下文引用无效", CONTEXT_LIMIT]
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).input)
+      return failures.length ? jsonError(failures.shift()) : Response.json({ status: "completed", output: [] })
+    }
+    const input = [...conversation(30), { role: "user", content: "latest " + marker + " pirten_ref:v1:old" }]
+    const response = await send(loader, input)
+    assert.equal(response.status, 200)
+    assert.equal(sent.length, 4)
+    assert.ok(JSON.stringify(sent[0]).includes(marker))
+    for (const attempt of sent.slice(1)) assert.ok(!JSON.stringify(attempt).includes(marker))
+    for (const attempt of sent.slice(2)) assert.ok(!JSON.stringify(attempt).includes("pirten_ref:v1:"))
+    assert.equal(countModelTurns(sent.at(-1)), 8)
+  })
+})
+
+test("敏感内容拦截持续存在时只重试一次并返回 400", async () => {
+  await withPlugin(async ({ loader }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return jsonError(SENSITIVE_BLOCK)
+    }
+    const response = await send(loader, [{ role: "user", content: "hello" }], { "session-id": "sensitive-fail" })
+    assert.equal(response.status, 400)
+    const payload = await response.json()
+    assert.equal(payload.error.code, "invalid_request")
+    assert.match(payload.error.message, /sensitive/i)
+    assert.equal(calls, 2)
+  })
+})
+
 test("100 轮上限强制折叠到最近 4 轮并换 alias", async () => {
   await withPlugin(async ({ loader }) => {
     const seen = []
@@ -233,6 +307,391 @@ test("100 轮上限强制折叠到最近 4 轮并换 alias", async () => {
     assert.notEqual(seen[0].headers.get("session-id"), seen[1].headers.get("session-id"))
     assert.equal(countModelTurns(seen[1].body.input), 4)
     assert.match(JSON.stringify(seen[1].body.input), /<magpie-pirten-longrun-checkpoint>/)
+  })
+})
+
+test("长工具历史后追加固定指令和新任务，首次和 100 轮重试均能裁剪旧段", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      const { input } = parseBody(init)
+      seen.push(input)
+      if (seen.length === 1 || countModelTurns(input) >= 100) {
+        return jsonError("当前会话已达 100 轮上限，请新开会话继续（前面已完成对话不受影响）")
+      }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const tail = [
+      { role: "developer", content: "Keep the current project." },
+      { role: "developer", content: "Run the checks." },
+      { role: "user", content: "Continue the task." },
+      { role: "developer", content: "<current_time_reminder>now</current_time_reminder>" },
+    ]
+    const response = await send(loader, [...heavyHistory(120), ...tail])
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 2)
+    for (const [index, input] of seen.entries()) {
+      assert.ok(countModelTurns(input) <= (index === 0 ? 16 : 5))
+      assert.ok(estimateTokens(input) <= 170_000)
+      assert.deepEqual(input.slice(-tail.length), tail)
+      assert.match(JSON.stringify(input), /RULE keep/)
+      assertToolPairs(input)
+    }
+  })
+})
+
+test("固定指令两侧分别不足 90 轮时，整体仍按轮数和预算折叠", async () => {
+  await withPlugin(async ({ loader }) => {
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init).input
+      return Response.json({ status: "completed", output: [] })
+    }
+    const divider = { role: "developer", content: "Keep this instruction in place." }
+    const recent = conversation(48)
+    await send(loader, [...heavyHistory(82), divider, ...recent])
+    assert.ok(countModelTurns(sent) < 90)
+    assert.ok(estimateTokens(sent) <= 170_000)
+    assert.deepEqual(sent.slice(-30), recent.slice(-30))
+    assert.ok(sent.findIndex(item => item.content === divider.content) > 0)
+    assert.ok(JSON.stringify(sent[0]).includes("RULE keep"))
+    assertToolPairs(sent)
+  })
+})
+
+test("固定指令插入调用和结果之间时，折叠与裁剪保留完整调用组", async () => {
+  await withPlugin(async ({ loader }) => {
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init).input
+      return Response.json({ status: "completed", output: [] })
+    }
+    const pair = [
+      { type: "function_call", name: "read", call_id: "cross", arguments: "{}" },
+      { role: "developer", content: "Keep this instruction in place." },
+      { type: "function_call_output", call_id: "cross", output: "result" },
+    ]
+    await send(loader, [...conversation(10), ...pair, ...heavyHistory(105)])
+    const start = sent.findIndex(item => item.call_id === "cross")
+    assert.ok(start >= 0)
+    assert.deepEqual(sent.slice(start, start + pair.length), pair)
+    assert.ok(countModelTurns(sent) < 90)
+    assert.ok(estimateTokens(sent) <= 170_000)
+    assertToolPairs(sent)
+  })
+})
+
+test("跨指令历史缺少工具结果时本地报错，补齐后归档且保留固定指令", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      const { input } = parseBody(init)
+      seen.push(input)
+      if (seen.length === 1 || countModelTurns(input) >= 100) return jsonError(TURN_LIMIT)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const history = conversation(100, index => [
+      { type: "function_call", name: "read", call_id: "c" + index, arguments: "{}" },
+      { role: "developer", content: "Rule " + index },
+      { type: "function_call_output", call_id: "c" + index, output: "result " + index },
+    ])
+    const pending = [{ ...history[0], call_id: "open" }, { role: "developer", content: "Final rule" }]
+    const blocked = await send(loader, history.concat(pending))
+    assert.equal(blocked.status, 400)
+    assert.match((await blocked.json()).error.message, /工具结果/)
+    assert.equal(seen.length, 0)
+    const complete = pending.concat({ type: "function_call_output", call_id: "open", output: "actual result" })
+    const response = await send(loader, history.concat(complete))
+    assert.equal(response.status, 200)
+    for (const input of seen) {
+      assert.ok(countModelTurns(input) < 90)
+      assert.deepEqual(input.slice(-3), complete)
+      assertToolPairs(input)
+      assert.deepEqual(input.filter(item => item.role === "developer"), history.concat(pending).filter(item => item.role === "developer"))
+      assert.match(JSON.stringify(input), /c0.*Rule 0.*result 0/)
+    }
+  })
+})
+
+test("追加历史复用折叠或预算裁剪后的前缀，修改旧消息或再次触界时重建", async () => {
+  await withPlugin(async ({ loader }) => {
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init).input
+      return Response.json({ status: "completed", output: [] })
+    }
+    for (const original of [conversation(100), heavyHistory(46, 20000), heavyHistory(105)]) {
+      await send(loader, original)
+      const prefix = JSON.stringify(sent)
+      const extra = conversation(2)
+      await send(loader, original.concat(extra))
+      assert.ok(JSON.stringify(sent.slice(0, -extra.length)) === prefix)
+      assert.deepEqual(sent.slice(-extra.length), extra)
+      const edited = [{ role: "user", content: "REVISED_TASK" }, ...original.slice(1)]
+      await send(loader, edited.concat(extra))
+      assert.ok(JSON.stringify(sent).includes("REVISED_TASK"))
+      await send(loader, edited.concat(extra, conversation(100)))
+      assert.ok(countModelTurns(sent) < 90)
+      assert.ok(estimateTokens(sent) <= 170_000)
+      assertToolPairs(sent)
+    }
+  })
+})
+
+test("重建检查点后缩短较早的成功工具输出，追加时复用预览并按原始大小触发下一次裁剪", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).input)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = heavyHistory(33, 18000)
+    for (const item of input) {
+      if (item.output) item.output = "Process exited with code 0\n" + item.output + "\nEND"
+    }
+    const recent = input.slice(-7)
+    await send(loader, input.slice(0, 39))
+    await send(loader, input)
+    const [short, first] = sent
+    assert.deepEqual(short, input.slice(0, 39))
+    assertToolPairs(first)
+    assert.deepEqual(first.slice(-7), recent)
+    const result = first.find(item => item.type === "function_call_output")
+    assert.ok(result.output.length < 4000)
+    assert.match(result.output, /^Process exited with code 0\nOUT-\d+:.*excerpted.*END$/s)
+    const extra = heavyHistory(10, 18000).slice(1, -1).map(item => ({ ...item, call_id: "new_" + item.call_id }))
+    await send(loader, input.concat(extra.slice(0, 2)))
+    assert.deepEqual(sent[2].slice(0, -2), first)
+    assert.ok(estimateTokens(first.concat(extra)) < 170_000)
+    await send(loader, input.concat(extra))
+    assert.notEqual(sent[3][0].content[0].text, first[0].content[0].text)
+    assertToolPairs(sent[3])
+    await send(loader, input)
+    const edited = input.map(item => item.call_id === result.call_id && item.output
+      ? { ...item, output: item.output.replace("code 0", "code 1") } : item)
+    await send(loader, edited)
+    assert.ok(sent[4].some(item => item.call_id === result.call_id && item.output?.includes("excerpted")))
+    assert.ok(sent[5].some(item => item.call_id === result.call_id && item.output === edited.find(e => e.call_id === result.call_id && e.output).output))
+    const sameLength = input.map(item => item.call_id === result.call_id && item.output
+      ? { ...item, output: item.output.replace("OUT-", "EDT-") } : item)
+    await send(loader, sameLength)
+    const sameResult = sent.at(-1).find(item => item.type === "function_call_output")
+    assert.equal(sameResult.output.includes("excerpted"), true)
+    assert.equal(sameResult.call_id, "c_14")
+    assert.ok(sameResult.output.startsWith("Process exited with code 0\nEDT-"))
+  })
+})
+
+test("等长编辑成功工具输出后缓存预览立即失效", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).input)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = heavyHistory(33, 18000)
+    for (const item of input) {
+      if (item.output) item.output = "Process exited with code 0\n" + item.output + "\nEND"
+    }
+    await send(loader, input)
+    const edited = input.map(item => item.call_id === "c_14" && item.output
+      ? { ...item, output: item.output.replace("OUT-", "EDT-") } : item)
+    await send(loader, edited)
+    const result = sent[1].find(item => item.type === "function_call_output")
+    assert.equal(result.call_id, "c_14")
+    assert.ok(result.output.includes("excerpted"))
+    assert.ok(result.output.startsWith("Process exited with code 0\nEDT-"))
+  })
+})
+
+test("折叠后仅预览纯文本成功结果，保留失败诊断、元数据、最新一组并行调用和前置历史", async () => {
+  await withPlugin(async ({ loader }) => {
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init).input
+      return Response.json({ status: "completed", output: [] })
+    }
+    const blocks = [
+      { type: "input_text", text: "Script completed\nBEGIN" },
+      { type: "input_text", text: "x".repeat(9000) },
+      { type: "input_text", text: "y".repeat(9000) + "END" },
+    ]
+    const call = id => ({ type: "custom_tool_call", call_id: id, name: "exec", input: "check" })
+    const output = (id, props) => ({ type: "custom_tool_call_output", call_id: id, output: blocks, ...props })
+    const before = [call("early"), output("early"), { role: "developer", content: "Fixed instruction" }]
+    const protectedItems = [
+      call("bad"), output("bad", { status: "failed" }),
+      call("exit"), output("exit", { output: "Script completed\n" + "z".repeat(9000) + "\n  Process exited with code 1\n" + "v".repeat(9000) }),
+      call("trace"), output("trace", { output: [...blocks, { type: "input_text", text: "  TypeError: check failed" }] }),
+      call("ambiguous"), output("ambiguous", { output: "Script completed with errors\n" + "x".repeat(18000) }),
+      call("cross"), { role: "developer", content: "Preserve the whole call" }, output("cross"),
+      call("unknown"), output("unknown", { output: "z".repeat(18000) }),
+      call("structured"), output("structured", { output: [...blocks, { type: "input_text", text: "keep", annotations: [] }] }),
+    ]
+    const tail = [call("a"), call("b"), output("a"), output("b"), ...conversation(2)]
+    const history = [
+      ...before, ...conversation(82),
+      call("one"), output("one", { id: "original-id" }), call("two"), output("two"),
+      ...protectedItems, ...tail,
+    ]
+    await send(loader, history)
+    assert.deepEqual(sent.slice(0, before.length), before)
+    for (const item of protectedItems.concat(tail)) {
+      const actual = sent.find(entry => entry.type === item.type && entry.call_id === item.call_id && entry.role === item.role
+        && (!item.role || entry.content === item.content))
+      assert.ok(JSON.stringify(actual) === JSON.stringify(item), item.call_id || item.role)
+    }
+    assertToolPairs(sent)
+    const preview = sent.find(item => item.id === "original-id")
+    assert.equal(preview.call_id, "one")
+    assert.equal(preview.output.length, 1)
+    assert.match(preview.output[0].text, /^Script completed\nBEGIN.*excerpted.*END$/s)
+  })
+})
+
+test("工具预览识别完整命令结果头，保留字符边界，收益不足时沿用原文", async () => {
+  await withPlugin(async ({ loader }) => {
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init).input
+      return Response.json({ status: "completed", output: [] })
+    }
+    const header = "Chunk ID: abcdef\nWall time: 0.5 seconds\nProcess exited with code 0\nOutput:\n"
+    const call = { type: "function_call", name: "exec_command", call_id: "chunk", arguments: "{}" }
+    const history = [...conversation(88), { role: "user", content: "inspect" }, call]
+    for (const length of [14000, 30000]) {
+      const output = header.padEnd(1499, "x") + "😀" + "v".repeat(length) + "😀" + "z".repeat(999)
+      await send(loader, [...history, { type: "function_call_output", call_id: "chunk", output }, ...conversation(3)])
+      const result = sent.find(item => item.type === "function_call_output").output
+      if (length === 14000) assert.ok(result === output)
+      else {
+        assert.ok(result.includes("excerpted") && result.startsWith(header) && result.endsWith("zzz"))
+        assert.ok(result.isWellFormed())
+      }
+    }
+  })
+})
+
+test("超长单条消息裁剪后追加仍复用前缀，撤回重复指令后恢复原生指令", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).input)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const first = { role: "user", content: "x".repeat(530_000) }
+    await send(loader, [first])
+    await send(loader, [first, { role: "user", content: "继续" }])
+    assert.ok(sent[0][0].content === sent[1][0].content)
+
+    const fixed = { role: "developer", content: "Keep the project constraints." }
+    const history = [...conversation(1), fixed, ...conversation(89)]
+    await send(loader, [...history, fixed])
+    await send(loader, history)
+    assert.ok(sent[3].some(item => item.content === fixed.content))
+  })
+})
+
+test("子代理、标题、采样和记忆请求在本地停止，不占主会话或发起请求", async () => {
+  await withPlugin(async ({ loader, dir }) => {
+    const keys = []
+    const inputs = []
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      keys.push(body.prompt_cache_key)
+      inputs.push(body.input)
+      return Response.json({ status: "completed", output: [] })
+    }
+    for (const [headers, extra] of [
+      [{ "x-magpie-subagent": "child" }],
+      [{ "x-openai-subagent": "collab_spawn" }],
+      [{ "x-openai-memgen-request": "1" }],
+      [{ "x-codex-turn-metadata": JSON.stringify({ thread_source: "thread_title" }) }, { client_metadata: {} }],
+      [{}, { client_metadata: { "x-codex-turn-metadata": { thread_source: "thread_sample" } } }],
+      [{}, { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ subagent_kind: "thread_spawn" }) } }],
+      [{}, { metadata: { thread_source: "memory_consolidation" } }],
+      [{}, { client_metadata: { thread_source: "subagent" } }],
+      [{}, { metadata: JSON.stringify({ "x-codex-turn-metadata": { request_kind: "thread_summary" } }) }],
+      [{ "user-agent": "magpie-router/1" }],
+    ]) {
+      const blocked = await send(loader, conversation(1), headers, { tools: codingTools, ...extra })
+      assert.equal(blocked.status, 400)
+      assert.equal((await blocked.json()).error.code, "invalid_request")
+    }
+    assert.equal(keys.length, 0)
+    await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })
+    const input = conversation(100)
+    const meta = { client_metadata: { thread_source: "user", forked_from_thread_id: "parent" } }
+    await send(loader, input, {}, meta)
+    await send(loader, input.concat(conversation(2)), {}, meta)
+    assert.equal(keys.length, 2)
+    assert.equal(keys[0], keys[1])
+    assert.deepEqual(inputs[0], inputs[1].slice(0, -4))
+  })
+})
+
+test("缺少编码指令、可用工具或有效输入时在本地停止，允许真实系统指令和内联工具", async () => {
+  await withPlugin(async ({ loader, dir }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const task = { role: "user", content: "修复测试" }
+    const reminder = { role: "developer", content: "<current_time_reminder>now</current_time_reminder>" }
+    for (const [input, extra, hint] of [
+      [[task], { instructions: undefined }, /指令/],
+      [[reminder, task], { instructions: " " }, /指令/],
+      [[task], { tools: [] }, /工具/],
+      [[task], { tools: [{ type: "web_search" }] }, /工具/],
+      [[], {}, /输入/],
+      ["  ", {}, /输入/],
+    ]) {
+      const response = await send(loader, input, {}, extra)
+      assert.equal(response.status, 400)
+      assert.match((await response.json()).error.message, hint)
+    }
+    assert.equal(seen.length, 0)
+    await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })
+    const textOnlyTurn = await send(loader, [task], {}, { tool_choice: "none" })
+    assert.equal(textOnlyTurn.status, 200)
+    assert.equal(seen.at(-1).tool_choice, "none")
+    for (const role of ["system", "developer"]) {
+      const input = [
+        { role, content: [{ type: "input_text", text: "Work on the project and test the changes." }] },
+        { type: "additional_tools", tools: [{ type: "namespace", name: "functions", tools: codingTools }] }, task,
+      ]
+      const response = await send(loader, input, {}, { instructions: undefined, tools: [] })
+      assert.equal(response.status, 200)
+      assert.deepEqual(seen.at(-1).input, input)
+    }
+  })
+})
+
+test("工具调用与结果按类型和 ID 一一匹配，并行结果允许乱序和空输出", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).input)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const call = { type: "function_call", call_id: "a", name: "exec_command", arguments: "{}" }
+    const output = { type: "function_call_output", call_id: "a", output: "" }
+    const search = { type: "tool_search_call", call_id: "b", execution: "client", arguments: {} }
+    const found = { type: "tool_search_output", call_id: "b", tools: [] }
+    for (const history of [
+      [output], [call, call, output], [call, output, output], [call, { ...output, output: null }],
+      [call, { ...output, type: "custom_tool_call_output" }], [call, search, output],
+      [call, { ...output, call_id: "other" }], [search, { ...found, tools: undefined }],
+    ]) {
+      const response = await send(loader, history)
+      assert.equal(response.status, 400)
+      assert.match((await response.json()).error.message, /工具结果/)
+    }
+    assert.equal(sent.length, 0)
+    const input = [call, search, found, output]
+    assert.equal((await send(loader, input)).status, 200)
+    assert.deepEqual(sent, [input])
   })
 })
 
@@ -260,7 +719,7 @@ test("100 轮上限同时超出 token 预算时，重试请求确实比首次更
   })
 })
 
-test("250K 上下文错误收紧预算重试；耗尽返回不含配额关键词的 503", async () => {
+test("250K 上下文错误收紧预算重试；耗尽返回不含配额关键词的 400", async () => {
   await withPlugin(async ({ loader }) => {
     const bodies = []
     let calls = 0
@@ -280,9 +739,9 @@ test("250K 上下文错误收紧预算重试；耗尽返回不含配额关键词
 
     globalThis.fetch = async () => jsonError(CONTEXT_LIMIT)
     const failed = await send(loader, heavyHistory(10, 7000), { "session-id": "context-fail" })
-    assert.equal(failed.status, 503)
+    assert.equal(failed.status, 400)
     const payload = await failed.json()
-    assert.equal(payload.error.code, "upstream_unavailable")
+    assert.equal(payload.error.code, "invalid_request")
     assert.equal(/上限|额度|用量|\blimit\b|\bquota\b/i.test(JSON.stringify(payload)), false)
   }, { maxInputTokens: 60_000 })
 })
@@ -418,6 +877,558 @@ test("普通 400 回显限制字符串不重试，传输异常不泄露内部错
     const text = await failed.text()
     assert.equal(text.includes("sk-leaked-secret"), false)
     assert.equal(text.includes("proxy="), false)
+  })
+})
+
+test("正常请求只读取一次 getAuth，重试前再读取一次最新 key", async () => {
+  await withPlugin(async ({ plugin }) => {
+    let authCalls = 0
+    const loader = await plugin.auth.loader(async () => {
+      authCalls++
+      return { type: "api", key: `sk-key-${authCalls}` }
+    })
+
+    globalThis.fetch = async () => Response.json({ status: "completed", output: [] })
+    authCalls = 0
+    const normal = await send(loader, [{ role: "user", content: "normal" }], { "session-id": "auth-once" })
+    assert.equal(normal.status, 200)
+    assert.equal(authCalls, 1)
+
+    const seenAuth = []
+    let fetchCalls = 0
+    globalThis.fetch = async (_url, init) => {
+      seenAuth.push(new Headers(init.headers).get("authorization"))
+      fetchCalls++
+      return fetchCalls === 1 ? jsonError(CALL_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    authCalls = 0
+    const retried = await send(loader, [{ role: "user", content: "retry" }], { "session-id": "auth-retry" })
+    assert.equal(retried.status, 200)
+    assert.equal(authCalls, 2)
+    assert.deepEqual(seenAuth, ["Bearer sk-key-1", "Bearer sk-key-2"])
+  })
+})
+
+test("首字前读流异常转为统一 503，已输出后的断流不重放", async () => {
+  await withPlugin(async ({ loader }) => {
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new Error("socket reset sk-secret")) },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } })
+    const failed = await send(loader, [{ role: "user", content: "hi" }], { "session-id": "stream-read-error" })
+    assert.equal(failed.status, 503)
+    const payload = await failed.json()
+    assert.equal(payload.error.code, "upstream_unavailable")
+    assert.equal(JSON.stringify(payload).includes("sk-secret"), false)
+    assert.equal(JSON.stringify(payload).includes("socket reset"), false)
+
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(event("response.created", { response: { output: [] } })))
+        controller.error(new Error("reset after prelude"))
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } })
+    const preludeFailed = await send(loader, [{ role: "user", content: "hi" }], { "session-id": "stream-prelude-error" })
+    assert.equal(preludeFailed.status, 503)
+
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new Error("json body reset")) },
+    }), { status: 400, headers: { "content-type": "application/json" } })
+    const nonSseFailed = await send(loader, [{ role: "user", content: "hi" }], { "session-id": "json-read-error" })
+    assert.equal(nonSseFailed.status, 503)
+
+    globalThis.fetch = async () => {
+      let pulls = 0
+      return new Response(new ReadableStream({
+        pull(controller) {
+          pulls++
+          if (pulls === 1) {
+            controller.enqueue(new TextEncoder().encode(event("response.output_text.delta", { delta: "visible" })))
+          } else {
+            controller.error(new Error("reset after output"))
+          }
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    const handed = await send(loader, [{ role: "user", content: "hi" }], { "session-id": "stream-output-error" })
+    assert.equal(handed.status, 200)
+    const reader = handed.body.getReader()
+    const first = await reader.read()
+    assert.match(new TextDecoder().decode(first.value), /visible/)
+    await assert.rejects(async () => {
+      for (;;) {
+        const next = await reader.read()
+        if (next.done) break
+      }
+    })
+  })
+})
+
+test("空 SSE 限流与服务端错误保留状态码和重试时间", async () => {
+  await withPlugin(async ({ loader }) => {
+    for (const status of [429, 502]) {
+      globalThis.fetch = async () => new Response("", {
+        status, headers: { "content-type": "text/event-stream", "retry-after": "30" },
+      })
+      const response = await send(loader, conversation(1))
+      assert.equal(response.status, status)
+      assert.equal(response.headers.get("retry-after"), "30")
+    }
+  })
+})
+
+test("SSE 零输出提前 EOF 返回 503，不返回空 200", async () => {
+  await withPlugin(async ({ loader }) => {
+    globalThis.fetch = async () => new Response(event("response.created", { response: { output: [] } }), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    })
+    const response = await send(loader, [{ role: "user", content: "hi" }], { "session-id": "early-eof" })
+    assert.equal(response.status, 503)
+    const payload = await response.json()
+    assert.equal(payload.error.code, "upstream_unavailable")
+  })
+})
+
+test("invalid_vault_reference 清理引用并在原会话重试一次", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push({ headers: new Headers(init.headers), body: parseBody(init) })
+      if (seen.length === 1) {
+        return Response.json({
+          error: { code: "invalid_vault_reference", message: "历史上下文引用无效", type: "invalid_request_error" },
+        }, { status: 400 })
+      }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = [
+      { role: "user", content: "start" },
+      {
+        type: "reasoning",
+        id: "rs_vault",
+        summary: [{ type: "summary_text", text: "VISIBLE_REASONING" }],
+        encrypted_content: "pirten_ref:v1:opaque-tail",
+        encrypted_function_args: ["opaque"],
+      },
+      { role: "assistant", content: "answer" },
+      {
+        type: "function_call",
+        call_id: "call_vault",
+        name: "read",
+        arguments: JSON.stringify({ path: "pirten_ref:v1:opaque-arg" }),
+        encrypted_function_args: ["opaque"],
+      },
+      { type: "function_call_output", call_id: "call_vault", output: "tool output pirten_ref:v1:opaque-output" },
+      { role: "user", content: "latest" },
+    ]
+    const response = await send(loader, input, { "session-id": "vault-session" })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 2)
+    assert.equal(seen[0].headers.get("session-id"), seen[1].headers.get("session-id"))
+    assert.equal(JSON.stringify(seen[0].body).includes("pirten_ref:v1:opaque-tail"), true)
+    const retryText = JSON.stringify(seen[1].body.input)
+    assert.equal(retryText.includes("pirten_ref:v1:"), false)
+    assert.equal(retryText.includes("encrypted_content"), false)
+    assert.equal(retryText.includes("encrypted_function_args"), false)
+    assert.equal(retryText.includes("VISIBLE_REASONING"), true)
+    assert.equal(retryText.includes("tool output"), true)
+    assert.equal(retryText.includes("opaque-output"), false)
+
+    let failedCalls = 0
+    globalThis.fetch = async () => {
+      failedCalls++
+      return Response.json({ error: { code: "invalid_vault_reference", message: "历史上下文引用无效" } }, { status: 400 })
+    }
+    const failed = await send(loader, [{ role: "user", content: "hi" }], { "session-id": "vault-fail" })
+    assert.equal(failed.status, 400)
+    assert.equal((await failed.json()).error.code, "invalid_request")
+    assert.equal(failedCalls, 2)
+  })
+})
+
+test("推理完整性校验失败后清理 reasoning 项并重试一次", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      if (seen.length === 1) {
+        return Response.json({
+          error: {
+            code: "incomplete_reasoning",
+            message: "The response lacks the encrypted reasoning data needed for verification.",
+          },
+        }, { status: 400 })
+      }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = [
+      { role: "user", content: "start" },
+      {
+        type: "reasoning",
+        id: "rs_reasoning",
+        summary: [{ type: "summary_text", text: "VISIBLE_REASONING" }],
+        encrypted_content: "opaque-reasoning",
+      },
+      { role: "assistant", content: "answer" },
+      { role: "user", content: "latest" },
+    ]
+    const response = await send(loader, input, { "session-id": "reasoning-incomplete" }, {
+      reasoning: { effort: "max", summary: "auto" },
+    })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 2)
+    assert.equal(seen[0].include.includes("reasoning.encrypted_content"), true)
+    assert.equal(seen[0].prompt_cache_key, seen[1].prompt_cache_key)
+    const retryText = JSON.stringify(seen[1].input)
+    assert.equal(retryText.includes("opaque-reasoning"), false)
+    assert.equal(retryText.includes("encrypted_content"), false)
+    assert.equal(retryText.includes("VISIBLE_REASONING"), true)
+  })
+})
+
+test("压缩请求由本地摘要响应完成，不调用上游", async () => {
+  await withPlugin(async ({ loader }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      throw new Error("local compaction must not call upstream")
+    }
+    const compactionInput = [
+      {
+        role: "user",
+        content: [{
+          type: "input_text",
+          text: CHECKPOINT_HEADER + JSON.stringify({
+            index: 0,
+            item: { role: "user", content: [{ type: "input_text", text: "EARLY_CONSTRAINT keep me" }] },
+          }) + CHECKPOINT_FOOTER,
+        }],
+      },
+      {
+        type: "compaction",
+        encrypted_content: `magpie1:${Buffer.from("PRIOR_SUMMARY", "utf8").toString("base64url")}`,
+      },
+      { role: "user", content: "USER_TASK keep this requirement" },
+      { role: "assistant", content: "LAST_REPLY current state" },
+      { role: "user", content: COMPACT_PROMPT },
+    ]
+    const metadata = {
+      "x-codex-turn-metadata": JSON.stringify({
+        request_kind: "compaction",
+        compaction: { trigger: "auto", reason: "context_limit", implementation: "responses" },
+      }),
+    }
+    const streamed = await send(loader, compactionInput, { "x-magpie-session": "compact-local" }, {
+      tools: [],
+      client_metadata: metadata,
+    })
+    assert.equal(streamed.status, 200)
+    assert.equal(calls, 0)
+    const streamedText = await streamed.text()
+    assert.match(streamedText, /EARLY_CONSTRAINT keep me/)
+    assert.match(streamedText, /PRIOR_SUMMARY/)
+    assert.match(streamedText, /USER_TASK keep this requirement/)
+    assert.match(streamedText, /LAST_REPLY current state/)
+    assert.match(streamedText, /response\.completed/)
+    assert.equal(streamedText.includes("You are performing a CONTEXT CHECKPOINT COMPACTION"), false)
+
+    const unary = await send(loader, compactionInput, { "x-magpie-session": "compact-unary" }, {
+      stream: false,
+      tools: [],
+      client_metadata: metadata,
+    })
+    assert.equal(unary.status, 200)
+    const payload = await unary.json()
+    assert.equal(payload.status, "completed")
+    assert.match(payload.output[0].content[0].text, /USER_TASK keep this requirement/)
+    assert.equal(calls, 0)
+
+    const trigger = await send(loader, [
+      { role: "user", content: "USER_TASK trigger" },
+      { type: "compaction_trigger" },
+    ], { "x-magpie-session": "compact-trigger" }, { stream: false, tools: [] })
+    assert.equal(trigger.status, 200)
+    assert.match((await trigger.json()).output[0].content[0].text, /USER_TASK trigger/)
+    assert.equal(calls, 0)
+
+    const compactPath = await loader.fetch(BASE + "/responses/compact", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-magpie-session": "compact-path" },
+      body: JSON.stringify({ model: MODEL, stream: false, tools: [], input: compactionInput, client_metadata: metadata }),
+    })
+    assert.equal(compactPath.status, 200)
+    assert.match((await compactPath.json()).output[0].content[0].text, /USER_TASK keep this requirement/)
+    assert.equal(calls, 0)
+  })
+})
+
+test("普通指令和带工具的残留压缩标记均不触发本地摘要", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = [{ role: "user", content: "继续修复" }]
+    const metadata = { "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) }
+    const ordinary = await send(loader, input, {}, { tools: [], instructions: "Never summarize the conversation so far unless asked." })
+    assert.equal(ordinary.status, 400)
+    assert.match((await ordinary.json()).error.message, /工具/)
+    await send(loader, input, metadata, { tools: [{ type: "function", name: "run_tests" }] })
+    const inline = [{ type: "additional_tools", tools: [{ type: "function", name: "read" }] }, ...input]
+    await send(loader, inline, metadata, { tools: [] })
+    const compact = await send(loader, input, metadata, { tools: [], stream: false })
+    assert.deepEqual(sent.map(body => body.input), [input, inline])
+    assert.match((await compact.json()).output[0].content[0].text, /继续修复/)
+  })
+})
+
+test("仅完整模板触发摘要，空客户端元数据不遮蔽请求头，旧摘要独立保留", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).input)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const custom = { role: "user", content: COMPACT_PROMPT.replace("Current progress", "请翻译") }
+    await send(loader, [custom])
+    assert.deepEqual(sent[0], [custom])
+    const summary = await send(loader, [custom, { role: "user", content: COMPACT_PROMPT }], {}, { stream: false, tools: [] })
+    assert.match((await summary.json()).output[0].content[0].text, /请翻译/)
+    const header = { "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) }
+    await send(loader, conversation(1), header, { tools: [], client_metadata: { "x-codex-turn-metadata": "{}" } })
+    assert.equal(sent.length, 1)
+    await send(loader, [...conversation(1), { type: "compaction", summary: "OLD_SUMMARY" }, ...conversation(89)])
+    assert.ok(sent[1].some(item => item.content?.[0]?.text === "[Compacted context]\nOLD_SUMMARY"))
+  })
+})
+
+test("旧摘要展开后与本地压缩响应均执行出站脱敏", async () => {
+  const marker = "PRIVATE_TEST_VALUE"
+  const prior = Buffer.from("先前约束 " + marker).toString("base64")
+  const input = [
+    { type: "compaction", encrypted_content: "magpie1:" + prior },
+    { role: "user", content: "继续 " + marker },
+  ]
+  await withPlugin(async ({ loader }) => {
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init)
+      return Response.json({ status: "completed", output: [] })
+    }
+    await send(loader, input)
+    const response = await send(loader, [...input, { type: "compaction_trigger" }], {}, { stream: false, tools: [] })
+    for (const text of [JSON.stringify(sent.input), (await response.json()).output[0].content[0].text]) {
+      assert.match(text, /先前约束/)
+      assert.match(text, /继续/)
+      assert.ok(!text.includes(marker))
+    }
+  }, { redactTerms: [marker] })
+})
+
+test("历史 compaction 项在发送前展开，压缩不支持错误可重试一次", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      if (seen.length === 1) return jsonError("Pirten: 本站不支持上下文压缩，请直接新开一个会话继续")
+      return Response.json({ status: "completed", output: [] })
+    }
+    const encoded = Buffer.from("[前文摘要] KEEP_COMPACTED_CONTEXT", "utf8").toString("base64url")
+    const input = [
+      { type: "compaction", id: "cmp_1", encrypted_content: `magpie1:${encoded}` },
+      { role: "user", content: "continue" },
+    ]
+    const response = await send(loader, input, { "session-id": "compaction-history" }, {
+      context_management: [{ type: "compaction" }],
+    })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 2)
+    for (const body of seen) {
+      assert.equal(body.prompt_cache_key, seen[0].prompt_cache_key)
+      const text = JSON.stringify(body.input)
+      assert.equal(text.includes('"type":"compaction"'), false)
+      assert.equal(text.includes("KEEP_COMPACTED_CONTEXT"), true)
+      assert.equal(body.context_management, undefined)
+    }
+  })
+})
+
+test("默认补齐加密推理，保留 Codex 持续模式哨兵和客户端档位", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    await send(loader, [{ role: "user", content: "hi" }], { "session-id": "include-reasoning" }, {
+      reasoning: { effort: "max", summary: "auto" },
+      include: ["custom.include"],
+    })
+    assert.deepEqual(seen[0].include, ["custom.include", "reasoning.encrypted_content"])
+    assert.deepEqual(seen[0].reasoning, { effort: "max", summary: "auto" })
+    await send(loader, "test the fix")
+    assert.deepEqual(seen[1].include, ["reasoning.encrypted_content"])
+    for (const [model, effort] of [
+      ["gpt-6.3-astra", "disabled"],
+      ["gpt-6.3-astra", "persistent"],
+      ["gpt-6.2-sol", "persistent"],
+      ["gpt-6.3-astra", "ultra"],
+      ["gpt-6.2-sol", "none"],
+    ]) {
+      await send(loader, "test the fix", {}, { model, reasoning: { effort } })
+      const sent = seen.at(-1)
+      assert.equal(sent.model, model)
+      assert.equal(sent.reasoning.effort, effort)
+      assert.equal(sent.include.includes("reasoning.encrypted_content"), true)
+    }
+    const before = seen.length
+    const malformed = await send(loader, "test the fix", {}, { reasoning: "disabled" })
+    assert.equal(malformed.status, 400)
+    assert.match((await malformed.json()).error.message, /推理/)
+    assert.equal(seen.length, before)
+    await send(loader, [{ role: "user", content: "hi" }], { "session-id": "include-present" }, {
+      reasoning: { effort: "max" },
+      include: ["reasoning.encrypted_content"],
+    })
+    assert.deepEqual(seen.at(-1).include, ["reasoning.encrypted_content"])
+  })
+})
+
+test("发往 Pirten 的请求把非文本媒体块替换为文本占位", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = [
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text: "look" },
+          { type: "input_image", image_url: "data:image/png;base64," + "A".repeat(1000) },
+        ],
+      },
+      { type: "function_call", call_id: "call_media", name: "shot", arguments: "{}" },
+      {
+        type: "function_call_output",
+        call_id: "call_media",
+        output: [
+          { type: "input_text", text: "image" },
+          { type: "input_image", image_url: "data:image/png;base64," + "B".repeat(1000) },
+        ],
+      },
+      { role: "user", content: "continue" },
+    ]
+    const response = await send(loader, input, { "session-id": "media-strip" })
+    assert.equal(response.status, 200)
+    const text = JSON.stringify(seen[0].input)
+    assert.equal(text.includes("input_image"), false)
+    assert.equal(text.includes("data:image"), false)
+    assert.equal(text.includes("Pirten accepts text only"), true)
+    assert.equal(text.includes("look"), true)
+    assert.equal(text.includes("continue"), true)
+  })
+})
+
+test("单条超长中文消息和字符串输入按预算保留任务首尾", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).input)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const content = "开始" + "文".repeat(150_000) + "结束"
+    await send(loader, [{ role: "user", content }])
+    await send(loader, content)
+    await send(loader, "短消息")
+    for (const text of [sent[0][0].content, sent[1]]) {
+      assert.ok(text.startsWith("开始") && text.endsWith("结束"))
+      assert.ok(text.length > 50_000 && text.length * 1.5 < 170_000)
+    }
+    assert.equal(sent[2], "短消息")
+  })
+})
+
+test("默认折叠保留开头的编码指令、工具声明和最近 15 轮真实回复", async () => {
+  await withPlugin(async ({ loader }) => {
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const coding = { role: "developer", content: "Work as a coding assistant in the active project." }
+    const tools = [{ type: "function", name: "run_tests", parameters: { type: "object" } }]
+    const instructions = "Preserve the project constraints."
+    const tail = conversation(15)
+    const input = [coding, ...conversation(40), coding, ...conversation(45), ...tail]
+    await send(loader, input, {}, { instructions, tools })
+    assert.deepEqual(sent.input[0], coding)
+    assert.equal(sent.instructions, instructions)
+    assert.deepEqual(sent.tools, tools)
+    assert.equal(countModelTurns(sent.input), 15)
+    assert.deepEqual(sent.input.slice(-tail.length), tail)
+  })
+})
+
+test("重复 developer 与 tool_search 条目不阻断真实形态历史折叠", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const repeated = { role: "developer", content: "PONYTAIL MODE ACTIVE — level: full\nRepeated notice" }
+    const input = [
+      { role: "developer", content: "<app-context>STABLE PREFIX</app-context>" },
+      ...conversation(100),
+      repeated,
+      { type: "tool_search_call", call_id: "ts_1", arguments: { query: "search" } },
+      {
+        type: "tool_search_output",
+        call_id: "ts_1",
+        tools: [{ type: "namespace", name: "mcp__magpie", tools: [{ type: "function", name: "search" }] }],
+      },
+      repeated,
+      { role: "user", content: "LATEST" },
+    ]
+    const response = await send(loader, input, { "session-id": "real-shape-fold" })
+    assert.equal(response.status, 200)
+    const text = JSON.stringify(seen[0].input)
+    assert.equal(text.includes("STABLE PREFIX"), true)
+    assert.equal(text.includes("PONYTAIL MODE ACTIVE"), true)
+    assert.equal(text.includes("mcp__magpie"), true)
+    assert.ok(seen[0].input.length < input.length)
+  })
+})
+
+test("本地压缩摘要保留带图片消息中的文本", async () => {
+  await withPlugin(async ({ loader }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      throw new Error("local compaction must not call upstream")
+    }
+    const response = await send(loader, [
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text: "USER_TEXT_WITH_IMAGE" },
+          { type: "input_image", image_url: "data:image/png;base64,AAAA" },
+        ],
+      },
+      { role: "assistant", content: "LAST_REPLY" },
+      { role: "user", content: COMPACT_PROMPT },
+    ], { "x-magpie-session": "compact-media-text" }, {
+      tools: [],
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+    })
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    assert.match(text, /USER_TEXT_WITH_IMAGE/)
+    assert.match(text, /LAST_REPLY/)
+    assert.equal(calls, 0)
   })
 })
 

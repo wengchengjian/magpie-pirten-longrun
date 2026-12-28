@@ -2,6 +2,7 @@ import { classifyErrorBody, classifyLimit } from "./continuity.mjs"
 
 const MAX_PREFIX_BYTES = 64 * 1024
 const STARTUP_TIMEOUT_MS = 1000
+const PRELUDE_GRACE_MS = 100
 
 function eventInfo(block) {
   const lines = block.split(/\r?\n/)
@@ -57,10 +58,13 @@ class Scanner {
   text = ""
   started = false
   ended = false
+  preludeSeen = false
+  stopped = false
   limit = null
   errorText = ""
 
   push(chunk, final = false) {
+    if (this.stopped) return
     this.text += this.decoder.decode(chunk, { stream: !final })
     if (final) this.text += "\n\n"
     let boundary
@@ -68,21 +72,36 @@ class Scanner {
       const block = this.text.slice(0, boundary.index)
       this.text = this.text.slice(boundary.index + boundary[0].length)
       const info = eventInfo(block)
-      if (hasOutput(info.payload, info.type)) this.started = true
+      if (info.type === "response.created" || info.type === "response.in_progress") this.preludeSeen = true
+      if (hasOutput(info.payload, info.type)) {
+        this.started = true
+        this.stopped = true
+        this.text = ""
+        return
+      }
       const doneMark = info.data.trim() === "[DONE]"
       if (!this.started && !this.ended && (info.type === "response.failed" || info.type === "error")) {
         const error = info.payload?.response?.error ?? info.payload?.error ?? info.payload
         const message = typeof error?.message === "string" ? error.message
           : typeof error === "string" ? error : info.data
         this.errorText = message.slice(0, 1000)
-        this.limit = classifyLimit(message)
+        this.limit = classifyLimit(message, error?.code ?? info.payload?.code)
         this.ended = true
+        this.stopped = true
+        this.text = ""
+        return
       } else if (info.type === "response.completed" || info.type === "response.incomplete" || doneMark) {
         this.ended = true
+        this.stopped = true
+        this.text = ""
+        return
       } else if (info.type && !["response.created", "response.in_progress", "ping"].includes(info.type)
         && !emptyPrelude(info.type, info.payload)
         && !(info.type === "response.output_item.added" && hasOutput(info.payload, info.type))) {
         this.started = true
+        this.stopped = true
+        this.text = ""
+        return
       }
     }
   }
@@ -116,8 +135,8 @@ export async function inspectStream(response, {
   let bytes = 0
   const release = () => { try { reader.releaseLock() } catch {} }
   try {
-    const deadline = Date.now() + Math.max(1, startupTimeoutMs)
-    while (!scanner.started && !scanner.ended && bytes < MAX_PREFIX_BYTES) {
+    let deadline = Date.now() + Math.max(1, startupTimeoutMs)
+    while (!scanner.stopped && bytes < MAX_PREFIX_BYTES) {
       const remaining = deadline - Date.now()
       if (remaining <= 0) break
       pending = reader.read()
@@ -138,6 +157,10 @@ export async function inspectStream(response, {
       prefix.push(inspected)
       bytes += inspected.byteLength
       scanner.push(inspected)
+      if (scanner.preludeSeen && !scanner.stopped) {
+        const graceDeadline = Date.now() + PRELUDE_GRACE_MS
+        if (graceDeadline < deadline) deadline = graceDeadline
+      }
       if (remainder.byteLength) pending = Promise.resolve({ done: false, value: remainder })
     }
   } catch (error) {
@@ -149,6 +172,7 @@ export async function inspectStream(response, {
     ? scanner.limit ?? classifyLimit(scanner.errorText)
     : null
   const errorText = retryable ? scanner.errorText : ""
+  const truncated = finished && !scanner.started && !scanner.ended
   let index = 0
   const body = new ReadableStream({
     async pull(controller) {
@@ -168,11 +192,9 @@ export async function inspectStream(response, {
         const chunk = await next
         if (chunk.done) {
           finished = true
-          scanner.push(undefined, true)
           release()
           controller.close()
         } else {
-          scanner.push(chunk.value)
           controller.enqueue(chunk.value)
         }
       } catch (error) {
@@ -186,7 +208,7 @@ export async function inspectStream(response, {
       release()
     },
   })
-  return { response: rebuild(response, body), limit: retryable, errorText, started: scanner.started }
+  return { response: rebuild(response, body), limit: retryable, errorText, started: scanner.started, truncated }
 }
 
 function concatChunks(chunks) {

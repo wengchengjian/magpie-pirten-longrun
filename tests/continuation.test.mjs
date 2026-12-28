@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns, foldResponsesInput, redactResponsesBody,
+  CHECKPOINT_FOOTER, CHECKPOINT_HEADER, buildCompactionSummary, countModelTurns, foldResponsesInput, redactResponsesBody,
+  isCompactionRequest, onProvider, sanitizeCheckpoints,
 } from "../src/continuation.mjs"
 
 const message = (role, text) => ({
@@ -22,8 +23,8 @@ function history(turns, offset = 0) {
 function assertToolPairs(input) {
   const calls = new Set()
   for (const item of input) {
-    if (["function_call", "custom_tool_call", "local_shell_call"].includes(item.type)) calls.add(item.call_id)
-    if (["function_call_output", "custom_tool_call_output", "local_shell_call_output"].includes(item.type)) {
+    if (["function_call", "custom_tool_call", "local_shell_call", "tool_search_call"].includes(item.type)) calls.add(item.call_id)
+    if (["function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_output"].includes(item.type)) {
       assert.ok(calls.has(item.call_id), `orphan output ${item.call_id}`)
       calls.delete(item.call_id)
     }
@@ -174,4 +175,391 @@ test("出站脱敏不修改原对象，并保留普通连字符词", () => {
   assert.equal(text.includes("sk-proj-TestKey1234567890"), false)
   assert.equal(text.includes("sk-SUPERSECRETKEY"), false)
   assert.equal(text.includes("Z".repeat(28)), false)
+})
+
+test("脱敏递归覆盖工具、元数据与调用参数，并保留 Magpie 占位符", () => {
+  const open = String.fromCharCode(123)
+  const close = String.fromCharCode(125)
+  const safe = open + open + "API_KEY" + "_" + "deadbeef" + close + close
+  const pgSecret = ["pg", "secret", "1234"].join("-")
+  const apiSecret = ["api", "secret", "1234"].join("-")
+  const headerSecret = ["header", "secret", "1234"].join("-")
+  const clientSecret = ["client", "secret", "1234"].join("-")
+  const tokenSecret = ["token", "secret", "1234"].join("-")
+  const bearerSecret = ["bearer", "secret", "1234"].join("-")
+  const mongoSecret = ["mongo", "secret", "1234"].join("-")
+  const curlSecret = ["curl", "secret", "1234"].join("-")
+  const idSecret = "sk-" + "idsecret1234"
+  const specialSecret = "p@ss!" + "word#123%"
+  const basicSecret = "Basic" + "Secret" + "123456"
+  const serialized = JSON.stringify({
+    authorization: "Bearer " + bearerSecret,
+    "proxy-authorization": "Basic " + basicSecret,
+    note: "token=" + specialSecret,
+    passphrase: specialSecret,
+    cookie: "a=b; session=" + clientSecret,
+    path: "keep-this-field",
+    mode: "keep",
+  })
+  const body = {
+    instructions: "use postgres://app:" + pgSecret + "@db.internal/main",
+    tools: [{
+      type: "function",
+      function: {
+        name: "run",
+        description: "needs api_key=" + apiSecret,
+        parameters: {
+          type: "object",
+          properties: { note: { type: "string", description: "x-api-key: " + headerSecret } },
+        },
+      },
+    }],
+    metadata: {
+      note: "client_secret=" + clientSecret,
+      api_key: apiSecret,
+      authorization: "Bearer " + bearerSecret,
+      access_token: tokenSecret,
+      client_secret: safe,
+      proxy_authorization: "Bearer " + safe,
+      passphrase: specialSecret,
+    },
+    input: [
+      message("user", "keep " + safe + " token=" + safe + " token=" + tokenSecret + " and Bearer " + bearerSecret),
+      {
+        type: "tool_search_call",
+        call_id: "ts1",
+        name: "search",
+        arguments: { query: "mongodb+srv://user:" + mongoSecret + "@cluster.example/db", name: "Bearer " + bearerSecret },
+      },
+      {
+        type: "tool_search_output",
+        call_id: "ts1",
+        output: [{ type: "custom_tool", name: "gh", output: "ghp_12345678901234567890123456" }],
+      },
+      {
+        type: "mcp_call",
+        call_id: "m1",
+        name: "fs",
+        input: { command: "curl -u user:" + curlSecret + " https://example.com", code: "api_key=" + apiSecret, id: idSecret },
+      },
+      message("user", serialized),
+      message("user", "Cookie: " + tokenSecret + "; theme=light"),
+    ],
+  }
+  const before = structuredClone(body)
+  const result = redactResponsesBody(body)
+  assert.deepEqual(body, before)
+  const text = JSON.stringify(result.body)
+  for (const secret of [
+    pgSecret, apiSecret, headerSecret, clientSecret, tokenSecret, bearerSecret,
+    mongoSecret, "ghp_12345678901234567890123456", curlSecret, idSecret, specialSecret, basicSecret,
+  ]) {
+    assert.equal(text.includes(secret), false, secret)
+  }
+  assert.equal(text.includes(safe), true)
+  assert.equal(result.body.tools[0].function.name, "run")
+  assert.equal(result.body.input[1].call_id, "ts1")
+  assert.equal(result.body.metadata.note, "client_secret=[REDACTED_VALUE]")
+  assert.equal(result.body.metadata.api_key, "[REDACTED_VALUE]")
+  assert.equal(result.body.metadata.authorization, "[REDACTED_VALUE]")
+  assert.equal(result.body.metadata.access_token, "[REDACTED_VALUE]")
+  assert.equal(result.body.metadata.client_secret, safe)
+  assert.equal(result.body.metadata.proxy_authorization.includes(safe), true)
+  assert.equal(result.body.metadata.proxy_authorization.includes("[REDACTED_VALUE]"), true)
+  assert.equal(result.body.metadata.passphrase, "[REDACTED_VALUE]")
+  const parsed = JSON.parse(result.body.input[4].content[0].text)
+  assert.equal(parsed.path, "keep-this-field")
+  assert.equal(parsed.mode, "keep")
+  assert.equal(parsed.authorization, "Bearer [REDACTED_TOKEN]")
+  assert.equal(parsed["proxy-authorization"], "Basic [REDACTED_TOKEN]")
+  assert.equal(parsed.note, "token=[REDACTED_VALUE]")
+  assert.equal(parsed.passphrase, "[REDACTED_VALUE]")
+  assert.equal(parsed.cookie, "[" + "REDACTED_HEADER" + "]")
+  assert.equal(result.body.input[5].content[0].text, "Cookie: [" + "REDACTED_HEADER" + "]")
+  const stringInput = redactResponsesBody({ input: "Bearer " + bearerSecret, metadata: { token: tokenSecret } })
+  assert.equal(stringInput.body.input, "Bearer [REDACTED_TOKEN]")
+  assert.equal(stringInput.body.metadata.token, "[REDACTED_VALUE]")
+})
+
+test("onProvider 对字符串 input 也会脱敏并保留折叠能力", () => {
+  const secret = ["api", "secret", "1234"].join("-")
+  const body = { instructions: "api_key=" + secret, input: "Bearer " + secret, metadata: { token: secret } }
+  const result = onProvider(body, { protocol: "responses", provider: { id: "pirten-longrun" }, options: {} })
+  assert.equal(result.input, "Bearer [REDACTED_TOKEN]")
+  assert.equal(result.instructions, "api_key=[REDACTED_VALUE]")
+  assert.equal(result.metadata.token, "[REDACTED_VALUE]")
+})
+
+test("归档检查点清理不透明引用字段并保留可见摘要与近期原生推理", () => {
+  const input = history(100)
+  input.splice(1, 0, {
+    type: "reasoning",
+    id: "rs_old",
+    summary: [{ type: "summary_text", text: "VISIBLE_OLD_SUMMARY" }],
+    encrypted_content: "pirten_ref:v1:opaque-old-secret",
+    encrypted_function_args: ["opaque-args"],
+    installation_id: "opaque-installation",
+  })
+  input.splice(input.length - 1, 0, {
+    type: "reasoning",
+    id: "rs_recent",
+    summary: [{ type: "summary_text", text: "VISIBLE_RECENT_SUMMARY" }],
+    encrypted_content: "pirten_ref:v1:opaque-recent-secret",
+  })
+  const folded = foldResponsesInput(input, { triggerTurns: 90, maxRetainedTurns: 14 })
+  assert.ok(folded)
+  const checkpointText = folded.input[0].content[0].text
+  assert.equal(checkpointText.includes("pirten_ref:v1:"), false)
+  assert.equal(checkpointText.includes("encrypted_content"), false)
+  assert.equal(checkpointText.includes("encrypted_function_args"), false)
+  assert.equal(checkpointText.includes("opaque-installation"), false)
+  assert.equal(checkpointText.includes("VISIBLE_OLD_SUMMARY"), true)
+  assert.equal(JSON.stringify(folded.input.slice(1)).includes("pirten_ref:v1:opaque-recent-secret"), true)
+})
+
+test("旧检查点中的不透明引用在清理时被移除并保留可见摘要", () => {
+  const leaked = JSON.stringify({
+    index: 0,
+    item: {
+      type: "reasoning",
+      summary: [{ type: "summary_text", text: "VISIBLE_OLD_SUMMARY" }],
+      encrypted_content: "pirten_ref:v1:leaked-secret",
+      installation_id: "opaque-installation",
+    },
+  })
+  const checkpointItem = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: CHECKPOINT_HEADER + leaked + CHECKPOINT_FOOTER }],
+  }
+  const cleaned = sanitizeCheckpoints([checkpointItem])
+  assert.notEqual(cleaned, null)
+  const text = cleaned[0].content[0].text
+  assert.equal(text.includes("pirten_ref:v1:"), false)
+  assert.equal(text.includes("encrypted_content"), false)
+  assert.equal(text.includes("opaque-installation"), false)
+  assert.equal(text.includes("VISIBLE_OLD_SUMMARY"), true)
+})
+
+test("tool_search 调用与结果成对折叠，不阻断 90 轮归档", () => {
+  const input = [
+    message("user", "start"),
+    { type: "tool_search_call", id: "tsc_1", call_id: "ts_1", status: "completed", execution: "client", arguments: { query: "search" } },
+    {
+      type: "tool_search_output",
+      id: "tso_1",
+      call_id: "ts_1",
+      status: "completed",
+      execution: "client",
+      tools: [{ type: "namespace", name: "mcp__magpie", tools: [{ type: "function", name: "search" }] }],
+    },
+    ...history(100),
+  ]
+  const folded = foldResponsesInput(input, { triggerTurns: 90, maxRetainedTurns: 14 })
+  assert.ok(folded)
+  assert.equal(countModelTurns(folded.input), 14)
+  assert.deepEqual([...assertToolPairs(folded.input)], [])
+  const text = JSON.stringify(folded.input)
+  assert.equal(text.includes("ts_1"), true)
+  assert.equal(text.includes("mcp__magpie"), true)
+})
+
+test("重复的稳定 developer 与动态工具提示不阻断历史折叠", () => {
+  const stable = message("developer", "<app-context>STABLE PREFIX</app-context>")
+  const repeated = message("developer", "PONYTAIL MODE ACTIVE — level: full\nRepeated notice")
+  const mixed = message("developer",
+    "<command_sessions>none</command_sessions><tools>Added deferred tool namespaces</tools>" +
+    "<model_catalog_change>The catalog changed</model_catalog_change>")
+  const input = [stable, ...history(100), repeated, mixed, repeated, ...history(5, 100)]
+  const folded = foldResponsesInput(input, { triggerTurns: 90, maxRetainedTurns: 14 })
+  assert.ok(folded)
+  assert.deepEqual(folded.input[0], stable)
+  assert.equal(JSON.stringify(folded.input).includes("STABLE PREFIX"), true)
+  assert.equal(JSON.stringify(folded.input).includes("PONYTAIL MODE ACTIVE"), true)
+  assert.equal(countModelTurns(folded.input), 14)
+})
+
+test("再次折叠把旧检查点并入单一检查点并保留记录来源", () => {
+  const first = foldResponsesInput(history(100), { triggerTurns: 90, maxRetainedTurns: 14 })
+  assert.ok(first)
+  const next = first.input.concat(history(100, 100))
+  const second = foldResponsesInput(next, { triggerTurns: 90, maxRetainedTurns: 14 })
+  assert.ok(second)
+  const checkpoints = second.input.filter((item) =>
+    item?.role === "user" && item.content?.[0]?.text?.startsWith(CHECKPOINT_HEADER))
+  assert.equal(checkpoints.length, 1)
+  const text = checkpoints[0].content[0].text
+  assert.equal((text.match(/<magpie-pirten-longrun-checkpoint>/g) || []).length, 1)
+  assert.match(text, /"source":"c1:/)
+  assert.match(text, /"source":"c2:/)
+  assert.equal(text.includes("USER_0_START"), true)
+  assert.equal(text.includes("ASSISTANT_0_START"), true)
+  assert.equal(text.includes("USER_185_START"), true)
+  assert.equal(text.includes("USER_199_START"), false)
+  assert.deepEqual([...assertToolPairs(second.input)], [])
+})
+
+test("稳定指令分隔的检查点在再次折叠后保留原位", () => {
+  const early = foldResponsesInput(history(100)).input[0]
+  const stable = message("developer", "STABLE_INSTRUCTION")
+  const folded = foldResponsesInput([early, stable, ...history(100, 100)])
+  assert.equal(folded.input[0].content[0].text.includes("USER_0_START"), true)
+  assert.deepEqual(folded.input[1], stable)
+  assert.match(folded.input[2].content[0].text, /USER_100_START/)
+})
+
+test("本地压缩摘要保留旧检查点中的助手结论与工具证据", () => {
+  const records = [
+    JSON.stringify({
+      index: 0,
+      source: "c1:0",
+      item: message("user", "USER_GOAL ship the fix"),
+    }),
+    JSON.stringify({
+      index: 1,
+      source: "c1:1",
+      item: message("assistant", "DECISION: keep the Responses adapter because tool pairing is already covered"),
+    }),
+    JSON.stringify({
+      index: 2,
+      source: "c1:2",
+      item: { type: "function_call", call_id: "call_1", name: "run_tests", arguments: "{\"suite\":\"provider\"}" },
+    }),
+    JSON.stringify({
+      index: 3,
+      source: "c1:3",
+      item: { type: "function_call_output", call_id: "call_1", output: "FAILED tests/plugin.test.mjs: invalid_vault_reference" },
+    }),
+  ]
+  const summary = buildCompactionSummary([
+    {
+      role: "user",
+      content: [{ type: "input_text", text: CHECKPOINT_HEADER + records.join("\n") + CHECKPOINT_FOOTER }],
+    },
+    message("user", "USER_LATEST continue"),
+    message("assistant", "LAST_REPLY current state"),
+  ])
+  assert.match(summary, /USER_GOAL ship the fix/)
+  assert.match(summary, /DECISION: keep the Responses adapter/)
+  assert.match(summary, /run_tests/)
+  assert.match(summary, /invalid_vault_reference/)
+  assert.match(summary, /LAST_REPLY current state/)
+  assert.equal(summary.split("USER_GOAL").length, 2)
+})
+
+test("本地摘要和普通出站请求都遮盖短敏感词与工具参数中的短凭据", () => {
+  const options = { redactTerms: ["sample"], redactPatterns: ["abc[0-9]"] }
+  const input = [
+    message("user", "sample"),
+    { type: "tool_search_call", call_id: "search1", arguments: { token: "test42", query: "lookup" } },
+    message("assistant", "abc5"),
+  ]
+  const body = redactResponsesBody({ input }, options).body
+  for (const text of [JSON.stringify(body), buildCompactionSummary(input, options)]) {
+    assert.doesNotMatch(text, /sample|test42|abc5/)
+    assert.match(text, /lookup/)
+  }
+})
+
+test("损坏的 Magpie 编码不阻断其他可读摘要和后续任务", () => {
+  const summary = buildCompactionSummary([
+    { type: "compaction", encrypted_content: "magpie1://///w==", summary: "READABLE_HISTORY" },
+    message("user", "CURRENT_TASK"),
+  ])
+  assert.match(summary, /READABLE_HISTORY/)
+  assert.match(summary, /CURRENT_TASK/)
+})
+
+test("本地摘要连续压缩保留首条任务和最近要求，含标题总长有界", () => {
+  const summary = buildCompactionSummary([
+    message("user", "FIRST_GOAL"),
+    message("user", "log".repeat(30000)),
+    message("user", "LATEST_GOAL"),
+    message("assistant", "reply".repeat(5000) + "FINAL_STATUS"),
+  ])
+  assert.ok(summary.includes("FIRST_GOAL"))
+  assert.ok(summary.includes("LATEST_GOAL"))
+  assert.ok(summary.includes("FINAL_STATUS"))
+  assert.ok(summary.length <= 80000)
+  const prior = Buffer.from(summary).toString("base64url")
+  const repeated = buildCompactionSummary([
+    { type: "compaction", encrypted_content: "magpie1:" + prior },
+    message("user", "NEXT_TASK" + "z".repeat(85000) + "NEXT_CONSTRAINT"),
+  ])
+  for (const marker of ["FIRST_GOAL", "LATEST_GOAL", "FINAL_STATUS", "NEXT_TASK", "NEXT_CONSTRAINT"]) {
+    assert.ok(repeated.includes(marker), marker)
+  }
+  assert.ok(repeated.length <= 80000)
+})
+
+test("本地摘要保留原生助手决策及工具证据，排除媒体和敏感文本", () => {
+  const summary = buildCompactionSummary([
+    message("user", "TASK"),
+    message("assistant", "DECISION_ONE"),
+    { type: "function_call", call_id: "call_1", name: "run_checks", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_1", output: [
+      { type: "input_image", image_url: "data:image/png;base64,NOT_FOR_SUMMARY" },
+      { type: "input_text", text: "START_CHECKS " + "x".repeat(90000) + " END_CHECKS" },
+    ] },
+    { type: "function_call_output", call_id: "call_2", output: "FAILED suite pirten_ref:v1:opaque_ref" },
+    message("assistant", "CURRENT_STATUS"),
+  ])
+  for (const marker of ["DECISION_ONE", "run_checks", "START_CHECKS", "END_CHECKS", "FAILED suite", "CURRENT_STATUS"]) {
+    assert.ok(summary.includes(marker), marker)
+  }
+  assert.doesNotMatch(summary, /NOT_FOR_SUMMARY|opaque_ref/)
+  assert.ok(summary.length <= 80000)
+})
+
+test("本地摘要截断不会拆分 UTF-16 代理对", () => {
+  for (let prefix = 0; prefix < 4; prefix++) {
+    const summary = buildCompactionSummary([
+      message("user", "a".repeat(prefix) + "😀".repeat(50000)),
+    ])
+    assert.equal(summary.isWellFormed(), true, `prefix ${prefix}`)
+  }
+})
+
+test("字符串标准压缩提示也会被识别为压缩请求", () => {
+  const prompt = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\n" +
+    "Include:\n- Current progress and key decisions made\n" +
+    "- Important context, constraints, or user preferences\n" +
+    "- What remains to be done (clear next steps)\n" +
+    "- Any critical data, examples, or references needed to continue\n\n" +
+    "Be concise, structured, and focused on helping the next LLM seamlessly continue the work."
+  assert.equal(isCompactionRequest({ input: prompt }), true)
+  assert.equal(isCompactionRequest({ input: "ordinary user message" }), false)
+})
+
+test("magpie1 摘要解码不依赖 Node Buffer", () => {
+  const prior = Buffer.from("PRIOR_SUMMARY_UTF8 你好", "utf8").toString("base64url")
+  const original = globalThis.Buffer
+  try {
+    globalThis.Buffer = undefined
+    const summary = buildCompactionSummary([
+      { type: "compaction", encrypted_content: "magpie1:" + prior },
+      message("user", "CURRENT_TASK"),
+    ])
+    assert.match(summary, /PRIOR_SUMMARY_UTF8 你好/)
+    assert.match(summary, /CURRENT_TASK/)
+  } finally {
+    globalThis.Buffer = original
+  }
+})
+
+test("检查点清理在超过深度上限后仍移除深层不透明引用", () => {
+  let nested = { encrypted_content: "pirten_ref:v1:deep-checkpoint-secret" }
+  for (let depth = 0; depth < 20; depth++) nested = { a: nested }
+  const checkpointItem = {
+    type: "message",
+    role: "user",
+    content: [{
+      type: "input_text",
+      text: CHECKPOINT_HEADER + JSON.stringify({ index: 0, item: { type: "mcp_call", name: "deep", arguments: nested } }) + CHECKPOINT_FOOTER,
+    }],
+  }
+  const cleaned = sanitizeCheckpoints([checkpointItem])
+  const text = JSON.stringify(cleaned)
+  assert.equal(text.includes("pirten_ref:v1:"), false)
+  assert.equal(text.includes("encrypted_content"), false)
 })
