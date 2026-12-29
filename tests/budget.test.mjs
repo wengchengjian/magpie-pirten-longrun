@@ -40,9 +40,10 @@ test("超预算时折成有界检查点，保留用户原文与工具配对", ()
   const result = enforceTokenBudget(input, { overheadTokens, maxTokens: 30_000 })
   assert.equal(result.changed, true)
   assert.ok(result.input.length < input.length)
-  assert.equal(result.input[0].role, "user")
-  assert.ok(result.input[0].content[0].text.startsWith(CHECKPOINT_HEADER))
-  assert.ok(result.input[0].content[0].text.endsWith(CHECKPOINT_FOOTER))
+  assert.deepEqual(result.input[0], input[0])
+  assert.deepEqual(result.input.at(-1), input.at(-1))
+  assert.ok(result.input[1].content[0].text.startsWith(CHECKPOINT_HEADER))
+  assert.ok(result.input[1].content[0].text.endsWith(CHECKPOINT_FOOTER))
   const serialized = JSON.stringify(result.input)
   assert.ok(serialized.includes("RULE: keep src/project-alpha and all constraints"))
   assert.ok(serialized.includes("LATEST: continue the task"))
@@ -68,7 +69,8 @@ test("稳定 system/developer 前缀不进入预算归档", () => {
   const result = enforceTokenBudget(input, { overheadTokens: 2000, maxTokens: 25_000 })
   assert.equal(result.changed, true)
   assert.deepEqual(result.input.slice(0, 2), [system, developer])
-  assert.match(result.input[2].content[0].text, /magpie-pirten-longrun-checkpoint/)
+  assert.deepEqual(result.input[2], input[2])
+  assert.match(result.input[3].content[0].text, /magpie-pirten-longrun-checkpoint/)
   assert.equal(result.input.slice(2).some((item) => item.role === "system" || item.role === "developer"), false)
 })
 
@@ -328,6 +330,19 @@ test("整批工具文本块超出预算时保留输出首尾", () => {
   assert.match(JSON.stringify(result.input.at(-2).output), /block-0.*block-1499/)
 })
 
+test("长文本答复超过预算时先缩短旧答复，保留最近问答的角色与首尾", () => {
+  const input = Array.from({ length: 20 }, (_, i) => [
+    { role: "user", content: "question " + i },
+    { role: "assistant", content: "answer " + i + "x".repeat(40_000) + "end " + i },
+  ]).flat()
+  const result = enforceTokenBudget(input, { maxTokens: 24_000 })
+  assert.ok(result.tokens <= 24_000)
+  assert.ok(countModelTurns(result.input) >= 15)
+  assert.deepEqual(result.input.slice(-4).filter(item => item.role === "user"), [input.at(-4), input.at(-2)])
+  assert.match(result.input.at(-3).content, /^answer 18.*end 18$/s)
+  assert.match(result.input.at(-1).content, /^answer 19.*end 19$/s)
+})
+
 test("首末任务本身超过预算时保留任务两端", () => {
   const input = heavy(1, 100)
   input[0].content = "FIRST_TASK" + "x".repeat(50_000) + "FIRST_END"
@@ -375,7 +390,7 @@ test("预算归档摘录旧工具输出时不拆分 UTF-16 代理对", () => {
   const firstOutput = input.find((item) => item.type === "function_call_output")
   firstOutput.output = "a" + "😀".repeat(220) + "z".repeat(1000)
   const result = enforceTokenBudget(input, { maxTokens: 25_000, maxTailTurns: 4 })
-  const text = result.input[0].content[0].text
+  const text = result.input[1].content[0].text
   const records = text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length).split("\n").map((line) => JSON.parse(line))
   const archived = records.map((record) => record.item)
     .find((item) => item.type === "function_call_output" && item.call_id === firstOutput.call_id)
@@ -397,12 +412,13 @@ test("预算裁剪原样保留 Codex AGENTS.md 指令消息，不将其揉入检
   const result = enforceTokenBudget(input, { maxTokens: 25_000, maxTailTurns: 4 })
   assert.equal(result.changed, true)
   assert.deepEqual(result.input[0], agents)
-  assert.ok(result.input[1].content[0].text.startsWith(CHECKPOINT_HEADER))
-  assert.equal(result.input[1].content[0].text.includes("Keep global constraints."), false)
+  assert.deepEqual(result.input[1], input[1])
+  assert.ok(result.input[2].content[0].text.startsWith(CHECKPOINT_HEADER))
+  assert.equal(result.input[2].content[0].text.includes("Keep global constraints."), false)
   assertPairs(result.input)
 })
 
-test("默认 200K 预算不提前裁剪 185K 会话，超预算时优先保住至少 14 轮尾部避免跌破 15 轮合格线", () => {
+test("默认 200K 预算不提前裁剪 185K 会话，超预算时优先保住最近 15 轮", () => {
   const medium = heavy(30, 18_000)
   const mediumTokens = estimateTokens(medium)
   assert.ok(mediumTokens > 170_000 && mediumTokens < 200_000, `expected 170K-200K, got ${mediumTokens}`)
@@ -410,13 +426,11 @@ test("默认 200K 预算不提前裁剪 185K 会话，超预算时优先保住�
   assert.equal(untouched.changed, false)
   assert.equal(untouched.input, medium)
 
-  // 46 heavy turns with huge tool outputs: raw 14 tail turns exceed 200K, so older tail tool outputs
-  // should be excerpted rather than slashing visible model turns below 14 (14 + current reply = 15).
   const huge46 = heavy(46, 48_000)
   const result = enforceTokenBudget(huge46)
   assert.equal(result.changed, true)
   assert.ok(result.tokens <= 200_000, `tokens ${result.tokens}`)
-  assert.ok(countModelTurns(result.input) >= 14, `expected >= 14 retained model turns, got ${countModelTurns(result.input)}`)
+  assert.ok(countModelTurns(result.input) >= 15)
   assertPairs(result.input)
 })
 
