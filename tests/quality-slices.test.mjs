@@ -1,0 +1,758 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import {
+  buildSlices,
+  contentText,
+  isMeaningfulUser,
+  isRealUser,
+  parseArgs,
+  parseJsonLines,
+  run,
+  scanSlices,
+  toolPairing,
+  verifyOutput,
+} from "../scripts/quality-slices.mjs"
+
+const SESSION_ID = "01a2bb8f-50ef-7cb0-96a2-c66d651e9d8d"
+
+function user(text) {
+  return { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } }
+}
+
+function assistant(text) {
+  return { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } }
+}
+
+function event(type, timestamp = "2026-12-28T10:00:00.000Z") {
+  return { timestamp, ordinal: 0, type: "event_msg", payload: { type } }
+}
+
+function call(id, type = "function_call") {
+  return { type: "response_item", payload: { type, call_id: id, name: "exec", arguments: "{}" } }
+}
+
+function output(id, type = "function_call_output") {
+  return { type: "response_item", payload: { type, call_id: id, output: "ok" } }
+}
+
+function rollout(rows) {
+  return rows.map((row, ordinal) => ({ timestamp: `2026-12-28T10:00:${String(ordinal).padStart(2, "0")}.000Z`, ordinal, ...row }))
+}
+
+function writeSession(home, rows, name = `rollout-2026-12-28T10-00-00-${SESSION_ID}.jsonl`) {
+  const dir = join(home, "sessions", "2026", "12", "28")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, name)
+  const text = rows.map((row) => JSON.stringify(row)).join("\n") + "\n"
+  writeFileSync(file, text)
+  return { file, rows, text }
+}
+
+function twoTurnSession({ assistants = 15, tool = true } = {}) {
+  const first = [user("第一轮真实提问"), event("task_started")]
+  if (tool) first.push(call("c1", "custom_tool_call"), output("c1", "custom_tool_call_output"))
+  first.push(...Array.from({ length: assistants - 1 }, (_, index) => assistant(`第一轮回答 ${index + 1}`)), event("task_complete"))
+  return rollout([
+    { type: "session_meta", payload: { session_id: SESSION_ID, cwd: "fixture" } },
+    ...first,
+    event("task_started"),
+    user("第二轮真实追问"),
+    assistant("第二轮回答"),
+    event("task_complete"),
+  ])
+}
+
+function twoTurnSessionWithMeta(meta, { assistants = 15, tool = true } = {}) {
+  const first = [user("第一轮真实提问"), event("task_started")]
+  if (tool) first.push(call("cm1", "function_call"), output("cm1", "function_call_output"))
+  first.push(...Array.from({ length: assistants - 1 }, (_, index) => assistant(`第一轮回答 ${index + 1}`)), event("task_complete"))
+  return rollout([
+    { type: "session_meta", payload: meta },
+    ...first,
+    event("task_started"),
+    user("第二轮真实追问"),
+    assistant("第二轮回答"),
+    event("task_complete"),
+  ])
+}
+
+function fixture() {
+  const home = mkdtempSync(join(tmpdir(), "quality-slices-"))
+  return { home, cleanup: () => rmSync(home, { recursive: true, force: true }) }
+}
+
+test("注入消息不计用户轮次，真实边界切出 2 用户 15 助手", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { session_id: SESSION_ID } },
+    user("# AGENTS.md instructions\n<INSTRUCTIONS>"),
+    user("<environment_context>\n<cwd>fixture</cwd>"),
+    user("<app-context>"),
+    user("<turn_aborted>\nThe user interrupted"),
+    user("Delegated task finished. Read the result"),
+    user("第一轮"),
+    ...Array.from({ length: 14 }, (_, i) => assistant(`a${i}`)),
+    event("task_complete"),
+    user("第二轮"),
+    assistant("a15"),
+    event("task_complete"),
+  ])
+  const plan = buildSlices(rows, { minToolCalls: 0 })
+  assert.equal(plan.userTurns, 2)
+  assert.equal(plan.assistantTurns, 15)
+  assert.equal(plan.slices.length, 1)
+  assert.equal(plan.slices[0].userTurns, 2)
+  assert.equal(plan.slices[0].assistantTurns, 15)
+})
+
+test("轮次门槛与 assistant 上限严格生效，不补造用户消息", () => {
+  assert.equal(buildSlices(twoTurnSession({ assistants: 14 })).slices.length, 0)
+  assert.equal(buildSlices(twoTurnSession({ assistants: 15 })).slices.length, 1)
+  const tooLong = buildSlices(twoTurnSession({ assistants: 101 }))
+  assert.equal(tooLong.slices.length, 0)
+  assert.match(tooLong.reasons.join(","), /assistant_turns/)
+  assert.equal(parseArgs([]).minAssistants, 15)
+  assert.equal(parseArgs([]).maxAssistants, 100)
+  assert.throws(() => parseArgs(["--min-users", "1"]), /at least 2/)
+  assert.throws(() => parseArgs(["--max-assistants", "14"]), /min-assistants/)
+})
+
+test("工具事件不计助手轮次，但调用与输出完整配对", () => {
+  const rows = twoTurnSession({ assistants: 15, tool: true })
+  const plan = buildSlices(rows)
+  assert.equal(plan.slices.length, 1)
+  assert.equal(plan.slices[0].assistantTurns, 15)
+  assert.equal(plan.slices[0].toolCalls, 1)
+  assert.equal(plan.slices[0].toolOutputs, 1)
+  const pairing = toolPairing(rows)
+  assert.deepEqual(
+    { toolCalls: pairing.toolCalls, toolOutputs: pairing.toolOutputs, unmatchedToolCalls: pairing.unmatchedToolCalls, orphanToolOutputs: pairing.orphanToolOutputs },
+    { toolCalls: 1, toolOutputs: 1, unmatchedToolCalls: 0, orphanToolOutputs: 0 },
+  )
+})
+
+test("不完整工具配对、孤立输出和仍打开的任务不产出切片", () => {
+  const missing = twoTurnSession({ assistants: 15 })
+  missing.splice(3, 0, {
+    ...call("missing"),
+    payload: { type: "function_call", call_id: "missing", name: "exec_command", arguments: "{}" },
+  })
+  const incomplete = buildSlices(missing)
+  assert.equal(incomplete.slices.length, 0)
+  assert.ok(incomplete.reasons.some((reason) => /工具调用/.test(reason)))
+
+  const orphan = twoTurnSession({ assistants: 15 })
+  orphan.splice(3, 0, { ...output("orphan") })
+  assert.equal(buildSlices(orphan).slices.length, 0)
+
+  const open = twoTurnSession({ assistants: 15 }).slice(0, -1)
+  const openPlan = buildSlices(open)
+  assert.equal(openPlan.slices.length, 0)
+  assert.match(openPlan.reasons.join(","), /no_eligible_slice|未完成/)
+})
+
+test("同一长会话可产出多个不重叠切片，空白用户段被跳过", () => {
+  const rows = []
+  const addTurn = (label, count) => {
+    rows.push(user(label), ...Array.from({ length: count }, (_, i) => assistant(`${label}-${i}`)), event("task_complete"))
+  }
+  addTurn("第一轮", 8)
+  addTurn("第二轮", 9)
+  addTurn("第三轮", 2)
+  addTurn("第四轮", 13)
+  addTurn("第五轮", 3)
+  const plan = buildSlices(rows, { minToolCalls: 0 })
+  assert.equal(plan.slices.length, 2)
+  assert.equal(plan.slices[0].startEvent, 0)
+  assert.equal(plan.slices[0].endEvent, 21)
+  assert.equal(plan.slices[1].startEvent, 21)
+  assert.ok(plan.slices.every((slice) => slice.userTurns >= 2 && slice.assistantTurns >= 15 && slice.assistantTurns <= 100))
+  assert.ok(plan.slices[0].endEvent <= plan.slices[1].startEvent)
+})
+
+test("未完成用户段不会混入后续切片，可继续寻找之后的完整段", () => {
+  const rows = []
+  rows.push(user("未完成一"), ...Array.from({ length: 8 }, (_, i) => assistant(`u1-${i}`)))
+  rows.push(user("未完成二"), ...Array.from({ length: 7 }, (_, i) => assistant(`u2-${i}`)), event("turn_aborted"))
+  rows.push(user("完成一"), ...Array.from({ length: 15 }, (_, i) => assistant(`ok1-${i}`)), event("task_complete"))
+  rows.push(user("完成二"), assistant("ok2"), event("task_complete"))
+  const plan = buildSlices(rows, { minToolCalls: 0 })
+  assert.equal(plan.slices.length, 1)
+  assert.equal(plan.slices[0].startEvent, rows.findIndex((row, index) => index > 0 && row.payload?.role === "user" && row.payload.content?.[0]?.text === "完成一"))
+  assert.equal(plan.slices[0].userTurns, 2)
+  assert.ok(plan.slices[0]._rows.every((row) => !String(row.payload?.content?.[0]?.text || "").startsWith("未完成")))
+})
+
+test("自定义门槛生效，且切片不会跨用户边界复制前一段事件", () => {
+  const rows = []
+  const addTurn = (label, count) => {
+    rows.push(user(label), ...Array.from({ length: count }, (_, i) => assistant(`${label}-${i}`)), event("task_complete"))
+  }
+  addTurn("第一轮", 2)
+  addTurn("第二轮", 2)
+  addTurn("第三轮", 3)
+  assert.equal(buildSlices(rows, { minUsers: 3, minAssistants: 4, maxAssistants: 20, minToolCalls: 0 }).slices.length, 1)
+  const plan = buildSlices(rows, { minUsers: 2, minAssistants: 4, maxAssistants: 20, minToolCalls: 0 })
+  assert.equal(plan.slices.length, 1)
+  assert.equal(plan.slices[0].userTurns, 2)
+  assert.equal(plan.slices[0].assistantTurns, 4)
+  assert.deepEqual(plan.slices[0]._rows.map((row) => row.payload?.role || row.payload?.type), ["user", "assistant", "assistant", "task_complete", "user", "assistant", "assistant", "task_complete"])
+})
+
+test("切片只保留首个 session_meta，不复制之前的工具历史", () => {
+  const base = twoTurnSession({ assistants: 15 })
+  const rows = [
+    base[0],
+    assistant("压缩前的历史回答"),
+    { ...call("context-only") },
+    ...base.slice(1),
+  ]
+  const plan = buildSlices(rows)
+  assert.equal(plan.slices.length, 1)
+  assert.equal(plan.slices[0]._rows[0].type, "session_meta")
+  assert.ok(!plan.slices[0]._rows.some((row) => row.payload?.call_id === "context-only"))
+})
+
+test("源文件不被修改，干跑不写输出，apply 写入 manifest 与独立切片", () => {
+  const { home, cleanup } = fixture()
+  try {
+    const { file, text } = writeSession(home, twoTurnSession({ assistants: 15, tool: true }))
+    const out = join(home, "out")
+    const dry = run(["--codex-home", home, "--out", out], { stdout: () => {} })
+    assert.equal(dry.exitCode, 0)
+    assert.equal(dry.summary.slices, 1)
+    assert.equal(existsSync(out), false)
+    const applied = run(["--codex-home", home, "--out", out, "--apply"], { stdout: () => {} })
+    assert.equal(applied.exitCode, 0)
+    assert.equal(readFileSync(file, "utf8"), text)
+    const manifest = JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"))
+    assert.equal(manifest.slices.length, 1)
+    assert.equal(manifest.slices[0].source.sessionId, SESSION_ID)
+    assert.equal(manifest.slices[0].source.sha256.length, 64)
+    const sliceFile = join(out, manifest.slices[0].file)
+    const sliceRows = parseJsonLines(sliceFile)
+    assert.ok(sliceRows.some((row) => row.type === "session_meta"))
+    assert.ok(sliceRows.some((row) => row.payload?.type === "message" && row.payload.role === "user"))
+    assert.equal(readFileSync(sliceFile, "utf8"), readFileSync(sliceFile, "utf8").split("\n").filter(Boolean).join("\n") + "\n")
+  } finally {
+    cleanup()
+  }
+})
+
+test("相同输入重复 apply 幂等且不读取仓库内未忽略会话", () => {
+  const { home, cleanup } = fixture()
+  try {
+    writeSession(home, twoTurnSession({ assistants: 15 }))
+    const out = join(home, "out")
+    const argv = ["--codex-home", home, "--out", out, "--apply", "--json"]
+    const first = run(argv, { stdout: () => {} })
+    const before = readFileSync(join(out, "manifest.json"), "utf8")
+    const mtimeBefore = statSync(join(out, "manifest.json")).mtimeMs
+    const second = run(argv, { stdout: () => {} })
+    assert.equal(first.exitCode, 0)
+    assert.equal(second.exitCode, 0)
+    assert.deepEqual(second.summary, first.summary)
+    assert.equal(readFileSync(join(out, "manifest.json"), "utf8"), before)
+    assert.equal(statSync(join(out, "manifest.json")).mtimeMs, mtimeBefore)
+  } finally {
+    cleanup()
+  }
+})
+
+test("输出目录不能指向源会话目录，避免覆盖原始 rollout", () => {
+  const { home, cleanup } = fixture()
+  try {
+    writeSession(home, twoTurnSession({ assistants: 15 }))
+    assert.throws(
+      () => run(["--codex-home", home, "--out", join(home, "sessions"), "--apply"], { stdout: () => {} }),
+      /sessions/,
+    )
+    assert.equal(scanSlices(home).length, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test("--codex-home 会同步决定默认输出目录", () => {
+  const { home, cleanup } = fixture()
+  try {
+    const opts = parseArgs(["--codex-home", home])
+    assert.equal(opts.out, join(home, "quality-slices"))
+  } finally {
+    cleanup()
+  }
+})
+
+test("apply 清理上次生成但本次已失效的切片文件", () => {
+  const { home, cleanup } = fixture()
+  try {
+    writeSession(home, twoTurnSession({ assistants: 15 }))
+    const out = join(home, "out")
+    mkdirSync(join(out, "slices"), { recursive: true })
+    const stale = join(out, "slices", "slice-0000000000000000.jsonl")
+    writeFileSync(stale, "stale\n")
+    const result = run(["--codex-home", home, "--out", out, "--apply"], { stdout: () => {} })
+    assert.equal(result.exitCode, 0)
+    assert.equal(existsSync(stale), false)
+  } finally {
+    cleanup()
+  }
+})
+
+test("--session 与 --limit 不会覆盖共享输出目录的其它切片", () => {
+  const { home, cleanup } = fixture()
+  try {
+    writeSession(home, twoTurnSession({ assistants: 15 }))
+    const otherId = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+    writeSession(
+      home,
+      twoTurnSessionWithMeta({ id: otherId, session_id: otherId, thread_source: "user" }, { assistants: 16 }),
+      `rollout-2026-12-28T16-00-00-${otherId}.jsonl`,
+    )
+    const out = join(home, "out")
+    mkdirSync(join(out, "slices"), { recursive: true })
+    const other = join(out, "slices", "slice-ffffffffffffffff.jsonl")
+    writeFileSync(other, "other\n")
+    const full = run(["--codex-home", home, "--out", out, "--apply"], { stdout: () => {} })
+    assert.equal(full.exitCode, 0)
+    const generated = readdirSync(join(out, "slices")).filter((name) => name !== "slice-ffffffffffffffff.jsonl")
+    assert.equal(generated.length, 2)
+    assert.throws(
+      () => run(["--codex-home", home, "--out", out, "--apply", "--session", SESSION_ID], { stdout: () => {} }),
+      /fresh --out/,
+    )
+    assert.throws(
+      () => run(["--codex-home", home, "--out", out, "--apply", "--limit", "1"], { stdout: () => {} }),
+      /fresh --out/,
+    )
+    assert.equal(generated.every((name) => existsSync(join(out, "slices", name))), true)
+  } finally {
+    cleanup()
+  }
+})
+
+test("scanSlices 只扫描 sessions 与 archived_sessions，过滤 --session 和 --limit", () => {
+  const { home, cleanup } = fixture()
+  try {
+    writeSession(home, twoTurnSession({ assistants: 15 }))
+    const archived = join(home, "archived_sessions", "2026", "12", "28")
+    mkdirSync(archived, { recursive: true })
+    const other = "11111111-2222-3333-4444-555555555555"
+    writeFileSync(
+      join(archived, `rollout-${other}.jsonl`),
+      twoTurnSessionWithMeta({ id: other, session_id: other, thread_source: "user" }, { assistants: 16 })
+        .map((r, i) => JSON.stringify({ ...r, ordinal: i }))
+        .join("\n") + "\n",
+    )
+    const all = scanSlices(home)
+    assert.equal(all.length, 2)
+    assert.equal(scanSlices(home, { session: other }).length, 1)
+    const limited = run(["--codex-home", home, "--limit", "1"], { stdout: () => {} })
+    assert.equal(limited.summary.slices, 1)
+    assert.equal(limited.summary.sessionsScanned, 2)
+  } finally {
+    cleanup()
+  }
+})
+
+test("附件包装保留真实请求、纯附件排除，skill 链接同样按尾部请求判断", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("# Files mentioned by the user:\n\n## codex.png: F:/Temp/codex.png\n\n## My request:\n\n按这张图继续修复"),
+    user("# Files pasted by the user:\n\n## note.txt\n\nOnly attachment"),
+    user("<skill>\n<name>handoff</name>\n</skill>"),
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "[$skill-creator](F:/skills/SKILL.md) 优化工作流" }] } },
+    assistant("a1"),
+  ])
+  const plan = buildSlices(rows)
+  assert.equal(plan.userTurns, 2)
+  assert.equal(plan.assistantTurns, 1)
+})
+
+test("纯图片附件是真实用户轮次，纯附件包装没有请求时排除", () => {
+  const imageMessage = {
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [
+        {
+          type: "input_text",
+          text: "# Files mentioned by the user:\n\n## image.png: F:/Temp/image.png\n\n## My request:\n\n",
+        },
+        { type: "input_text", text: '<image name="[Image #1]">' },
+        { type: "input_image", image_url: "data:image/png;base64,AA==" },
+        { type: "input_text", text: "</image>" },
+      ],
+    },
+  }
+  assert.equal(contentText(imageMessage.payload.content), "[image attachment]")
+  assert.equal(isRealUser(contentText(imageMessage.payload.content)), true)
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    imageMessage,
+    user("# Files pasted by the user:\n\n## note.txt\n\nOnly attachment"),
+    assistant("a1"),
+  ])
+  const plan = buildSlices(rows)
+  assert.equal(plan.userTurns, 1)
+  assert.equal(plan.assistantTurns, 1)
+})
+
+test("纯 handoff skill 链接不计用户轮次", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "[$handoff](C:\\skills\\handoff\\SKILL.md) " }] } },
+    user("真实第一轮"),
+    assistant("a1"),
+  ])
+  const plan = buildSlices(rows)
+  assert.equal(plan.userTurns, 1)
+  assert.equal(plan.assistantTurns, 1)
+})
+
+test("真实上下文命令、本地路径手稿与协作代理消息不误计轮次", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("继续"),
+    { type: "response_item", payload: { type: "agent_message", role: "assistant", content: [{ type: "input_text", text: "协作代理消息" }] } },
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "`F:\\Temp\\handoff.md`" }] } },
+    user("Message Type: NEW_TASK\nPayload: 子任务"),
+    user("**Incomplete reasoning settings or response**\n缺少字段"),
+    user("Magpie Pirten 长程 LongRun: 历史上下文引用无效"),
+    user("The following is the Codex agent history whose request action you are assessing"),
+    user("unexpected status 403 Forbidden"),
+    user("Provider error: upstream disconnected"),
+  ])
+  const plan = buildSlices(rows)
+  assert.equal(plan.userTurns, 1)
+  assert.equal(plan.assistantTurns, 0)
+})
+
+test("子代理与坏 JSON 行默认跳过，主会话元数据可识别", () => {
+  const { home, cleanup } = fixture()
+  try {
+    const subDir = join(home, "sessions", "2026", "12", "28")
+    mkdirSync(subDir, { recursive: true })
+    const subId = "22222222-3333-4444-5555-666666666666"
+    const subRows = twoTurnSessionWithMeta({ id: subId, session_id: SESSION_ID, thread_source: "subagent" }, { assistants: 15 })
+    const subFile = join(subDir, `rollout-2026-12-28T11-00-00-${subId}.jsonl`)
+    writeFileSync(subFile, subRows.map((row) => JSON.stringify(row)).join("\n") + "\n")
+    const summary = scanSlices(home)[0]
+    assert.equal(summary.threadSource, "subagent")
+    assert.equal(summary.slices.length, 0)
+    assert.match(summary.reasons.join(","), /subagent/)
+
+    const badFile = join(subDir, `rollout-${SESSION_ID}.jsonl`)
+    const good = twoTurnSessionWithMeta({ id: SESSION_ID, session_id: SESSION_ID, thread_source: "user" }, { assistants: 15 })
+    writeFileSync(badFile, good.map((row) => JSON.stringify(row)).join("\n") + "\n{bad json\n")
+    const bad = scanSlices(home).find((item) => item.file === badFile)
+    assert.equal(bad.badLines, 1)
+    assert.equal(bad.slices.length, 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test("双 session_meta 回放按自身 UUID 判为子代理，不误切父会话历史", () => {
+  const { home, cleanup } = fixture()
+  try {
+    const subId = "22222222-3333-4444-5555-666666666666"
+    const rows = rollout([
+      { type: "session_meta", payload: { id: subId, session_id: SESSION_ID, thread_source: "subagent" } },
+      { type: "session_meta", payload: { id: SESSION_ID, session_id: SESSION_ID, thread_source: "user" } },
+      user("父会话回放的第一个问题"),
+      ...Array.from({ length: 14 }, (_, i) => assistant(`父会话回答 ${i}`)),
+      event("task_complete"),
+      user("父会话回放的第二个问题"),
+      assistant("父会话最后一答"),
+      event("task_complete"),
+    ])
+    writeSession(home, rows, `rollout-2026-12-28T13-00-00-${subId}.jsonl`)
+    const result = scanSlices(home)[0]
+    assert.equal(result.sessionId, subId)
+    assert.equal(result.threadSource, "subagent")
+    assert.equal(result.slices.length, 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test("续写页与非 user 线程默认跳过", () => {
+  const { home, cleanup } = fixture()
+  try {
+    const baseId = "44444444-5555-6666-7777-888888888888"
+    const continuedRows = twoTurnSessionWithMeta({
+      id: baseId,
+      session_id: baseId,
+      thread_source: "user",
+      history_base: { thread_id: baseId, end_ordinal_exclusive: 100 },
+    }, { assistants: 15 })
+    writeSession(home, continuedRows, `rollout-2026-12-28T14-00-00-${baseId}_page.jsonl`)
+    const guardianId = "55555555-6666-7777-8888-999999999999"
+    const guardianRows = twoTurnSessionWithMeta({ id: guardianId, session_id: guardianId, thread_source: "guardian_review" }, { assistants: 15 })
+    writeSession(home, guardianRows, `rollout-2026-12-28T15-00-00-${guardianId}.jsonl`)
+    const results = scanSlices(home)
+    assert.equal(results.length, 2)
+    assert.equal(results.every((item) => item.slices.length === 0), true)
+    assert.ok(results.some((item) => /continued rollout page/.test(item.reasons.join(","))))
+    assert.ok(results.some((item) => /non-user thread/.test(item.reasons.join(","))))
+    assert.equal(results.find((item) => item.sessionId === baseId).historyBase.thread_id, baseId)
+  } finally {
+    cleanup()
+  }
+})
+
+test("fork 会话不重复计入，manifest 保留来源关系", () => {
+  const { home, cleanup } = fixture()
+  try {
+    const rows = twoTurnSessionWithMeta({
+      id: "33333333-4444-5555-6666-777777777777",
+      session_id: SESSION_ID,
+      thread_source: "user",
+      forked_from_id: SESSION_ID,
+      forked_from_ordinal_exclusive: 100,
+    }, { assistants: 15 })
+    writeSession(home, rows, `rollout-2026-12-28T12-00-00-33333333-4444-5555-6666-777777777777.jsonl`)
+    const result = scanSlices(home)[0]
+    assert.equal(result.slices.length, 0)
+    assert.match(result.reasons.join(","), /forked session skipped/)
+    const dry = run(["--codex-home", home, "--json"], { stdout: () => {} })
+    assert.equal(dry.summary.ineligible[0].forkedFrom, SESSION_ID)
+  } finally {
+    cleanup()
+  }
+})
+
+test("未配对 spawn_agent 被严格拦截以防 Missing tool result，仅放行 web_search_call", () => {
+  const rows = twoTurnSessionWithMeta({ id: SESSION_ID, thread_source: "user" }, { assistants: 15 })
+  rows.splice(3, 0, {
+    ...call("spawn-1"),
+    payload: { type: "function_call", call_id: "spawn-1", name: "spawn_agent", arguments: "{}" },
+  })
+  const plan = buildSlices(rows)
+  assert.equal(plan.slices.length, 0)
+  assert.ok(plan.reasons.some((reason) => /unmatched=1/.test(reason)))
+
+  const wsRows = twoTurnSessionWithMeta({ id: SESSION_ID, thread_source: "user" }, { assistants: 15 })
+  wsRows.splice(3, 0, {
+    ...call("ws-1"),
+    payload: { type: "web_search_call", call_id: "ws-1", status: "completed" },
+  })
+  const wsPlan = buildSlices(wsRows)
+  assert.equal(wsPlan.slices.length, 1)
+})
+
+test("任务中插话引导可合并成完整切片，崩溃重开任务不误判为插话", () => {
+  const steered = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    event("task_started"),
+    user("排查线上 503 根因"),
+    call("c1"),
+    output("c1"),
+    ...Array.from({ length: 8 }, (_, i) => assistant(`第一阶段分析 ${i}`)),
+    user("顺便核对其他插件的请求处理"),
+    ...Array.from({ length: 7 }, (_, i) => assistant(`第二阶段修复 ${i}`)),
+    event("task_complete"),
+  ])
+  const steeredPlan = buildSlices(steered)
+  assert.equal(steeredPlan.slices.length, 1)
+  assert.equal(steeredPlan.slices[0].userTurns, 2)
+  assert.equal(steeredPlan.slices[0].meaningfulUserTurns, 2)
+  assert.equal(steeredPlan.slices[0].assistantTurns, 15)
+  assert.equal(steeredPlan.slices[0].steeredTurns, 1)
+
+  const crashed = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    event("task_started"),
+    user("排查线上 503 根因"),
+    ...Array.from({ length: 8 }, (_, i) => assistant(`中途断流 ${i}`)),
+    event("task_started"),
+    user("重新检查请求处理"),
+    ...Array.from({ length: 7 }, (_, i) => assistant(`重开回复 ${i}`)),
+    event("task_complete"),
+  ])
+  assert.equal(buildSlices(crashed).slices.length, 0)
+})
+
+test("工具输出后空 task_complete 判为助手回复截断，不产出切片", () => {
+  const cutShort = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("先审查并发竞态"),
+    ...Array.from({ length: 10 }, (_, i) => assistant(`审查 ${i}`)),
+    event("task_complete"),
+    user("补全边界修复并验证"),
+    ...Array.from({ length: 5 }, (_, i) => assistant(`修复前说明 ${i}`)),
+    call("c1", "custom_tool_call"),
+    output("c1", "custom_tool_call_output"),
+    { type: "event_msg", payload: { type: "task_complete", last_agent_message: "" } },
+  ])
+  const plan = buildSlices(cutShort)
+  assert.equal(plan.slices.length, 0)
+  assert.match(plan.reasons.join(","), /assistant_cut_short/)
+})
+
+test("默认拦截纯继续/水话与 0 回复轮次，--allow-trivial-users 可显式放开", () => {
+  for (const trivial of ["继续", "continue.", "行", "可以", "谢谢", "你好", "yes", "thanks", "go", "?", "...", "123"]) {
+    assert.equal(isMeaningfulUser(trivial), false, `expected trivial: ${trivial}`)
+  }
+  assert.equal(isMeaningfulUser("修复流式超时问题"), true)
+
+  const onlyContinue = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("继续"),
+    call("c1"),
+    output("c1"),
+    ...Array.from({ length: 8 }, (_, i) => assistant(`a${i}`)),
+    event("task_complete"),
+    user("继续"),
+    ...Array.from({ length: 7 }, (_, i) => assistant(`b${i}`)),
+    event("task_complete"),
+  ])
+  const strict = buildSlices(onlyContinue)
+  assert.equal(strict.slices.length, 0)
+  assert.match(strict.reasons.join(","), /few_meaningful_user_turns/)
+  const relaxed = buildSlices(onlyContinue, { allowTrivialUsers: true })
+  assert.equal(relaxed.slices.length, 1)
+
+  // 开头的「继续」跳过，从第一条有意义提问开始切
+  const leadingContinue = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("继续"),
+    ...Array.from({ length: 5 }, (_, i) => assistant(`prev-${i}`)),
+    event("task_complete"),
+    user("打包推送代码"),
+    call("c2"),
+    output("c2"),
+    ...Array.from({ length: 13 }, (_, i) => assistant(`pack-${i}`)),
+    event("task_complete"),
+    user("本地更新了吗"),
+    ...Array.from({ length: 2 }, (_, i) => assistant(`check-${i}`)),
+    event("task_complete"),
+  ])
+  const trimmed = buildSlices(leadingContinue)
+  assert.equal(trimmed.slices.length, 1)
+  assert.equal(trimmed.slices[0].userTurns, 2)
+  assert.equal(trimmed.slices[0].assistantTurns, 15)
+  assert.equal(contentText(trimmed.slices[0]._rows[1].payload.content), "打包推送代码")
+
+  // 0 助手回复的真实用户轮次不计入有效用户轮次
+  const zeroReply = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("审查核心逻辑"),
+    ...Array.from({ length: 15 }, (_, i) => assistant(`r-${i}`)),
+    event("task_complete"),
+    user("还有别的问题吗"),
+    event("task_complete"),
+  ])
+  assert.equal(buildSlices(zeroReply).slices.length, 0)
+})
+
+test("前向终结扫描不吞入后续注入的 handoff 技能轮次", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("实现三维渲染场景"),
+    ...Array.from({ length: 15 }, (_, i) => assistant(`scene-${i}`)),
+    event("task_complete"),
+    event("task_started"),
+    user("核对渲染结果"),
+    event("task_complete"),
+    event("task_started"),
+    user("[$handoff](C:\\skills\\handoff\\SKILL.md)"),
+    user("<skill>\n<name>handoff</name>\n</skill>"),
+    assistant("正在生成交接文档"),
+    assistant("交接文档已保存"),
+    event("task_complete"),
+  ])
+  const plan = buildSlices(rows)
+  assert.equal(plan.slices.length, 0)
+})
+
+test("首段工具配对缺口不会跳过后续合法起点，且非首行 session_meta 正确保留", () => {
+  const { home, cleanup } = fixture()
+  try {
+    const rows = rollout([
+      { type: "event_msg", payload: { type: "thread_settings_applied" } },
+      { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+      user("损坏的首段"),
+      call("broken-1"),
+      ...Array.from({ length: 10 }, (_, i) => assistant(`bad-${i}`)),
+      event("task_complete"),
+      user("合法第一轮提问"),
+      call("ok-1"),
+      output("ok-1"),
+      ...Array.from({ length: 10 }, (_, i) => assistant(`ok1-${i}`)),
+      event("task_complete"),
+      user("合法第二轮追问"),
+      ...Array.from({ length: 5 }, (_, i) => assistant(`ok2-${i}`)),
+      event("task_complete"),
+    ])
+    writeSession(home, rows)
+    const out = join(home, "out")
+    const applied = run(["--codex-home", home, "--out", out, "--apply"], { stdout: () => {} })
+    assert.equal(applied.exitCode, 0)
+    assert.equal(applied.summary.slices, 1)
+    assert.equal(applied.summary.verification.ok, true)
+    const sliceFile = join(out, applied.summary.slicesDetail[0].file)
+    const sliceRows = parseJsonLines(sliceFile)
+    assert.equal(sliceRows[0].type, "session_meta")
+    assert.equal(contentText(sliceRows[1].payload.content), "合法第一轮提问")
+  } finally {
+    cleanup()
+  }
+})
+
+test("--verify 校验落盘切片完整性并捕获篡改或缺失", () => {
+  const { home, cleanup } = fixture()
+  try {
+    writeSession(home, twoTurnSession({ assistants: 15, tool: true }))
+    const out = join(home, "out")
+    assert.throws(() => parseArgs(["--apply", "--verify"]), /cannot be combined/)
+    const applied = run(["--codex-home", home, "--out", out, "--apply"], { stdout: () => {} })
+    assert.equal(applied.exitCode, 0)
+    const okRun = run(["--out", out, "--verify", "--json"], { stdout: () => {} })
+    assert.equal(okRun.exitCode, 0)
+    assert.equal(okRun.summary.ok, true)
+    assert.equal(okRun.summary.slicesChecked, 1)
+
+    // 篡改切片内容后 --verify 失败
+    const sliceFile = join(out, applied.summary.slicesDetail[0].file)
+    writeFileSync(sliceFile, readFileSync(sliceFile, "utf8") + JSON.stringify(event("turn_aborted")) + "\n")
+    const tampered = verifyOutput(out)
+    assert.equal(tampered.ok, false)
+    assert.ok(tampered.errors.some((err) => /sha256 mismatch/.test(err)))
+    assert.ok(tampered.errors.some((err) => /turn_aborted/.test(err)))
+    const failRun = run(["--out", out, "--verify"], { stdout: () => {} })
+    assert.equal(failRun.exitCode, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test("默认要求每片至少 1 次配对编码工具调用，并拦截 status=incomplete 助手截断", () => {
+  const chatOnly = twoTurnSession({ assistants: 15, tool: false })
+  const strict = buildSlices(chatOnly)
+  assert.equal(strict.slices.length, 0)
+  assert.ok(strict.reasons.some((r) => /coding_tools_unavailable/.test(r)))
+  assert.equal(buildSlices(chatOnly, { minToolCalls: 0 }).slices.length, 1)
+  assert.equal(parseArgs([]).minToolCalls, 1)
+  assert.equal(parseArgs(["--min-tool-calls", "0"]).minToolCalls, 0)
+
+  const incompleteAsst = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("修复并发问题"),
+    call("c1"),
+    output("c1"),
+    ...Array.from({ length: 14 }, (_, i) => assistant(`步骤 ${i}`)),
+    event("task_complete"),
+    user("验证结果"),
+    { type: "response_item", payload: { type: "message", role: "assistant", status: "incomplete", content: [{ type: "output_text", text: "半截回复..." }] } },
+    event("task_complete"),
+  ])
+  const cut = buildSlices(incompleteAsst)
+  assert.equal(cut.slices.length, 0)
+  assert.ok(cut.reasons.some((r) => /assistant_cut_short/.test(r)))
+})

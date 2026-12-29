@@ -67,3 +67,29 @@ test("登录只有 API key，loader 按账号返回 Responses 基址与 fetch", 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("插件构造时拒绝无效压缩模型和非 Pirten 的补全模型", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-options-"))
+  try {
+    const plugin = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      compactionMode: "model",
+      compactionModel: "openkodo/deepseek-v4.1-flash-1214",
+    })
+    assert.equal(plugin.auth.provider, _internal.PROVIDER)
+    await assert.rejects(
+      () => MagpiePirtenLongRunPlugin({}, { stateDir: dir, compactionModel: "not-a-model" }),
+      /Magpie model/,
+    )
+    await assert.rejects(
+      () => MagpiePirtenLongRunPlugin({}, { stateDir: dir, compactionModel: "pirten-longrun/gpt-6.2-sol" }),
+      /non-Pirten Magpie model/,
+    )
+    await assert.rejects(
+      () => MagpiePirtenLongRunPlugin({}, { stateDir: dir, qualityRepairModel: "capy/deepseek-v4.1-flash-1214-ads" }),
+      /Pirten/,
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

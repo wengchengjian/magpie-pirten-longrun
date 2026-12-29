@@ -384,3 +384,21 @@ test("预算归档摘录旧工具输出时不拆分 UTF-16 代理对", () => {
   assert.match(archived.output, /^a😀+.*excerpted.*z+$/s)
 })
 
+test("预算裁剪原样保留 Codex AGENTS.md 指令消息，不将其揉入检查点", () => {
+  const agents = {
+    type: "message",
+    role: "user",
+    content: [
+      { type: "input_text", text: "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nKeep global constraints.\n</INSTRUCTIONS>" },
+      { type: "input_text", text: "<environment_context><cwd>/repo</cwd></environment_context>" },
+    ],
+  }
+  const input = [agents, ...heavy(30, 8000)]
+  const result = enforceTokenBudget(input, { maxTokens: 25_000, maxTailTurns: 4 })
+  assert.equal(result.changed, true)
+  assert.deepEqual(result.input[0], agents)
+  assert.ok(result.input[1].content[0].text.startsWith(CHECKPOINT_HEADER))
+  assert.equal(result.input[1].content[0].text.includes("Keep global constraints."), false)
+  assertPairs(result.input)
+})
+

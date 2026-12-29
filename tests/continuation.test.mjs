@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  CHECKPOINT_FOOTER, CHECKPOINT_HEADER, buildCompactionSummary, countModelTurns, foldResponsesInput, redactResponsesBody,
-  isCompactionRequest, onProvider, sanitizeCheckpoints,
+  CHECKPOINT_FOOTER, CHECKPOINT_HEADER, buildCompactionSummary, countModelTurns, foldResponsesInput,
+  hasInstructions, isAgentsInstruction, isCompactionRequest, onProvider, redactResponsesBody, sanitizeCheckpoints,
 } from "../src/continuation.mjs"
 
 const message = (role, text) => ({
@@ -529,6 +529,7 @@ test("字符串标准压缩提示也会被识别为压缩请求", () => {
     "Be concise, structured, and focused on helping the next LLM seamlessly continue the work."
   assert.equal(isCompactionRequest({ input: prompt }), true)
   assert.equal(isCompactionRequest({ input: "ordinary user message" }), false)
+  assert.equal(isCompactionRequest({ tools: [{ type: "function", name: "run" }] }, null, "/v1/responses/compact"), true)
 })
 
 test("magpie1 摘要解码不依赖 Node Buffer", () => {
@@ -562,4 +563,63 @@ test("检查点清理在超过深度上限后仍移除深层不透明引用", ()
   const text = JSON.stringify(cleaned)
   assert.equal(text.includes("pirten_ref:v1:"), false)
   assert.equal(text.includes("encrypted_content"), false)
+})
+
+test("Codex AGENTS.md 指令消息在首轮与再次折叠中均原样保留在检查点之外", () => {
+  const dev = message("developer", "SYSTEM_DEV_RULE keep")
+  const agents = {
+    type: "message",
+    role: "user",
+    content: [
+      { type: "input_text", text: "# AGENTS.md instructions for /repo/demo\n\n<INSTRUCTIONS>\nAlways verify tests.\n</INSTRUCTIONS>" },
+      { type: "input_text", text: "<environment_context><cwd>/repo/demo</cwd></environment_context>" },
+    ],
+  }
+  assert.equal(isAgentsInstruction(agents), true)
+  assert.equal(hasInstructions(agents), false)
+
+  const first = foldResponsesInput([dev, agents, ...history(100)], { triggerTurns: 90, maxRetainedTurns: 14 })
+  assert.ok(first)
+  assert.deepEqual(first.input[0], dev)
+  assert.deepEqual(first.input[1], agents)
+  assert.ok(first.input[2].content[0].text.startsWith(CHECKPOINT_HEADER))
+  assert.equal(first.input[2].content[0].text.includes("Always verify tests."), false)
+  assert.equal(countModelTurns(first.input), 14)
+
+  const second = foldResponsesInput(first.input.concat(history(100, 100)), { triggerTurns: 90, maxRetainedTurns: 14 })
+  assert.ok(second)
+  assert.deepEqual(second.input[0], dev)
+  assert.deepEqual(second.input[1], agents)
+  const checkpoints = second.input.filter((item) =>
+    item?.role === "user" && item.content?.[0]?.text?.startsWith(CHECKPOINT_HEADER))
+  assert.equal(checkpoints.length, 1)
+  assert.equal(checkpoints[0].content[0].text.includes("Always verify tests."), false)
+  assert.equal(checkpoints[0].content[0].text.includes("USER_0_START"), true)
+  assert.equal(checkpoints[0].content[0].text.includes("USER_185_START"), true)
+  assert.equal(countModelTurns(second.input), 14)
+})
+
+test("重复 AGENTS.md 不阻断折叠，不同子目录 AGENTS.md 保留，普通提及 AGENTS.md 正常归档", () => {
+  const rootAgents = message("user", "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nRoot rule.\n</INSTRUCTIONS>")
+  const subAgents = message("user", "# AGENTS.md instructions for /repo/sub\n\n<INSTRUCTIONS>\nSub rule.\n</INSTRUCTIONS>")
+  const ordinary = message("user", "请帮我修改 AGENTS.md 里的规则说明")
+  const mediaAgents = {
+    type: "message",
+    role: "user",
+    content: [
+      { type: "input_text", text: "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>\nrule\n</INSTRUCTIONS>" },
+      { type: "input_image", image_url: "data:image/png;base64,AAAA" },
+    ],
+  }
+  assert.equal(isAgentsInstruction(ordinary), false)
+  assert.equal(isAgentsInstruction(mediaAgents), false)
+
+  const input = [rootAgents, ordinary, ...history(50), rootAgents, ...history(50, 50), subAgents, ...history(5, 100)]
+  const folded = foldResponsesInput(input, { triggerTurns: 90, maxRetainedTurns: 14 })
+  assert.ok(folded)
+  assert.deepEqual(folded.input[0], rootAgents)
+  assert.ok(folded.input[1].content[0].text.startsWith(CHECKPOINT_HEADER))
+  assert.equal(folded.input[1].content[0].text.includes("请帮我修改 AGENTS.md"), true)
+  assert.ok(folded.input.some((item) => item === subAgents))
+  assert.equal(countModelTurns(folded.input), 14)
 })

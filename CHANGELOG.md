@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.1.3 — 2026-12-29
+
+- 修复 Codex 编码子代理被误拦截为 400 的问题：主会话和各子线程独立续跑并共享输入、指令和工具校验，标题生成、采样、记忆和自动审查仍在本地拦截；同时修复对象形式的嵌套 `x-codex-turn-metadata` 遗留原始线程 ID 的问题
+- 长会话折叠与 170K 上下文预算裁剪原样保留首次出现的 Codex `# AGENTS.md instructions ... <INSTRUCTIONS>` 指令消息，跨多轮再次折叠不揉进检查点，重复副本正常归档且不影响系统指令前置校验
+- 新增 Magpie 插件选项 `compactionMode`、`compactionModel`、`compactionEffort`、`compactionPrompt`、`maxInputTokens`，以及独立的 `qualityRepairModel`、`qualityRepairEffort`、`qualityRepairPrompt`、`qualityRepairPrompts`、`qualityRepairPromptPrefix`、`qualityRepairTimeoutMs`；`package.json.magpie.options` 提供编辑示例，运行时代码自行合并默认值
+- Pirten 不支持原生上下文压缩：默认 `compactionMode: "local"` 保持纯本地摘要；改为 `"model"` 后会清理压缩元数据、媒体、旧压缩项和工具声明，把历史编码为文本检查点，通过本机 Magpie 网关调用配置的非 Pirten Magpie 模型，再包装为 Codex 可消费的摘要响应；Magpie 的 Codex 摘要链路会被接管，直接到达 loader 的 `/responses/compact` 也不转发，后台任务压缩直接拒绝，网关回落只生成本地摘要，失败、空回复、不完整响应或异常回退本地摘要
+- 质量补全模型强制使用 Pirten 自有 provider（`pirten-longrun` / `pirten` / `pirten-2`）和插件已知模型（`gpt-6.3-astra` / `gpt-6.2-sol`），拒绝 OpenKodo、Capy 及未知模型；压缩模型则拒绝 Pirten 自有 provider，可使用其他 Magpie 模型
+- 新增共享多 Agent 适配层 `src/agent-sessions.mjs` 与质量补轮次脚本 `scripts/quality-repair.mjs`：兼容 13 类本地客户端（`codex`、`claude`、`opencode` v1+v2 SQLite、`pi`、`dsh` 多帧 `.jsonl.zstd`、`zcode` SQLite、`qoder-cn`、`qoder`、`qoderwork`、`qwenwork`、`workbuddy`、`antigravity`、`gemini`），支持 `--client all|resumable|<逗号列表>` 与各客户端路径覆盖；支持 `--scan-local`（按生效模型逐段统计轮次以识别中途切模后的 Pirten 单轮风险，零模糊匹配）、`--any-model`（跨模型筛选 1..8 用户 / 15..99 助手候选池）、`--direct --session <id>` 单会话直连补轮次与质量接口保守匹配（默认 3 分钟兜底窗并支持 `--exact-only`），支持 `codex` / `claude` / `opencode`（含 `--opencode-model-prefix`） / `pi` 原生 CLI 续跑及只读客户端安全跳过；默认 `pirten-longrun/gpt-6.3-astra`，内置 6 条只读短任务提示随机抽取发送并附带 `[quality-repair]` grep 前缀，自动读取 Magpie `plugins.json` 中本插件选项
+- 新增 `scripts/quality-slices.mjs`：按真实用户边界通过动态规划批量切分本地会话，默认切分 Codex rollout，并支持通过 `--client all` 或指定客户端列表将 `claude`、`opencode`、`pi`、`dsh`、`zcode`、`qoder-cn`、`qoder`、`qoderwork`、`qwenwork`、`workbuddy`、`antigravity`、`gemini` 规范化后走同一套 DP 切分与落盘校验；默认要求每片至少 2 条有意义且有回复的真实用户消息、15~100 条助手消息，支持任务内插话引导、拦截助手回复截断与 `/handoff` 误吞，保留工具配对与含 `source.client` / `byClient` 的可审计 manifest，支持 `--verify` 与 `--apply` 落盘自检、幂等及共享输出保护
+
 ## 0.1.2 — 2026-12-28
 
 - 修复归档检查点泄露 `pirten_ref:v1:`、`encrypted_content`、`encrypted_function_args` 等不透明引用；旧检查点会就地清理，近期原生 reasoning 字段保留

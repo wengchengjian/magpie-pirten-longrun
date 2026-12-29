@@ -1,25 +1,32 @@
 import { BASE } from "./context.mjs"
+import { randomUUID } from "node:crypto"
+import { isIP } from "node:net"
 import { errorResponse } from "./http.mjs"
 import {
-  buildCompactionSummary, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
-  isCompactionRequest, metadataObject, stripCompactionContext,
+  buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
+  isCompactionPrompt, isCompactionRequest, metadataObject, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
 import { enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
 import {
   identityKey, rewriteRequestForAlias, sessionHash,
 } from "./continuity.mjs"
+import { normalizeOptions, parseCompactionModel } from "./options.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
 const MIN_CODEX_VERSION = [0, 178, 0]
-const DEFAULT_MAX_INPUT_TOKENS = 170_000
 const MAX_CALL_RETRIES = 2
 const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
 const MAX_COMPACTION_RETRIES = 1
 const MAX_REASONING_RETRIES = 1
 const MAX_SENSITIVE_RETRIES = 1
+const ZERO_USAGE = Object.freeze({ input_tokens: 0, output_tokens: 0, total_tokens: 0 })
+const INTERNAL_SUMMARY_METADATA = "magpie_pirten_summary"
+const INTERNAL_SUMMARY_HEADER = "x-pirten-longrun-summary"
+const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425"
+const MAIN_SESSION_ONLY = "LongRun 仅接收主会话和子代理的编码请求。请为标题生成、采样、记忆和审查等后台任务选择其他模型。"
 const SENSITIVE_RETRY_PATTERN = {
   pattern: "(^|[^A-Za-z0-9])([A-Za-z0-9_+/=-]{24,})(?=$|[^A-Za-z0-9])",
   flags: "g",
@@ -49,26 +56,38 @@ const BOUNDARY_MESSAGES = {
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0
 
-const BACKGROUND_HEADERS = ["x-magpie-subagent", "x-openai-subagent", "x-openai-memgen-request", "x-openai-codex-luna-reserve"]
+const SUBAGENT_KINDS = new Set(["subagent", "collab_spawn", "thread_spawn", "agent_job"])
+const BACKGROUND_HEADERS = ["x-openai-memgen-request", "x-openai-codex-luna-reserve"]
 const BACKGROUND_KINDS = new Set([
-  "subagent", "collab_spawn", "thread_spawn", "agent_job", "thread_sample", "thread_summary",
+  "thread_sample", "thread_summary",
   "thread_title", "thread_title_reconsideration", "thread_description", "title_generation", "title",
   "memory_consolidation", "memgen", "memory", "guardian", "auto_review", "guardian_review", "review",
   "commit_message", "pull_request_message", "commit_pull_request_message", "composer_predictions",
   "ambient_suggestions", "ambient_suggestion_safety", "luna_reserve", "provider_test", "connection_check",
 ])
 
-function backgroundRequest(headers, body) {
-  if (BACKGROUND_HEADERS.some(name => nonempty(headers.get(name)))) return true
-  if (/^magpie-(router|search|vision|advisor|review|action-check|translate|group-draft|image)[/]/i.test(headers.get("user-agent"))) return true
-  const turns = [metadataObject(headers.get("x-codex-turn-metadata"))]
-  for (const value of [body.client_metadata, body.metadata]) {
-    const meta = metadataObject(value)
-    if (meta) turns.push(meta, metadataObject(meta["x-codex-turn-metadata"]))
+function requestSource(headers, body) {
+  if (/^magpie-(router|search|vision|advisor|review|action-check|translate|group-draft|image)[/]/i.test(headers.get("user-agent"))) {
+    return { background: true }
   }
-  return turns.some(meta => meta && (nonempty(meta.subagent_kind)
-    || BACKGROUND_HEADERS.some(name => nonempty(meta[name]))
-    || BACKGROUND_KINDS.has(meta.thread_source?.trim?.()) || BACKGROUND_KINDS.has(meta.request_kind?.trim?.())))
+  // Magpie supplies the child ID. Codex's turn metadata takes precedence over a shared thread-id header.
+  const sources = [metadataObject(body.client_metadata), metadataObject(body.metadata), Object.fromEntries(headers)]
+    .flatMap(meta => [metadataObject(meta?.["x-codex-turn-metadata"]), meta])
+    .filter(Boolean)
+  const agentKinds = sources.flatMap(meta => [meta["x-openai-subagent"], meta.subagent_kind]).filter(nonempty)
+  const tasks = sources.flatMap(meta => [meta.thread_source, meta.request_kind]).filter(nonempty)
+  if (sources.some(meta => BACKGROUND_HEADERS.some(name => nonempty(meta[name])))
+    || agentKinds.some(kind => !SUBAGENT_KINDS.has(kind.trim()))
+    || tasks.some(kind => BACKGROUND_KINDS.has(kind.trim()))) {
+    return { background: true }
+  }
+  const childId = headers.get("x-magpie-subagent") || sources.map(meta => meta["x-magpie-subagent"]).find(nonempty)
+  if (!childId && !agentKinds.length && !tasks.some(kind => SUBAGENT_KINDS.has(kind.trim()))) return {}
+
+  const root = headers.get("x-magpie-session") || headers.get("session-id") || headers.get("session_id")
+  const threadId = childId || sources.flatMap(meta => [meta.thread_id, meta["thread-id"]])
+    .find(value => nonempty(value) && value.trim() !== root)
+  return { subagent: true, threadId: threadId?.trim() }
 }
 
 function hasCodingTool(tools) {
@@ -79,8 +98,8 @@ function hasCodingTool(tools) {
   })
 }
 
-function requestIssue(headers, body) {
-  if (backgroundRequest(headers, body)) return "LongRun 仅接收主会话的编码请求。请为子代理和后台任务选择其他模型。"
+function requestIssue(source, body) {
+  if (source.background) return MAIN_SESSION_ONLY
   const items = Array.isArray(body.input) ? body.input : []
   if (!nonempty(body.input) && !items.length) return "请提供完整的会话输入。"
   if (!nonempty(body.instructions) && !items.some(hasInstructions)) return "缺少编码助手指令，请恢复客户端的默认系统指令后重试。"
@@ -161,10 +180,9 @@ function boundaryResponse(kind) {
   return errorResponse(BOUNDARY_MESSAGES[kind], 400, "invalid_request")
 }
 
-function localCompactionResponse(body, options) {
-  const summary = buildCompactionSummary(body.input, options)
+function compactionSummaryResponse(body, summary, { source = "local", usage = ZERO_USAGE } = {}) {
   const model = typeof body.model === "string" ? body.model : ""
-  const id = `resp_pirten_local_${Date.now().toString(36)}`
+  const id = `resp_pirten_${source}_${Date.now().toString(36)}`
   const item = {
     id: `msg_${id}`,
     type: "message",
@@ -179,7 +197,7 @@ function localCompactionResponse(body, options) {
     status: "completed",
     model,
     output: [item],
-    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    usage: { ...usage },
   }
   if (body.stream !== true) return Response.json(response)
   const events = [
@@ -204,6 +222,129 @@ function localCompactionResponse(body, options) {
     status: 200,
     headers: { "content-type": "text/event-stream; charset=utf-8" },
   })
+}
+
+function localCompactionResponse(body, options) {
+  return compactionSummaryResponse(body, buildCompactionSummary(body.input, options))
+}
+
+function messageText(item) {
+  if (!isObject(item)) return ""
+  if (typeof item.content === "string") return item.content
+  if (!Array.isArray(item.content)) return ""
+  const parts = []
+  for (const block of item.content) {
+    if (!isObject(block)) continue
+    if ((block.type === "input_text" || block.type === "output_text" || block.type === "text")
+      && typeof block.text === "string") parts.push(block.text)
+  }
+  return parts.join("")
+}
+
+function compactionHistoryInput(input, prompt) {
+  if (typeof input === "string") {
+    return isCompactionPrompt(input) || input.trim() === prompt.trim()
+      ? []
+      : [{ role: "user", content: input }]
+  }
+  if (!Array.isArray(input)) return []
+  const history = input.slice()
+  while (history.length) {
+    const last = history.at(-1)
+    if (isObject(last) && last.type === "compaction_trigger") {
+      history.pop()
+      continue
+    }
+    const text = isObject(last) && last.role === "user" ? messageText(last) : ""
+    if (text && (isCompactionPrompt(text) || text.trim() === prompt.trim())) {
+      history.pop()
+      continue
+    }
+    break
+  }
+  return history
+}
+
+function outgoingCompactionPrompt(prompt) {
+  return isCompactionPrompt(prompt)
+    ? prompt.replace(
+      "You are performing a CONTEXT CHECKPOINT COMPACTION.",
+      "Create a context handoff checkpoint.",
+    )
+    : prompt
+}
+
+function modelCompactionBody(original, {
+  model,
+  effort,
+  prompt,
+  redactOptions,
+  maxInputTokens,
+  internalSummaryToken,
+}) {
+  const cleaned = redactResponsesBody(stripCompactionContext(original), redactOptions).body
+  let input = compactionHistoryInput(cleaned.input, prompt)
+  const modelPrompt = outgoingCompactionPrompt(prompt)
+  input = sanitizeCheckpoints(input)
+  input = stripVaultReferences(input)
+  input = stripMediaBlocks(input)
+  if (input.length) input = [buildCheckpoint(input, { sourceId: "compaction" })]
+  const instructions = typeof cleaned.instructions === "string" ? cleaned.instructions : ""
+  const overheadTokens = estimateTokens([instructions, modelPrompt])
+  const budgeted = enforceTokenBudget(input, { overheadTokens, maxTokens: maxInputTokens })
+  const finalInput = [
+    ...(Array.isArray(budgeted.input) ? budgeted.input : []),
+    { role: "user", content: [{ type: "input_text", text: modelPrompt }] },
+  ]
+  const body = {
+    model,
+    input: finalInput,
+    stream: false,
+    store: false,
+    metadata: { [INTERNAL_SUMMARY_METADATA]: internalSummaryToken },
+  }
+  if (effort) body.reasoning = { effort }
+  if (instructions.trim()) body.instructions = instructions
+  return body
+}
+
+function responseSummary(payload) {
+  if (!isObject(payload) || payload.error) return ""
+  if (payload.status !== undefined && payload.status !== "completed") return ""
+  if (payload.incomplete_details) return ""
+  if (typeof payload.output_text === "string" && payload.output_text.trim()) return payload.output_text.trim()
+  const parts = []
+  for (const item of Array.isArray(payload.output) ? payload.output : []) {
+    if (!isObject(item) || (item.type && item.type !== "message") || (item.role && item.role !== "assistant")) continue
+    const blocks = typeof item.content === "string" ? [{ type: "output_text", text: item.content }] : item.content
+    for (const block of Array.isArray(blocks) ? blocks : []) {
+      if (!isObject(block) || typeof block.text !== "string" || !block.text) continue
+      if (!block.type || block.type === "output_text" || block.type === "text") parts.push(block.text)
+    }
+  }
+  return parts.join("\n").trim()
+}
+
+function magpieGatewayUrl() {
+  const addr = String(process.env.MAGPIE_ADDR || DEFAULT_MAGPIE_ADDR).trim()
+  if (!addr) return ""
+  let target
+  try {
+    target = new URL(/^https?:\/\//i.test(addr) ? addr : `http://${addr}`)
+  } catch {
+    return ""
+  }
+  const host = target.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  const loopback = host === "localhost" || host === "::1" || (isIP(host) === 4 && host.startsWith("127."))
+  if (!loopback || (target.protocol !== "http:" && target.protocol !== "https:")) return ""
+  return new URL("/v1/responses", `${target.origin}/`).toString()
+}
+
+function isInternalSummaryRequest(headers, body, token) {
+  if (!token) return false
+  if (headers.get(INTERNAL_SUMMARY_HEADER) === token) return true
+  const meta = metadataObject(body.metadata)
+  return meta?.[INTERNAL_SUMMARY_METADATA] === token
 }
 
 function cleanCompactionTurn(meta) {
@@ -251,10 +392,21 @@ function stripCompactionMetadataHeaders(headers) {
 
 export function createLoader({ store, options = {} } = {}) {
   if (!store || typeof store.reserve !== "function") throw new Error("Pirten loader requires an alias store")
-  const redactOptions = normalizeConfig(options)
+  const pluginOptions = normalizeOptions(options)
+  const redactOptions = normalizeConfig(pluginOptions)
   const { triggerTurns, maxRetainedTurns: retainedTurns } = redactOptions
-  const maxInputTokens = Number(options.maxInputTokens) > 0 ? Number(options.maxInputTokens) : DEFAULT_MAX_INPUT_TOKENS
-  const streamStartupTimeoutMs = Number(options.streamStartupTimeoutMs) > 0 ? Number(options.streamStartupTimeoutMs) : 1000
+  const maxInputTokens = pluginOptions.maxInputTokens
+  const streamStartupTimeoutMs = Number(pluginOptions.streamStartupTimeoutMs) > 0
+    ? Number(pluginOptions.streamStartupTimeoutMs)
+    : 1000
+  const compactionModel = parseCompactionModel(pluginOptions.compactionModel, { field: "compactionModel" })
+  const compaction = {
+    mode: pluginOptions.compactionMode,
+    ref: compactionModel.ref,
+    effort: pluginOptions.compactionEffort,
+    prompt: pluginOptions.compactionPrompt,
+  }
+  const internalSummaryToken = randomUUID()
   const budgets = new Map()
   const prefixes = new Map()
 
@@ -364,6 +516,62 @@ export function createLoader({ store, options = {} } = {}) {
     }
   }
 
+  async function modelCompactionResponse(original, shape) {
+    const fallback = () => localCompactionResponse(original, redactOptions)
+    let body
+    try {
+      body = modelCompactionBody(original, {
+        model: compaction.ref,
+        effort: compaction.effort,
+        prompt: compaction.prompt,
+        redactOptions,
+        maxInputTokens,
+        internalSummaryToken,
+      })
+    } catch {
+      return fallback()
+    }
+    const url = magpieGatewayUrl()
+    if (!url) return fallback()
+    const headers = new Headers({
+      authorization: "Bearer magpie",
+      "content-type": "application/json",
+      accept: "application/json",
+      "user-agent": chooseUserAgent(""),
+      [INTERNAL_SUMMARY_HEADER]: internalSummaryToken,
+    })
+    let response
+    try {
+      response = await globalThis.fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        redirect: "manual",
+        signal: shape.signal,
+      })
+    } catch (error) {
+      if (shape.signal?.aborted) throw shape.signal.reason ?? error
+      return fallback()
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      return fallback()
+    }
+    let payload
+    try {
+      payload = await response.json()
+    } catch (error) {
+      if (shape.signal?.aborted) throw shape.signal.reason ?? error
+      return fallback()
+    }
+    const summary = responseSummary(payload)
+    if (!summary) return fallback()
+    return compactionSummaryResponse(original, summary, {
+      source: "model",
+      usage: ZERO_USAGE,
+    })
+  }
+
   async function fetchResponses(shape, getAuth) {
     let current = await getAuth()
     if (!current || current.type !== "api" || !nonempty(current.key)) {
@@ -373,13 +581,22 @@ export function createLoader({ store, options = {} } = {}) {
     let original = metadataObject(text)
     if (!original) return errorResponse("Responses 请求需要有效的 JSON 对象。", 400, "invalid_request")
 
-    if (isCompactionRequest(original, shape.headers, shape.url.pathname)) {
+    if (isInternalSummaryRequest(shape.headers, original, internalSummaryToken)) {
       return localCompactionResponse(original, redactOptions)
     }
+    const source = requestSource(shape.headers, original)
+    if (isCompactionRequest(original, shape.headers, shape.url.pathname)) {
+      if (source.background) {
+        return errorResponse(MAIN_SESSION_ONLY, 400, "invalid_request")
+      }
+      return compaction.mode === "model"
+        ? modelCompactionResponse(original, shape)
+        : localCompactionResponse(original, redactOptions)
+    }
 
-    const issue = requestIssue(shape.headers, original)
+    const issue = requestIssue(source, original)
     if (issue) return errorResponse(issue, 400, "invalid_request")
-    const identity = identityKey(shape.headers, original)
+    const identity = identityKey(shape.headers, original, source)
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
     const scope = `${sessionHash(String(current.key))}\0${identity}`

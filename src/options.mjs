@@ -1,0 +1,196 @@
+import { MODELS, PROVIDER } from "./context.mjs"
+import { COMPACT_PROMPT } from "./continuation.mjs"
+
+export const PIR_PROVIDER_IDS = Object.freeze([PROVIDER, "pirten", "pirten-2"])
+export const DEFAULT_COMPACTION_PROMPT = COMPACT_PROMPT
+export const DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX = "[quality-repair]"
+export const DEFAULT_QUALITY_REPAIR_PROMPTS = Object.freeze([
+  "请基于刚才的结论，用不超过 200 字中文回答：最值得优先验证的一项风险是什么、应如何验证。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+  "请基于刚才的改动或结论，用不超过 200 字中文列出 2 个最容易遗漏的边界条件及对应检查点。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+  "请基于当前上下文，用不超过 200 字中文说明：如果本次方案出现异常或回归，影响范围最大的是哪一部分、最小回退步骤是什么。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+  "请基于刚才的分析，用不超过 200 字中文总结：还有哪项前提假设尚未被实测证明，下一步最省成本的验证方式是什么。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+  "请基于当前进展，用不超过 200 字中文给出 2 条最关键的验收标准，用于确认刚才的处理确实生效且没有引入副作用。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+  "请基于刚才的排查结果，用不超过 200 字中文指出：并发、重试或异常路径上最可能潜藏的一处隐患是什么、为什么。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+])
+export const DEFAULT_QUALITY_REPAIR_PROMPT = DEFAULT_QUALITY_REPAIR_PROMPTS[0]
+
+const MODEL_META = new Map(
+  MODELS.map(([id, _name, _context, output, efforts]) => [id, { output, efforts }]),
+)
+const MODEL_IDS = [...MODEL_META.keys()]
+
+export const DEFAULT_OPTIONS = Object.freeze({
+  compactionMode: "local",
+  compactionModel: "openkodo/deepseek-v4.1-flash-1214",
+  compactionEffort: "",
+  compactionPrompt: DEFAULT_COMPACTION_PROMPT,
+  maxInputTokens: 170_000,
+  qualityRepairModel: `${PROVIDER}/gpt-6.3-astra`,
+  qualityRepairEffort: "low",
+  qualityRepairPrompt: DEFAULT_QUALITY_REPAIR_PROMPT,
+  qualityRepairPrompts: DEFAULT_QUALITY_REPAIR_PROMPTS,
+  qualityRepairPromptPrefix: DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX,
+  qualityRepairTimeoutMs: 120_000,
+})
+
+function object(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+function positiveInteger(value, field, fallback, low, high) {
+  if (value === undefined) return fallback
+  if (!Number.isSafeInteger(value) || value < low || value > high) {
+    throw new Error(`${field} must be an integer from ${low} to ${high}`)
+  }
+  return value
+}
+
+export function normalizePromptPrefix(value, fallback = DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX, field = "qualityRepairPromptPrefix") {
+  const raw = value === undefined ? fallback : value
+  if (typeof raw !== "string" || /[\r\n]/.test(raw)) {
+    throw new Error(`${field} must be a single-line string`)
+  }
+  return raw.trim()
+}
+
+export function normalizePromptList(value, fallback = DEFAULT_QUALITY_REPAIR_PROMPTS, field = "qualityRepairPrompts") {
+  if (value === undefined) return [...fallback]
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error(`${field} must be a non-empty array of strings`)
+  }
+  const out = []
+  for (const item of value) {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new Error(`${field} must contain only non-empty strings`)
+    }
+    out.push(item.trim())
+  }
+  return out
+}
+
+export function formatQualityRepairPrompt(prompt, prefix = DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX) {
+  const body = String(prompt ?? "").trim()
+  if (!body) throw new Error("prompt must not be empty")
+  const tag = normalizePromptPrefix(prefix, "", "promptPrefix")
+  if (!tag || body.startsWith(tag)) return body
+  return `${tag} ${body}`
+}
+
+export function parsePirtenModel(value, { field = "model", fallbackProvider = PROVIDER } = {}) {
+  const raw = String(value ?? "").trim()
+  if (!raw) throw new Error(`${field} must name a Pirten model`)
+  const slash = raw.indexOf("/")
+  const providerId = slash < 0 ? String(fallbackProvider ?? "").trim() : raw.slice(0, slash).trim()
+  const modelId = slash < 0 ? raw : raw.slice(slash + 1).trim()
+  if (!PIR_PROVIDER_IDS.includes(providerId)) {
+    throw new Error(`${field} must use a Pirten provider (${PIR_PROVIDER_IDS.join(", ")}); got "${raw}"`)
+  }
+  const meta = MODEL_META.get(modelId)
+  if (!meta) {
+    throw new Error(`${field} must use a Pirten model (${MODEL_IDS.join(", ")}); got "${raw}"`)
+  }
+  return {
+    providerId,
+    modelId,
+    ref: `${providerId}/${modelId}`,
+    efforts: meta.efforts.slice(),
+    output: meta.output,
+  }
+}
+
+export function parseMagpieModel(value, { field = "model" } = {}) {
+  const ref = String(value ?? "").trim()
+  if (!ref || !ref.includes("/") || /\s/.test(ref) || ref.startsWith("/") || ref.endsWith("/")
+    || ref.split("/").some((part) => !part)) {
+    throw new Error(`${field} must be a Magpie model reference "<provider>/<model>"`)
+  }
+  const separator = ref.indexOf("/")
+  return { providerId: ref.slice(0, separator), modelId: ref.slice(separator + 1), ref }
+}
+
+export function parseCompactionModel(value, { field = "compactionModel" } = {}) {
+  const model = parseMagpieModel(value, { field })
+  if (PIR_PROVIDER_IDS.includes(model.providerId)) {
+    throw new Error(`${field} must be a non-Pirten Magpie model; got "${model.ref}"`)
+  }
+  return model
+}
+
+export function normalizePirtenEffort(value, modelRef, field = "effort") {
+  const model = parsePirtenModel(modelRef, { field: `${field} model` })
+  const effort = String(value ?? "").trim()
+  if (!effort) throw new Error(`${field} must not be empty`)
+  if (!model.efforts.includes(effort)) {
+    throw new Error(`${field} must be one of ${model.efforts.join(", ")} for ${model.ref}`)
+  }
+  return effort
+}
+
+export function normalizeOptions(raw = {}) {
+  const source = object(raw) ? raw : {}
+  const compactionMode = source.compactionMode === undefined
+    ? DEFAULT_OPTIONS.compactionMode
+    : String(source.compactionMode).trim()
+  if (compactionMode !== "model" && compactionMode !== "local") {
+    throw new Error('compactionMode must be "model" or "local"')
+  }
+  const compactionModel = parseCompactionModel(
+    source.compactionModel ?? DEFAULT_OPTIONS.compactionModel,
+    { field: "compactionModel" },
+  )
+  const qualityRepairModel = parsePirtenModel(
+    source.qualityRepairModel ?? DEFAULT_OPTIONS.qualityRepairModel,
+    { field: "qualityRepairModel" },
+  )
+  const compactionPrompt = source.compactionPrompt ?? DEFAULT_OPTIONS.compactionPrompt
+  if (typeof compactionPrompt !== "string" || !compactionPrompt.trim()) {
+    throw new Error("compactionPrompt must be a non-empty string")
+  }
+  const qualityRepairPrompts = normalizePromptList(
+    source.qualityRepairPrompts,
+    DEFAULT_OPTIONS.qualityRepairPrompts,
+  )
+  const qualityRepairPrompt = source.qualityRepairPrompt
+    ?? (source.qualityRepairPrompts !== undefined ? qualityRepairPrompts[0] : DEFAULT_OPTIONS.qualityRepairPrompt)
+  if (typeof qualityRepairPrompt !== "string" || !qualityRepairPrompt.trim()) {
+    throw new Error("qualityRepairPrompt must be a non-empty string")
+  }
+  const qualityRepairPromptPrefix = normalizePromptPrefix(
+    source.qualityRepairPromptPrefix,
+    DEFAULT_OPTIONS.qualityRepairPromptPrefix,
+  )
+  const compactionEffort = source.compactionEffort ?? DEFAULT_OPTIONS.compactionEffort
+  if (typeof compactionEffort !== "string" || /\s/.test(compactionEffort.trim())) {
+    throw new Error("compactionEffort must be a string without whitespace, or empty to omit")
+  }
+  return {
+    ...source,
+    compactionMode,
+    compactionModel: compactionModel.ref,
+    compactionEffort: compactionEffort.trim(),
+    compactionPrompt,
+    maxInputTokens: positiveInteger(
+      source.maxInputTokens,
+      "maxInputTokens",
+      DEFAULT_OPTIONS.maxInputTokens,
+      1,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    qualityRepairModel: qualityRepairModel.ref,
+    qualityRepairEffort: normalizePirtenEffort(
+      source.qualityRepairEffort ?? DEFAULT_OPTIONS.qualityRepairEffort,
+      qualityRepairModel.ref,
+      "qualityRepairEffort",
+    ),
+    qualityRepairPrompt,
+    qualityRepairPrompts,
+    qualityRepairPromptPrefix,
+    qualityRepairTimeoutMs: positiveInteger(
+      source.qualityRepairTimeoutMs,
+      "qualityRepairTimeoutMs",
+      DEFAULT_OPTIONS.qualityRepairTimeoutMs,
+      1_000,
+      3_600_000,
+    ),
+  }
+}

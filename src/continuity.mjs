@@ -147,7 +147,6 @@ function rewriteMeta(meta, alias, originalIds, clearTurnState = true) {
     }
   }
   for (const key of TURN_METADATA_KEYS) {
-    if (!nonempty(copy[key])) continue
     const next = rewriteMetaJson(copy[key], alias, originalIds, clearTurnState)
     if (next !== copy[key]) {
       copy[key] = next
@@ -206,7 +205,7 @@ function firstUserText(body) {
   return ""
 }
 
-export function identityKey(headers, body) {
+function rootIdentity(headers, body) {
   for (const name of ["x-magpie-session", ...PRIMARY_SESSION_HEADERS]) {
     const value = headers.get(name)
     if (nonempty(value)) return value.trim()
@@ -219,9 +218,19 @@ export function identityKey(headers, body) {
       if (nonempty(parsed.value[field])) return parsed.value[field]
     }
   }
+  return inputIdentity(body)
+}
+
+function inputIdentity(body) {
   const first = firstUserText(body)
   const material = `${body?.model ?? ""}\n${first || JSON.stringify(body?.input ?? "")}`
   return `fallback:${createHash("sha256").update(material).digest("hex")}`
+}
+
+export function identityKey(headers, body, { subagent, threadId } = {}) {
+  const root = rootIdentity(headers, body)
+  if (!subagent) return root
+  return `${root}\0subagent\0${threadId || inputIdentity(body)}`
 }
 
 export function sessionHash(identity) {
