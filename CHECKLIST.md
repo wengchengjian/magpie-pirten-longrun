@@ -175,7 +175,7 @@
 □ 用户侧说「更新了但没变化」
       判据：`magpie plugin list` 里的版本/commit 真的换了；插件自己写的缓存文件 mtime
             在更新之后被重建过（没变 = 新代码没加载）
-      出处：AGENTS.md 坑 10
+      出处：AGENTS-REFERENCE.md 坑 10
 
 □ 破坏性变更
       判据：README 顶部有迁移说明，CHANGELOG 标了 ⚠ 破坏性

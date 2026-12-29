@@ -1,16 +1,18 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Magpie provider plugin for continuing Pirten Responses conversations past its 100-call, 100-turn, and 250K-context limits.",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
   "files": [
     "index.mjs",
+    "panel",
     "src",
     "README.md",
     "scripts/quality-repair.mjs",
     "scripts/quality-slices.mjs",
+    "scripts/pirten-quality.mjs",
     "scripts/task-runner.mjs",
     "LICENSE",
     "NOTICE.md",
@@ -45,6 +47,9 @@
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTcyNTU0Ii8+PGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjOTNjNWZkIiBzdHJva2Utd2lkdGg9IjEwIiBzdHJva2UtbGluZWNhcD0icm91bmQiPjxwYXRoIGQ9Ik0zMCA0NWg1OGExOCAxOCAwIDAgMSAwIDM2SDQwYTE3IDE3IDAgMCAwIDAgMzRoNTgiLz48cGF0aCBkPSJNNzQgMzBsMTYgMTUtMTYgMTUiLz48L2c+PC9zdmc+",
     "maxConcurrency": 4,
     "name": "Magpie Pirten 长程 LongRun",
+    "panels": [
+      { "slot": "provider", "title": "LongRun · 上下文压缩与质量守卫", "file": "panel/index.html" }
+    ],
     "options": {
       "compactionMode": "local",
       "compactionModel": "openkodo/deepseek-v4.1-flash-1214",
@@ -78,6 +83,7 @@
     "score": "node scripts/score.mjs",
     "publish:npm": "node scripts/publish-npm.mjs",
     "quality-slices": "node scripts/quality-slices.mjs",
+    "pirten-quality": "node scripts/pirten-quality.mjs",
     "task-runner": "node scripts/task-runner.mjs"
   }
 }

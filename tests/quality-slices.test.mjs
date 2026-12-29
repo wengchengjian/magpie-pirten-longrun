@@ -7,6 +7,7 @@ import { join } from "node:path"
 import {
   buildSlices,
   contentText,
+  inspectSessionRows,
   isMeaningfulUser,
   isRealUser,
   parseArgs,
@@ -353,6 +354,25 @@ test("scanSlices 只扫描 sessions 与 archived_sessions，过滤 --session 和
     const limited = run(["--codex-home", home, "--limit", "1"], { stdout: () => {} })
     assert.equal(limited.summary.slices, 1)
     assert.equal(limited.summary.sessionsScanned, 2)
+  } finally {
+    cleanup()
+  }
+})
+
+test("按会话 ID 查找跳过无关正文，保留非首行元数据和重复记录", (context) => {
+  const { home, cleanup } = fixture()
+  try {
+    const other = { type: "session_meta", payload: { id: "other" } }
+    const body = assistant("无关历史正文")
+    writeSession(home, [other, body])
+    const rows = twoTurnSession()
+    writeSession(home, rows, "renamed.jsonl")
+    writeSession(home, [event("task_started"), ...rows], "duplicate.jsonl")
+    const parse = context.mock.method(JSON, "parse")
+    const hits = scanSlices(home, { session: SESSION_ID })
+    assert.equal(hits.length, 2)
+    assert.ok(hits.every(hit => hit.assistantTurns === 15))
+    assert.equal(parse.mock.calls.some(call => call.arguments[0] === JSON.stringify(body)), false)
   } finally {
     cleanup()
   }
@@ -755,4 +775,110 @@ test("默认要求每片至少 1 次配对编码工具调用，并拦截 status=
   const cut = buildSlices(incompleteAsst)
   assert.equal(cut.slices.length, 0)
   assert.ok(cut.reasons.some((r) => /assistant_cut_short/.test(r)))
+})
+
+test("inspectSessionRows 返回单轮任务的轮次、工具配对与完成状态", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("请审查当前仓库的错误处理路径"),
+    event("task_started"),
+    call("c1"),
+    output("c1"),
+    assistant("已完成审查，发现一处边界问题。"),
+    event("task_complete"),
+  ])
+  const info = inspectSessionRows(rows)
+  assert.equal(info.userTurns, 1)
+  assert.equal(info.meaningfulUserTurns, 1)
+  assert.equal(info.assistantTurns, 1)
+  assert.equal(info.toolCalls, 1)
+  assert.equal(info.toolOutputs, 1)
+  assert.equal(info.unmatchedToolCalls, 0)
+  assert.equal(info.orphanToolOutputs, 0)
+  assert.equal(info.status, "complete")
+  assert.equal(info.segments.length, 1)
+  assert.equal(info.segments[0].status, "complete")
+})
+
+test("inspectSessionRows 统计 shell 失败并识别成功的替代工具", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("审查当前仓库"),
+    event("task_started"),
+    { type: "response_item", payload: { type: "function_call", call_id: "shell-1", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "shell-1", output: "exec_command failed: CreateProcess { message: \"Rejected(\\\"Failed to create unified exec process: orchestrator_helper_exit_nonzero\\\")\" }" } },
+    { type: "response_item", payload: { type: "function_call", call_id: "js-1", name: "js", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "js-1", output: "ok" } },
+    assistant("已读取源码并完成审查。"),
+    event("task_complete"),
+  ])
+  const info = inspectSessionRows(rows)
+  assert.equal(info.toolCalls, 2)
+  assert.equal(info.toolErrors, 1)
+  assert.equal(info.failedShellCalls, 1)
+  assert.equal(info.successfulAlternativeCalls, 1)
+})
+
+test("inspectSessionRows 按真实退出码识别 shell 成功与失败，避免 Error 日志误判", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("审查当前仓库"),
+    event("task_started"),
+    { type: "response_item", payload: { type: "function_call", call_id: "shell-ok", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "shell-ok", output: { exit_code: 0, output: "Error: 这是被捕获的测试日志，不是执行器失败" } } },
+    { type: "response_item", payload: { type: "function_call", call_id: "shell-bad", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "shell-bad", output: "Chunk ID: abc\nWall time: 0.1 seconds\nProcess exited with code 1\nOriginal token count: 2\nOutput:\nfailed" } },
+    { type: "response_item", payload: { type: "function_call", call_id: "shell-ok-2", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "shell-ok-2", output: [{ type: "input_text", text: "Process exited with code 0\nOutput:\nok" }] } },
+    assistant("已读取源码并完成审查。"),
+    event("task_complete"),
+  ])
+  const info = inspectSessionRows(rows)
+  assert.equal(info.toolCalls, 3)
+  assert.equal(info.toolErrors, 1)
+  assert.equal(info.failedShellCalls, 1)
+  assert.equal(info.successfulShellCalls, 2)
+  assert.equal(info.successfulAlternativeCalls, 0)
+})
+
+test("inspectSessionRows 不把 blocked、running 或 Script failed 输出算作成功", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("审查当前仓库"),
+    event("task_started"),
+    { type: "response_item", payload: { type: "function_call", call_id: "blocked", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "blocked", output: "Command blocked by PreToolUse hook: denied" } },
+    { type: "response_item", payload: { type: "function_call", call_id: "running", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "running", output: "Process running with session ID 12345" } },
+    { type: "response_item", payload: { type: "function_call", call_id: "script", name: "js", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "script", output: [
+      { type: "input_text", text: "Wall time: 0.1 seconds\nOutput:" },
+      { type: "input_text", text: "Script failed\nboom\nScript error: boom" },
+    ] } },
+    { type: "response_item", payload: { type: "function_call", call_id: "ok", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "ok", output: "Chunk ID: ok\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nfine" } },
+    assistant("已读取源码并完成审查。"),
+    event("task_complete"),
+  ])
+  const info = inspectSessionRows(rows)
+  assert.equal(info.failedShellCalls, 1)
+  assert.equal(info.pendingShellCalls, 1)
+  assert.equal(info.successfulShellCalls, 1)
+  assert.equal(info.successfulAlternativeCalls, 0)
+  assert.equal(info.toolErrors, 2)
+})
+
+test("inspectSessionRows 取同一用户段最后一个 task_complete 作为完成时间", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("审查当前仓库"),
+    event("task_started"),
+    ...Array.from({ length: 15 }, (_, index) => assistant(`回复 ${index + 1}`)),
+    event("task_complete", "2026-12-28T10:01:00.000Z"),
+    event("task_complete", "2026-12-28T10:01:07.000Z"),
+  ])
+  const info = inspectSessionRows(rows)
+  assert.equal(info.status, "complete")
+  assert.equal(info.segments.length, 1)
+  assert.equal(info.segments[0].finishedAt, "2026-12-28T10:01:07.000Z")
 })

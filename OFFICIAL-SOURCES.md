@@ -37,7 +37,7 @@
 | # | 官方锚点 | 官方讲什么 | 本仓库对应 | 增量 |
 |---|---|---|---|---|
 | 1 | [`#quick` 五分钟写一个插件](https://usemagpie.ai/docs/zh/plugins#quick) | Acme 完整示例：package.json + index.mjs（config / auth / provider / usage / checkin） | [README「怎么用」](./README.md)、[index.mjs](./index.mjs) | **补充**：官方示例只有 1 个插件函数、6 个钩子里的 4 个；本模板九项齐全，含 `chat.headers` |
-| 2 | [`#run` magpie 如何运行插件](https://usemagpie.ai/docs/zh/plugins#run) | Bun 宿主、一进程多插件、stdin/stdout JSON、安装与重启、代理、更新 | [HOOKS 一](./HOOKS.md)、[AGENTS 坑 18](./AGENTS.md) | **补充**：宿主是同一个进程跑所有账号 → 模块级变量会串号（坑 16） |
+| 2 | [`#run` magpie 如何运行插件](https://usemagpie.ai/docs/zh/plugins#run) | Bun 宿主、一进程多插件、stdin/stdout JSON、安装与重启、代理、更新 | [HOOKS 一](./HOOKS.md)、[AGENTS 坑 18](./AGENTS-REFERENCE.md) | **补充**：宿主是同一个进程跑所有账号 → 模块级变量会串号（坑 16） |
 | 3 | [`#package` 包的结构](https://usemagpie.ai/docs/zh/plugins#package) | 入口查找顺序、模块导出规则（每个导出函数都会被当插件）、`magpie.icon` / `maxConcurrency` | [README 顶部四件](./README.md)、[check.mjs](./scripts/check.mjs) | **补充**：`_internal` 对象导出不会被当插件；`check.mjs` 会逐项验 |
 
 ### 2. 供应商与模型
@@ -106,7 +106,7 @@
 | 2 | 模型级错误用 403 / 404，不用 401 | **已进官方文档，且比我们报的更宽**（#468）：401 会 failover 到**每一个账号**，`3ec25523c` 起才按 body 判断 | 补之前 `grep -c "404" provider-plugins.md` = **0** | [README 常见坑 2](./README.md) |
 | 3 | 窗口「有没有占比」只看 `used`，与 `aside` 无关；`aside` 窗口路由从不读 | **已进官方文档**（#468，v0.1.1934） | 我们原来的因果说反了：曾以为 `aside` 让窗口变 text-only，实际是没有 `used`；`aside` 是路由**显式**跳过的另一个独立条件 | [HOOKS 三 规矩 ①](./HOOKS.md) · [`src/quota.mjs`](./src/quota.mjs) |
 | 4 | `LICENSE` 夹了归属说明 ⇒ GitHub 判 `NOASSERTION` | **已进官方文档，并加了回退**（#468，`5957d45ac`）：`NOASSERTION` 的 listing 改用 `package.json` 的 `license` | 补之前官方中文文档里「许可/license」只出现 1 次；`grep -c "NOASSERTION"` 官方文档 = 0 | [README 顶部四件](./README.md) |
-| 5 | 同版本重打包命中 bun 缓存，行为不变 | 未提 | 官方 `#run` 只讲「重启」，未讲缓存 | [AGENTS 坑 10](./AGENTS.md) |
+| 5 | 同版本重打包命中 bun 缓存，行为不变 | 未提 | 官方 `#run` 只讲「重启」，未讲缓存 | [AGENTS 坑 10](./AGENTS-REFERENCE.md) |
 | 6 | `magpie plugin add xxx.tgz` 有 bug | 未提 | 官方 `#run` 只讲 npm / git / 文件夹三种来源 | [README 常见坑 1](./README.md) |
 | 7 | 只能推功能分支，PR 全绿合并后才发布 | 官方 `#publish` 讲「推到 main 就发」，但没给分支保护与检查门 | 官方 `#publish` = 叙事，无步骤门 | [UPDATING](./UPDATING.md) · [CHECKLIST B](./CHECKLIST.md) |
 | 8 | `registry-entry.json` 与 `package.json` 的 `name` 必须一字不差 | 官方 `#publish` 给了 registry 条目示例，没说要和 package.json 对齐 | 官方示例是独立片段 | [check.mjs](./scripts/check.mjs) |

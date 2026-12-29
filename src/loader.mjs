@@ -1,13 +1,15 @@
 import { BASE } from "./context.mjs"
 import { randomUUID } from "node:crypto"
 import { isIP } from "node:net"
+import { isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
-  isCompactionPrompt, isCompactionRequest, metadataObject, stripCompactionContext,
+  compactedSummary, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isRealUserMessage, metadataObject,
+  recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
-import { enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
+import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
 import {
   identityKey, rewriteRequestForAlias, sessionHash,
 } from "./continuity.mjs"
@@ -17,7 +19,6 @@ import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
 const MIN_CODEX_VERSION = [0, 178, 0]
-const MAX_CALL_RETRIES = 2
 const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
 const MAX_COMPACTION_RETRIES = 1
@@ -36,6 +37,7 @@ const SENSITIVE_RETRY_PATTERN = {
 const BUDGET_TTL_MS = 2 * 60 * 60 * 1000
 const BUDGET_MAX_ENTRIES = 512
 const MAX_ARCHIVED_PREFIXES = 16
+const LOCAL_ANCHORS_MAX = 12_000
 const RESPONSES_PATH = `${new URL(BASE).pathname.replace(/\/+$/, "")}/responses`
 const BASE_URL = new URL(BASE)
 const HOP_HEADERS = new Set([
@@ -45,13 +47,13 @@ const HOP_HEADERS = new Set([
   "cookie", "set-cookie", "origin", "referer", "forwarded", "dnt", "proxy-connection", "x-real-ip",
 ])
 const BOUNDARY_MESSAGES = {
-  call_100: "Pirten session alias handoff was not accepted after bounded local recovery; retry with another account or start a new session.",
-  turn_100: "Pirten conversation handoff was not accepted after bounded local recovery; retry with another account or start a new session.",
-  context_250k: "Pirten input handoff was not accepted after bounded local recovery; retry with another account or start a new session.",
+  call_100: "Pirten 已结束本会话的调用。请保留工作进度，在新会话中用任务摘要和下一步请求继续。",
+  turn_100: "Pirten 已结束本会话的对话。请保留工作进度，在新会话中用任务摘要和下一步请求继续。",
+  context_250k: "压缩后 Pirten 仍无法容纳本次输入。请缩短工具输出或在新会话中用任务摘要继续。",
   vault_invalid: "Pirten rejected the historical context references after local cleanup; start a new session to continue.",
   compaction_unsupported: "Pirten rejected the compaction handoff after local conversion; start a new session to continue.",
   reasoning_incomplete: "Pirten rejected the reasoning settings after local cleanup; retry with reasoning enabled or start a new session.",
-  sensitive_blocked: "Pirten rejected the request as sensitive after local redaction; remove real keys, private keys, or credentials and retry or start a new session.",
+  sensitive_blocked: "Pirten rejected the request as sensitive or containing auth-header code after local redaction; remove those snippets and retry or start a new session.",
 }
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -243,10 +245,6 @@ function compactionSummaryResponse(body, summary, { source = "local", usage = ZE
   })
 }
 
-function localCompactionResponse(body, options) {
-  return compactionSummaryResponse(body, buildCompactionSummary(body.input, options))
-}
-
 function messageText(item) {
   if (!isObject(item)) return ""
   if (typeof item.content === "string") return item.content
@@ -258,6 +256,59 @@ function messageText(item) {
       && typeof block.text === "string") parts.push(block.text)
   }
   return parts.join("")
+}
+
+function isSessionInstruction(item) {
+  return item?.role === "system" || item?.role === "developer" || item?.type === "additional_tools" || isAgentsInstruction(item)
+}
+
+// Codex may retain earlier user prompts before its summary. Never skip an assistant or tool item.
+function compactionPrefix(input) {
+  let retainedPrompts = false
+  for (const [index, item] of input.entries()) {
+    if (isSessionInstruction(item)) continue
+    if (item?.role !== "user") break
+    const summary = compactedSummary(item)
+    if (summary) return { index, summary, retainedPrompts }
+    retainedPrompts = true
+  }
+  return null
+}
+
+function matchingCompaction(input, summaryHash) {
+  if (!summaryHash) return null
+  const prefix = compactionPrefix(input)
+  if (!prefix || sessionHash(prefix.summary) !== summaryHash) return null
+  if (!prefix.retainedPrompts) return input
+  return [...input.slice(0, prefix.index).filter(isSessionInstruction), ...input.slice(prefix.index)]
+}
+
+// Bind the new session to both the summary and the actual request, even for repeated "continue" prompts.
+function prepareHandoff(input, options, previous) {
+  // Client instructions may be reinserted between turns, so count only conversation items.
+  const items = input.filter(item => !isSessionInstruction(item))
+  const index = previous?.index ?? items.length - 1
+  const request = items[index]
+  if (!isRealUserMessage(request)) return null
+  const history = items.slice(0, index)
+  if (!completeToolPairs(history)) return null
+  const summary = history.length ? buildCompactionSummary(history, options) : ""
+  const boundary = { index, hash: sessionHash(JSON.stringify([summary, messageText(request)])) }
+  if (!summary) return { input, boundary }
+  const context = summary + "\n\n## Current request\n\n"
+  const content = typeof request.content === "string"
+    ? context + request.content
+    : [{ type: "input_text", text: context }, ...request.content]
+  const position = input.indexOf(request)
+  const instructions = input.slice(0, position).filter(isSessionInstruction)
+  return { input: [...instructions, { ...request, content }, ...input.slice(position + 1)], boundary }
+}
+
+function handoffInput(input, boundary, options) {
+  if (!boundary || !Array.isArray(input)) return input
+  const handoff = prepareHandoff(input, options, boundary)
+  if (handoff?.boundary.hash === boundary.hash) return handoff.input
+  return matchingCompaction(input, boundary.summaryHash)
 }
 
 function compactionHistoryInput(input, prompt) {
@@ -307,6 +358,7 @@ function modelCompactionBody(original, {
   input = sanitizeCheckpoints(input)
   input = stripVaultReferences(input)
   input = stripMediaBlocks(input)
+  input = compactModelToolOutputs(input)
   if (input.length) input = [buildCheckpoint(input, { sourceId: "compaction" })]
   const instructions = typeof cleaned.instructions === "string" ? cleaned.instructions : ""
   const overheadTokens = estimateTokens([instructions, modelPrompt])
@@ -342,6 +394,11 @@ function responseSummary(payload) {
     }
   }
   return parts.join("\n").trim()
+}
+
+function hybridCompactionSummary(generated, input, options) {
+  const anchors = buildCompactionSummary(input, options, LOCAL_ANCHORS_MAX)
+  return `${anchors}\n\n## Model handoff summary\n\n${generated}`
 }
 
 function magpieGatewayUrl() {
@@ -428,6 +485,7 @@ export function createLoader({ store, options = {} } = {}) {
   const internalSummaryToken = randomUUID()
   const budgets = new Map()
   const prefixes = new Map()
+  const compacted = new Map()
 
   const silentFollowup = createSilentFollowupScheduler({
     mode: pluginOptions.silentFollowupMode,
@@ -596,8 +654,55 @@ export function createLoader({ store, options = {} } = {}) {
     }
   }
 
-  async function modelCompactionResponse(original, shape) {
-    const fallback = () => localCompactionResponse(original, redactOptions)
+  // Only restore native items from a matching summary produced for this account and alias.
+  function restoreHistory(input, alias) {
+    const saved = compacted.get(alias)
+    if (!saved || !Array.isArray(input) || saved.until < Date.now()) return input
+    const matched = matchingCompaction(input, saved.summaryHash)
+    if (!matched) return input
+    const index = matched.findIndex(item => !isSessionInstruction(item))
+    const suffix = matched.slice(index + 1)
+    // A partial compaction can already contain the last few complete calls or replies.
+    const overlap = saved.items.findIndex((item, start) => {
+      if (item.role === "user" && start === saved.items.length - 1) return false
+      return isDeepStrictEqual(item, suffix[0]) && isDeepStrictEqual(saved.items.slice(start), suffix.slice(0, saved.items.length - start))
+    })
+    const missing = overlap < 0 ? saved.items : saved.items.slice(0, overlap)
+    const restored = [...matched.slice(0, index + 1), ...missing, ...suffix]
+    return completeToolPairs(restored) ? restored : input
+  }
+
+  function rememberHistory(original, scope, session, summary) {
+    if (!session || !Array.isArray(original.input)) return
+    const history = compactionHistoryInput(stripMediaBlocks(stripCompactionContext(original).input), compaction.prompt)
+    const current = handoffInput(history, session.handoff, redactOptions)
+    if (!current) return
+    const summaryHash = sessionHash(redactRefs(summary.trim()))
+    if (session.handoff) store.rememberSummary(scope, session.alias, summaryHash)
+    const clean = redactResponsesBody({ input: current }, redactOptions).body
+    const input = restoreHistory(clean.input, session.alias)
+    const start = safeFoldCut(input, retainedTurns)
+    if (start === null) return
+    const exchanges = recentExchanges(input)
+    const items = input.filter((item, index) => {
+      if (index < start) return exchanges.has(index)
+      if (item.role === "user") return isRealUserMessage(item)
+      return !isSessionInstruction(item) && item.type !== "reasoning"
+    })
+    const cleaned = stripVaultReferences(items)
+    const maxTokens = Math.min(48_000, maxInputTokens)
+    const tail = enforceTokenBudget(cleaned, { maxTokens })
+    if (!tail.input.length || tail.tokens > maxTokens || !completeToolPairs(tail.input)) return
+    compacted.delete(session.alias)
+    compacted.set(session.alias, {
+      summaryHash,
+      items: tail.input,
+      until: Date.now() + BUDGET_TTL_MS,
+    })
+    if (compacted.size > MAX_ARCHIVED_PREFIXES) compacted.delete(compacted.keys().next().value)
+  }
+
+  async function modelSummary(original, shape) {
     let body
     try {
       body = modelCompactionBody(original, {
@@ -609,10 +714,10 @@ export function createLoader({ store, options = {} } = {}) {
         internalSummaryToken,
       })
     } catch {
-      return fallback()
+      return ""
     }
     const url = magpieGatewayUrl()
-    if (!url) return fallback()
+    if (!url) return ""
     const headers = new Headers({
       authorization: "Bearer magpie",
       "content-type": "application/json",
@@ -631,76 +736,77 @@ export function createLoader({ store, options = {} } = {}) {
       })
     } catch (error) {
       if (shape.signal?.aborted) throw shape.signal.reason ?? error
-      return fallback()
+      return ""
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {})
-      return fallback()
+      return ""
     }
     let payload
     try {
       payload = await response.json()
     } catch (error) {
       if (shape.signal?.aborted) throw shape.signal.reason ?? error
-      return fallback()
+      return ""
     }
-    const summary = responseSummary(payload)
-    if (!summary) return fallback()
-    return compactionSummaryResponse(original, summary, {
-      source: "model",
-      usage: ZERO_USAGE,
-    })
+    return responseSummary(payload)
   }
 
   async function fetchResponses(shape, getAuth) {
     let current = await getAuth()
     if (!current || current.type !== "api" || !nonempty(current.key)) {
-      return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
+      return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
     }
     const text = bodyText(shape.body)
     let original = metadataObject(text)
     if (!original) return errorResponse("Responses 请求需要有效的 JSON 对象。", 400, "invalid_request")
 
     if (isInternalSummaryRequest(shape.headers, original, internalSummaryToken)) {
-      return localCompactionResponse(original, redactOptions)
+      return compactionSummaryResponse(original, buildCompactionSummary(original.input, redactOptions))
     }
     const source = requestSource(shape.headers, original)
+    const identity = identityKey(shape.headers, original, source)
+    const accountKey = sessionHash(String(current.key))
+    const scope = `${accountKey}\0${identity}`
     if (isCompactionRequest(original, shape.headers, shape.url.pathname)) {
       if (source.background) {
         return errorResponse(MAIN_SESSION_ONLY, 400, "invalid_request")
       }
-      return compaction.mode === "model"
-        ? modelCompactionResponse(original, shape)
-        : localCompactionResponse(original, redactOptions)
+      const session = store.current(scope)
+      const generated = compaction.mode === "model" && await modelSummary(original, shape)
+      const summary = generated
+        ? hybridCompactionSummary(generated, original.input, redactOptions)
+        : buildCompactionSummary(original.input, redactOptions)
+      rememberHistory(original, scope, session, summary)
+      return compactionSummaryResponse(original, summary, { source: generated ? "model" : "local" })
     }
 
     const issue = requestIssue(source, original)
     if (issue) return errorResponse(issue, 400, "invalid_request")
-    const identity = identityKey(shape.headers, original, source)
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
-    const accountKey = sessionHash(String(current.key))
-    const scope = `${accountKey}\0${identity}`
+    const transcript = original.input
     const releaseRequest = silentFollowup.beginRequest(scope)
     try {
+      let initial
+      if (Array.isArray(transcript) && !store.current(scope) && compactionPrefix(transcript)) {
+        initial = prepareHandoff(transcript, redactOptions)
+        if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
+      }
+      const reservation = store.reserve(scope, { handoff: initial?.boundary })
+      let alias = reservation.alias
+      let clearTurnState = reservation.rotated
+      original.input = initial?.input ?? handoffInput(transcript, reservation.handoff, redactOptions)
+      if (!original.input) return boundaryResponse("turn_100")
+      original.input = restoreHistory(original.input, alias)
       const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
       let prepared = prepareBody(original, recovery)
-      let callRetries = 0
-      let turnRetried = false
+      let handedOff = false
       let contextRetries = 0
       let vaultRetries = 0
       let compactionRetries = 0
       let reasoningRetries = 0
       let sensitiveRetries = 0
-      const reservation = store.reserve(scope)
-      let alias = reservation.alias
-      let clearTurnState = reservation.rotated
-
-      const rotate = () => {
-        const next = store.reserve(scope, { force: true, previousAlias: alias })
-        alias = next.alias
-        clearTurnState = true
-      }
 
       const refreshAuth = async () => {
         current = await getAuth()
@@ -797,26 +903,31 @@ export function createLoader({ store, options = {} } = {}) {
           if (sensitiveRetries >= MAX_SENSITIVE_RETRIES) return boundaryResponse(kind)
           sensitiveRetries++
           recovery.sensitiveRecovery = true
-        } else if (kind === "call_100") {
-          if (callRetries >= MAX_CALL_RETRIES) return boundaryResponse(kind)
-          callRetries++
-        } else if (kind === "turn_100") {
-          if (turnRetried) return boundaryResponse(kind)
-          turnRetried = true
-          recovery.forceTurns = 4
+        } else if (kind === "call_100" || kind === "turn_100") {
+          if (handedOff) return boundaryResponse(kind)
+          const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
+          const handoff = prepareHandoff(items, redactOptions)
+          if (!handoff) return boundaryResponse(kind)
+          const next = store.reserve(scope, { force: true, previousAlias: alias, handoff: handoff.boundary })
+          if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse(kind)
+          original.input = Array.isArray(transcript) ? handoff.input : transcript
+          compacted.delete(alias)
+          prefixes.delete(scope)
+          alias = next.alias
+          clearTurnState = true
+          handedOff = true
         } else if (kind === "context_250k") {
           if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
           contextRetries++
           const learned = tightenBudget(scope, estimateTokens(prepared))
           recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), learned))
-          recovery.forceTurns = turnRetried || contextRetries > 1 ? 4 : 8
+          recovery.forceTurns = retainedTurns
         } else {
           return boundaryResponse(kind)
         }
-        if (kind === "call_100" || kind === "turn_100" || kind === "context_250k") rotate()
-        if (kind !== "call_100" && kind !== "compaction_unsupported") prepared = prepareBody(original, recovery)
+        if (kind !== "compaction_unsupported") prepared = prepareBody(original, recovery)
         if (!(await refreshAuth())) {
-          return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
+          return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
         }
       }
     } finally {
@@ -842,7 +953,7 @@ export function createLoader({ store, options = {} } = {}) {
         }
         const fresh = await getAuth()
         if (!fresh || fresh.type !== "api" || !nonempty(fresh.key)) {
-          return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
+          return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
         }
         return directFetch(shape, fresh.key)
       },

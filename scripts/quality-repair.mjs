@@ -37,12 +37,18 @@ import {
   summarizeClaudeLikeRollout,
   SUPPORTED_CLIENTS,
 } from "../src/agent-sessions.mjs"
+import { fetchQuality } from "./pirten-quality.mjs"
 import { contentText as sliceContentText, isMeaningfulUser, isRealUser, toolPairing } from "./quality-slices.mjs"
 
 export { isPirtenModelRef }
+export { fetchQuality }
 
 const PACKAGE_NAME = "magpie-pirten-longrun"
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+
+function hasCargoManifest(cwd) {
+  return Boolean(cwd) && existsSync(join(cwd, "Cargo.toml"))
+}
 const DEFAULT_QUALITY_API = "https://free.pirten.com/contribute/quality?lang=en"
 const DEFAULT_PROVIDER = parsePirtenModel(DEFAULT_OPTIONS.qualityRepairModel).providerId
 const DEFAULT_MAX_INPUT_TOKENS = 900_000
@@ -535,7 +541,7 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --json                  输出机器可读结果
   -h, --help              显示帮助
 
-Pirten 登录态：设置 PIRTEN_AUTH_TOKEN，或用 --auth-token-file 指定令牌文件。
+Pirten 登录态：优先 PIRTEN_AUTH_TOKEN 或 --auth-token-file；未提供时读取本机浏览器里 free.pirten.com 的 auth_token。
 模型优先级：CLI > QUALITY_REPAIR_* 环境变量 > Magpie 插件 Options > 内置默认值；只接受 Pirten 自有模型。`)
 }
 
@@ -912,14 +918,6 @@ function hasLaterCompletedUser(summary, recordedMs) {
   ))
 }
 
-function readJson(path, fallback) {
-  try {
-    return JSON.parse(readFileSync(path, "utf8"))
-  } catch {
-    return fallback
-  }
-}
-
 function writeJsonAtomic(path, value) {
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
@@ -1057,83 +1055,6 @@ export function estimateInputTokens(file) {
   } catch {
     return Infinity
   }
-}
-
-function runCurl(url, { token = "", proxy = "" } = {}) {
-  const marker = "\n__QUALITY_REPAIR_HTTP__"
-  const args = ["-sS", "--max-time", "30", "--config", "-", "-w", `${marker}%{http_code}`, "-H", "Accept: application/json", "-H", "User-Agent: Mozilla/5.0"]
-  args.push("-H", "Origin: https://free.pirten.com", "-H", "Referer: https://free.pirten.com/quality?lang=en")
-  if (proxy) args.push("--proxy", proxy)
-  args.push(url)
-  const safeToken = String(token || "").replace(/[\r\n]/g, "").replace(/\\/g, "\\\\").replace(/"/g, '\\"')
-  const input = safeToken ? `header = "Authorization: Bearer ${safeToken}"\n` : ""
-  const result = spawnSync("curl", args, {
-    encoding: "utf8",
-    input,
-    timeout: 35_000,
-    maxBuffer: 32 * 1024 * 1024,
-  })
-  const raw = result.stdout || ""
-  const markerAt = raw.lastIndexOf(marker)
-  const body = markerAt >= 0 ? raw.slice(0, markerAt) : raw
-  const httpStatus = markerAt >= 0 ? Number(raw.slice(markerAt + marker.length).trim()) || 0 : 0
-  return { status: result.status, httpStatus, stdout: body, stderr: result.stderr || "", error: result.error }
-}
-
-export function fetchQuality(opts, request = runCurl) {
-  if (opts.qualityFile) {
-    const data = readJson(opts.qualityFile, null)
-    if (!data) throw new Error(`cannot read quality JSON: ${opts.qualityFile}`)
-    if (Array.isArray(data)) return data
-    return [
-      ...(data.recent || data.items || data.data || []),
-      ...(data.retractable || []),
-    ]
-  }
-  let token = String(opts.authToken || "").trim()
-  if (!token && opts.authTokenFile) {
-    token = readFileSync(opts.authTokenFile, "utf8").trim()
-  }
-  if (!token) {
-    throw new Error("no Pirten login token found; set PIRTEN_AUTH_TOKEN or --auth-token-file")
-  }
-  let last = null
-  const rows = []
-  let cursor = ""
-  let complete = false
-  for (let page = 0; page < 50; page++) {
-    const url = new URL(opts.qualityApi)
-    if (cursor) url.searchParams.set("cursor", cursor)
-    const result = request(url.toString(), { token, proxy: opts.proxy })
-    last = result
-    if (result.status !== 0 || result.httpStatus < 200 || result.httpStatus >= 300 || !result.stdout) break
-    let data
-    try {
-      data = JSON.parse(result.stdout)
-    } catch {
-      throw new Error("quality API returned invalid JSON")
-    }
-    if (data?.error?.code === "authentication_error") {
-      throw new Error("quality API authentication failed: session expired; sign in again")
-    }
-    rows.push(...(Array.isArray(data) ? data : (data.recent || data.items || data.data || [])))
-    cursor = typeof data?.next_cursor === "string" ? data.next_cursor : ""
-    if (!cursor) {
-      complete = true
-      break
-    }
-  }
-  if (complete) return rows
-  if (last?.httpStatus >= 200 && last.httpStatus < 300) {
-    throw new Error("quality API pagination exceeded 50 pages")
-  }
-  const detail = String(last?.error?.message || last?.stderr || `HTTP ${last?.httpStatus || last?.status || "unknown"}`)
-    .trim()
-    .slice(0, 200)
-  if (last?.httpStatus === 401 || last?.httpStatus === 403) {
-    throw new Error(`quality API authentication failed: ${detail}; sign in again`)
-  }
-  throw new Error(`quality API request failed: ${detail}`)
 }
 
 function appendRepairEvent(record, sessionId, outcome, detail = "") {
@@ -1302,6 +1223,7 @@ function preflight(match, opts) {
   const summary = match.summary
   if (!summary) return "no matching rollout"
   const client = summary.client || "codex"
+  if (hasCargoManifest(summary.cwd)) return "Rust project (Cargo.toml)"
   if (!RESUMABLE_CLIENTS.has(client)) {
     return `client "${client}" is read-only (no headless Pirten resume CLI; use quality-slices.mjs to export/slice)`
   }
@@ -1425,7 +1347,7 @@ function verifyNewUserTurn(before, match, opts) {
   return { added: afterUsers > beforeUsers, after }
 }
 
-export function run(argv = process.argv.slice(2), io = {}, deps = {}) {
+export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const stdout = io.stdout || ((text) => process.stdout.write(text))
   const env = deps.env || process.env
   const helpRequested = argv.includes("-h") || argv.includes("--help")
@@ -1461,7 +1383,7 @@ export function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     } else if (opts.scanLocal) {
       plans = planLocalScans(rollouts, opts, deps.now ? deps.now() : Date.now())
     } else {
-      const records = loadQuality(opts)
+      const records = await loadQuality(opts)
       plans = planRepairs(records, rollouts, opts)
     }
     const results = []
@@ -1651,7 +1573,7 @@ export function run(argv = process.argv.slice(2), io = {}, deps = {}) {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 if (isMain) {
   try {
-    const result = run()
+    const result = await run()
     process.exitCode = result.exitCode
   } catch (error) {
     console.error(`[quality-repair] ${error?.message || error}`)

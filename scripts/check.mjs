@@ -515,7 +515,7 @@ if (existsSync(entryJson) && pkg?.name) {
 }
 
 {
-  // 出站 User-Agent（README「3. User-Agent 常常是硬校验」+ AGENTS 坑表第 38 条）。
+  // 出站 User-Agent（README「3. User-Agent 常常是硬校验」+ AGENTS-REFERENCE.md 坑表第 38 条）。
   // 为什么值得一条断言：上游网关按 `<product>/<version>` 认「第三方客户端」，回
   // `403 TM.00000001`，文案却是「网络繁忙」—— 用户会去重试、去换号，都修不好；
   // 而宿主给插件的请求带 `magpie/<version>`，插件不显式设 UA 就把它透传上去。

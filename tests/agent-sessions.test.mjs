@@ -48,7 +48,7 @@ test("parseClientList 支持 all、resumable、逗号分隔列表并拒绝未知
   assert.throws(() => parseClientList("unknown-agent"), /unsupported client/)
 })
 
-test("OpenCode v1 与 v2 SQLite 支持扫描、续跑参数构建、--any-model 过滤与高质量切片校验", () => {
+test("OpenCode v1 与 v2 SQLite 支持扫描、续跑参数构建、--any-model 过滤与高质量切片校验", async () => {
   let sqlite
   try { sqlite = require("node:sqlite") } catch { return }
   const { dir, cleanup } = makeTempDir("agent-opencode-")
@@ -169,7 +169,7 @@ test("OpenCode v1 与 v2 SQLite 支持扫描、续跑参数构建、--any-model 
     assert.equal(recs.length, 3)
 
     // quality-repair --scan-local --any-model 命中 v2 与 v1 主会话并排除子代理
-    const repairDry = runRepair(["--scan-local", "--any-model", "--opencode-db", dbPath], { stdout: () => {} }, {
+    const repairDry = await runRepair(["--scan-local", "--any-model", "--opencode-db", dbPath], { stdout: () => {} }, {
       loadPluginOptions: () => ({}),
       env: {},
     })
@@ -203,7 +203,7 @@ test("OpenCode v1 与 v2 SQLite 支持扫描、续跑参数构建、--any-model 
   }
 })
 
-test("多 Agent 统一兼容：Pi、Qoder CN、WorkBuddy、Antigravity 与 Gemini CLI 扫描与切片校验", () => {
+test("多 Agent 统一兼容：Pi、Qoder CN、WorkBuddy、Antigravity 与 Gemini CLI 扫描与切片校验", async () => {
   const { dir, cleanup } = makeTempDir("agent-multi-")
   try {
     const piHome = join(dir, "pi")
@@ -361,7 +361,7 @@ test("多 Agent 统一兼容：Pi、Qoder CN、WorkBuddy、Antigravity 与 Gemin
     assert.equal(readGeminiSession(gemFile).summary.meaningfulUserTurns, 2)
 
     // quality-repair --scan-local --any-model：Pi 可续跑 (would_apply)，只读客户端安全标 skipped (read-only)
-    const repairDry = runRepair([
+    const repairDry = await runRepair([
       "--scan-local", "--any-model",
       "--pi-home", piHome,
       "--qoder-cn-home", qoderCnHome,
@@ -416,7 +416,7 @@ test("多 Agent 统一兼容：Pi、Qoder CN、WorkBuddy、Antigravity 与 Gemin
   }
 })
 
-test("DSH 多帧 zstd 会话与 ZCode SQLite 会话支持扫描、子代理过滤与高质量切片校验", () => {
+test("DSH 多帧 zstd 会话与 ZCode SQLite 会话支持扫描、子代理过滤与高质量切片校验", async () => {
   const { dir, cleanup } = makeTempDir("agent-dsh-zcode-")
   const dshHome = join(dir, "dsh")
   const zcodeDb = join(dir, "zcode", "cli", "db", "db.sqlite")
@@ -546,7 +546,7 @@ test("DSH 多帧 zstd 会话与 ZCode SQLite 会话支持扫描、子代理过�
     const expectedCount = hasSqlite ? 2 : 1
     const cliFlags = ["--dsh-home", dshHome, ...(hasSqlite ? ["--zcode-db", zcodeDb] : [])]
 
-    const repairDry = runRepair(["--scan-local", "--any-model", ...cliFlags], { stdout: () => {} }, {
+    const repairDry = await runRepair(["--scan-local", "--any-model", ...cliFlags], { stdout: () => {} }, {
       loadPluginOptions: () => ({}),
       env: {},
     })

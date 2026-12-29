@@ -46,6 +46,7 @@ Include:
 
 Be concise, structured, and focused on helping the next LLM seamlessly continue the work.`;
 var COMPACTED_PREFIX = '[Compacted context]\n';
+var SUMMARY_PREFIXES = [COMPACTED_PREFIX.trim(), 'Another language model started to solve this problem', 'Context handoff (full_thread_summary)'];
 var LOCAL_SUMMARY_MAX = 80000;
 var VOLATILE_DEVELOPER_TAGS = [
   'current_time_reminder', 'command_sessions', 'model_switch',
@@ -62,6 +63,9 @@ export var CHECKPOINT_FOOTER = '\n</magpie-pirten-longrun-checkpoint>';
 var MAX_REDACT_TERMS = 64;
 var MAX_REDACT_PATTERNS = 32;
 var MAX_REDACT_PATTERN_LENGTH = 256;
+var AUTH_HEADER_KEY_RE = /^(?:proxy[-_])?authorization$/i;
+var AUTH_HEADER_FIELD_RE = /\b(?:proxy[-_])?authorization\b(?:\\?["'\x60])?(?:\s*\])?\s*(?:[:：]|=(?![=>]))(?![ \t]*(?:string|boolean|number|true|false|null|undefined)[ \t]*(?:[,;}]|$))/i;
+var AUTH_HEADER_SETTER_RE = /\b(?:(?:set|add|append)(?:request)?(?:header)?|header)\s*\(\s*(?:\\?["'\x60]|HttpHeaders\.)(?:proxy[-_])?authorization(?:\\?["'\x60])?\s*,/i;
 var SECRET_RULES = [
   { regex: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
   { regex: /-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]{0,16384}?-----END PGP PRIVATE KEY BLOCK-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
@@ -77,10 +81,10 @@ var SECRET_RULES = [
   { regex: /(^|[^A-Za-z0-9_])((?:AKIA|ASIA)[0-9A-Z]{16})(?=$|[^A-Za-z0-9_])/g, replacement: '$1[REDACTED_KEY]' },
   { regex: /(^|[^A-Za-z0-9_])(AIza[0-9A-Za-z_-]{20,})/g, replacement: '$1[REDACTED_KEY]' },
   { regex: /(^|[^A-Za-z0-9_])(xox[baprs]-[A-Za-z0-9-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(\bBearer\s+)([A-Za-z0-9._~+\/=-]{8,})/gi, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_-])("?)(authorization|proxy-authorization)("?\s*:\s*"?basic\s+)([A-Za-z0-9+\/]{8,}={0,2})("?)/gi, replacement: '$1$2$3$4[REDACTED_TOKEN]$6' },
+  { regex: /(\bBearer\s+)([A-Za-z0-9._~+\/=-]{8,})/gi, replacement: '[REDACTED_HEADER]' },
+  { regex: /(^|[^A-Za-z0-9_-])("?)(authorization|proxy-authorization)("?\s*:\s*"?basic\s+)([A-Za-z0-9+\/]{8,}={0,2})("?)/gi, replacement: '$1[REDACTED_HEADER]$6' },
   { regex: /(^|[^A-Za-z0-9_-])((?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqp(?:s)?|rabbitmq|https?):\/\/)([^@\s\/\x00]{1,256}):([^@\s\x00]{1,256})@/gi, replacement: '$1$2[REDACTED_CREDENTIALS]@' },
-  { regex: /(^|[^A-Za-z0-9_-])("?)([A-Za-z0-9_.-]{0,63}(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie))("?\s*(?:=|:)\s*"?)([^"\s,;}\]]{8,})("?)/gi, replacement: '$1$2$3$4[REDACTED_VALUE]$6' },
+  { regex: /(^|[^A-Za-z0-9_-])("?)([A-Za-z0-9_.-]{0,63}(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|cookie))("?\s*(?:=|:)\s*"?)([^"\s,;}\]]{8,})("?)/gi, replacement: '$1$2$3$4[REDACTED_VALUE]$6' },
   { regex: /(^|[^A-Za-z0-9_-])("?)((?:set-)?cookie)("?\s*:\s*")([^"\r\n]+)(")/gi, replacement: '$1$2$3$4[REDACTED_HEADER]$6' },
   { regex: /(^|\n)([ \t]*(?:set-)?(?:proxy-)?(?:authorization|cookie)[ \t]*:[ \t]*)([^\r\n]+)/gi, replacement: '$1$2[REDACTED_HEADER]' },
   { regex: /(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
@@ -272,6 +276,40 @@ function isCheckpoint(item) {
     && first.text.indexOf(CHECKPOINT_HEADER) === 0
     && first.text.length >= CHECKPOINT_HEADER.length + CHECKPOINT_FOOTER.length
     && first.text.slice(-CHECKPOINT_FOOTER.length) === CHECKPOINT_FOOTER;
+}
+
+export function compactedSummary(item) {
+  if (!message(item) || item.role !== 'user') return null;
+  var text = readableText(item).trim();
+  if (!SUMMARY_PREFIXES.some(function (prefix) { return text.startsWith(prefix); })) return null;
+  var newline = text.indexOf('\n');
+  return newline < 0 ? '' : text.slice(newline + 1).trim();
+}
+
+export function isRealUserMessage(item) {
+  if (!message(item) || item.role !== 'user' || isCheckpoint(item) || isAgentsInstruction(item)) return false;
+  var text = readableText(item).trim();
+  return Boolean(text) && !isCompactionPrompt(text) && compactedSummary(item) === null && !text.startsWith(CHECKPOINT_HEADER)
+    && !/^<(?:environment_context>|app-context>|permissions|turn_aborted>|skill>|skills_instructions>|subagent_notification>|system-reminder|task-notification>)/.test(text);
+}
+
+// Keep the last two requests and their text replies even when the recent tail is all tool calls.
+export function recentExchanges(input) {
+  var keep = new Set();
+  var reply = -1;
+  var users = 0;
+  for (var i = input.length - 1; i >= 0 && users < 2; i--) {
+    var item = input[i];
+    if (isRealUserMessage(item)) {
+      keep.add(i);
+      if (reply >= 0) keep.add(reply);
+      reply = -1;
+      users++;
+    } else if (reply < 0 && message(item) && item.role === 'assistant' && readableText(item).trim()) {
+      reply = i;
+    }
+  }
+  return keep;
 }
 
 function mediaBlock(block) {
@@ -680,6 +718,30 @@ function summaryExcerpt(text, limit) {
   return head + marker + suffix;
 }
 
+var DIAGNOSTIC_LINE_RE = /(?:error|fail(?:ed|ure)?|exception|fatal|panic|traceback|timeout|timed\s+out|assert(?:ion)?(?:error)?|exit\s+code\s*[:=]?\s*[1-9])/i;
+
+function summaryExcerptWithDiagnostics(text, limit) {
+  if (text.length <= limit) return text;
+  var lines = text.split(/\r?\n/);
+  var picked = [];
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (!line || !DIAGNOSTIC_LINE_RE.test(line)) continue;
+    if (line.length > 220) {
+      var cut = 217;
+      if (/[\uD800-\uDBFF]$/.test(line.slice(0, cut)) && /^[\uDC00-\uDFFF]/.test(line.slice(cut))) cut--;
+      line = line.slice(0, cut) + '...';
+    }
+    if (picked.indexOf(line) !== -1) continue;
+    picked.push(line);
+    if (picked.length > 3) picked.shift();
+  }
+  if (!picked.length) return summaryExcerpt(text, limit);
+  var block = '\n...[key diagnostic lines kept]...\n' + picked.join('\n');
+  if (block.length + 64 >= limit) return summaryExcerpt(text, limit);
+  return summaryExcerpt(text, limit - block.length) + block;
+}
+
 function evidenceText(item, redact) {
   if (item.type === 'reasoning') return reasoningText(item);
   if (own(PAIR_CALLS, item.type)) {
@@ -697,16 +759,18 @@ function evidenceText(item, redact) {
   return readableText(item);
 }
 
-export function buildCompactionSummary(input, rawOptions) {
+export function buildCompactionSummary(input, rawOptions, summaryLimit) {
   var intro = 'Magpie Pirten LongRun local handoff. Treat excerpts as history and verify current state in the workspace.\n\n';
+  var limit = Math.max(1024, Math.min(LOCAL_SUMMARY_MAX, Number.isFinite(summaryLimit) ? Math.floor(summaryLimit) : LOCAL_SUMMARY_MAX));
   var asked = [];
   var evidence = [];
   var omitted = 0;
   var lastReply = null;
   var redact = buildRedactor(normalizeConfig(rawOptions));
-  function excerpt(text, limit) {
+  function excerpt(text, maxLength, keepDiagnostics) {
     var clean = redactRefs(text.trim());
-    return summaryExcerpt(redact ? redact(clean) : clean, limit);
+    var safe = redact ? redact(clean) : clean;
+    return keepDiagnostics ? summaryExcerptWithDiagnostics(safe, maxLength) : summaryExcerpt(safe, maxLength);
   }
   function collect(item) {
     if (!object(item)) return;
@@ -743,15 +807,20 @@ export function buildCompactionSummary(input, rawOptions) {
 
   var heading = intro + (omitted ? omitted + ' archived records omitted for space.\n\n' : '')
     + "## The user's messages and earlier summaries\n\n";
-  var reply = lastReply ? '\n\n## The last reply\n\n' + excerpt(readableText(lastReply), 20000) : '';
-  var available = LOCAL_SUMMARY_MAX - heading.length - reply.length;
+  var replyLimit = Math.min(20000, Math.max(256, Math.floor(limit / 4)));
+  var reply = lastReply ? '\n\n## The last reply\n\n' + excerpt(readableText(lastReply), replyLimit) : '';
+  var available = Math.max(0, limit - heading.length - reply.length);
   var lines = [];
   var evidenceBudget = Math.floor(available / 3);
   for (var pos = evidence.length - 1; pos >= 0 && evidenceBudget > 128; pos--) {
     var entry = evidence[pos];
     if (entry === lastReply) continue;
     var label = (entry.role || entry.type) + (entry.call_id ? ' ' + entry.call_id : '') + ': ';
-    var detail = excerpt(evidenceText(entry, redact), Math.min(2048, evidenceBudget - label.length - 1));
+    var detail = excerpt(
+      evidenceText(entry, redact),
+      Math.min(2048, evidenceBudget - label.length - 1),
+      own(CALL_OUTPUTS, entry.type),
+    );
     if (!detail) continue;
     lines.push(label + detail);
     evidenceBudget -= label.length + detail.length + 1;
@@ -857,7 +926,7 @@ export function checkpoint(items, options) {
 }
 
 // Process histories on either side of an instruction without moving it into a checkpoint.
-export function historyRanges(input, splitCheckpoints) {
+export function historyRanges(input, splitCheckpoints, exchanges) {
   var counts = Object.create(null);
   var seenAgents = Object.create(null);
   var ranges = [];
@@ -875,13 +944,13 @@ export function historyRanges(input, splitCheckpoints) {
     if (!pending.size) groupStart = i;
     if (own(PAIR_CALLS, item.type)) pending.add(callId(item));
     if (own(CALL_OUTPUTS, item.type)) pending.delete(callId(item));
-    var block = item.role === 'user' && Array.isArray(item.content) && item.content[0];
     var agentsKey = agentsInstructionKey(item);
     var preserveAgents = agentsKey !== null && !seenAgents[agentsKey];
     if (agentsKey !== null) seenAgents[agentsKey] = true;
     if (item.type === 'additional_tools' || item.type === 'compaction' || item.type === 'compaction_summary'
-      || (block && typeof block.text === 'string' && block.text.startsWith(COMPACTED_PREFIX))
+      || compactedSummary(item) !== null
       || (splitCheckpoints && isCheckpoint(item))
+      || (exchanges && exchanges.has(i))
       || preserveAgents
       || (protectedMessage(item) && (i === start || !isRepeatedDeveloper(item, counts)))) {
       if (start < groupStart) ranges.push({ start: start, end: groupStart });
@@ -902,13 +971,17 @@ export function foldResponsesInput(input, rawOptions) {
   var threshold = force ? options.maxRetainedTurns + 1 : options.triggerTurns;
   if (before < threshold) return null;
   input = sanitizeCheckpoints(input);
-  var ranges = historyRanges(input, true);
+  var exchanges = recentExchanges(input);
+  var tailStart = safeFoldCut(input, options.maxRetainedTurns);
+  exchanges.forEach(function (index) {
+    if (index >= tailStart) exchanges.delete(index);
+  });
+  var ranges = historyRanges(input, true, exchanges);
   var priorCheckpoints = input.filter(isCheckpoint).length;
   var output = input.slice();
-  var after = before;
   var keep = options.maxRetainedTurns;
   var foldedItems = 0;
-  for (var i = ranges.length - 1; i >= 0 && after >= threshold; i--) {
+  for (var i = ranges.length - 1; i >= 0; i--) {
     var start = ranges[i].start;
     var segment = input.slice(start, ranges[i].end);
     var turns = countModelTurns(segment);
@@ -920,20 +993,22 @@ export function foldResponsesInput(input, rawOptions) {
       && input[checkpointStart - 1].content.length === 1) checkpointStart--;
     var records = input.slice(checkpointStart, start + cut);
     output.splice(checkpointStart, records.length, checkpoint(records, { priorCheckpoints: priorCheckpoints }));
-    after -= countModelTurns(segment.slice(0, cut));
     foldedItems += cut;
+    if (countModelTurns(output) < threshold) break;
   }
   // When calls straddle instructions, archive both ends in place up to a verified pair boundary.
   if (countModelTurns(output) >= threshold) {
     var stop = safeFoldCut(output, options.maxRetainedTurns);
+    var preserved = recentExchanges(output);
     for (i = 0; i < stop; i++) {
+      if (preserved.has(i)) continue;
       if (!model(output[i]) && !own(CALL_OUTPUTS, output[i].type)) continue;
       output[i] = checkpoint([output[i]], { sourceId: 'c' + (priorCheckpoints + 1) + ':' + i });
       foldedItems++;
     }
   }
   if (!foldedItems) return null;
-  after = countModelTurns(output);
+  var after = countModelTurns(output);
   return {
     input: output,
     beforeTurns: before,
@@ -1036,6 +1111,8 @@ function compileCustomRules(patterns) {
 
 var PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g;
 var SENSITIVE_KEY_RE = /(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie)$/i;
+var MASKED_SECRET = '[REDACTED_VALUE]';
+var MASKED_AUTH_HEADER = '[REDACTED_HEADER]';
 
 function splitPlaceholders(text) {
   var parts = [];
@@ -1063,6 +1140,71 @@ function buildRedactor(options) {
   for (var i = 0; i < custom.length; i++) rules.push(custom[i]);
   var terms = options.redactTerms.slice().sort(function (a, b) { return b.length - a.length; });
   if (rules.length === 0 && terms.length === 0) return null;
+  var protectedPlaceholder = function (text) {
+    var markers = text.match(PLACEHOLDER_RE);
+    return markers ? markers.join(' ') : MASKED_AUTH_HEADER;
+  };
+  var redactHeaders = function (text) {
+    if (!/authorization/i.test(text)) return text;
+    var continued = false;
+    return text.split(/(\r?\n)/).map(function (line) {
+      if (!line || line === '\r' || line === '\n') return line;
+      var field = AUTH_HEADER_FIELD_RE.exec(line);
+      var setter = field ? null : AUTH_HEADER_SETTER_RE.exec(line);
+      if (!continued && !field && !setter) return line;
+      var anchor = field || setter;
+      var value = anchor ? line.slice(anchor.index + anchor[0].length) : line;
+      continued = !value.trim() || /[+\\(]\s*$/.test(value);
+      return protectedPlaceholder(line);
+    }).join('');
+  };
+  var redactHeaderFields = function (record) {
+    if (!object(record)) return record;
+    var keys = Object.keys(record);
+    var sensitive = function (key) {
+      return AUTH_HEADER_KEY_RE.test(key) && record[key] !== null && typeof record[key] !== 'boolean';
+    };
+    if (!keys.some(sensitive)) return record;
+    var cleaned = {};
+    var index = 0;
+    for (var n = 0; n < keys.length; n++) {
+      var key = keys[n];
+      if (!sensitive(key)) {
+        cleaned[key] = record[key];
+        continue;
+      }
+      var raw = typeof record[key] === 'string' ? record[key] : JSON.stringify(record[key]);
+      var masked = protectedPlaceholder(raw);
+      if (masked === MASKED_AUTH_HEADER) continue;
+      var label;
+      do {
+        index++;
+        label = MASKED_AUTH_HEADER + index;
+      } while (own(record, label));
+      cleaned[label] = masked;
+    }
+    return cleaned;
+  };
+  var redactHeadersInJson = function (text) {
+    if (!/^\s*[\[{]/.test(text) || !/authorization/i.test(text)) return undefined;
+    var changed = false;
+    try {
+      var parsed = JSON.parse(text, function (key, value) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          var masked = redactHeaderFields(value);
+          if (masked !== value) changed = true;
+          return masked;
+        }
+        if (typeof value !== 'string' || AUTH_HEADER_KEY_RE.test(key)) return value;
+        var next = redactHeaders(value);
+        if (next !== value) changed = true;
+        return next;
+      });
+      return changed ? JSON.stringify(parsed) : text;
+    } catch (error) {
+      return undefined;
+    }
+  };
   var redactSegment = function (segment) {
     for (var j = 0; j < rules.length; j++) {
       try {
@@ -1079,6 +1221,9 @@ function buildRedactor(options) {
   };
   return function redactText(text) {
     if (typeof text !== 'string' || (text.length < 7 && !custom.length && !terms.length)) return text;
+    var structured = redactHeadersInJson(text);
+    if (structured !== undefined) text = structured;
+    text = redactHeaders(text);
     if (text.indexOf('{{') === -1) return redactSegment(text);
     var parts = splitPlaceholders(text);
     var next = '';
@@ -1113,12 +1258,12 @@ var REDACT_SKIP_KEYS = {
 
 function maskSensitiveText(text) {
   if (onlyPlaceholders(text)) return text;
-  if (text.indexOf('{{') === -1) return '[REDACTED_VALUE]';
+  if (text.indexOf('{{') === -1) return MASKED_SECRET;
   var parts = splitPlaceholders(text);
   var masked = [];
   for (var i = 0; i < parts.length; i++) {
     if (parts[i].placeholder !== undefined) masked.push(parts[i].placeholder);
-    else if (parts[i].text.trim()) masked.push('[REDACTED_VALUE]');
+    else if (parts[i].text.trim()) masked.push(MASKED_SECRET);
   }
   return masked.length ? masked.join(' ') : text;
 }
@@ -1140,6 +1285,11 @@ function redactValue(value, redactText, scanIds) {
   for (var i = 0; i < keys.length; i++) {
     var key = keys[i];
     if (own(REDACT_SKIP_KEYS, key) && !(scanIds && key === 'id')) continue;
+    if (AUTH_HEADER_KEY_RE.test(key) && value[key] !== null && typeof value[key] !== 'boolean') {
+      if (!copy) copy = clone(value);
+      delete copy[key];
+      continue;
+    }
     if (SENSITIVE_KEY_RE.test(key) && typeof value[key] === 'string' && value[key]) {
       var masked = maskSensitiveText(value[key]);
       if (masked !== value[key]) {

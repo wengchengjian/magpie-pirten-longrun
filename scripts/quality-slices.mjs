@@ -12,7 +12,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -52,8 +52,11 @@ function object(value) {
 }
 
 export function parseJsonLines(file) {
+  return parseRows(readFileSync(file, "utf8"))
+}
+
+function parseRows(text) {
   const out = []
-  const text = readFileSync(file, "utf8")
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue
     try {
@@ -180,7 +183,6 @@ function segmentsOf(rows, users) {
         } else {
           status = "complete"
         }
-        break
       } else if (INTERRUPTED_TYPES.has(row.payload.type)) {
         end = index + 1
         status = "aborted"
@@ -217,6 +219,139 @@ function metaIndexFor(rows, firstUserIndex) {
     if (rows[index].type === "session_meta") return index
   }
   return -1
+}
+
+function parseToolOutput(output) {
+  if (typeof output === "string") {
+    const trimmed = output.trim()
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed && typeof parsed === "object") return parseToolOutput(parsed)
+      } catch {}
+    }
+    return { text: output, exitCode: null }
+  }
+  if (Array.isArray(output)) {
+    return {
+      text: output.map((item) => parseToolOutput(item).text).filter(Boolean).join("\n"),
+      exitCode: null,
+    }
+  }
+  if (object(output)) {
+    let exitCode = null
+    for (const key of ["exit_code", "exitCode", "returncode", "return_code"]) {
+      if (output[key] !== undefined && output[key] !== null && Number.isFinite(Number(output[key]))) {
+        exitCode = Number(output[key])
+        break
+      }
+    }
+    const parts = []
+    for (const key of ["text", "stdout", "stderr", "output", "message", "error"]) {
+      if (output[key] !== undefined && output[key] !== null) parts.push(parseToolOutput(output[key]).text)
+    }
+    return { text: parts.length ? parts.join("\n") : JSON.stringify(output), exitCode }
+  }
+  return { text: output == null ? "" : String(output), exitCode: null }
+}
+
+function toolOutputState(output) {
+  const parsed = parseToolOutput(output)
+  const present = output !== undefined && output !== null
+  if (parsed.exitCode !== null) {
+    return {
+      present,
+      failed: parsed.exitCode !== 0,
+      succeeded: parsed.exitCode === 0,
+      pending: false,
+    }
+  }
+  const text = parsed.text.trim()
+  if (!text) return { present, failed: false, succeeded: false, pending: false }
+  const exitMatch = /\bProcess exited with code (-?\d+)\b/i.exec(text)
+  if (exitMatch) {
+    const exitCode = Number(exitMatch[1])
+    return { present, failed: exitCode !== 0, succeeded: exitCode === 0, pending: false }
+  }
+  const failed = /exec_command failed|Rejected\("Failed to create|Failed to create unified exec process|orchestrator_helper_exit_nonzero|command blocked by|PreToolUse hook|Script failed|Script error:|(?:^|\n)\s*(?:Error:|fatal:|(?:ctx_execute|js|node_repl):\s*(?:summary:\s*)?(?:Invalid|Error)\b)/i.test(text)
+  if (failed) return { present, failed: true, succeeded: false, pending: false }
+  const pending = /Process running with session ID|still running|command is running/i.test(text)
+  return { present, failed: false, succeeded: false, pending }
+}
+
+export function inspectSessionRows(rows) {
+  const users = messagesOf(rows)
+  const segments = segmentsOf(rows, users)
+  const pairing = toolPairing(rows)
+  const toolOutcomes = new Map()
+  const toolCallsById = new Map()
+  for (const row of rows) {
+    if (row.type !== "response_item" || !object(row.payload)) continue
+    const payload = row.payload
+    if (TOOL_CALLS.has(payload.type)) {
+      toolCallsById.set(String(payload.call_id || ""), payload)
+      continue
+    }
+    if (!TOOL_OUTPUTS.has(payload.type)) continue
+    toolOutcomes.set(String(payload.call_id || ""), {
+      ...toolOutputState(payload.output),
+    })
+  }
+  let toolErrors = 0
+  let failedShellCalls = 0
+  let successfulShellCalls = 0
+  let pendingShellCalls = 0
+  let successfulAlternativeCalls = 0
+  for (const [callId, outcome] of toolOutcomes) {
+    const { failed, succeeded, pending, present } = outcome
+    const call = toolCallsById.get(callId)
+    const name = String(call?.name || "")
+    const isShell = name === "exec_command" || name === "shell" || name === "bash" || name === "write_stdin"
+    const isAlternative = name === "js" || name === "node_repl" || name === "ctx_execute"
+    if (failed) {
+      toolErrors++
+      if (isShell) failedShellCalls++
+    } else if (isShell && succeeded) {
+      successfulShellCalls++
+    } else if (isShell && pending) {
+      pendingShellCalls++
+    } else if (present && !pending && isAlternative) {
+      successfulAlternativeCalls++
+    }
+  }
+  const summary = segments.map((segment) => ({
+    start: segment.start,
+    end: segment.end,
+    meaningful: segment.meaningful,
+    responsive: segment.responsive,
+    assistantTurns: segment.assistantTurns,
+    toolCalls: segment.toolCalls,
+    status: segment.status,
+    finishedAt: segment.finishedAt,
+    lastAssistantPhase: segment.lastAssistantPhase,
+    userAt: segment.userAt,
+  }))
+  const status = summary.length === 0
+    ? "empty"
+    : summary.every((segment) => segment.status === "complete")
+      ? "complete"
+      : (summary.find((segment) => segment.status !== "complete")?.status ?? "incomplete")
+  return {
+    userTurns: users.length,
+    meaningfulUserTurns: segments.filter((segment) => segment.meaningful).length,
+    assistantTurns: segments.reduce((sum, segment) => sum + segment.assistantTurns, 0),
+    toolCalls: pairing.toolCalls,
+    toolOutputs: pairing.toolOutputs,
+    unmatchedToolCalls: pairing.unmatchedToolCalls,
+    orphanToolOutputs: pairing.orphanToolOutputs,
+    toolErrors,
+    failedShellCalls,
+    successfulShellCalls,
+    pendingShellCalls,
+    successfulAlternativeCalls,
+    status,
+    segments: summary,
+  }
 }
 
 function endsWithCleanAssistant(sliceRows) {
@@ -575,13 +710,33 @@ function walkJsonl(dir) {
   return out
 }
 
-function sessionIdFor(rows, file) {
+export function codexRolloutFiles(codexHome) {
+  const roots = [join(codexHome, "sessions"), join(codexHome, "archived_sessions")]
+  return [...new Set(roots.flatMap(walkJsonl))].sort()
+}
+
+export function sessionIdFor(rows, file = "") {
   for (const row of rows) {
     if (row.type !== "session_meta" || !object(row.payload)) continue
     const id = String(row.payload.id || row.payload.session_id || "")
     if (id) return id
   }
   return basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
+}
+
+function readSessionId(file, buffer) {
+  const descriptor = openSync(file, "r")
+  try {
+    const head = buffer.subarray(0, readSync(descriptor, buffer))
+    const end = head.indexOf(10)
+    if (end > 0) {
+      const id = sessionIdFor(parseRows(head.toString("utf8", 0, end)))
+      if (id) return id
+    }
+  } finally {
+    closeSync(descriptor)
+  }
+  return sessionIdFor(parseJsonLines(file), file)
 }
 
 function threadSourceFor(rows, file) {
@@ -778,12 +933,9 @@ export function scanSlices(codexHome, options = {}) {
   }
   const results = []
   if (clients.includes("codex") && locations.codex) {
-    const roots = [join(locations.codex, "sessions"), join(locations.codex, "archived_sessions")]
-    const files = [...new Set(roots.flatMap(walkJsonl))].sort()
-    const selected = options.session ? files.filter((file) => {
-      const rows = parseJsonLines(file)
-      return sessionIdFor(rows, file) === options.session
-    }) : files
+    const files = codexRolloutFiles(locations.codex)
+    const header = options.session ? Buffer.alloc(32 * 1024) : null
+    const selected = options.session ? files.filter(file => readSessionId(file, header) === options.session) : files
     results.push(...selected.map((file) => scanFile(file, options)))
   }
   const otherClients = clients.filter((client) => client !== "codex")

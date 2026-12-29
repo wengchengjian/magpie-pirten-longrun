@@ -47,6 +47,8 @@ test("登录只有 API key，loader 按账号返回 Responses 基址与 fetch", 
     assert.ok(Number.isInteger(plugin.auth.maxConcurrency) && plugin.auth.maxConcurrency >= 1)
     assert.deepEqual(plugin.auth.methods.map((method) => method.type), ["api"])
     assert.equal(plugin.auth.methods[0].authorize, undefined)
+    assert.equal(plugin.auth.methods[0].label, "Pirten API 密钥")
+    assert.equal(plugin.auth.methods[0].placeholder, "粘贴 sk-…")
     assert.equal(plugin.provider.id, _internal.PROVIDER)
     assert.equal(plugin.provider.localModels, true)
     const listed = await plugin.provider.models({}, {})

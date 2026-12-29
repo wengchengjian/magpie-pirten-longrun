@@ -206,7 +206,7 @@ let idRe = null
 try {
   idRe = JSON.parse(readFileSync(join(ROOT, "registry-entry.json"), "utf8"))
 } catch {}
-// 常量可能按 AGENTS 第五节的建议放在 src/ 里（index.mjs 只装配），所以入口和 src 一起找
+// 常量可能按 AGENTS-REFERENCE.md 第五节的建议放在 src/ 里（index.mjs 只装配），所以入口和 src 一起找
 function readTree(dir) {
   let out = ""
   if (!existsSync(dir)) return out

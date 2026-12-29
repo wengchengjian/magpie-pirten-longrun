@@ -261,31 +261,32 @@ test("脱敏递归覆盖工具、元数据与调用参数，并保留 Magpie 占
   assert.equal(result.body.input[1].call_id, "ts1")
   assert.equal(result.body.metadata.note, "client_secret=[REDACTED_VALUE]")
   assert.equal(result.body.metadata.api_key, "[REDACTED_VALUE]")
-  assert.equal(result.body.metadata.authorization, "[REDACTED_VALUE]")
+  assert.equal(Object.hasOwn(result.body.metadata, "authorization"), false)
   assert.equal(result.body.metadata.access_token, "[REDACTED_VALUE]")
   assert.equal(result.body.metadata.client_secret, safe)
-  assert.equal(result.body.metadata.proxy_authorization.includes(safe), true)
-  assert.equal(result.body.metadata.proxy_authorization.includes("[REDACTED_VALUE]"), true)
+  assert.equal(Object.hasOwn(result.body.metadata, "proxy_authorization"), false)
   assert.equal(result.body.metadata.passphrase, "[REDACTED_VALUE]")
   const parsed = JSON.parse(result.body.input[4].content[0].text)
   assert.equal(parsed.path, "keep-this-field")
   assert.equal(parsed.mode, "keep")
-  assert.equal(parsed.authorization, "Bearer [REDACTED_TOKEN]")
-  assert.equal(parsed["proxy-authorization"], "Basic [REDACTED_TOKEN]")
+  assert.equal(Object.hasOwn(parsed, "authorization"), false)
+  assert.equal(Object.hasOwn(parsed, "proxy-authorization"), false)
   assert.equal(parsed.note, "token=[REDACTED_VALUE]")
   assert.equal(parsed.passphrase, "[REDACTED_VALUE]")
   assert.equal(parsed.cookie, "[" + "REDACTED_HEADER" + "]")
   assert.equal(result.body.input[5].content[0].text, "Cookie: [" + "REDACTED_HEADER" + "]")
   const stringInput = redactResponsesBody({ input: "Bearer " + bearerSecret, metadata: { token: tokenSecret } })
-  assert.equal(stringInput.body.input, "Bearer [REDACTED_TOKEN]")
+  assert.equal(stringInput.body.input, "[" + "REDACTED_HEADER" + "]")
   assert.equal(stringInput.body.metadata.token, "[REDACTED_VALUE]")
+  assert.equal(/"authorization"\s*:/i.test(text), false)
+  assert.equal(/\bbearer\b/i.test(text), false)
 })
 
 test("onProvider 对字符串 input 也会脱敏并保留折叠能力", () => {
   const secret = ["api", "secret", "1234"].join("-")
   const body = { instructions: "api_key=" + secret, input: "Bearer " + secret, metadata: { token: secret } }
   const result = onProvider(body, { protocol: "responses", provider: { id: "pirten-longrun" }, options: {} })
-  assert.equal(result.input, "Bearer [REDACTED_TOKEN]")
+  assert.equal(result.input, "[" + "REDACTED_HEADER" + "]")
   assert.equal(result.instructions, "api_key=[REDACTED_VALUE]")
   assert.equal(result.metadata.token, "[REDACTED_VALUE]")
 })
@@ -492,6 +493,29 @@ test("本地摘要连续压缩保留首条任务和最近要求，含标题总�
   assert.ok(repeated.length <= 80000)
 })
 
+test("受限本地摘要保留首条任务、最新要求与中间失败行并保持有界", () => {
+  const summary = buildCompactionSummary([
+    message("user", "FIRST_ANCHOR " + "constraint ".repeat(3000)),
+    message("assistant", "MIDDLE_DECISION keep the parser"),
+    {
+      type: "function_call_output",
+      call_id: "failed_parser",
+      output: "Exit code: 1\n" + "trace ".repeat(1500)
+        + "\nFAILED parser.test.mjs: P17_TIMEOUT_IN_MIDDLE\n" + "detail ".repeat(2000),
+    },
+    message("user", "LATEST_ANCHOR " + "request ".repeat(3000)),
+    message("assistant", "LAST_REPLY " + "conclusion ".repeat(2500)),
+  ], undefined, 12000)
+  for (const marker of [
+    "FIRST_ANCHOR",
+    "MIDDLE_DECISION keep the parser",
+    "P17_TIMEOUT_IN_MIDDLE",
+    "LATEST_ANCHOR",
+    "LAST_REPLY",
+  ]) assert.ok(summary.includes(marker), marker)
+  assert.ok(summary.length <= 12000)
+})
+
 test("本地摘要保留原生助手决策及工具证据，排除媒体和敏感文本", () => {
   const summary = buildCompactionSummary([
     message("user", "TASK"),
@@ -507,6 +531,7 @@ test("本地摘要保留原生助手决策及工具证据，排除媒体和敏�
   for (const marker of ["DECISION_ONE", "run_checks", "START_CHECKS", "END_CHECKS", "FAILED suite", "CURRENT_STATUS"]) {
     assert.ok(summary.includes(marker), marker)
   }
+  assert.equal(summary.split("FAILED suite").length, 2)
   assert.doesNotMatch(summary, /NOT_FOR_SUMMARY|opaque_ref/)
   assert.ok(summary.length <= 80000)
 })
@@ -622,4 +647,49 @@ test("重复 AGENTS.md 不阻断折叠，不同子目录 AGENTS.md 保留，普�
   assert.equal(folded.input[1].content[0].text.includes("请帮我修改 AGENTS.md"), true)
   assert.ok(folded.input.some((item) => item === subAgents))
   assert.equal(countModelTurns(folded.input), 14)
+})
+
+test("认证头定义整段移除，普通权限比较与原生占位符保留", () => {
+  const open = String.fromCharCode(123).repeat(2)
+  const close = String.fromCharCode(125).repeat(2)
+  const native = open + "API_KEY" + "_" + "a2b3c4d5" + close
+  const bearerSecret = ["bearer", "secret", "1234"].join("-")
+  const basicSecret = ["Basic", "Secret", "123456"].join("")
+  const headerLines = [
+    "before",
+    "Authorization: Bearer " + bearerSecret,
+    "Proxy-Authorization: Basic " + basicSecret,
+    'headers.set("Authorization",',
+    '  "Bearer " + ' + native + ")",
+    "curl -H 'authorization: Bearer $TOKEN'",
+    "const authorizationStatus = true",
+    "Authorization policies",
+    "after",
+  ].join("\n")
+  const jsonLine = JSON.stringify({
+    headers: { Authorization: "Bearer " + bearerSecret, Accept: "application/json" },
+    status: 200,
+    note: "Authorization policies",
+  })
+  const body = {
+    input: [
+      { type: "function_call_output", output: headerLines },
+      { type: "function_call_output", output: jsonLine },
+    ],
+  }
+  const result = redactResponsesBody(body).body
+  const output = result.input[0].output
+  assert.equal(/authorization["']?\s*[:=]/i.test(output), false)
+  assert.equal(/\bbearer\b/i.test(output), false)
+  assert.equal(/\bbasic\b/i.test(output), false)
+  assert.equal(output.includes(bearerSecret), false)
+  assert.equal(output.includes(basicSecret), false)
+  assert.equal(output.split(native).length - 1, 1)
+  assert.equal(output.includes("const authorizationStatus = true"), true)
+  assert.equal(output.includes("Authorization policies"), true)
+  const parsed = JSON.parse(result.input[1].output)
+  assert.equal(Object.hasOwn(parsed.headers, "Authorization"), false)
+  assert.equal(parsed.headers.Accept, "application/json")
+  assert.equal(parsed.status, 200)
+  assert.equal(parsed.note, "Authorization policies")
 })

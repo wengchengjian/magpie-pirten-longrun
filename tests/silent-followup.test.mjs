@@ -506,7 +506,8 @@ test("前台撞 401/403 立即熔断并清空待发静默队列，直到后续�
   })
 })
 
-test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间健康状态互相隔离", async () => {
+test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间健康状态互相隔离", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() })
   const dir = await mkdtemp(join(tmpdir(), "pirten-silent-multi-"))
   const originalFetch = globalThis.fetch
   try {
@@ -550,14 +551,15 @@ test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间
 
     await sendRequest(loaderA.fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "a-1" }, { stream: false })
     await sendRequest(loaderB.fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "b-1" }, { stream: false })
-    await sleep(15)
+    await new Promise(setImmediate)
     // Two consecutive 503s on Account A trip Account A only
     failA = true
     assert.equal((await sendRequest(loaderA.fetch, makeToolHistory(2), { "session-id": "a-err-1" }, { stream: false })).status, 503)
     assert.equal((await sendRequest(loaderA.fetch, makeToolHistory(2), { "session-id": "a-err-2" }, { stream: false })).status, 503)
 
-    assert.equal(await waitFor(() => followupsByKey.length === 1, 1000), true)
-    await sleep(120)
+    // Advance past both the idle timer and the cooldown to catch a delayed send from A.
+    context.mock.timers.tick(450)
+    await new Promise(setImmediate)
     assert.equal(followupsByKey.length, 1)
     assert.match(followupsByKey[0], /sk-pirten-account-B/)
   } finally {
