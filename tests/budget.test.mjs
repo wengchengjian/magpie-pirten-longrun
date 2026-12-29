@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { enforceTokenBudget, estimateTokens, planToolPreviews } from "../src/budget.mjs"
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, buildCompactionSummary, sanitizeCheckpoints } from "../src/continuation.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, buildCompactionSummary, countModelTurns, sanitizeCheckpoints } from "../src/continuation.mjs"
 
 function heavy(turns = 40, chars = 8000) {
   const input = [{ role: "user", content: "RULE: keep src/project-alpha and all constraints" }]
@@ -276,7 +276,7 @@ test("最后一次工具输出超大时保留首末任务、推理与原生配�
   const original = input[3].output + "END_OF_OUTPUT"
   input[3].output = original
   const result = enforceTokenBudget(input)
-  assert.ok(result.tokens <= 170_000, `tokens ${result.tokens}`)
+  assert.ok(result.tokens <= 200_000, `tokens ${result.tokens}`)
   assert.ok(JSON.stringify(result.input).includes(input[0].content))
   assert.equal(result.input.at(-1), input.at(-1))
   assert.equal(result.input.find((item) => item.type === "reasoning"), reasoning)
@@ -399,6 +399,24 @@ test("预算裁剪原样保留 Codex AGENTS.md 指令消息，不将其揉入检
   assert.deepEqual(result.input[0], agents)
   assert.ok(result.input[1].content[0].text.startsWith(CHECKPOINT_HEADER))
   assert.equal(result.input[1].content[0].text.includes("Keep global constraints."), false)
+  assertPairs(result.input)
+})
+
+test("默认 200K 预算不提前裁剪 185K 会话，超预算时优先保住至少 14 轮尾部避免跌破 15 轮合格线", () => {
+  const medium = heavy(30, 18_000)
+  const mediumTokens = estimateTokens(medium)
+  assert.ok(mediumTokens > 170_000 && mediumTokens < 200_000, `expected 170K-200K, got ${mediumTokens}`)
+  const untouched = enforceTokenBudget(medium)
+  assert.equal(untouched.changed, false)
+  assert.equal(untouched.input, medium)
+
+  // 46 heavy turns with huge tool outputs: raw 14 tail turns exceed 200K, so older tail tool outputs
+  // should be excerpted rather than slashing visible model turns below 14 (14 + current reply = 15).
+  const huge46 = heavy(46, 48_000)
+  const result = enforceTokenBudget(huge46)
+  assert.equal(result.changed, true)
+  assert.ok(result.tokens <= 200_000, `tokens ${result.tokens}`)
+  assert.ok(countModelTurns(result.input) >= 14, `expected >= 14 retained model turns, got ${countModelTurns(result.input)}`)
   assertPairs(result.input)
 })
 

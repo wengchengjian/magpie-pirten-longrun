@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Magpie provider plugin for continuing Pirten Responses conversations past its 100-call, 100-turn, and 250K-context limits.",
   "type": "module",
   "main": "./index.mjs",
@@ -49,7 +49,7 @@
       "compactionModel": "openkodo/deepseek-v4.1-flash-1214",
       "compactionEffort": "",
       "compactionPrompt": "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any critical data, examples, or references needed to continue\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work.",
-      "maxInputTokens": 170000,
+      "maxInputTokens": 200000,
       "qualityRepairModel": "pirten-longrun/gpt-6.3-astra",
       "qualityRepairEffort": "low",
       "qualityRepairPrompt": "请基于刚才的结论，用不超过 200 字中文回答：最值得优先验证的一项风险是什么、应如何验证。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
@@ -62,7 +62,10 @@
         "请基于刚才的排查结果，用不超过 200 字中文指出：并发、重试或异常路径上最可能潜藏的一处隐患是什么、为什么。不要调用工具，不要读写文件，不要提交，也不要访问网络。"
       ],
       "qualityRepairPromptPrefix": "[quality-repair]",
-      "qualityRepairTimeoutMs": 120000
+      "qualityRepairTimeoutMs": 120000,
+      "silentFollowupMode": "off",
+      "silentFollowupIdleMs": 45000,
+      "silentFollowupMinAssistants": 14
     }
   },
   "scripts": {

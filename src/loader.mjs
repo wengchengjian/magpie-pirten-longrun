@@ -12,6 +12,7 @@ import {
   identityKey, rewriteRequestForAlias, sessionHash,
 } from "./continuity.mjs"
 import { normalizeOptions, parseCompactionModel } from "./options.mjs"
+import { createSilentFollowupScheduler } from "./silent-followup.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
@@ -410,6 +411,46 @@ export function createLoader({ store, options = {} } = {}) {
   const budgets = new Map()
   const prefixes = new Map()
 
+  const silentFollowup = createSilentFollowupScheduler({
+    mode: pluginOptions.silentFollowupMode,
+    idleMs: pluginOptions.silentFollowupIdleMs,
+    minAssistants: pluginOptions.silentFollowupMinAssistants,
+    prompts: pluginOptions.qualityRepairPrompts,
+    timeoutMs: pluginOptions.qualityRepairTimeoutMs,
+    pickPrompt: typeof options.pickSilentFollowupPrompt === "function"
+      ? options.pickSilentFollowupPrompt
+      : undefined,
+    async dispatch({ alias, url, headers, body, getAuth, timeoutMs }) {
+      const latestAuth = await getAuth()
+      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) return
+      const redacted = redactResponsesBody(body, redactOptions).body
+      const rewritten = rewriteRequestForAlias({
+        headers,
+        body: redacted,
+        alias,
+        clearTurnState: false,
+      })
+      stripCompactionMetadataHeaders(rewritten.headers)
+      const outHeaders = cleanHeaders(rewritten.headers, latestAuth.key, { json: true })
+      const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
+      const res = await globalThis.fetch(url, {
+        method: "POST",
+        headers: outHeaders,
+        body: JSON.stringify(rewritten.body),
+        redirect: "manual",
+        signal,
+      })
+      if (res?.body) {
+        const reader = res.body.getReader()
+        try {
+          while (!(await reader.read()).done) {}
+        } finally {
+          try { reader.releaseLock() } catch {}
+        }
+      }
+    },
+  })
+
   const pruneBudgets = () => {
     const cutoff = Date.now() - BUDGET_TTL_MS
     for (const [key, row] of budgets) if (row.until < cutoff) budgets.delete(key)
@@ -600,110 +641,134 @@ export function createLoader({ store, options = {} } = {}) {
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
     const scope = `${sessionHash(String(current.key))}\0${identity}`
-    const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
-    let prepared = prepareBody(original, recovery)
-    let callRetries = 0
-    let turnRetried = false
-    let contextRetries = 0
-    let vaultRetries = 0
-    let compactionRetries = 0
-    let reasoningRetries = 0
-    let sensitiveRetries = 0
-    const reservation = store.reserve(scope)
-    let alias = reservation.alias
-    let clearTurnState = reservation.rotated
+    const releaseRequest = silentFollowup.beginRequest(scope)
+    try {
+      const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
+      let prepared = prepareBody(original, recovery)
+      let callRetries = 0
+      let turnRetried = false
+      let contextRetries = 0
+      let vaultRetries = 0
+      let compactionRetries = 0
+      let reasoningRetries = 0
+      let sensitiveRetries = 0
+      const reservation = store.reserve(scope)
+      let alias = reservation.alias
+      let clearTurnState = reservation.rotated
 
-    const rotate = () => {
-      const next = store.reserve(scope, { force: true, previousAlias: alias })
-      alias = next.alias
-      clearTurnState = true
-    }
+      const rotate = () => {
+        const next = store.reserve(scope, { force: true, previousAlias: alias })
+        alias = next.alias
+        clearTurnState = true
+      }
 
-    const refreshAuth = async () => {
-      current = await getAuth()
-      return Boolean(current && current.type === "api" && nonempty(current.key))
-    }
+      const refreshAuth = async () => {
+        current = await getAuth()
+        return Boolean(current && current.type === "api" && nonempty(current.key))
+      }
 
-    for (;;) {
-      const rewritten = rewriteRequestForAlias({
-        headers: shape.headers,
-        body: prepared,
-        alias,
-        clearTurnState,
-      })
-      stripCompactionMetadataHeaders(rewritten.headers)
-      const headers = cleanHeaders(rewritten.headers, current.key, { json: true })
-      let response
-      try {
-        response = await globalThis.fetch(shape.url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(rewritten.body),
-          redirect: "manual",
-          signal: shape.signal,
+      for (;;) {
+        const rewritten = rewriteRequestForAlias({
+          headers: shape.headers,
+          body: prepared,
+          alias,
+          clearTurnState,
         })
-      } catch (error) {
-        return transportFailure(error, shape.signal)
-      }
+        stripCompactionMetadataHeaders(rewritten.headers)
+        const headers = cleanHeaders(rewritten.headers, current.key, { json: true })
+        let response
+        try {
+          response = await globalThis.fetch(shape.url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(rewritten.body),
+            redirect: "manual",
+            signal: shape.signal,
+          })
+        } catch (error) {
+          return transportFailure(error, shape.signal)
+        }
 
-      const contentType = (response.headers.get("content-type") ?? "").toLowerCase()
-      let inspected
-      try {
-        inspected = contentType.includes("text/event-stream")
-          ? await inspectStream(response, { peek: true, startupTimeoutMs: streamStartupTimeoutMs })
-          : response.ok
-            ? { response, limit: null }
-            : await probeNonStream(response)
-      } catch (error) {
-        if (shape.signal?.aborted) throw error
-        return errorResponse("Pirten request failed before a reply arrived.", 503, "upstream_unavailable")
-      }
+        const contentType = (response.headers.get("content-type") ?? "").toLowerCase()
+        let inspected
+        try {
+          inspected = contentType.includes("text/event-stream")
+            ? await inspectStream(response, { peek: true, startupTimeoutMs: streamStartupTimeoutMs })
+            : response.ok
+              ? { response, limit: null }
+              : await probeNonStream(response)
+        } catch (error) {
+          if (shape.signal?.aborted) throw error
+          return errorResponse("Pirten request failed before a reply arrived.", 503, "upstream_unavailable")
+        }
 
-      if (response.ok && inspected.truncated) {
+        if (response.ok && inspected.truncated) {
+          if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
+          if (shape.signal?.aborted) throw shape.signal.reason ?? new Error("request aborted")
+          return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
+        }
+        if (!inspected.limit) {
+          if (response.ok && silentFollowup.isEligible({
+            scope,
+            source,
+            input: rewritten.body.input,
+            rawInput: original.input,
+          })) {
+            return silentFollowup.wrapResponse({
+              response: inspected.response,
+              contentType,
+              scope,
+              alias,
+              url: shape.url,
+              headers: shape.headers,
+              body: rewritten.body,
+              getAuth,
+            })
+          }
+          return inspected.response
+        }
         if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
-        if (shape.signal?.aborted) throw shape.signal.reason ?? new Error("request aborted")
-        return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
-      }
-      if (!inspected.limit) return inspected.response
-      if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
-      const kind = inspected.limit
+        const kind = inspected.limit
 
-      if (kind === "vault_invalid") {
-        if (vaultRetries >= MAX_VAULT_RETRIES) return boundaryResponse(kind)
-        vaultRetries++
-        recovery.vaultRecovery = true
-      } else if (kind === "reasoning_incomplete") {
-        if (reasoningRetries >= MAX_REASONING_RETRIES) return boundaryResponse(kind)
-        reasoningRetries++
-        recovery.vaultRecovery = true
-      } else if (kind === "compaction_unsupported") {
-        if (compactionRetries >= MAX_COMPACTION_RETRIES) return boundaryResponse(kind)
-        compactionRetries++
-      } else if (kind === "sensitive_blocked") {
-        if (sensitiveRetries >= MAX_SENSITIVE_RETRIES) return boundaryResponse(kind)
-        sensitiveRetries++
-        recovery.sensitiveRecovery = true
-      } else if (kind === "call_100") {
-        if (callRetries >= MAX_CALL_RETRIES) return boundaryResponse(kind)
-        callRetries++
-      } else if (kind === "turn_100") {
-        if (turnRetried) return boundaryResponse(kind)
-        turnRetried = true
-        recovery.forceTurns = 4
-      } else if (kind === "context_250k") {
-        if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
-        contextRetries++
-        const learned = tightenBudget(scope, estimateTokens(prepared))
-        recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), learned))
-        recovery.forceTurns = turnRetried || contextRetries > 1 ? 4 : 8
-      } else {
-        return boundaryResponse(kind)
+        if (kind === "vault_invalid") {
+          if (vaultRetries >= MAX_VAULT_RETRIES) return boundaryResponse(kind)
+          vaultRetries++
+          recovery.vaultRecovery = true
+        } else if (kind === "reasoning_incomplete") {
+          if (reasoningRetries >= MAX_REASONING_RETRIES) return boundaryResponse(kind)
+          reasoningRetries++
+          recovery.vaultRecovery = true
+        } else if (kind === "compaction_unsupported") {
+          if (compactionRetries >= MAX_COMPACTION_RETRIES) return boundaryResponse(kind)
+          compactionRetries++
+        } else if (kind === "sensitive_blocked") {
+          if (sensitiveRetries >= MAX_SENSITIVE_RETRIES) return boundaryResponse(kind)
+          sensitiveRetries++
+          recovery.sensitiveRecovery = true
+        } else if (kind === "call_100") {
+          if (callRetries >= MAX_CALL_RETRIES) return boundaryResponse(kind)
+          callRetries++
+        } else if (kind === "turn_100") {
+          if (turnRetried) return boundaryResponse(kind)
+          turnRetried = true
+          recovery.forceTurns = 4
+        } else if (kind === "context_250k") {
+          if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
+          contextRetries++
+          const learned = tightenBudget(scope, estimateTokens(prepared))
+          recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), learned))
+          recovery.forceTurns = turnRetried || contextRetries > 1 ? 4 : 8
+        } else {
+          return boundaryResponse(kind)
+        }
+        if (kind === "call_100" || kind === "turn_100" || kind === "context_250k") rotate()
+        if (kind !== "call_100" && kind !== "compaction_unsupported") prepared = prepareBody(original, recovery)
+        if (!(await refreshAuth())) {
+          return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
+        }
       }
-      if (kind === "call_100" || kind === "turn_100" || kind === "context_250k") rotate()
-      if (kind !== "call_100" && kind !== "compaction_unsupported") prepared = prepareBody(original, recovery)
-      if (!(await refreshAuth())) {
-        return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
-      }
+    } finally {
+      releaseRequest()
     }
   }
 

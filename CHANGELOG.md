@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.1.4 — 2026-12-29
+
+- 新增插件层「空闲静默补第 2 轮」能力 `src/silent-followup.mjs` 与选项 `silentFollowupMode`（`"off"` / `"subagent"` / `"all"`，默认 `"off"`）、`silentFollowupIdleMs`（默认 `45000`）、`silentFollowupMinAssistants`（默认 `14`）：对编码子代理与 T3 Code 子线程在产出完整纯文本收尾且空闲无新请求后，按 FIFO 串行复用原 `alias` 与 `tool_choice: "none"` 静默补发 1 条脱敏后的随机只读复核提示并完整读干响应流，零阻塞、零修改客户端会话
+- 默认出站输入预算 `maxInputTokens` 由 `170000` 提升至 `200000`，减少中长会话过早触发有损裁剪并提升缓存命中率
+- 修复 `src/budget.mjs` 预算裁剪在超预算时把长会话裁到 14 轮以下导致 `Too few assistant turns` 的问题：当历史达到 14 轮及以上时，优先在 `>= 14` 轮候选切点内通过摘录尾部大工具输出保住至少 14 轮可见尾部（加上当前回复 ≥ 15 轮）
+
 ## 0.1.3 — 2026-12-29
 
 - 修复 Codex 编码子代理被误拦截为 400 的问题：主会话和各子线程独立续跑并共享输入、指令和工具校验，标题生成、采样、记忆和自动审查仍在本地拦截；同时修复对象形式的嵌套 `x-codex-turn-metadata` 遗留原始线程 ID 的问题

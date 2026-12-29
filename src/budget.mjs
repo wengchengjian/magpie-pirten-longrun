@@ -330,12 +330,13 @@ function flatten(items) {
 
 export function enforceTokenBudget(input, {
   overheadTokens = 0,
-  maxTokens = 170_000,
+  maxTokens = 200_000,
   targetTokens,
   maxTailTurns = 40,
+  minTailTurns = 14,
 } = {}) {
   if (!Array.isArray(input)) return { input, changed: false, tokens: overheadTokens + estimateTokens(input), protectedRanges: [] }
-  const max = Math.max(4000, Math.floor(Number(maxTokens) || 170_000))
+  const max = Math.max(4000, Math.floor(Number(maxTokens) || 200_000))
   const total = overheadTokens + estimateTokens(input)
   const ranges = historyRanges(input)
   const protectedRanges = crossInstructionRanges(input)
@@ -350,7 +351,7 @@ export function enforceTokenBudget(input, {
     const cost = estimateTokens(segment)
     const room = Math.max(0, max - (tokens - cost))
     if (cost <= room) continue
-    const trimmed = trimSegment(segment, room, targetTokens, maxTailTurns)
+    const trimmed = trimSegment(segment, room, targetTokens, maxTailTurns, minTailTurns)
     const savings = cost - estimateTokens(trimmed)
     if (savings <= 0) continue
     for (let index = cursor; index < start; index++) next.push(input[index])
@@ -364,18 +365,20 @@ export function enforceTokenBudget(input, {
   return { input: result, changed: true, tokens: overheadTokens + estimateTokens(result), protectedRanges: crossInstructionRanges(result) }
 }
 
-function trimSegment(input, max, targetTokens, maxTailTurns) {
+function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns = 14) {
   const flattened = flatten(input)
   const flat = flattened.flat
   const meta = flattened.meta
   const n = flat.length
   const lines = new Array(n)
   const itemTokens = new Array(n)
+  const compactItemTokens = new Float64Array(n)
   const archiveEnd = meta.findLastIndex(Boolean) + 1
   const pending = new Set()
   const runStarts = []
   const prefixLines = new Float64Array(n + 1)
   const suffixItems = new Float64Array(n + 1)
+  const compactSuffixItems = new Float64Array(n + 1)
   for (let index = 0; index < n; index++) {
     const item = flat[index]
     lines[index] = archiveLines(item, meta[index])
@@ -383,6 +386,14 @@ function trimSegment(input, max, targetTokens, maxTailTurns) {
     for (const line of lines[index]) prefixLines[index + 1] += estimateTokens(JSON.stringify(line))
     if (index < archiveEnd) continue
     itemTokens[index] = estimateTokens([item])
+    if (isToolOutput(item)) {
+      const compact = item.type === "tool_search_output"
+        ? { ...item, tools: archiveItem(item).tools }
+        : { ...item, output: truncateContent(item.output, TOOL_HEAD, TOOL_TAIL, "tool output excerpted for context budget") }
+      compactItemTokens[index] = Math.min(itemTokens[index], estimateTokens([compact]))
+    } else {
+      compactItemTokens[index] = itemTokens[index]
+    }
     if (!pending.size && isModel(item) && (index === archiveEnd || !isModel(flat[index - 1]))) {
       runStarts.push(index)
     }
@@ -391,7 +402,10 @@ function trimSegment(input, max, targetTokens, maxTailTurns) {
     if (isToolOutput(item)) pending.delete(id)
     else if (["function_call", "custom_tool_call", "local_shell_call", "tool_search_call"].includes(item.type)) pending.add(id)
   }
-  for (let index = n - 1; index >= archiveEnd; index--) suffixItems[index] = suffixItems[index + 1] + itemTokens[index]
+  for (let index = n - 1; index >= archiveEnd; index--) {
+    suffixItems[index] = suffixItems[index + 1] + itemTokens[index]
+    compactSuffixItems[index] = compactSuffixItems[index + 1] + compactItemTokens[index]
+  }
 
   const targetInput = Math.min(Math.floor(max * 0.72), targetTokens ?? Infinity)
   const makeCheckpoint = (text) => ({
@@ -400,22 +414,53 @@ function trimSegment(input, max, targetTokens, maxTailTurns) {
     content: [{ type: "input_text", text: CHECKPOINT_HEADER + text + CHECKPOINT_FOOTER }],
   })
   const wrapperTokens = estimateTokens([makeCheckpoint("")])
+  const firstUser = flat.findIndex((item) => item?.role === "user")
+  const lastUser = flat.findLastIndex((item) => item?.role === "user")
+  const lineCost = (index) => prefixLines[index + 1] - prefixLines[index]
+  const pinnedCostAt = (cut) => {
+    let cost = 0
+    if (firstUser >= 0 && firstUser < cut) cost += lineCost(firstUser)
+    if (lastUser > firstUser && lastUser < cut) cost += lineCost(lastUser)
+    return cost
+  }
   const costAt = (cut) => prefixLines[cut] + wrapperTokens + suffixItems[cut]
   const candidates = runStarts.slice(-maxTailTurns)
   if (!candidates.length) candidates.push(archiveEnd)
-  let best = candidates[candidates.length - 1]
-  for (const cut of candidates) {
+  const floorTurns = Math.max(1, Math.min(Math.floor(Number(minTailTurns) || 1), candidates.length))
+  const qualityCandidates = candidates.slice(0, candidates.length - floorTurns + 1)
+
+  let best = null
+  for (const cut of qualityCandidates) {
     if (costAt(cut) <= targetInput) {
       best = cut
       break
     }
   }
-  if (costAt(best) > targetInput) {
-    for (const cut of candidates) if (costAt(cut) < costAt(best)) best = cut
+  if (best === null) {
+    for (const cut of qualityCandidates) {
+      if (costAt(cut) <= max) {
+        best = cut
+        break
+      }
+    }
   }
-  const firstUser = flat.findIndex((item) => item?.role === "user")
-  const lastUser = flat.findLastIndex((item) => item?.role === "user")
-  const lineCost = (index) => prefixLines[index + 1] - prefixLines[index]
+  if (best === null && qualityCandidates.length) {
+    const floorCut = qualityCandidates[qualityCandidates.length - 1]
+    const compactFloor = (floorCut ? wrapperTokens + 200 : 0) + pinnedCostAt(floorCut) + compactSuffixItems[floorCut]
+    if (compactFloor <= max) best = floorCut
+  }
+  if (best === null) {
+    best = candidates[candidates.length - 1]
+    for (const cut of candidates) {
+      if (costAt(cut) <= targetInput) {
+        best = cut
+        break
+      }
+    }
+    if (costAt(best) > targetInput) {
+      for (const cut of candidates) if (costAt(cut) < costAt(best)) best = cut
+    }
+  }
   const omitted = {
     omitted_records: flattened.omitted + best,
     first_source: null,

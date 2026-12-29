@@ -9,30 +9,30 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | npm 包名 | `magpie-pirten-longrun` |
-| 当前版本 | `0.1.3` |
+| 当前版本 | `0.1.4` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | 参数化压缩/质量补全配置，并固定质量补轮次与批量高质量切片脚本 |
 
 ## 二、当前状态（2026-12-29）
 
 ```text
-分支        main（工作区改动未提交）
-版本        0.1.3
-本批新增    src/options.mjs · src/agent-sessions.mjs · scripts/quality-repair.mjs · scripts/quality-slices.mjs · tests/options.test.mjs · tests/agent-sessions.test.mjs · tests/quality-repair.test.mjs · tests/quality-slices.test.mjs
+分支        main（本地工作区含 v0.1.4 静默补轮次与 200K/14 轮裁剪底线改动）
+版本        0.1.4
+本批新增    src/silent-followup.mjs · tests/silent-followup.test.mjs
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 9 个 |
-| `tests/` | 10 个 / 197 条（`node --test` 全过） |
+| `src/` 模块 | 10 个 |
+| `tests/` | 11 个 / 207 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS.md 坑表 | 41 条 |
 
-本批合并编码子代理独立会话隔离（`a284958`：放行编码子代理并按子线程独立轮换，继续在本地拦截标题/采样/记忆/审查等后台任务，并修复对象形式嵌套 `x-codex-turn-metadata` 的线程 ID 改写），把 Magpie 插件 Options、环境变量和 CLI 接到同一组参数，并在 `src/continuation.mjs`（同步惠及 `src/budget.mjs`）的长会话折叠与预算裁剪中新增 Codex `AGENTS.md` 指令消息保护（`isAgentsInstruction` / `agentsInstructionKey`：首次出现的各份 `# AGENTS.md instructions ... <INSTRUCTIONS>` 保留在检查点之外、多轮再次折叠不被揉丢，重复副本正常归档且不影响 `hasInstructions` 系统指令校验），并新增共享多 Agent 适配层 `src/agent-sessions.mjs`（兼容 `codex`、`claude`、`opencode` v1+v2 SQLite、`pi`、`dsh` 多帧 `.jsonl.zstd`、`zcode` SQLite、`qoder-cn`、`qoder`、`qoderwork`、`qwenwork`、`workbuddy`、`antigravity`、`gemini` 共 13 类客户端）：压缩默认 `local`，显式设为 `model` 时经本机 Magpie 网关调用非 Pirten 摘要模型；质量补全严格限制为 Pirten 自有模型（默认 `pirten-longrun/gpt-6.3-astra`，6 条内置只读提示随机抽取 + `[quality-repair]` 前缀），`quality-repair.mjs` 支持 `--scan-local`（含中途切模逐段计轮、`--any-model` 跨模型候选筛选、`--max-assistants` 限幅）、`--direct` 与 4 类原生 CLI 续跑（`codex`/`claude`/`opencode`/`pi`）及只读客户端安全跳过。`quality-slices.mjs` 支持 Codex 原生切分与 `--client all` 多 Agent 规范化切分及 `--verify` 落盘校验。
+本批（`0.1.4`）新增方案 A 插件层空闲静默补轮次能力 `src/silent-followup.mjs`（默认 `silentFollowupMode: "off"`，支持 `"subagent"` 覆盖 Codex 编码子代理与 T3 Code 子线程及 `"all"` 覆盖全部单轮长会话；零阻塞被动 SSE/JSON 捕获完整纯文本收尾，空闲 `silentFollowupIdleMs` 且无同会话新请求/前台在飞请求时按 FIFO 串行复用同一 `alias` 与 `tool_choice: "none"` 静默补发 1 条脱敏随机只读复核提示并读干流），并将默认出站输入预算 `maxInputTokens` 从 `170000` 提升至 `200000`、在 `src/budget.mjs` 新增 `minTailTurns = 14` 保底与尾部大工具输出优先摘录策略，防止长会话裁剪后跌破 15 轮合格线。
 
-已验证（0.1.3 工作区）：
+已验证（0.1.4 工作区）：
 
-- `node --test tests/*.test.mjs`：197 通过 / 0 失败；
+- `node --test tests/*.test.mjs`：207 通过 / 0 失败；
 - `node scripts/quality-slices.mjs --verify`：20 个切片全部通过落盘一致性与质量校验；
 - `node scripts/check.mjs .`：45 通过 / 0 失败；
 - `check-error-codes`、`check-ua`、`privacy-scan`：通过；
