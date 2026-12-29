@@ -136,6 +136,7 @@ test("countRealUserTurns 与 isSubagentLike 准确区分真实用户与包装/T3
   assert.equal(countRealUserTurns([agents, t3Prompt, { role: "user", content: "第二轮追问" }]), 2)
   assert.equal(isSubagentLike({}, [agents, t3Prompt]), true)
   assert.equal(isSubagentLike({ subagent: true }, [{ role: "user", content: "普通子任务" }]), true)
+  assert.equal(isSubagentLike({ subagent: true, guardian: true }, [{ role: "user", content: "自动审批" }]), false)
   assert.equal(isSubagentLike({}, [agents, { role: "user", content: "主会话任务" }]), false)
 })
 
@@ -261,6 +262,41 @@ test("subagent 模式覆盖 T3 Code 子线程但不触碰普通主会话；all �
     assert.equal(await waitFor(() => sent.length === 2), true)
     assert.equal(sent[1].prompt_cache_key, sent[0].prompt_cache_key)
   })
+})
+
+test("Guardian 请求在 subagent 与 all 静默补轮次模式下都不触发追加审查", async () => {
+  for (const mode of ["subagent", "all"]) {
+    await withLoader({ silentFollowupMode: mode }, async ({ fetch }) => {
+      const sent = []
+      globalThis.fetch = async (_url, init) => {
+        sent.push(JSON.parse(init.body))
+        return Response.json({
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "{\"outcome\":\"allow\"}" }] }],
+        })
+      }
+      const response = await sendRequest(
+        fetch,
+        makeToolHistory(14, "Parent history and pending command: gh issue list"),
+        {
+          "x-openai-subagent": "guardian",
+          "x-codex-guardian": "reviewer",
+        },
+        {
+          client_metadata: {
+            "x-codex-turn-metadata": JSON.stringify({
+              thread_source: "guardian_review",
+              turn_trigger: "guardian_review",
+              thread_id: "guardian-1",
+            }),
+          },
+        },
+      )
+      assert.equal(response.status, 200)
+      await sleep(100)
+      assert.equal(sent.length, 1)
+    })
+  }
 })
 
 test("空闲窗口内收到同会话新请求时自动取消静默补轮次，避免历史分叉", async () => {
