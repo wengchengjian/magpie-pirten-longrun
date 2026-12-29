@@ -27,7 +27,7 @@ const ZERO_USAGE = Object.freeze({ input_tokens: 0, output_tokens: 0, total_toke
 const INTERNAL_SUMMARY_METADATA = "magpie_pirten_summary"
 const INTERNAL_SUMMARY_HEADER = "x-pirten-longrun-summary"
 const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425"
-const MAIN_SESSION_ONLY = "LongRun 仅接收主会话和子代理的编码请求。请为标题生成、采样、记忆和审查等后台任务选择其他模型。"
+const MAIN_SESSION_ONLY = "LongRun 仅接收主会话和子代理的编码请求（包括结构化 Guardian 自动审批）。标题生成、采样、记忆和普通审查等后台任务请选择其他模型；自动审批如需独立模型，请在 Magpie Agents 页面配置，或将 approvals_reviewer 设为 user。"
 const SENSITIVE_RETRY_PATTERN = {
   pattern: "(^|[^A-Za-z0-9])([A-Za-z0-9_+/=-]{24,})(?=$|[^A-Za-z0-9])",
   flags: "g",
@@ -75,20 +75,38 @@ function requestSource(headers, body) {
   const sources = [metadataObject(body.client_metadata), metadataObject(body.metadata), Object.fromEntries(headers)]
     .flatMap(meta => [metadataObject(meta?.["x-codex-turn-metadata"]), meta])
     .filter(Boolean)
-  const agentKinds = sources.flatMap(meta => [meta["x-openai-subagent"], meta.subagent_kind]).filter(nonempty)
-  const tasks = sources.flatMap(meta => [meta.thread_source, meta.request_kind]).filter(nonempty)
+  const subagentHeaders = sources.map(meta => meta["x-openai-subagent"]).filter(nonempty)
+  const subagentKinds = sources.map(meta => meta.subagent_kind).filter(nonempty)
+  const agentKinds = [...subagentHeaders, ...subagentKinds]
+  const threadSources = sources.map(meta => meta.thread_source).filter(nonempty)
+  const requestKinds = sources.map(meta => meta.request_kind).filter(nonempty)
+  const tasks = [...threadSources, ...requestKinds]
+  const triggers = sources.map(meta => meta.turn_trigger).filter(nonempty)
+  const guardianKinds = sources.map(meta => meta["x-codex-guardian"]).filter(nonempty)
+  const isGuardianSubagent = kind => ["guardian", "guardian_review"].includes(kind.trim())
+  const guardian = threadSources.some(kind => kind.trim() === "guardian_review")
+    || triggers.some(kind => kind.trim() === "guardian_review")
+    || guardianKinds.some(kind => kind.trim() === "reviewer")
+  const backgroundAgent = subagentKinds.some(kind => !SUBAGENT_KINDS.has(kind.trim()))
+    || subagentHeaders.some(kind => !SUBAGENT_KINDS.has(kind.trim()) && !(guardian && isGuardianSubagent(kind)))
+  const backgroundTask = requestKinds.some(kind => BACKGROUND_KINDS.has(kind.trim()))
+    || threadSources.some(kind => kind.trim() !== "guardian_review" && BACKGROUND_KINDS.has(kind.trim()))
+  const backgroundGuardian = guardianKinds.some(kind => kind.trim() !== "reviewer")
+    || triggers.some(kind => kind.trim().startsWith("guardian_") && kind.trim() !== "guardian_review")
+  const backgroundTrigger = triggers.some(kind => kind.trim() !== "guardian_review" && BACKGROUND_KINDS.has(kind.trim()))
   if (sources.some(meta => BACKGROUND_HEADERS.some(name => nonempty(meta[name])))
-    || agentKinds.some(kind => !SUBAGENT_KINDS.has(kind.trim()))
-    || tasks.some(kind => BACKGROUND_KINDS.has(kind.trim()))) {
+    || backgroundAgent || backgroundTask || backgroundGuardian || backgroundTrigger) {
     return { background: true }
   }
   const childId = headers.get("x-magpie-subagent") || sources.map(meta => meta["x-magpie-subagent"]).find(nonempty)
-  if (!childId && !agentKinds.length && !tasks.some(kind => SUBAGENT_KINDS.has(kind.trim()))) return {}
+  if (!guardian && !childId && !agentKinds.length && !tasks.some(kind => SUBAGENT_KINDS.has(kind.trim()))) return {}
 
   const root = headers.get("x-magpie-session") || headers.get("session-id") || headers.get("session_id")
   const threadId = childId || sources.flatMap(meta => [meta.thread_id, meta["thread-id"]])
     .find(value => nonempty(value) && value.trim() !== root)
-  return { subagent: true, threadId: threadId?.trim() }
+  return guardian
+    ? { guardian: true, subagent: true, threadId: threadId?.trim() }
+    : { subagent: true, threadId: threadId?.trim() }
 }
 
 function hasCodingTool(tools) {

@@ -660,7 +660,160 @@ test("子代理编码任务通过同一套输入、指令和工具校验", async
   })
 })
 
-test("标题、采样、记忆和审查请求在本地停止，子代理标记不能覆盖后台用途", async () => {
+test("Codex 自动审批 Guardian 以独立只读子代理放行，并与主会话隔离别名", async () => {
+  await withPlugin(async ({ loader, dir }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      seen.push({ headers: new Headers(init.headers), body })
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "{\"outcome\":\"allow\"}" }] }],
+      })
+    }
+    const metadata = {
+      thread_source: "guardian_review",
+      turn_trigger: "guardian_review",
+      thread_id: "guardian-thread",
+    }
+    const guardianBody = {
+      instructions: "You are the Codex Guardian approval reviewer. Assess the requested action and return JSON.",
+      input: [
+        { type: "developer", content: [{ type: "input_text", text: "Filesystem is read-only. Assess only; do not mutate files." }] },
+        { type: "additional_tools", tools: [{ type: "namespace", name: "functions", tools: [
+          { type: "function", name: "exec", parameters: { type: "object" } },
+          { type: "function", name: "exec_command", parameters: { type: "object" } },
+        ] }] },
+        { role: "user", content: "Parent history and pending command: gh issue list" },
+      ],
+      tools: [],
+      reasoning: { effort: "low" },
+      text: {
+        format: {
+          type: "json_schema",
+          name: "guardian_review",
+          strict: false,
+          schema: {
+            type: "object",
+            required: ["outcome", "risk_level", "user_authorization", "rationale"],
+            properties: {
+              outcome: { type: "string" },
+              risk_level: { type: "string" },
+              user_authorization: { type: "string" },
+              rationale: { type: "string" },
+            },
+          },
+        },
+      },
+    }
+    const guardianHeaders = {
+      "x-openai-subagent": "guardian",
+      "x-codex-guardian": "reviewer",
+      "thread-id": "session-root",
+    }
+    const guardianExtra = {
+      ...guardianBody,
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify(metadata) },
+    }
+
+    const rootInput = conversation(1)
+    assert.equal((await send(loader, rootInput, { "thread-id": "session-root" })).status, 200)
+    const firstGuardian = await send(loader, guardianBody.input, guardianHeaders, guardianExtra)
+    assert.equal(firstGuardian.status, 200)
+    assert.match((await firstGuardian.json()).output[0].content[0].text, /"outcome":"allow"/)
+    const secondGuardian = await send(loader, guardianBody.input, guardianHeaders, guardianExtra)
+    assert.equal(secondGuardian.status, 200)
+    const mainAgain = await send(loader, [...rootInput, { role: "user", content: "continue" }], { "thread-id": "session-root" })
+    assert.equal(mainAgain.status, 200)
+
+    assert.equal(seen.length, 4)
+    assert.equal(seen[1].body.prompt_cache_key, seen[2].body.prompt_cache_key)
+    assert.notEqual(seen[1].body.prompt_cache_key, seen[0].body.prompt_cache_key)
+    assert.equal(seen[3].body.prompt_cache_key, seen[0].body.prompt_cache_key)
+    assert.equal(seen[1].body.text.format.schema.properties.outcome.type, "string")
+    assert.equal(seen[1].body.input.some(item => item.type === "additional_tools"), true)
+    assert.equal(seen[1].headers.has("x-codex-guardian"), true)
+
+    const state = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    assert.equal(Object.keys(state.sessions).length, 2)
+  })
+})
+
+test("Guardian 兼容各版本来源标记，并与普通后台用途冲突时仍本地拦截", async () => {
+  await withPlugin(async ({ loader, dir }) => {
+    const fetched = []
+    globalThis.fetch = async (_url, init) => {
+      fetched.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = conversation(1)
+    const cases = [
+      { headers: { "x-codex-guardian": "reviewer" }, metadata: {} },
+      { headers: { "x-codex-turn-metadata": JSON.stringify({ thread_source: "guardian_review" }) }, metadata: {} },
+      { headers: {}, metadata: { thread_source: "guardian_review" } },
+      { headers: {}, metadata: { turn_trigger: "guardian_review" } },
+      { headers: {}, metadata: { thread_source: "guardian_review" }, clientSubagent: "guardian" },
+    ]
+    for (const { headers, metadata, clientSubagent } of cases) {
+      const clientMetadata = { "x-codex-turn-metadata": { thread_id: "guardian-thread", ...metadata } }
+      if (clientSubagent) clientMetadata["x-openai-subagent"] = clientSubagent
+      const response = await send(loader, input, headers, { client_metadata: clientMetadata })
+      assert.equal(response.status, 200)
+    }
+    assert.equal(fetched.length, 5)
+    assert.equal(new Set(fetched.map(body => body.prompt_cache_key)).size, 1)
+    assert.ok(await readFile(join(dir, "sessions.json"), "utf8"))
+
+    const before = fetched.length
+    for (const [headers, extra] of [
+      [{ "x-openai-subagent": "guardian", "x-openai-memgen-request": "1" }, { metadata: { thread_source: "guardian_review" } }],
+      [{ "x-codex-guardian": "reviewer", "x-openai-subagent": "unknown_job" }, { metadata: { thread_source: "guardian_review" } }],
+      [{ "x-codex-guardian": "reviewer" }, { client_metadata: { thread_source: "guardian_review", request_kind: "review" } }],
+      [{ "x-codex-guardian": "reviewer" }, { client_metadata: { thread_source: "guardian_review", request_kind: "thread_title" } }],
+      [{ "x-codex-guardian": "reviewer" }, { metadata: { thread_source: "memory_consolidation", turn_trigger: "guardian_review" } }],
+      [{ "x-codex-guardian": "reviewer" }, { metadata: { thread_source: "guardian_review", turn_trigger: "thread_title" } }],
+      [{ "x-openai-subagent": "guardian" }, { metadata: { turn_trigger: "guardian_housekeeper" } }],
+      [{ "x-openai-subagent": "guardian", "x-codex-guardian": "classifier" }, { metadata: { turn_trigger: "guardian_classifier" } }],
+      [{ "x-codex-guardian": "classifier" }, { metadata: { turn_trigger: "guardian_classifier" } }],
+      [{}, { metadata: { turn_trigger: "guardian_housekeeper" } }],
+    ]) {
+      const blocked = await send(loader, input, headers, extra)
+      assert.equal(blocked.status, 400)
+      assert.equal((await blocked.json()).error.code, "invalid_request")
+    }
+    assert.equal(fetched.length, before)
+  })
+})
+
+test("Guardian 仍须通过输入、指令、工具与工具配对校验，失败时不写会话状态", async () => {
+  await withPlugin(async ({ loader, dir }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return Response.json({ status: "completed", output: [] })
+    }
+    const headers = {
+      "x-openai-subagent": "guardian",
+      "x-codex-guardian": "reviewer",
+      "thread-id": "guardian-thread",
+    }
+    const metadata = { client_metadata: { "x-codex-turn-metadata": { thread_source: "guardian_review", turn_trigger: "guardian_review" } } }
+    for (const [input, overrides, hint] of [
+      [[], {}, /输入/],
+      [conversation(1), { instructions: undefined }, /指令/],
+      [conversation(1), { tools: [] }, /工具/],
+      [[{ type: "function_call", call_id: "pending", name: "exec_command" }], {}, /工具结果/],
+    ]) {
+      const response = await send(loader, input, headers, { ...metadata, ...overrides })
+      assert.equal(response.status, 400)
+      assert.match((await response.json()).error.message, hint)
+    }
+    assert.equal(calls, 0)
+    await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })
+  })
+})
+
+test("标题、采样、记忆和后台审查请求在本地停止，子代理标记不能覆盖后台用途", async () => {
   await withPlugin(async ({ loader, dir }) => {
     const keys = []
     const inputs = []
@@ -679,6 +832,7 @@ test("标题、采样、记忆和审查请求在本地停止，子代理标记�
       [{ "x-openai-codex-luna-reserve": "1" }],
       [{ "x-codex-turn-metadata": JSON.stringify({ thread_source: "thread_title" }) }, { client_metadata: {} }],
       [{}, { client_metadata: { "x-codex-turn-metadata": { thread_source: "thread_sample" } } }],
+      [{}, { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "guardian_review" }) } }],
       [{}, { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ subagent_kind: "guardian_review" }) } }],
       [{}, { metadata: { thread_source: "memory_consolidation" } }],
       [{}, { client_metadata: { thread_source: "subagent", "x-openai-subagent": "review" } }],
@@ -687,7 +841,9 @@ test("标题、采样、记忆和审查请求在本地停止，子代理标记�
     ]) {
       const blocked = await send(loader, conversation(1), headers, { tools: codingTools, ...extra })
       assert.equal(blocked.status, 400)
-      assert.equal((await blocked.json()).error.code, "invalid_request")
+      const payload = await blocked.json()
+      assert.equal(payload.error.code, "invalid_request")
+      assert.match(payload.error.message, /approvals_reviewer/)
     }
     assert.equal(keys.length, 0)
     await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })

@@ -76,6 +76,7 @@ export function countRealUserTurns(input) {
 }
 
 export function isSubagentLike(source, input) {
+  if (source?.guardian) return false
   if (source?.subagent) return true
   if (typeof input === "string") return input.trimStart().startsWith(T3_AGENT_PREFIX)
   if (!Array.isArray(input)) return false
@@ -444,6 +445,7 @@ export function createSilentFollowupScheduler({
 
   const isEligible = ({ scope, accountKey, source, input, rawInput }) => {
     if (disposed || mode === "off" || typeof dispatch !== "function") return false
+    if (source?.guardian) return false
     if (completedScopes.has(scope)) return false
     const blocked = accountBlockedReason(accountKey)
     if (blocked?.tripped) return false
