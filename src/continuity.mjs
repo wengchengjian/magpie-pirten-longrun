@@ -211,11 +211,12 @@ function rootIdentity(headers, body) {
     if (nonempty(value)) return value.trim()
   }
   if (nonempty(body.prompt_cache_key)) return body.prompt_cache_key.trim()
-  for (const key of ["client_metadata", "metadata"]) {
-    const parsed = parseJsonObject(body[key])
-    if (!parsed) continue
-    for (const field of ["session_id", "thread_id", "conversation_id"]) {
-      if (nonempty(parsed.value[field])) return parsed.value[field]
+  const metadata = [parseJsonObject(body.client_metadata)?.value, parseJsonObject(body.metadata)?.value]
+  const turnKey = "x-codex-turn-metadata"
+  const turns = [headers.get(turnKey), ...metadata.map(meta => meta?.[turnKey])]
+  for (const meta of [...metadata, ...turns.map(value => parseJsonObject(value)?.value)]) {
+    for (const field of PRIMARY_ID_KEYS) {
+      if (nonempty(meta?.[field])) return meta[field].trim()
     }
   }
   return inputIdentity(body)
@@ -285,7 +286,10 @@ function validateState(value) {
   }
   for (const [key, row] of Object.entries(value.sessions)) {
     if (!/^[a-f0-9]{64}$/.test(key) || !isObject(row) || !/^[0-9a-f-]{36}$/i.test(row.alias)
-      || !Number.isSafeInteger(row.count) || row.count < 0) {
+      || !Number.isSafeInteger(row.count) || row.count < 0
+      || (row.handoff !== undefined && (!Number.isSafeInteger(row.handoff?.index) || row.handoff.index < 0
+        || !/^[a-f0-9]{64}$/.test(row.handoff.hash)
+        || (row.handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(row.handoff.summaryHash))))) {
       throw new Error("Pirten long-run session state is invalid")
     }
   }
@@ -415,32 +419,44 @@ export function createAliasStore({
     }
   }
 
+  const save = () => {
+    if (!writable) return
+    try {
+      if (atomicSave(file, state)) writes++
+    } catch {
+      // A failed cache write must not break the request path.
+    }
+  }
+
   return {
     file,
     dir,
-    reserve(identity, { force = false, previousAlias = null } = {}) {
+    current(identity) {
+      return state.sessions[sessionHash(identity)]
+    },
+    rememberSummary(identity, alias, summaryHash) {
+      const row = state.sessions[sessionHash(identity)]
+      if (row?.alias !== alias || !row.handoff) return
+      row.handoff = { ...row.handoff, summaryHash }
+      save()
+    },
+    reserve(identity, { force = false, previousAlias = null, handoff } = {}) {
       if (!nonempty(identity)) throw new Error("cannot reserve an empty Pirten session identity")
       const key = sessionHash(identity)
       const old = state.sessions[key]
       // Concurrent failures for one alias share the first replacement.
       const generated = !old || (force && (!previousAlias || old.alias === previousAlias))
       const row = generated
-        ? { alias: randomUUID(), count: 1, lastSeen: now() }
+        ? { alias: randomUUID(), count: 1, lastSeen: now(), handoff }
         : { ...old, count: old.count + 1, lastSeen: now() }
       const sessions = { ...state.sessions }
       delete sessions[key]
       sessions[key] = row
       state = { version: 1, sessions }
       prune()
-      if (writable) {
-        try {
-          if (atomicSave(file, state)) writes++
-        } catch {
-          // A failed cache write must not break the request path.
-        }
-      }
+      save()
       if (generated) rotations++
-      return { alias: row.alias, rotated: generated || force }
+      return { alias: row.alias, rotated: generated || force, handoff: row.handoff }
     },
     get rotations() { return rotations },
     get writes() { return writes },

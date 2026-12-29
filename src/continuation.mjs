@@ -46,6 +46,7 @@ Include:
 
 Be concise, structured, and focused on helping the next LLM seamlessly continue the work.`;
 var COMPACTED_PREFIX = '[Compacted context]\n';
+var SUMMARY_PREFIXES = [COMPACTED_PREFIX.trim(), 'Another language model started to solve this problem', 'Context handoff (full_thread_summary)'];
 var LOCAL_SUMMARY_MAX = 80000;
 var VOLATILE_DEVELOPER_TAGS = [
   'current_time_reminder', 'command_sessions', 'model_switch',
@@ -272,6 +273,40 @@ function isCheckpoint(item) {
     && first.text.indexOf(CHECKPOINT_HEADER) === 0
     && first.text.length >= CHECKPOINT_HEADER.length + CHECKPOINT_FOOTER.length
     && first.text.slice(-CHECKPOINT_FOOTER.length) === CHECKPOINT_FOOTER;
+}
+
+export function compactedSummary(item) {
+  if (!message(item) || item.role !== 'user') return null;
+  var text = readableText(item).trim();
+  if (!SUMMARY_PREFIXES.some(function (prefix) { return text.startsWith(prefix); })) return null;
+  var newline = text.indexOf('\n');
+  return newline < 0 ? '' : text.slice(newline + 1).trim();
+}
+
+export function isRealUserMessage(item) {
+  if (!message(item) || item.role !== 'user' || isCheckpoint(item) || isAgentsInstruction(item)) return false;
+  var text = readableText(item).trim();
+  return Boolean(text) && !isCompactionPrompt(text) && compactedSummary(item) === null && !text.startsWith(CHECKPOINT_HEADER)
+    && !/^<(?:environment_context>|app-context>|permissions|turn_aborted>|skill>|skills_instructions>|subagent_notification>|system-reminder|task-notification>)/.test(text);
+}
+
+// Keep the last two requests and their text replies even when the recent tail is all tool calls.
+export function recentExchanges(input) {
+  var keep = new Set();
+  var reply = -1;
+  var users = 0;
+  for (var i = input.length - 1; i >= 0 && users < 2; i--) {
+    var item = input[i];
+    if (isRealUserMessage(item)) {
+      keep.add(i);
+      if (reply >= 0) keep.add(reply);
+      reply = -1;
+      users++;
+    } else if (reply < 0 && message(item) && item.role === 'assistant' && readableText(item).trim()) {
+      reply = i;
+    }
+  }
+  return keep;
 }
 
 function mediaBlock(block) {
@@ -857,7 +892,7 @@ export function checkpoint(items, options) {
 }
 
 // Process histories on either side of an instruction without moving it into a checkpoint.
-export function historyRanges(input, splitCheckpoints) {
+export function historyRanges(input, splitCheckpoints, exchanges) {
   var counts = Object.create(null);
   var seenAgents = Object.create(null);
   var ranges = [];
@@ -875,13 +910,13 @@ export function historyRanges(input, splitCheckpoints) {
     if (!pending.size) groupStart = i;
     if (own(PAIR_CALLS, item.type)) pending.add(callId(item));
     if (own(CALL_OUTPUTS, item.type)) pending.delete(callId(item));
-    var block = item.role === 'user' && Array.isArray(item.content) && item.content[0];
     var agentsKey = agentsInstructionKey(item);
     var preserveAgents = agentsKey !== null && !seenAgents[agentsKey];
     if (agentsKey !== null) seenAgents[agentsKey] = true;
     if (item.type === 'additional_tools' || item.type === 'compaction' || item.type === 'compaction_summary'
-      || (block && typeof block.text === 'string' && block.text.startsWith(COMPACTED_PREFIX))
+      || compactedSummary(item) !== null
       || (splitCheckpoints && isCheckpoint(item))
+      || (exchanges && exchanges.has(i))
       || preserveAgents
       || (protectedMessage(item) && (i === start || !isRepeatedDeveloper(item, counts)))) {
       if (start < groupStart) ranges.push({ start: start, end: groupStart });
@@ -902,13 +937,17 @@ export function foldResponsesInput(input, rawOptions) {
   var threshold = force ? options.maxRetainedTurns + 1 : options.triggerTurns;
   if (before < threshold) return null;
   input = sanitizeCheckpoints(input);
-  var ranges = historyRanges(input, true);
+  var exchanges = recentExchanges(input);
+  var tailStart = safeFoldCut(input, options.maxRetainedTurns);
+  exchanges.forEach(function (index) {
+    if (index >= tailStart) exchanges.delete(index);
+  });
+  var ranges = historyRanges(input, true, exchanges);
   var priorCheckpoints = input.filter(isCheckpoint).length;
   var output = input.slice();
-  var after = before;
   var keep = options.maxRetainedTurns;
   var foldedItems = 0;
-  for (var i = ranges.length - 1; i >= 0 && after >= threshold; i--) {
+  for (var i = ranges.length - 1; i >= 0; i--) {
     var start = ranges[i].start;
     var segment = input.slice(start, ranges[i].end);
     var turns = countModelTurns(segment);
@@ -920,20 +959,22 @@ export function foldResponsesInput(input, rawOptions) {
       && input[checkpointStart - 1].content.length === 1) checkpointStart--;
     var records = input.slice(checkpointStart, start + cut);
     output.splice(checkpointStart, records.length, checkpoint(records, { priorCheckpoints: priorCheckpoints }));
-    after -= countModelTurns(segment.slice(0, cut));
     foldedItems += cut;
+    if (countModelTurns(output) < threshold) break;
   }
   // When calls straddle instructions, archive both ends in place up to a verified pair boundary.
   if (countModelTurns(output) >= threshold) {
     var stop = safeFoldCut(output, options.maxRetainedTurns);
+    var preserved = recentExchanges(output);
     for (i = 0; i < stop; i++) {
+      if (preserved.has(i)) continue;
       if (!model(output[i]) && !own(CALL_OUTPUTS, output[i].type)) continue;
       output[i] = checkpoint([output[i]], { sourceId: 'c' + (priorCheckpoints + 1) + ':' + i });
       foldedItems++;
     }
   }
   if (!foldedItems) return null;
-  after = countModelTurns(output);
+  var after = countModelTurns(output);
   return {
     input: output,
     beforeTurns: before,

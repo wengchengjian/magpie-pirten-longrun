@@ -1,4 +1,4 @@
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, historyRanges, redactRefs, safeFoldCut } from "./continuation.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, historyRanges, recentExchanges, redactRefs, safeFoldCut } from "./continuation.mjs"
 
 const MAX_ARCHIVE_DEPTH = 6
 const TOOL_HEAD = 250
@@ -333,24 +333,33 @@ export function enforceTokenBudget(input, {
   maxTokens = 200_000,
   targetTokens,
   maxTailTurns = 40,
-  minTailTurns = 14,
+  minTailTurns = 15,
 } = {}) {
   if (!Array.isArray(input)) return { input, changed: false, tokens: overheadTokens + estimateTokens(input), protectedRanges: [] }
   const max = Math.max(4000, Math.floor(Number(maxTokens) || 200_000))
   const total = overheadTokens + estimateTokens(input)
-  const ranges = historyRanges(input)
   const protectedRanges = crossInstructionRanges(input)
   if (total <= max) return { input, changed: false, tokens: total, protectedRanges }
 
-  // Trim older ranges first, counting protected instructions and the other ranges against the same budget.
+  const exchanges = recentExchanges(input)
+  // Oversized requests still need the ordinary head/tail truncation path.
+  for (const index of exchanges) {
+    if (estimateTokens(input[index]) > (max - overheadTokens) / 4) exchanges.delete(index)
+  }
+  const ranges = historyRanges(input, false, exchanges)
+
+  // Give each range a share even when a later tool run alone exceeds the entire budget.
+  const costs = ranges.map(({ start, end }) => estimateTokens(input.slice(start, end)))
+  const flexible = costs.reduce((sum, cost) => sum + cost, 0)
+  const available = Math.max(0, max - (total - flexible))
   const next = []
   let cursor = 0
   let tokens = total
-  for (const { start, end } of ranges) {
-    const segment = input.slice(start, end)
-    const cost = estimateTokens(segment)
-    const room = Math.max(0, max - (tokens - cost))
+  for (const [index, { start, end }] of ranges.entries()) {
+    const cost = costs[index]
+    const room = Math.max(Math.floor(available * cost / flexible), max - (tokens - cost))
     if (cost <= room) continue
+    const segment = input.slice(start, end)
     const trimmed = trimSegment(segment, room, targetTokens, maxTailTurns, minTailTurns)
     const savings = cost - estimateTokens(trimmed)
     if (savings <= 0) continue
@@ -365,7 +374,16 @@ export function enforceTokenBudget(input, {
   return { input: result, changed: true, tokens: overheadTokens + estimateTokens(result), protectedRanges: crossInstructionRanges(result) }
 }
 
-function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns = 14) {
+function compactTailItem(item) {
+  if (item.type === "tool_search_output") return { ...item, tools: archiveItem(item).tools }
+  if (isToolOutput(item)) {
+    return { ...item, output: truncateContent(item.output, TOOL_HEAD, TOOL_TAIL, "tool output excerpted for context budget") }
+  }
+  if (item.role === "assistant") return { ...item, content: truncateContent(item.content, 300, 120) }
+  return item
+}
+
+function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns) {
   const flattened = flatten(input)
   const flat = flattened.flat
   const meta = flattened.meta
@@ -386,14 +404,8 @@ function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns = 14) 
     for (const line of lines[index]) prefixLines[index + 1] += estimateTokens(JSON.stringify(line))
     if (index < archiveEnd) continue
     itemTokens[index] = estimateTokens([item])
-    if (isToolOutput(item)) {
-      const compact = item.type === "tool_search_output"
-        ? { ...item, tools: archiveItem(item).tools }
-        : { ...item, output: truncateContent(item.output, TOOL_HEAD, TOOL_TAIL, "tool output excerpted for context budget") }
-      compactItemTokens[index] = Math.min(itemTokens[index], estimateTokens([compact]))
-    } else {
-      compactItemTokens[index] = itemTokens[index]
-    }
+    const compact = compactTailItem(item)
+    compactItemTokens[index] = compact === item ? itemTokens[index] : Math.min(itemTokens[index], estimateTokens([compact]))
     if (!pending.size && isModel(item) && (index === archiveEnd || !isModel(flat[index - 1]))) {
       runStarts.push(index)
     }
@@ -479,16 +491,13 @@ function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns = 14) 
     fixed += estimateTokens(JSON.stringify(JSON.stringify(omitted))) + 2 * sourceCost
   }
   fixed += pinned
-  for (let index = best; index < n && fixed > max; index++) {
-    const item = flat[index]
-    if (!isToolOutput(item)) continue
-    const compact = item.type === "tool_search_output"
-      ? { ...item, tools: archiveItem(item).tools }
-      : { ...item, output: truncateContent(item.output, TOOL_HEAD, TOOL_TAIL, "tool output excerpted for context budget") }
-    const savings = itemTokens[index] - estimateTokens([compact])
-    if (savings <= 0) continue
-    flat[index] = compact
-    fixed -= savings
+  for (const toolsFirst of [true, false]) {
+    for (let index = best; index < n && fixed > max; index++) {
+      const savings = itemTokens[index] - compactItemTokens[index]
+      if (savings <= 0 || isToolOutput(flat[index]) !== toolsFirst) continue
+      flat[index] = compactTailItem(flat[index])
+      fixed -= savings
+    }
   }
   for (let index = 0; index < n && fixed > max; index++) {
     const item = flat[index]

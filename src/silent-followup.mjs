@@ -1,4 +1,4 @@
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns, isAgentsInstruction } from "./continuation.mjs"
+import { countModelTurns, isRealUserMessage } from "./continuation.mjs"
 
 const MAX_TRACKED_SCOPES = 1024
 const MAX_TRACKED_ACCOUNTS = 256
@@ -9,16 +9,7 @@ const MAX_COOLDOWN_DEFERRALS = 1
 const DEFAULT_COOLDOWN_MS = 60_000
 const DEFAULT_MAX_COOLDOWN_MS = 300_000
 const MAX_RETRY_AFTER_MS = 600_000
-const COMPACTED_PREFIX = "[Compacted context]\n"
 const T3_AGENT_PREFIX = "[T3 Code: the agent in T3 thread "
-
-const NON_USER_WRAPPER_PREFIXES = [
-  "<environment_context>",
-  "<permissions",
-  "<turn_aborted>",
-  "<skill>",
-  "<subagent_notification>",
-]
 
 const TOOL_CALL_TYPES = new Set([
   "function_call",
@@ -47,30 +38,12 @@ function extractItemText(item) {
   return parts.join("\n")
 }
 
-function isCheckpointUser(item) {
-  if (!isObject(item) || item.role !== "user" || !Array.isArray(item.content) || !item.content.length) return false
-  const first = item.content[0]
-  return isObject(first) && first.type === "input_text" && typeof first.text === "string"
-    && first.text.startsWith(CHECKPOINT_HEADER) && first.text.endsWith(CHECKPOINT_FOOTER)
-}
-
-function isSyntheticUserWrapper(item) {
-  if (isAgentsInstruction(item) || isCheckpointUser(item)) return true
-  const trimmed = extractItemText(item).trim()
-  if (!trimmed) return true
-  if (trimmed.startsWith(COMPACTED_PREFIX.trim())) return true
-  return NON_USER_WRAPPER_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
-}
-
 export function countRealUserTurns(input) {
-  if (typeof input === "string") return input.trim() ? 1 : 0
+  if (typeof input === "string") return Number(isRealUserMessage({ role: "user", content: input }))
   if (!Array.isArray(input)) return 0
   let count = 0
   for (const item of input) {
-    if (!isObject(item) || item.role !== "user") continue
-    if (item.type && item.type !== "message") continue
-    if (isSyntheticUserWrapper(item)) continue
-    count++
+    if (isRealUserMessage(item)) count++
   }
   return count
 }
@@ -81,9 +54,7 @@ export function isSubagentLike(source, input) {
   if (typeof input === "string") return input.trimStart().startsWith(T3_AGENT_PREFIX)
   if (!Array.isArray(input)) return false
   for (const item of input) {
-    if (!isObject(item) || item.role !== "user") continue
-    if (item.type && item.type !== "message") continue
-    if (isSyntheticUserWrapper(item)) continue
+    if (!isRealUserMessage(item)) continue
     if (extractItemText(item).trimStart().startsWith(T3_AGENT_PREFIX)) return true
   }
   return false

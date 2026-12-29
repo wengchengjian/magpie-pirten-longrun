@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.1.7 — 2026-12-29
+
+- 修复 #2 中触限换会话后重发旧历史的问题。100 次调用或 100 轮触限时，只在真实用户请求处通过任务摘要交接，工具执行中提示新开会话。250K 重试沿用原会话。
+- 预算裁剪与轮数折叠优先保留最近两次真实问答及最近 15 轮，客户端回传本地或模型生成的摘要后按账号、会话和摘要指纹恢复配对的对话与工具记录。
+- 支持 Codex Guardian 自动审批请求，使用独立会话并保留结构化输出约束（#7）。
+
 ## 0.1.6 — 2026-12-29
 
 - 新增面向用户自有本地仓库的批量 Codex 任务执行器 `scripts/task-runner.mjs`（`npm run task-runner`）：支持手写 `tasks.json` 清单或 `--scan-repos <dir>` 自动发现本地 git 仓库并探测技术栈与测试命令（Node / Rust / Go / Python），内置 `audit`（只读审查）、`tests`（单测补齐）、`hygiene`（警告与异常修复）三套双阶段维护预设，支持 `--exclude`、`--clean-only`、`--out` 导出清单、同仓互斥与跨仓并发 `--concurrency`、可选 `followUpPrompt` / `verifyCmd`、原子断点续跑状态文件、`429` 全局退避、`401/403` 快速熔断以及含 `codex resume <id>` 与 `git diff --stat` 的 Markdown 汇总报告

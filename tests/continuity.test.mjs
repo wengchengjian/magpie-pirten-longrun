@@ -65,6 +65,13 @@ test("会话身份优先 Magpie 根会话，并有首条用户输入 fallback", 
   }).startsWith("fallback:"), true)
 })
 
+test("首条消息被压缩后仍用嵌套 turn metadata 里的稳定线程标识", () => {
+  const metadata = { "x-codex-turn-metadata": JSON.stringify({ thread_id: "stable-thread" }) }
+  assert.equal(identityKey(new Headers(metadata), { input: "start" }), "stable-thread")
+  assert.equal(identityKey(new Headers(), { input: "after summary", client_metadata: metadata }), "stable-thread")
+  assert.equal(identityKey(new Headers({ "x-magpie-session": "root" }), { metadata }), "root")
+})
+
 test("完整改写 Codex 头、正文与嵌套 turn metadata，不残留旧会话 ID", () => {
   const original = "01a2b104-64ad-79f0-9f27-90d5a5fb1ec4"
   const parent = "01a2b104-1111-7000-8000-000000000010"

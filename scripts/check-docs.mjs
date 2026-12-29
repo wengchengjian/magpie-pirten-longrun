@@ -81,7 +81,7 @@ const SKIP_VERSION_CHECK = [
 // ============================================================
 // 检查一 · 文档里指向本仓库的版本号是否等于当前 version
 // ============================================================
-// 判据：**文件里提到本仓库**（含 `magpie-plugin-scaffold`）时，它出现的每个
+// 判据：**文件里提到本仓库**（含 `magpie-pirten-longrun`）时，它出现的每个
 // `#vX.Y.Z` / `@vX.Y.Z` 都必须等于当前版本。别处的版本号（`actions/checkout@v4` 之类）不碰。
 //
 // `--sync` 直接改：把命中的旧版本号替换成当前版本，然后退出 0。
@@ -90,8 +90,8 @@ const SYNC = process.argv.includes("--sync")
 
 ;(() => {
   // 只认两种**紧贴着仓库名**的形态，别的一律不碰：
-  //   A. `magpie-plugin-scaffold#vX.Y.Z` / `magpie-plugin-scaffold@vX.Y.Z`
-  //   B. `magpie-plugin-scaffold/.github/actions/check@vX.Y.Z`（uses: 里的 action 引用）
+  //   A. `magpie-pirten-longrun#vX.Y.Z` / `magpie-pirten-longrun@vX.Y.Z`
+  //   B. `magpie-pirten-longrun/.github/actions/check@vX.Y.Z`（uses: 里的 action 引用）
   //
   // 示例里故意写 `vX.Y.Z` 而不是某个具体版本：写具体版本的话，这段注释自己就会被
   // 本检查判成「过期版本号」，每次发版都要连脚本一起改 —— 那正好是它在抓的病。
@@ -101,8 +101,8 @@ const SYNC = process.argv.includes("--sync")
   // 误判成「文档版本号过期」，PR 第一次跑就红了。这种文件级的粗判据不能用：
   // 一个 workflow 里只要出现一次仓库名，整个文件里的所有版本号都会被牵连。
   const PATTERNS = [
-    /magpie-plugin-scaffold([#@])v(\d+\.\d+\.\d+)/g,
-    /magpie-plugin-scaffold\/[^\s@]*@v(\d+\.\d+\.\d+)/g,
+    /magpie-pirten-longrun([#@])v(\d+\.\d+\.\d+)/g,
+    /magpie-pirten-longrun\/[^\s@]*@v(\d+\.\d+\.\d+)/g,
   ]
   const bad = []
   const synced = []

@@ -166,7 +166,7 @@ auth: {
 
 字段上限、邀请源优先级、以及「`prompts` 为空 ⇒ 手填入口不可达」那个坑：[HOOKS 四之一](./HOOKS.md)。
 
-需要「最新账号 / 指定账号 / 手动邀请码」下拉时，直接使用 [`src/invite-policy.mjs`](./src/invite-policy.mjs)：它分别记住 `latest` / uid / `manual`，在 `ask()` 按账号取码，并给 `authorize()` 同一快照；接线示例见 HOOKS 四之一 5b。不要在 `index.mjs` 再复制一套状态机。
+需要「最新账号 / 指定账号 / 手动邀请码」下拉时，直接使用 [`src/invite-policy.mjs`](https://github.com/MYCF711/magpie-plugin-scaffold/blob/v0.3.15/src/invite-policy.mjs)：它分别记住 `latest` / uid / `manual`，在 `ask()` 按账号取码，并给 `authorize()` 同一快照；接线示例见 HOOKS 四之一 5b。不要在 `index.mjs` 再复制一套状态机。
 
 判据：`node scripts/check.mjs` 的「导出函数返回了钩子」通过；`node --test` 全过。
 
@@ -190,7 +190,7 @@ auth: {
 判据：`node --test` 里的三态测试全过。
 
 官方锚点：[`#provider`](https://usemagpie.ai/docs/zh/plugins#provider) · [`#signin-state`](https://usemagpie.ai/docs/zh/plugins#signin-state)
-细节：[HOOKS 十一](./HOOKS.md) · [src/models.mjs](./src/models.mjs)
+细节：[HOOKS 十一](./HOOKS.md) · [src/models.mjs](https://github.com/MYCF711/magpie-plugin-scaffold/blob/v0.3.15/src/models.mjs)
 
 ---
 
@@ -204,7 +204,7 @@ auth: {
 | `resetsAt` 用厂商原样时间 | 解析失败，窗口不显示 | 先转 ISO |
 | `used` 缺省 | 被当 0% = 满额，空号排到队首 | 必填，有限数字 |
 
-**别自己拼窗口对象 —— 用 [`src/quota.mjs`](./src/quota.mjs) 的构造器：**
+**别自己拼窗口对象 —— 用 [`src/quota.mjs`](https://github.com/MYCF711/magpie-plugin-scaffold/blob/v0.3.15/src/quota.mjs) 的构造器：**
 
 ```js
 import { usage as buildUsage, usageWindow } from "./src/quota.mjs"
