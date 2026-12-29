@@ -417,12 +417,19 @@ export function createLoader({ store, options = {} } = {}) {
     minAssistants: pluginOptions.silentFollowupMinAssistants,
     prompts: pluginOptions.qualityRepairPrompts,
     timeoutMs: pluginOptions.qualityRepairTimeoutMs,
+    cooldownMs: Number(options.silentFollowupCooldownMs) > 0
+      ? Number(options.silentFollowupCooldownMs)
+      : undefined,
+    maxCooldownMs: Number(options.silentFollowupMaxCooldownMs) > 0
+      ? Number(options.silentFollowupMaxCooldownMs)
+      : undefined,
     pickPrompt: typeof options.pickSilentFollowupPrompt === "function"
       ? options.pickSilentFollowupPrompt
       : undefined,
-    async dispatch({ alias, url, headers, body, getAuth, timeoutMs }) {
+    async dispatch({ accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
       const latestAuth = await getAuth()
       if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) return
+      const latestAccountKey = sessionHash(String(latestAuth.key))
       const redacted = redactResponsesBody(body, redactOptions).body
       const rewritten = rewriteRequestForAlias({
         headers,
@@ -433,13 +440,27 @@ export function createLoader({ store, options = {} } = {}) {
       stripCompactionMetadataHeaders(rewritten.headers)
       const outHeaders = cleanHeaders(rewritten.headers, latestAuth.key, { json: true })
       const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
-      const res = await globalThis.fetch(url, {
-        method: "POST",
-        headers: outHeaders,
-        body: JSON.stringify(rewritten.body),
-        redirect: "manual",
-        signal,
+      let res
+      try {
+        res = await globalThis.fetch(url, {
+          method: "POST",
+          headers: outHeaders,
+          body: JSON.stringify(rewritten.body),
+          redirect: "manual",
+          signal,
+        })
+      } catch {
+        silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, { networkError: true })
+        return
+      }
+      silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
+        status: res.status,
+        retryAfter: res.headers?.get?.("retry-after"),
       })
+      if (!res.ok) {
+        if (res?.body) await res.body.cancel().catch(() => {})
+        return
+      }
       if (res?.body) {
         const reader = res.body.getReader()
         try {
@@ -640,7 +661,8 @@ export function createLoader({ store, options = {} } = {}) {
     const identity = identityKey(shape.headers, original, source)
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
-    const scope = `${sessionHash(String(current.key))}\0${identity}`
+    const accountKey = sessionHash(String(current.key))
+    const scope = `${accountKey}\0${identity}`
     const releaseRequest = silentFollowup.beginRequest(scope)
     try {
       const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
@@ -668,6 +690,7 @@ export function createLoader({ store, options = {} } = {}) {
       }
 
       for (;;) {
+        const activeAccountKey = sessionHash(String(current.key))
         const rewritten = rewriteRequestForAlias({
           headers: shape.headers,
           body: prepared,
@@ -686,6 +709,9 @@ export function createLoader({ store, options = {} } = {}) {
             signal: shape.signal,
           })
         } catch (error) {
+          if (!shape.signal?.aborted) {
+            silentFollowup.recordUpstreamOutcome(activeAccountKey, { networkError: true })
+          }
           return transportFailure(error, shape.signal)
         }
 
@@ -699,17 +725,24 @@ export function createLoader({ store, options = {} } = {}) {
               : await probeNonStream(response)
         } catch (error) {
           if (shape.signal?.aborted) throw error
+          silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: 503 })
           return errorResponse("Pirten request failed before a reply arrived.", 503, "upstream_unavailable")
         }
 
         if (response.ok && inspected.truncated) {
           if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
           if (shape.signal?.aborted) throw shape.signal.reason ?? new Error("request aborted")
+          silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: 503 })
           return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
         }
         if (!inspected.limit) {
+          silentFollowup.recordUpstreamOutcome(activeAccountKey, {
+            status: response.status,
+            retryAfter: response.headers.get("retry-after"),
+          })
           if (response.ok && silentFollowup.isEligible({
             scope,
+            accountKey: activeAccountKey,
             source,
             input: rewritten.body.input,
             rawInput: original.input,
@@ -718,6 +751,7 @@ export function createLoader({ store, options = {} } = {}) {
               response: inspected.response,
               contentType,
               scope,
+              accountKey: activeAccountKey,
               alias,
               url: shape.url,
               headers: shape.headers,
