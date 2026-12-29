@@ -9,30 +9,30 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | npm 包名 | `magpie-pirten-longrun` |
-| 当前版本 | `0.1.4` |
+| 当前版本 | `0.1.5` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | 参数化压缩/质量补全配置，并固定质量补轮次与批量高质量切片脚本 |
 
 ## 二、当前状态（2026-12-29）
 
 ```text
-分支        main（本地工作区含 v0.1.4 静默补轮次与 200K/14 轮裁剪底线改动）
-版本        0.1.4
+分支        main（本地工作区含 v0.1.5 错误码冷却与熔断改动）
+版本        0.1.5
 本批新增    src/silent-followup.mjs · tests/silent-followup.test.mjs
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 10 个 |
-| `tests/` | 11 个 / 207 条（`node --test` 全过） |
+| `tests/` | 11 个 / 211 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS.md 坑表 | 41 条 |
 
-本批（`0.1.4`）新增方案 A 插件层空闲静默补轮次能力 `src/silent-followup.mjs`（默认 `silentFollowupMode: "off"`，支持 `"subagent"` 覆盖 Codex 编码子代理与 T3 Code 子线程及 `"all"` 覆盖全部单轮长会话；零阻塞被动 SSE/JSON 捕获完整纯文本收尾，空闲 `silentFollowupIdleMs` 且无同会话新请求/前台在飞请求时按 FIFO 串行复用同一 `alias` 与 `tool_choice: "none"` 静默补发 1 条脱敏随机只读复核提示并读干流），并将默认出站输入预算 `maxInputTokens` 从 `170000` 提升至 `200000`、在 `src/budget.mjs` 新增 `minTailTurns = 14` 保底与尾部大工具输出优先摘录策略，防止长会话裁剪后跌破 15 轮合格线。
+本批（`0.1.5`）在 `src/silent-followup.mjs` 与 `src/loader.mjs` 为空闲静默补轮次补齐按账号（`keyHash`）隔离的错误码冷却与熔断：统一上报前台和静默请求的上游结果，`429` 尊重 `Retry-After` 并指数退避（连续 2 次清空待发队列、队列内即刻刹停），`401`/`403` 与连续 2 次 `5xx`/网络异常立即熔断并清空待发队列直到后续 `200 OK` 自动恢复，多账号健康态互不串号。
 
-已验证（0.1.4 工作区）：
+已验证（0.1.5 工作区）：
 
-- `node --test tests/*.test.mjs`：207 通过 / 0 失败；
+- `node --test tests/*.test.mjs`：211 通过 / 0 失败；
 - `node scripts/quality-slices.mjs --verify`：20 个切片全部通过落盘一致性与质量校验；
 - `node scripts/check.mjs .`：45 通过 / 0 失败；
 - `check-error-codes`、`check-ua`、`privacy-scan`：通过；

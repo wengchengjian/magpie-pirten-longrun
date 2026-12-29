@@ -1,9 +1,14 @@
 import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns, isAgentsInstruction } from "./continuation.mjs"
 
 const MAX_TRACKED_SCOPES = 1024
+const MAX_TRACKED_ACCOUNTS = 256
 const MAX_OBSERVED_SSE_BYTES = 256 * 1024
 const MAX_ASSISTANTS_BEFORE_FOLLOWUP = 98
 const MAX_BUSY_DEFERRALS = 6
+const MAX_COOLDOWN_DEFERRALS = 1
+const DEFAULT_COOLDOWN_MS = 60_000
+const DEFAULT_MAX_COOLDOWN_MS = 300_000
+const MAX_RETRY_AFTER_MS = 600_000
 const COMPACTED_PREFIX = "[Compacted context]\n"
 const T3_AGENT_PREFIX = "[T3 Code: the agent in T3 thread "
 
@@ -286,12 +291,31 @@ function defaultPickPrompt(prompts) {
   return prompts[Math.floor(Math.random() * prompts.length)]
 }
 
+export function parseRetryAfterMs(value, nowMs = Date.now()) {
+  if (value === null || value === undefined) return 0
+  const raw = String(value).trim()
+  if (!raw) return 0
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw)
+    if (!Number.isFinite(seconds) || seconds <= 0) return 0
+    return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(seconds * 1000))
+  }
+  const dateMs = Date.parse(raw)
+  if (!Number.isFinite(dateMs)) return 0
+  const delta = dateMs - nowMs
+  if (delta <= 0) return 0
+  return Math.min(MAX_RETRY_AFTER_MS, delta)
+}
+
 export function createSilentFollowupScheduler({
   mode = "off",
   idleMs = 45_000,
   minAssistants = 14,
   prompts = [],
   timeoutMs = 120_000,
+  cooldownMs = DEFAULT_COOLDOWN_MS,
+  maxCooldownMs = DEFAULT_MAX_COOLDOWN_MS,
+  now = Date.now,
   dispatch,
   pickPrompt = defaultPickPrompt,
 } = {}) {
@@ -299,31 +323,100 @@ export function createSilentFollowupScheduler({
   const scopeEpoch = new Map()
   const inFlightByScope = new Map()
   const timers = new Map()
+  const accountHealth = new Map()
   let activeRequests = 0
   let activeStreams = 0
   let dispatchQueue = Promise.resolve()
   let disposed = false
 
-  const pruneSet = (set) => {
-    while (set.size > MAX_TRACKED_SCOPES) {
+  const pruneSet = (set, limit = MAX_TRACKED_SCOPES) => {
+    while (set.size > limit) {
       const oldest = set.values().next().value
       set.delete(oldest)
     }
   }
 
-  const pruneMap = (map) => {
-    while (map.size > MAX_TRACKED_SCOPES) {
+  const pruneMap = (map, limit = MAX_TRACKED_SCOPES) => {
+    while (map.size > limit) {
       const oldest = map.keys().next().value
       map.delete(oldest)
     }
   }
 
   const clearTimer = (scope) => {
-    const timer = timers.get(scope)
-    if (timer !== undefined) {
-      clearTimeout(timer)
+    const entry = timers.get(scope)
+    if (entry !== undefined) {
+      clearTimeout(entry.timer)
       timers.delete(scope)
     }
+  }
+
+  const clearAccountTimers = (accountKey) => {
+    if (!accountKey) return
+    for (const [scope, entry] of timers) {
+      if (entry.accountKey === accountKey) {
+        clearTimeout(entry.timer)
+        timers.delete(scope)
+      }
+    }
+  }
+
+  const getHealth = (accountKey) => {
+    if (!accountKey) return null
+    let row = accountHealth.get(accountKey)
+    if (!row) {
+      row = { cooldownUntil: 0, tripped: false, rateLimitStreak: 0, serverErrorStreak: 0 }
+      accountHealth.set(accountKey, row)
+      pruneMap(accountHealth, MAX_TRACKED_ACCOUNTS)
+    }
+    return row
+  }
+
+  const recordUpstreamOutcome = (accountKey, { status, retryAfter, networkError } = {}) => {
+    if (!accountKey) return
+    const currentNow = now()
+    const code = Number(status)
+    if (!networkError && Number.isFinite(code) && code >= 200 && code < 300) {
+      accountHealth.delete(accountKey)
+      return
+    }
+    const health = getHealth(accountKey)
+    if (code === 401 || code === 403) {
+      health.tripped = true
+      health.cooldownUntil = Math.max(health.cooldownUntil, currentNow + maxCooldownMs)
+      clearAccountTimers(accountKey)
+      return
+    }
+    if (code === 429) {
+      health.rateLimitStreak = Math.min(4, health.rateLimitStreak + 1)
+      health.serverErrorStreak = 0
+      const base = Math.min(maxCooldownMs, cooldownMs * (2 ** (health.rateLimitStreak - 1)))
+      const retryMs = parseRetryAfterMs(retryAfter, currentNow)
+      const waitMs = Math.min(MAX_RETRY_AFTER_MS, Math.max(base, retryMs))
+      health.cooldownUntil = Math.max(health.cooldownUntil, currentNow + waitMs)
+      if (health.rateLimitStreak >= 2) {
+        clearAccountTimers(accountKey)
+      }
+      return
+    }
+    if (networkError || (Number.isFinite(code) && code >= 500)) {
+      health.serverErrorStreak = Math.min(4, health.serverErrorStreak + 1)
+      health.cooldownUntil = Math.max(health.cooldownUntil, currentNow + cooldownMs)
+      if (health.serverErrorStreak >= 2) {
+        health.tripped = true
+        clearAccountTimers(accountKey)
+      }
+    }
+  }
+
+  const accountBlockedReason = (accountKey) => {
+    if (!accountKey) return null
+    const health = accountHealth.get(accountKey)
+    if (!health) return null
+    if (health.tripped) return { tripped: true, waitMs: 0 }
+    const waitMs = health.cooldownUntil - now()
+    if (waitMs > 0) return { tripped: false, waitMs }
+    return null
   }
 
   const markDone = (scope) => {
@@ -349,9 +442,11 @@ export function createSilentFollowupScheduler({
     }
   }
 
-  const isEligible = ({ scope, source, input, rawInput }) => {
+  const isEligible = ({ scope, accountKey, source, input, rawInput }) => {
     if (disposed || mode === "off" || typeof dispatch !== "function") return false
     if (completedScopes.has(scope)) return false
+    const blocked = accountBlockedReason(accountKey)
+    if (blocked?.tripped) return false
     if (mode === "subagent" && !isSubagentLike(source, rawInput ?? input)) return false
     const realUsers = countRealUserTurns(rawInput ?? input)
     if (realUsers >= 2) {
@@ -364,19 +459,33 @@ export function createSilentFollowupScheduler({
     return true
   }
 
-  const scheduleSend = (ctx, completedOutput, deferrals = 0) => {
+  const scheduleSend = (ctx, completedOutput, busyDeferrals = 0, cooldownDeferrals = 0, customDelayMs = null) => {
     if (disposed || completedScopes.has(ctx.scope)) return
     if (scopeEpoch.get(ctx.scope) !== ctx.epoch) return
+    const preBlocked = accountBlockedReason(ctx.accountKey)
+    if (preBlocked?.tripped) return
     clearTimer(ctx.scope)
-    const delay = deferrals === 0 ? idleMs : Math.min(idleMs, 5_000)
+    const delay = customDelayMs !== null
+      ? Math.max(10, customDelayMs)
+      : busyDeferrals === 0
+        ? idleMs
+        : Math.min(idleMs, 5_000)
     const timer = setTimeout(() => {
       timers.delete(ctx.scope)
       if (disposed || completedScopes.has(ctx.scope)) return
       if (scopeEpoch.get(ctx.scope) !== ctx.epoch) return
       if ((inFlightByScope.get(ctx.scope) ?? 0) > 0) return
+      const blocked = accountBlockedReason(ctx.accountKey)
+      if (blocked?.tripped) return
+      if (blocked && blocked.waitMs > 0) {
+        if (cooldownDeferrals < MAX_COOLDOWN_DEFERRALS) {
+          scheduleSend(ctx, completedOutput, busyDeferrals, cooldownDeferrals + 1, blocked.waitMs)
+        }
+        return
+      }
       if (activeRequests > 0 || activeStreams > 0) {
-        if (deferrals < MAX_BUSY_DEFERRALS) {
-          scheduleSend(ctx, completedOutput, deferrals + 1)
+        if (busyDeferrals < MAX_BUSY_DEFERRALS) {
+          scheduleSend(ctx, completedOutput, busyDeferrals + 1, cooldownDeferrals)
         }
         return
       }
@@ -386,12 +495,16 @@ export function createSilentFollowupScheduler({
           if (disposed || completedScopes.has(ctx.scope)) return
           if (scopeEpoch.get(ctx.scope) !== ctx.epoch) return
           if ((inFlightByScope.get(ctx.scope) ?? 0) > 0) return
+          // Re-check health right before sending so a 429/401/5xx from an earlier queued item halts the rest.
+          const queuedBlocked = accountBlockedReason(ctx.accountKey)
+          if (queuedBlocked) return
           const promptText = String(pickPrompt(prompts) ?? "").trim()
           if (!promptText) return
           markDone(ctx.scope)
           const followupBody = buildFollowupBody(ctx.body, completedOutput, promptText)
           await dispatch({
             scope: ctx.scope,
+            accountKey: ctx.accountKey,
             alias: ctx.alias,
             url: ctx.url,
             headers: ctx.headers,
@@ -403,17 +516,17 @@ export function createSilentFollowupScheduler({
         .catch(() => {})
     }, delay)
     timer.unref?.()
-    timers.set(ctx.scope, timer)
+    timers.set(ctx.scope, { timer, accountKey: ctx.accountKey })
   }
 
-  const wrapResponse = ({ response, contentType, scope, alias, url, headers, body, getAuth }) => {
+  const wrapResponse = ({ response, contentType, scope, accountKey, alias, url, headers, body, getAuth }) => {
     const epoch = scopeEpoch.get(scope) ?? 0
-    const ctx = { scope, epoch, alias, url, headers: new Headers(headers), body, getAuth }
+    const ctx = { scope, accountKey, epoch, alias, url, headers: new Headers(headers), body, getAuth }
     const onFinish = (payload) => {
       if (disposed || scopeEpoch.get(scope) !== epoch) return
       const output = extractCompletedFinalOutput(payload)
       if (!output) return
-      scheduleSend(ctx, output, 0)
+      scheduleSend(ctx, output, 0, 0)
     }
     if (contentType.includes("text/event-stream")) {
       return observeSseCompletion(response, {
@@ -427,14 +540,19 @@ export function createSilentFollowupScheduler({
 
   const dispose = () => {
     disposed = true
-    for (const timer of timers.values()) clearTimeout(timer)
+    for (const entry of timers.values()) clearTimeout(entry.timer)
     timers.clear()
   }
 
   return {
     beginRequest,
+    recordUpstreamOutcome,
     isEligible,
     wrapResponse,
+    accountState: (accountKey) => {
+      const health = accountHealth.get(accountKey)
+      return health ? { ...health } : null
+    },
     pendingCount: () => timers.size,
     flushQueue: () => dispatchQueue,
     dispose,

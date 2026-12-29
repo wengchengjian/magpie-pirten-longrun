@@ -11,6 +11,7 @@ import {
   countRealUserTurns,
   extractCompletedFinalOutput,
   isSubagentLike,
+  parseRetryAfterMs,
 } from "../src/silent-followup.mjs"
 
 const ENDPOINT = "https://free.pirten.com/v1/responses"
@@ -379,4 +380,152 @@ test("多个子代理同时收尾时串行排队发送静默补轮次，不并�
     assert.equal(await waitFor(() => followupCount === 3, 2000), true)
     assert.equal(maxConcurrentFollowups, 1)
   })
+})
+
+test("parseRetryAfterMs 支持秒数、HTTP 日期与上限钳制", () => {
+  assert.equal(parseRetryAfterMs("30"), 30_000)
+  assert.equal(parseRetryAfterMs("9999"), 600_000)
+  assert.equal(parseRetryAfterMs("0"), 0)
+  assert.equal(parseRetryAfterMs("invalid"), 0)
+  const now = Date.parse("2026-12-29T10:00:00Z")
+  assert.equal(parseRetryAfterMs("Tue, 29 Dec 2026 10:00:45 GMT", now), 45_000)
+  assert.equal(parseRetryAfterMs("Tue, 29 Dec 2026 09:59:00 GMT", now), 0)
+})
+
+test("队列中首个静默补轮次撞 429 时立即刹停后续排队子代理，不连环撞限流", async () => {
+  await withLoader({
+    silentFollowupMode: "subagent",
+    silentFollowupIdleMs: 25,
+    silentFollowupCooldownMs: 500,
+  }, async ({ fetch }) => {
+    let followupCalls = 0
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") {
+        followupCalls++
+        return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "2" },
+        })
+      }
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "子任务完成。" }] }],
+      })
+    }
+
+    await Promise.all([
+      sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "rl-1" }, { stream: false }),
+      sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "rl-2" }, { stream: false }),
+      sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "rl-3" }, { stream: false }),
+    ])
+
+    assert.equal(await waitFor(() => followupCalls === 1, 1000), true)
+    await sleep(120)
+    assert.equal(followupCalls, 1)
+  })
+})
+
+test("前台撞 401/403 立即熔断并清空待发静默队列，直到后续前台 200 OK 才恢复", async () => {
+  await withLoader({
+    silentFollowupMode: "subagent",
+    silentFollowupIdleMs: 70,
+    silentFollowupCooldownMs: 300,
+  }, async ({ fetch }) => {
+    let followupCalls = 0
+    let failNextAuth = false
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") {
+        followupCalls++
+        return Response.json({
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        })
+      }
+      if (failNextAuth) {
+        failNextAuth = false
+        return new Response(JSON.stringify({ error: { message: "unauthorized" } }), { status: 401 })
+      }
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+
+    // Subagent 1 finishes and enters 70ms idle wait
+    await sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "auth-1" }, { stream: false })
+    await sleep(20)
+    // Another foreground request hits 401 -> trips account breaker & clears pending timer
+    failNextAuth = true
+    const authErr = await sendRequest(fetch, makeToolHistory(2), { "session-id": "main-err" }, { stream: false })
+    assert.equal(authErr.status, 401)
+    await sleep(120)
+    assert.equal(followupCalls, 0)
+
+    // Subsequent foreground 200 OK clears circuit breaker -> new subagent works again
+    const okRes = await sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "auth-2" }, { stream: false })
+    assert.equal(okRes.status, 200)
+    assert.equal(await waitFor(() => followupCalls === 1, 1000), true)
+  })
+})
+
+test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间健康状态互相隔离", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-silent-multi-"))
+  const originalFetch = globalThis.fetch
+  try {
+    const store = createAliasStore({ stateDir: dir })
+    const makeLoader = createLoader({
+      store,
+      options: {
+        silentFollowupMode: "subagent",
+        silentFollowupIdleMs: 50,
+        silentFollowupMinAssistants: 14,
+        silentFollowupCooldownMs: 400,
+        pickSilentFollowupPrompt: () => FIXED_PROMPT,
+      },
+    })
+    const keyA = "sk-pirten-account-A"
+    const keyB = "sk-pirten-account-B"
+    const loaderA = await makeLoader(async () => ({ type: "api", key: keyA }))
+    const loaderB = await makeLoader(async () => ({ type: "api", key: keyB }))
+
+    const followupsByKey = []
+    let failA = false
+    globalThis.fetch = async (_url, init) => {
+      const headers = new Headers(init.headers)
+      const auth = headers.get("authorization") || ""
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") {
+        followupsByKey.push(auth)
+        return Response.json({
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        })
+      }
+      if (failA && auth.includes(keyA)) {
+        return new Response("upstream down", { status: 503 })
+      }
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+
+    await sendRequest(loaderA.fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "a-1" }, { stream: false })
+    await sendRequest(loaderB.fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "b-1" }, { stream: false })
+    await sleep(15)
+    // Two consecutive 503s on Account A trip Account A only
+    failA = true
+    assert.equal((await sendRequest(loaderA.fetch, makeToolHistory(2), { "session-id": "a-err-1" }, { stream: false })).status, 503)
+    assert.equal((await sendRequest(loaderA.fetch, makeToolHistory(2), { "session-id": "a-err-2" }, { stream: false })).status, 503)
+
+    assert.equal(await waitFor(() => followupsByKey.length === 1, 1000), true)
+    await sleep(120)
+    assert.equal(followupsByKey.length, 1)
+    assert.match(followupsByKey[0], /sk-pirten-account-B/)
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(dir, { recursive: true, force: true })
+  }
 })
