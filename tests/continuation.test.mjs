@@ -261,31 +261,32 @@ test("脱敏递归覆盖工具、元数据与调用参数，并保留 Magpie 占
   assert.equal(result.body.input[1].call_id, "ts1")
   assert.equal(result.body.metadata.note, "client_secret=[REDACTED_VALUE]")
   assert.equal(result.body.metadata.api_key, "[REDACTED_VALUE]")
-  assert.equal(result.body.metadata.authorization, "[REDACTED_VALUE]")
+  assert.equal(Object.hasOwn(result.body.metadata, "authorization"), false)
   assert.equal(result.body.metadata.access_token, "[REDACTED_VALUE]")
   assert.equal(result.body.metadata.client_secret, safe)
-  assert.equal(result.body.metadata.proxy_authorization.includes(safe), true)
-  assert.equal(result.body.metadata.proxy_authorization.includes("[REDACTED_VALUE]"), true)
+  assert.equal(Object.hasOwn(result.body.metadata, "proxy_authorization"), false)
   assert.equal(result.body.metadata.passphrase, "[REDACTED_VALUE]")
   const parsed = JSON.parse(result.body.input[4].content[0].text)
   assert.equal(parsed.path, "keep-this-field")
   assert.equal(parsed.mode, "keep")
-  assert.equal(parsed.authorization, "Bearer [REDACTED_TOKEN]")
-  assert.equal(parsed["proxy-authorization"], "Basic [REDACTED_TOKEN]")
+  assert.equal(Object.hasOwn(parsed, "authorization"), false)
+  assert.equal(Object.hasOwn(parsed, "proxy-authorization"), false)
   assert.equal(parsed.note, "token=[REDACTED_VALUE]")
   assert.equal(parsed.passphrase, "[REDACTED_VALUE]")
   assert.equal(parsed.cookie, "[" + "REDACTED_HEADER" + "]")
   assert.equal(result.body.input[5].content[0].text, "Cookie: [" + "REDACTED_HEADER" + "]")
   const stringInput = redactResponsesBody({ input: "Bearer " + bearerSecret, metadata: { token: tokenSecret } })
-  assert.equal(stringInput.body.input, "Bearer [REDACTED_TOKEN]")
+  assert.equal(stringInput.body.input, "[" + "REDACTED_HEADER" + "]")
   assert.equal(stringInput.body.metadata.token, "[REDACTED_VALUE]")
+  assert.equal(/"authorization"\s*:/i.test(text), false)
+  assert.equal(/\bbearer\b/i.test(text), false)
 })
 
 test("onProvider 对字符串 input 也会脱敏并保留折叠能力", () => {
   const secret = ["api", "secret", "1234"].join("-")
   const body = { instructions: "api_key=" + secret, input: "Bearer " + secret, metadata: { token: secret } }
   const result = onProvider(body, { protocol: "responses", provider: { id: "pirten-longrun" }, options: {} })
-  assert.equal(result.input, "Bearer [REDACTED_TOKEN]")
+  assert.equal(result.input, "[" + "REDACTED_HEADER" + "]")
   assert.equal(result.instructions, "api_key=[REDACTED_VALUE]")
   assert.equal(result.metadata.token, "[REDACTED_VALUE]")
 })
@@ -445,6 +446,25 @@ test("本地压缩摘要保留旧检查点中的助手结论与工具证据", ()
   assert.match(summary, /invalid_vault_reference/)
   assert.match(summary, /LAST_REPLY current state/)
   assert.equal(summary.split("USER_GOAL").length, 2)
+})
+
+test("脱敏保留工具参数和结构化输出中的认证字段声明，诊断仅统计命中片段", () => {
+  const schema = {
+    type: "object", required: ["Authorization"],
+    properties: { Authorization: { type: "string" } },
+  }
+  const line = "Authorization: " + "example-value"
+  const body = {
+    tools: [{ type: "function", name: "inspect", parameters: schema }],
+    text: { format: { type: "json_schema", name: "result", schema } },
+    input: [{ type: "function_call_output", call_id: "test", output: "before\n" + line + "\nafter" }],
+  }
+  const hits = []
+  const result = redactResponsesBody(body, {}, hits).body
+  assert.deepEqual(result.tools, body.tools)
+  assert.deepEqual(result.text, body.text)
+  assert.equal(result.input[0].output.includes("example-value"), false)
+  assert.deepEqual(hits, ["input[0].output HEADER(" + line.length + ")"])
 })
 
 test("本地摘要和普通出站请求都遮盖短敏感词与工具参数中的短凭据", () => {
@@ -622,4 +642,49 @@ test("重复 AGENTS.md 不阻断折叠，不同子目录 AGENTS.md 保留，普�
   assert.equal(folded.input[1].content[0].text.includes("请帮我修改 AGENTS.md"), true)
   assert.ok(folded.input.some((item) => item === subAgents))
   assert.equal(countModelTurns(folded.input), 14)
+})
+
+test("认证头定义整段移除，普通权限比较与原生占位符保留", () => {
+  const open = String.fromCharCode(123).repeat(2)
+  const close = String.fromCharCode(125).repeat(2)
+  const native = open + "API_KEY" + "_" + "a2b3c4d5" + close
+  const bearerSecret = ["bearer", "secret", "1234"].join("-")
+  const basicSecret = ["Basic", "Secret", "123456"].join("")
+  const headerLines = [
+    "before",
+    "Authorization: Bearer " + bearerSecret,
+    "Proxy-Authorization: Basic " + basicSecret,
+    'headers.set("Authorization",',
+    '  "Bearer " + ' + native + ")",
+    "curl -H 'authorization: Bearer $TOKEN'",
+    "const authorizationStatus = true",
+    "Authorization policies",
+    "after",
+  ].join("\n")
+  const jsonLine = JSON.stringify({
+    headers: { Authorization: "Bearer " + bearerSecret, Accept: "application/json" },
+    status: 200,
+    note: "Authorization policies",
+  })
+  const body = {
+    input: [
+      { type: "function_call_output", output: headerLines },
+      { type: "function_call_output", output: jsonLine },
+    ],
+  }
+  const result = redactResponsesBody(body).body
+  const output = result.input[0].output
+  assert.equal(/authorization["']?\s*[:=]/i.test(output), false)
+  assert.equal(/\bbearer\b/i.test(output), false)
+  assert.equal(/\bbasic\b/i.test(output), false)
+  assert.equal(output.includes(bearerSecret), false)
+  assert.equal(output.includes(basicSecret), false)
+  assert.equal(output.split(native).length - 1, 1)
+  assert.equal(output.includes("const authorizationStatus = true"), true)
+  assert.equal(output.includes("Authorization policies"), true)
+  const parsed = JSON.parse(result.input[1].output)
+  assert.equal(Object.hasOwn(parsed.headers, "Authorization"), false)
+  assert.equal(parsed.headers.Accept, "application/json")
+  assert.equal(parsed.status, 200)
+  assert.equal(parsed.note, "Authorization policies")
 })

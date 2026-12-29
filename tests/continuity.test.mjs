@@ -18,11 +18,18 @@ test("三类 Pirten 限制识别准确", () => {
 })
 
 test("上游敏感内容拦截可识别，普通 invalid_request 不误判", () => {
+  assert.equal(classifyErrorBody(JSON.stringify({ error: { code: "sensitive_blocked" } }), { status: 400 }), "sensitive_blocked")
+  assert.equal(classifyLimit("", "sensitive_config_missing"), null)
   const blocked = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
+  const headerBlocked = "Magpie Pirten 长程 LongRun: 当前请求包含接口认证头代码（如 Authorization: Bearer ...），为避免隐私与合规校验冲突，平台不转发含认证头代码的请求；请避开该文件/代码片段或新开会话继续（本次不扣额度、不影响通过率）"
   assert.equal(classifyLimit(blocked), "sensitive_blocked")
+  assert.equal(classifyLimit(headerBlocked), "sensitive_blocked")
   assert.equal(classifyLimit("invalid field"), null)
   assert.equal(classifyErrorBody(JSON.stringify({
     error: { type: "invalid_request_error", message: blocked },
+  }), { status: 400 }), "sensitive_blocked")
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: headerBlocked },
   }), { status: 400 }), "sensitive_blocked")
 })
 

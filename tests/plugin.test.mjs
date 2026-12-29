@@ -509,6 +509,31 @@ test("敏感内容拦截原会话重试一次，并保持出站脱敏", async ()
   }, {}, "pirten-test-key")
 })
 
+test("认证头拦截按敏感内容重试一次，首次出站即清除认证头代码", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    const authHeaderBlock = "Magpie Pirten 长程 LongRun: 当前请求包含接口认证头代码（如 Authorization: Bearer ...），为避免隐私与合规校验冲突，平台不转发含认证头代码的请求"
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return seen.length === 1 ? jsonError(authHeaderBlock) : Response.json({ status: "completed", output: [] })
+    }
+    const tokenSecret = ["token", "secret", "1234"].join("-")
+    const opaqueToken = "opaque" + "HeaderToken" + "abcdef" + "1234567890"
+    const content = "before\nAuthorization: Bearer " + tokenSecret + "\nheaders.set('Proxy-Authorization',\n  'Bearer " + tokenSecret + "')\nafter " + opaqueToken
+    const response = await send(loader, [{ role: "user", content }], { "session-id": "auth-header-session" })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 2)
+    for (const body of seen) {
+      const text = JSON.stringify(body)
+      assert.equal(/authorization["']?\s*[:=]/i.test(text), false)
+      assert.equal(/\bbearer\b/i.test(text), false)
+      assert.equal(text.includes(tokenSecret), false)
+    }
+    assert.equal(JSON.stringify(seen[0]).includes(opaqueToken), true)
+    assert.equal(JSON.stringify(seen[1]).includes(opaqueToken), false)
+  }, {}, "pirten-test-key")
+})
+
 test("连续报错后重新压缩仍保留已执行的脱敏和引用清理", async () => {
   await withPlugin(async ({ loader }) => {
     const marker = "sampleLongToken" + "ab1".repeat(5)
@@ -529,19 +554,137 @@ test("连续报错后重新压缩仍保留已执行的脱敏和引用清理", as
   })
 })
 
-test("敏感内容拦截持续存在时只重试一次并返回 400", async () => {
+test("敏感拦截只重试有变化的正文，仍失败时只报告本地规则、位置和长度", async () => {
   await withPlugin(async ({ loader }) => {
     let calls = 0
     globalThis.fetch = async () => {
       calls++
       return jsonError(SENSITIVE_BLOCK)
     }
-    const response = await send(loader, [{ role: "user", content: "hello" }], { "session-id": "sensitive-fail" })
+    const secret = "sk-" + "examplevalue"
+    const opaque = "opaque" + "xyz".repeat(8)
+    const response = await send(loader, [{ role: "user", content: "check " + secret + " " + opaque }], {}, {
+      metadata: { "private-field": secret },
+    })
     assert.equal(response.status, 400)
     const payload = await response.json()
     assert.equal(payload.error.code, "invalid_request")
-    assert.match(payload.error.message, /sensitive/i)
+    assert.match(payload.error.message, /sensitive_blocked/)
+    assert.match(payload.error.message, /input\[0\]\.content KEY\(15\)/)
+    assert.match(payload.error.message, /input\[0\]\.content OPAQUE\(30\)/)
+    assert.doesNotMatch(payload.error.message, /private-field|examplevalue|opaquexyz/)
     assert.equal(calls, 2)
+    const plain = await send(loader, "hello")
+    assert.equal(plain.status, 400)
+    assert.match((await plain.json()).error.message, /未命中.*误判/)
+    assert.equal(calls, 3)
+  })
+})
+
+test("同会话敏感恢复省略历史工具输出，跳过无效重试，保留当前工具结果和配对", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      sent.push(body)
+      return JSON.stringify(body.input).includes("old evidence")
+        ? jsonError(SENSITIVE_BLOCK) : Response.json({ status: "completed", output: [] })
+    }
+    const input = [
+      { role: "developer", content: "keep constraints" },
+      { role: "user", content: "inspect files" },
+      { type: "function_call", name: "read", arguments: "{}", call_id: "old" },
+      { type: "function_call_output", output: [{ type: "input_text", text: "old evidence" }], call_id: "old" },
+      { role: "assistant", content: "inspection done" },
+      { role: "user", content: "continue" },
+      { type: "custom_tool_call", name: "run", input: "check", call_id: "new" },
+      { type: "custom_tool_call_output", output: "current result", call_id: "new" },
+    ]
+    assert.equal((await send(loader, input)).status, 200)
+    assert.equal(sent.length, 2)
+    assert.equal(sent[0].prompt_cache_key, sent[1].prompt_cache_key)
+    assertToolPairs(sent[1].input)
+    assert.match(sent[1].input[3].output, /omitted/)
+    assert.deepEqual(sent[1].input.toSpliced(3, 1), input.toSpliced(3, 1))
+    assert.equal((await send(loader, [...input, { role: "assistant", content: "finished" }])).status, 200)
+    assert.equal(sent.length, 3)
+    assert.equal(sent[2].input[7].output, "current result")
+    assert.doesNotMatch(JSON.stringify(sent[2]), /old evidence/)
+
+    const extended = [...input, { role: "user", content: "more " + "x".repeat(28) }]
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      sent.push(body)
+      return JSON.stringify(body.input).includes("x".repeat(28))
+        ? jsonError(SENSITIVE_BLOCK) : Response.json({ status: "completed", output: [] })
+    }
+    assert.equal((await send(loader, extended)).status, 200)
+    assert.equal((await send(loader, [...extended, { role: "assistant", content: "done" }])).status, 200)
+    assert.equal(sent.length, 6)
+    assert.doesNotMatch(JSON.stringify(sent[5]), /old evidence/)
+    assert.equal(sent[5].input[7].output, "current result")
+
+    const edited = structuredClone(extended)
+    edited[3].output = "corrected evidence"
+    await send(loader, edited)
+    assert.equal(sent.at(-1).input[3].output, "corrected evidence")
+    await send(loader, input, { "x-magpie-session": "another" })
+    assert.deepEqual(sent.at(-1).input[3], input[3])
+  })
+})
+
+test("敏感恢复保留最新请求的全部工具结果，单个长任务保留最后一组配对", async () => {
+  await withPlugin(async ({ loader }) => {
+    const group = id => [
+      { type: "function_call", name: "read", arguments: "{}", call_id: id },
+      { type: "function_call_output", output: id + " result", call_id: id },
+    ]
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init).input
+      return JSON.stringify(sent).includes("old result")
+        ? jsonError(SENSITIVE_BLOCK) : Response.json({ status: "completed", output: [] })
+    }
+    const first = { role: "user", content: "start" }
+    const latest = [{ role: "user", content: "follow up" }, ...group("first"), ...group("second")]
+    assert.equal((await send(loader, [first, ...group("old"), ...latest])).status, 200)
+    assert.deepEqual(sent.slice(-latest.length), latest)
+    assert.equal((await send(loader, [first, ...group("old"), ...group("recent")])).status, 200)
+    assert.deepEqual(sent.slice(-2), group("recent"))
+    assertToolPairs(sent)
+  })
+})
+
+test("强脱敏后仍被拦截时，省略检查点内的旧工具输出，后续重试保留恢复结果", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    const failures = [SENSITIVE_BLOCK, SENSITIVE_BLOCK, "历史上下文引用无效"]
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return failures.length ? jsonError(failures.shift()) : Response.json({ status: "completed", output: [] })
+    }
+    const marker = "example" + "abc".repeat(9)
+    const items = [
+      { role: "user", content: "keep request" },
+      { type: "function_call", name: "read", arguments: "{}", call_id: "old" },
+      { type: "function_call_output", call_id: "old", output: "old evidence" },
+    ]
+    const archive = CHECKPOINT_HEADER + items.map(item => JSON.stringify({ item })).join("\n") + CHECKPOINT_FOOTER
+    const response = await send(loader, [
+      { role: "user", content: [{ type: "input_text", text: archive }] },
+      { role: "user", content: "continue " + marker },
+    ])
+    assert.equal(response.status, 200)
+    assert.equal(sent.length, 4)
+    assert.equal(new Set(sent.map(body => body.prompt_cache_key)).size, 1)
+    assert.ok(sent[1].input[0].content[0].text.includes("old evidence"))
+    for (const body of sent.slice(2)) {
+      const text = body.input[0].content[0].text
+      assert.ok(text.startsWith(CHECKPOINT_HEADER) && text.endsWith(CHECKPOINT_FOOTER))
+      assert.ok(text.includes("keep request"))
+      assert.ok(!text.includes("old evidence") && !JSON.stringify(body).includes(marker))
+      assertToolPairs(text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length).split("\n").map(row => JSON.parse(row).item))
+    }
   })
 })
 
@@ -989,6 +1132,43 @@ test("Codex 自动审批 Guardian 以独立只读子代理放行，并与主会�
 
     const state = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
     assert.equal(Object.keys(state.sessions).length, 2)
+  })
+})
+
+test("Guardian 审批兼容元数据和请求头的附加标记，拒绝时只报告已知来源枚举", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = conversation(1)
+    const reviewer = { thread_source: "guardian_review", thread_id: "private-thread" }
+    const cases = [
+      { client_metadata: { ...reviewer, subagent_kind: "guardian" } },
+      { client_metadata: { ...reviewer, request_kind: "guardian_review" } },
+      { client_metadata: { ...reviewer, request_kind: "auto_review" } },
+      { client_metadata: reviewer, metadata: { "x-codex-turn-metadata": JSON.stringify({
+        subagent_kind: "guardian_review", request_kind: "auto_review",
+      }) } },
+    ]
+    for (const extra of cases) assert.equal((await send(loader, input, {}, extra)).status, 200)
+    assert.equal(sent.length, cases.length)
+    assert.equal(new Set(sent.map(body => body.prompt_cache_key)).size, 1)
+
+    for (const [metadata, reason] of [
+      [{ ...reviewer, request_kind: "review" }, "request_kind=review"],
+      [{ ...reviewer, subagent_kind: "private-job" }, "subagent_kind=other"],
+      [{ request_kind: "auto_review" }, "request_kind=auto_review"],
+      [{ subagent_kind: "guardian" }, "subagent_kind=guardian"],
+    ]) {
+      const denied = await send(loader, input, {}, { client_metadata: metadata })
+      assert.equal(denied.status, 400)
+      const { error } = await denied.json()
+      assert.ok(error.message.includes(reason))
+      assert.doesNotMatch(error.message, /private-/)
+    }
+    assert.equal(sent.length, cases.length)
   })
 })
 

@@ -1,7 +1,7 @@
 name: release
 
 # 只允许发布「已经合进默认分支」的提交。
-# 推 v* tag 后先核对版本、祖先关系、合规、测试与打包清单，再建 Release / 发 npm。
+# 推 v* tag 后先核对版本、祖先关系、合规、测试与打包清单，再建 GitHub Release。
 # CHANGELOG 是 Release 正文的唯一来源。
 
 on:
@@ -14,6 +14,10 @@ on:
         description: 要重新生成正文的已有 tag，例如 v0.1.3
         required: true
         type: string
+      publish_npm:
+        description: 同时发布到 npm
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -123,6 +127,7 @@ jobs:
           fi
 
   npm:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_npm
     runs-on: ubuntu-latest
     needs: release
     steps:
