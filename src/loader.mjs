@@ -1,7 +1,7 @@
 import { BASE } from "./context.mjs"
 import { randomUUID } from "node:crypto"
 import { isIP } from "node:net"
-import { isDeepStrictEqual } from "node:util"
+import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
@@ -23,7 +23,6 @@ const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
 const MAX_COMPACTION_RETRIES = 1
 const MAX_REASONING_RETRIES = 1
-const MAX_SENSITIVE_RETRIES = 1
 const ZERO_USAGE = Object.freeze({ input_tokens: 0, output_tokens: 0, total_tokens: 0 })
 const INTERNAL_SUMMARY_METADATA = "magpie_pirten_summary"
 const INTERNAL_SUMMARY_HEADER = "x-pirten-longrun-summary"
@@ -52,11 +51,11 @@ const BOUNDARY_MESSAGES = {
   vault_invalid: "Pirten rejected the historical context references after local cleanup; start a new session to continue.",
   compaction_unsupported: "Pirten rejected the compaction handoff after local conversion; start a new session to continue.",
   reasoning_incomplete: "Pirten rejected the reasoning settings after local cleanup; retry with reasoning enabled or start a new session.",
-  sensitive_blocked: "Pirten rejected the request as sensitive after local redaction; remove real keys, private keys, or credentials and retry or start a new session.",
 }
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0
+const debug = debuglog("pirten-longrun")
 
 const SUBAGENT_KINDS = new Set(["subagent", "collab_spawn", "thread_spawn", "agent_job"])
 const BACKGROUND_HEADERS = ["x-openai-memgen-request", "x-openai-codex-luna-reserve"]
@@ -70,37 +69,56 @@ const BACKGROUND_KINDS = new Set([
 
 function requestSource(headers, body) {
   if (/^magpie-(router|search|vision|advisor|review|action-check|translate|group-draft|image)[/]/i.test(headers.get("user-agent"))) {
-    return { background: true }
+    return { background: "user-agent=magpie" }
   }
   // Magpie supplies the child ID. Codex's turn metadata takes precedence over a shared thread-id header.
   const sources = [metadataObject(body.client_metadata), metadataObject(body.metadata), Object.fromEntries(headers)]
     .flatMap(meta => [metadataObject(meta?.["x-codex-turn-metadata"]), meta])
     .filter(Boolean)
-  const subagentHeaders = sources.map(meta => meta["x-openai-subagent"]).filter(nonempty)
-  const subagentKinds = sources.map(meta => meta.subagent_kind).filter(nonempty)
-  const agentKinds = [...subagentHeaders, ...subagentKinds]
-  const threadSources = sources.map(meta => meta.thread_source).filter(nonempty)
-  const requestKinds = sources.map(meta => meta.request_kind).filter(nonempty)
-  const tasks = [...threadSources, ...requestKinds]
-  const triggers = sources.map(meta => meta.turn_trigger).filter(nonempty)
-  const guardianKinds = sources.map(meta => meta["x-codex-guardian"]).filter(nonempty)
-  const isGuardianSubagent = kind => ["guardian", "guardian_review"].includes(kind.trim())
-  const guardian = threadSources.some(kind => kind.trim() === "guardian_review")
-    || triggers.some(kind => kind.trim() === "guardian_review")
-    || guardianKinds.some(kind => kind.trim() === "reviewer")
-  const backgroundAgent = subagentKinds.some(kind => !SUBAGENT_KINDS.has(kind.trim()))
-    || subagentHeaders.some(kind => !SUBAGENT_KINDS.has(kind.trim()) && !(guardian && isGuardianSubagent(kind)))
-  const backgroundTask = requestKinds.some(kind => BACKGROUND_KINDS.has(kind.trim()))
-    || threadSources.some(kind => kind.trim() !== "guardian_review" && BACKGROUND_KINDS.has(kind.trim()))
-  const backgroundGuardian = guardianKinds.some(kind => kind.trim() !== "reviewer")
-    || triggers.some(kind => kind.trim().startsWith("guardian_") && kind.trim() !== "guardian_review")
-  const backgroundTrigger = triggers.some(kind => kind.trim() !== "guardian_review" && BACKGROUND_KINDS.has(kind.trim()))
-  if (sources.some(meta => BACKGROUND_HEADERS.some(name => nonempty(meta[name])))
-    || backgroundAgent || backgroundTask || backgroundGuardian || backgroundTrigger) {
-    return { background: true }
+  const values = field => {
+    const kinds = sources.map(meta => meta[field]).filter(nonempty).map(value => value.trim())
+    if (debug.enabled) {
+      for (const kind of kinds) {
+        const known = BACKGROUND_KINDS.has(kind) || SUBAGENT_KINDS.has(kind) || kind === "reviewer"
+        debug("%s=%s", field, known ? kind : "other")
+      }
+    }
+    return kinds
+  }
+  const threadSources = values("thread_source")
+  const requestKinds = values("request_kind")
+  const triggers = values("turn_trigger")
+  const guardianKinds = values("x-codex-guardian")
+  const guardian = threadSources.includes("guardian_review") || triggers.includes("guardian_review")
+    || guardianKinds.includes("reviewer")
+  // Secondary markers can corroborate a reviewer, but cannot turn an ordinary review into one.
+  const blocked = (field, kind) => ({ background: field + "=" + (BACKGROUND_KINDS.has(kind) ? kind : "other") })
+  for (const name of BACKGROUND_HEADERS) {
+    if (sources.some(meta => nonempty(meta[name]))) return { background: name }
+  }
+  let subagent = false
+  for (const field of ["x-openai-subagent", "subagent_kind"]) {
+    for (const kind of values(field)) {
+      if (guardian && (kind === "guardian" || kind === "guardian_review")) continue
+      if (!SUBAGENT_KINDS.has(kind)) return blocked(field, kind)
+      subagent = true
+    }
+  }
+  for (const kind of requestKinds) {
+    if (guardian && (kind === "guardian_review" || kind === "auto_review")) continue
+    if (BACKGROUND_KINDS.has(kind)) return blocked("request_kind", kind)
+  }
+  for (const kind of threadSources) {
+    if (kind !== "guardian_review" && BACKGROUND_KINDS.has(kind)) return blocked("thread_source", kind)
+  }
+  if (guardianKinds.some(kind => kind !== "reviewer")) return { background: "x-codex-guardian=other" }
+  for (const kind of triggers) {
+    if (kind !== "guardian_review" && (kind.startsWith("guardian_") || BACKGROUND_KINDS.has(kind))) {
+      return blocked("turn_trigger", kind)
+    }
   }
   const childId = headers.get("x-magpie-subagent") || sources.map(meta => meta["x-magpie-subagent"]).find(nonempty)
-  if (!guardian && !childId && !agentKinds.length && !tasks.some(kind => SUBAGENT_KINDS.has(kind.trim()))) return {}
+  if (!guardian && !childId && !subagent && ![...threadSources, ...requestKinds].some(kind => SUBAGENT_KINDS.has(kind))) return {}
 
   const root = headers.get("x-magpie-session") || headers.get("session-id") || headers.get("session_id")
   const threadId = childId || sources.flatMap(meta => [meta.thread_id, meta["thread-id"]])
@@ -118,8 +136,7 @@ function hasCodingTool(tools) {
   })
 }
 
-function requestIssue(source, body) {
-  if (source.background) return MAIN_SESSION_ONLY
+function requestIssue(body) {
   const items = Array.isArray(body.input) ? body.input : []
   if (!nonempty(body.input) && !items.length) return "请提供完整的会话输入。"
   if (!nonempty(body.instructions) && !items.some(hasInstructions)) return "缺少编码助手指令，请恢复客户端的默认系统指令后重试。"
@@ -198,6 +215,17 @@ function transportFailure(error, signal) {
 
 function boundaryResponse(kind) {
   return errorResponse(BOUNDARY_MESSAGES[kind], 400, "invalid_request")
+}
+
+function sensitiveResponse(original, options) {
+  const hits = []
+  redactResponsesBody(original, options, hits)
+  debug("sensitive_blocked: %s", hits.join(", ") || "no local match")
+  const detail = hits.length
+    ? "本地脱敏命中（字段、规则、字符数）：" + hits.join("，") + "。请核查对应片段，命中规则无法确认是否为真实凭据。"
+    : "本地规则未命中，可能是上游误判。请检查最近的工具输出和认证代码。"
+  return errorResponse("Pirten 拦截了请求（sensitive_blocked）。" + detail
+    + "可在 Magpie 切换模型继续。redactSecrets=false 仅关闭本地内置文本规则，上游仍会检查。", 400, "invalid_request")
 }
 
 function compactionSummaryResponse(body, summary, { source = "local", usage = ZERO_USAGE } = {}) {
@@ -443,6 +471,7 @@ export function createLoader({ store, options = {} } = {}) {
   if (!store || typeof store.reserve !== "function") throw new Error("Pirten loader requires an alias store")
   const pluginOptions = normalizeOptions(options)
   const redactOptions = normalizeConfig(pluginOptions)
+  const strongOptions = { ...redactOptions, redactPatterns: [SENSITIVE_RETRY_PATTERN, ...redactOptions.redactPatterns] }
   const { triggerTurns, maxRetainedTurns: retainedTurns } = redactOptions
   const maxInputTokens = pluginOptions.maxInputTokens
   const streamStartupTimeoutMs = Number(pluginOptions.streamStartupTimeoutMs) > 0
@@ -459,6 +488,7 @@ export function createLoader({ store, options = {} } = {}) {
   const budgets = new Map()
   const prefixes = new Map()
   const compacted = new Map()
+  const recovered = new Map()
 
   const silentFollowup = createSilentFollowupScheduler({
     mode: pluginOptions.silentFollowupMode,
@@ -593,13 +623,12 @@ export function createLoader({ store, options = {} } = {}) {
 
   function prepareBody(original, recovery) {
     const { vaultRecovery, sensitiveRecovery } = recovery
-    const redactForAttempt = sensitiveRecovery
-      ? { ...redactOptions, redactPatterns: [SENSITIVE_RETRY_PATTERN, ...redactOptions.redactPatterns] }
-      : redactOptions
+    const redactForAttempt = sensitiveRecovery ? strongOptions : redactOptions
     const next = { ...redactResponsesBody(original, redactForAttempt).body }
     const stringInput = typeof next.input === "string"
     if (stringInput || Array.isArray(next.input)) {
       let input = stringInput ? [{ role: "user", content: next.input }] : next.input
+      if (recovery.omitBefore) input = sanitizeCheckpoints(input, recovery.omitBefore)
       if (vaultRecovery) input = stripVaultReferences(input)
       const overheadTokens = estimateTokens([next.instructions ?? "", next.tools ?? []])
       const prepared = prepareInput(input, overheadTokens, recovery)
@@ -611,6 +640,37 @@ export function createLoader({ store, options = {} } = {}) {
     delete next.previous_response_id
     delete next.conversation
     return next
+  }
+
+  // Replay only the successful edits to an unchanged prefix, never to newly appended evidence.
+  function recoverPrefix(input, alias) {
+    const saved = recovered.get(alias)
+    if (!saved || saved.until < Date.now() || !Array.isArray(input) || input.length < saved.length) return { input }
+    const prefix = input.slice(0, saved.length)
+    if (sessionHash(JSON.stringify(prefix)) !== saved.hash) return { input }
+    const clean = redactResponsesBody({ input: prefix }, strongOptions).body.input
+    return {
+      input: sanitizeCheckpoints(clean, saved.omitBefore).concat(input.slice(saved.length)),
+      omitBefore: saved.omitBefore,
+    }
+  }
+
+  function retrySensitive(original, recovery, previous) {
+    if (!recovery.sensitiveRecovery) {
+      recovery.sensitiveRecovery = true
+      const stronger = prepareBody(original, recovery)
+      if (!isDeepStrictEqual(stronger, previous)) return stronger
+    }
+    const input = original.input
+    if (!Array.isArray(input) || recovery.omitBefore) return null
+    // Keep the latest tool group in a long single-user task, or all results after a new request.
+    const latest = input.findLastIndex(isRealUserMessage)
+    const cut = latest > 0 && input.slice(0, latest).some(item => !isSessionInstruction(item))
+      ? latest : safeFoldCut(input, 1)
+    if (!cut) return null
+    recovery.omitBefore = cut
+    const reduced = prepareBody(original, recovery)
+    return isDeepStrictEqual(reduced, previous) ? null : reduced
   }
 
   async function directFetch(shape, apiKey) {
@@ -738,21 +798,24 @@ export function createLoader({ store, options = {} } = {}) {
       return compactionSummaryResponse(original, buildCompactionSummary(original.input, redactOptions))
     }
     const source = requestSource(shape.headers, original)
+    if (source.background) {
+      debug("background: %s", source.background)
+      return errorResponse(MAIN_SESSION_ONLY + " 来源判定：" + source.background, 400, "invalid_request")
+    }
+    debug("source=%s", source.guardian ? "guardian_review" : source.subagent ? "subagent" : "main")
     const identity = identityKey(shape.headers, original, source)
     const accountKey = sessionHash(String(current.key))
     const scope = `${accountKey}\0${identity}`
     if (isCompactionRequest(original, shape.headers, shape.url.pathname)) {
-      if (source.background) {
-        return errorResponse(MAIN_SESSION_ONLY, 400, "invalid_request")
-      }
       const session = store.current(scope)
+      original.input = recoverPrefix(original.input, session?.alias).input
       const generated = compaction.mode === "model" && await modelSummary(original, shape)
       const summary = generated || buildCompactionSummary(original.input, redactOptions)
       rememberHistory(original, scope, session, summary)
       return compactionSummaryResponse(original, summary, { source: generated ? "model" : "local" })
     }
 
-    const issue = requestIssue(source, original)
+    const issue = requestIssue(original)
     if (issue) return errorResponse(issue, 400, "invalid_request")
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
@@ -765,6 +828,9 @@ export function createLoader({ store, options = {} } = {}) {
       original.input = handoffInput(transcript, reservation.handoff, redactOptions)
       if (!original.input) return boundaryResponse("turn_100")
       original.input = restoreHistory(original.input, alias)
+      const rawInput = original.input
+      const restored = recoverPrefix(rawInput, alias)
+      original.input = restored.input
       const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
       let prepared = prepareBody(original, recovery)
       let handedOff = false
@@ -772,7 +838,6 @@ export function createLoader({ store, options = {} } = {}) {
       let vaultRetries = 0
       let compactionRetries = 0
       let reasoningRetries = 0
-      let sensitiveRetries = 0
 
       const refreshAuth = async () => {
         current = await getAuth()
@@ -826,6 +891,13 @@ export function createLoader({ store, options = {} } = {}) {
           return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
         }
         if (!inspected.limit) {
+          if (response.ok && recovery.sensitiveRecovery && !handedOff && Array.isArray(rawInput)) {
+            recovered.set(alias, {
+              length: rawInput.length, hash: sessionHash(JSON.stringify(rawInput)),
+              omitBefore: recovery.omitBefore ?? restored.omitBefore, until: Date.now() + BUDGET_TTL_MS,
+            })
+            if (recovered.size > MAX_ARCHIVED_PREFIXES) recovered.delete(recovered.keys().next().value)
+          }
           silentFollowup.recordUpstreamOutcome(activeAccountKey, {
             status: response.status,
             retryAfter: response.headers.get("retry-after"),
@@ -866,9 +938,8 @@ export function createLoader({ store, options = {} } = {}) {
           if (compactionRetries >= MAX_COMPACTION_RETRIES) return boundaryResponse(kind)
           compactionRetries++
         } else if (kind === "sensitive_blocked") {
-          if (sensitiveRetries >= MAX_SENSITIVE_RETRIES) return boundaryResponse(kind)
-          sensitiveRetries++
-          recovery.sensitiveRecovery = true
+          prepared = retrySensitive(original, recovery, prepared)
+          if (!prepared) return sensitiveResponse(original, strongOptions)
         } else if (kind === "call_100" || kind === "turn_100") {
           if (handedOff) return boundaryResponse(kind)
           const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
@@ -877,6 +948,7 @@ export function createLoader({ store, options = {} } = {}) {
           const next = store.reserve(scope, { force: true, previousAlias: alias, handoff: handoff.boundary })
           if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse(kind)
           original.input = Array.isArray(transcript) ? handoff.input : transcript
+          recovery.omitBefore = 0
           compacted.delete(alias)
           prefixes.delete(scope)
           alias = next.alias
@@ -891,7 +963,7 @@ export function createLoader({ store, options = {} } = {}) {
         } else {
           return boundaryResponse(kind)
         }
-        if (kind !== "compaction_unsupported") prepared = prepareBody(original, recovery)
+        if (kind !== "compaction_unsupported" && kind !== "sensitive_blocked") prepared = prepareBody(original, recovery)
         if (!(await refreshAuth())) {
           return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
         }

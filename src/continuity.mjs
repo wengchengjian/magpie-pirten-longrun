@@ -12,7 +12,7 @@ export const CONTEXT_LIMIT_RE = /(?:当前会话)?上下文(?:已)?(?:接近|达
 export const VAULT_INVALID_RE = /invalid_vault_reference|历史上下文引用无效/i
 export const COMPACTION_UNSUPPORTED_RE = /本站不支持上下文压缩|不支持上下文压缩|context\s+compaction.{0,32}(?:not\s+supported|unsupported)|compaction.{0,16}(?:not\s+supported|unsupported)/i
 export const REASONING_INCOMPLETE_RE = /incomplete reasoning settings|encrypted reasoning data needed|reasoning settings are unsupported/i
-export const SENSITIVE_BLOCKED_RE = /检测到请求包含疑似真实密钥|疑似真实密钥|疑似真实(?:凭据|私钥)|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
+export const SENSITIVE_BLOCKED_RE = /检测到请求包含疑似真实密钥|疑似真实密钥|疑似真实(?:凭据|私钥)|当前请求包含接口认证头代码|接口认证头代码|认证头代码|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|authentication header.{0,16}(?:blocked|rejected)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
 export const MAX_SESSIONS = 1024
 const STATE_TTL_MS = 24 * 60 * 60 * 1000
 const LOCK_STALE_MS = 30 * 1000
@@ -473,7 +473,7 @@ export function classifyLimit(message, code) {
   if (REASONING_INCOMPLETE_RE.test(text) || /(incomplete|invalid|unsupported).{0,16}reasoning/i.test(codeText)) {
     return "reasoning_incomplete"
   }
-  if (SENSITIVE_BLOCKED_RE.test(text)) return "sensitive_blocked"
+  if (codeText === "sensitive_blocked" || SENSITIVE_BLOCKED_RE.test(text)) return "sensitive_blocked"
   if (CALL_LIMIT_RE.test(text)) return "call_100"
   if (TURN_LIMIT_RE.test(text)) return "turn_100"
   if (CONTEXT_LIMIT_RE.test(text)) return "context_250k"

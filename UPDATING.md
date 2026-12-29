@@ -181,9 +181,9 @@ node scripts/release.mjs --yes --npm  # 真做；有 publish:npm 脚本会自动
    （选 **Automation** 或 Classic 的 publish 权限；只给这个仓库用，别复用个人 token）。
 2. GitHub 仓库 → **Settings → Secrets and variables → Actions → New repository secret**
    → Name 填 `NPM_TOKEN`，Value 粘 token。
-3. 推 tag / 手动跑 `release.yml`，npm 步骤必须真的看到 `+ <包名>@<版本>`。
+3. 手动运行 `release.yml` 并勾选「同时发布到 npm」，在 npm 步骤中确认 `+ <包名>@<版本>`。
 
-没有 `NPM_TOKEN` 时：git 源与 GitHub Release 仍可走，但 **npm 步骤失败**，不要把它当成功。
+勾选后缺少 `NPM_TOKEN` 会使 npm 步骤失败。推送标签只触发 GitHub Release。
 
 **已经手工发过之后重跑 workflow 是安全的**：npm 步骤先查 `npm view <pkg>@<version> version`；
 已存在就 `already published, skipping` + `exit 0`（保持绿），不会再因 E409 变红。
@@ -217,8 +217,7 @@ node scripts/release.mjs --yes --npm  # 真做；有 publish:npm 脚本会自动
 git tag v0.1.8 && git push origin v0.1.8
 ```
 
-⚠ workflow **不会替你合并 PR 或推默认分支**。配置了 `NPM_TOKEN` 时它会在 Release 成功后发 npm；
-没配置则明确跳过 npm，git 源与 Release 不受影响。需要免长期 token 时，可按
+发 npm 需手动运行工作流，指定已有标签并勾选「同时发布到 npm」。需要免长期 token 时，可按
 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/) 绑定这个 `release.yml` 与 OIDC。
 
 ⚠⚠ **别用「删 tag 再重推」来刷新正文。** 删 tag 并不会删掉 Release —— GitHub 把它
