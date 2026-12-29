@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.6 — 2026-12-29
+
+- 新增面向用户自有本地仓库的批量 Codex 任务执行器 `scripts/task-runner.mjs`（`npm run task-runner`）：支持手写 `tasks.json` 清单或 `--scan-repos <dir>` 自动发现本地 git 仓库并探测技术栈与测试命令（Node / Rust / Go / Python），内置 `audit`（只读审查）、`tests`（单测补齐）、`hygiene`（警告与异常修复）三套双阶段维护预设，支持 `--exclude`、`--clean-only`、`--out` 导出清单、同仓互斥与跨仓并发 `--concurrency`、可选 `followUpPrompt` / `verifyCmd`、原子断点续跑状态文件、`429` 全局退避、`401/403` 快速熔断以及含 `codex resume <id>` 与 `git diff --stat` 的 Markdown 汇总报告
+
 ## 0.1.5 — 2026-12-29
 
 - 为空闲静默补轮次（`src/silent-followup.mjs`）新增按账号（`keyHash`）隔离的上游错误码冷却与熔断机制：前台及静默请求任一端收到 `429` 时尊重 `Retry-After` 并至少冷却 60 秒（指数退避至 5 分钟，连续 2 次清空该账号待发队列，队列内首个撞 429 立即刹停后续排队子代理）；收到 `401`/`403` 或连续 2 次 `5xx`/网络异常时立即熔断并清空待发静默队列，仅在后续出现 `200 OK` 时自动恢复，多账号互不影响
