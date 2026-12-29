@@ -1,0 +1,1154 @@
+#!/usr/bin/env node
+/**
+ * Split local Codex rollouts into non-overlapping, audit-friendly quality slices.
+ *
+ *   node scripts/quality-slices.mjs
+ *   node scripts/quality-slices.mjs --apply
+ *   node scripts/quality-slices.mjs --verify
+ *   node scripts/quality-slices.mjs --session <uuid> --json
+ *
+ * Slices are made only at real user-message boundaries. Tool events are kept
+ * intact but never counted as user or assistant turns.
+ */
+
+import { createHash, randomUUID } from "node:crypto"
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { basename, dirname, join, relative, resolve, sep } from "node:path"
+import { pathToFileURL } from "node:url"
+
+import {
+  contentText,
+  defaultAgentLocations,
+  INJECTED_USER_PREFIXES,
+  isMeaningfulUser,
+  isRealUser,
+  parseClientList,
+  scanOtherAgentNormalized,
+  SUPPORTED_CLIENTS,
+} from "../src/agent-sessions.mjs"
+
+export { contentText, INJECTED_USER_PREFIXES, isMeaningfulUser, isRealUser }
+
+export const DEFAULTS = {
+  minUsers: 2,
+  minAssistants: 15,
+  maxAssistants: 100,
+  minToolCalls: 1,
+  allowTrivialUsers: false,
+}
+
+const TOOL_CALLS = new Map([
+  ["function_call", "function_call_output"],
+  ["custom_tool_call", "custom_tool_call_output"],
+  ["tool_search_call", "tool_search_output"],
+])
+const TOOL_OUTPUTS = new Set(TOOL_CALLS.values())
+const INTERRUPTED_TYPES = new Set(["turn_aborted"])
+const FINISHED_TYPES = new Set(["task_complete"])
+const MANIFEST_VERSION = 1
+
+function object(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+export function parseJsonLines(file) {
+  const out = []
+  const text = readFileSync(file, "utf8")
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    try {
+      const value = JSON.parse(line)
+      if (object(value)) out.push(value)
+    } catch {
+      // A partial trailing line is normal for an active rollout.
+    }
+  }
+  return out
+}
+
+export function toolPairing(rows, options = {}) {
+  const calls = new Map()
+  const outputs = new Map()
+  const names = new Map()
+  const callTypes = new Map()
+  for (const row of rows) {
+    if (row.type !== "response_item" || !object(row.payload)) continue
+    const payload = row.payload
+    const id = String(payload.call_id || "")
+    if (TOOL_CALLS.has(payload.type) && id) {
+      calls.set(id, (calls.get(id) || 0) + 1)
+      names.set(id, String(payload.name || payload.type || ""))
+      callTypes.set(id, String(payload.type || ""))
+    }
+    if (TOOL_OUTPUTS.has(payload.type) && id) outputs.set(id, (outputs.get(id) || 0) + 1)
+  }
+  let toolCalls = 0
+  let toolOutputs = 0
+  let unmatchedToolCalls = 0
+  let orphanToolOutputs = 0
+  for (const count of calls.values()) toolCalls += count
+  for (const count of outputs.values()) toolOutputs += count
+  for (const [id, count] of calls) {
+    const matched = outputs.get(id) || 0
+    if (matched < count && !(options.ignoreUnpaired && callTypes.get(id) === "web_search_call")) {
+      unmatchedToolCalls += count - matched
+    }
+  }
+  for (const [id, count] of outputs) {
+    const matched = calls.get(id) || 0
+    if (matched < count) orphanToolOutputs += count - matched
+  }
+  return { toolCalls, toolOutputs, unmatchedToolCalls, orphanToolOutputs, names }
+}
+
+function messagesOf(rows) {
+  const users = []
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index]
+    if (row.type !== "response_item" || !object(row.payload)) continue
+    const payload = row.payload
+    if (payload.type !== "message" || payload.role !== "user") continue
+    const text = contentText(payload.content)
+    if (isRealUser(text)) users.push({ index, text })
+  }
+  return users
+}
+
+function assistantAt(rows, index) {
+  const row = rows[index]
+  if (row.type !== "response_item" || !object(row.payload)) return false
+  return row.payload.type === "message" && row.payload.role === "assistant" && Boolean(contentText(row.payload.content))
+}
+
+function isToolItem(payload) {
+  if (!object(payload)) return false
+  return TOOL_CALLS.has(payload.type) || TOOL_OUTPUTS.has(payload.type)
+}
+
+function isHandoffInjectionRow(row) {
+  if (row.type !== "response_item" || !object(row.payload)) return false
+  if (row.payload.type !== "message" || row.payload.role !== "user") return false
+  const raw = Array.isArray(row.payload.content)
+    ? row.payload.content.map((part) => (typeof part === "string" ? part : String(part?.text || ""))).join("\n")
+    : String(row.payload.content || "")
+  return /<skill>\s*<name>handoff<\/name>/i.test(raw) || /^\s*\[\$[^\]]*handoff[^\]]*\]\([^)]+\)\s*$/i.test(raw)
+}
+
+function segmentsOf(rows, users) {
+  return users.map((user, i) => {
+    const start = user.index
+    const next = i + 1 < users.length ? users[i + 1].index : rows.length
+    let end = next
+    let status = "steered" // complete | empty_complete | cut_short | aborted | crashed | open_tail | steered
+    let assistantTurns = 0
+    let toolCalls = 0
+    let sawTaskStarted = false
+    let lastSubstantive = "none" // none | assistant | tool
+    let lastAssistantPhase = ""
+    let lastAssistantIncomplete = false
+    let completedAt = ""
+
+    for (let index = start; index < next; index++) {
+      const row = rows[index]
+      if (row.type === "response_item" && object(row.payload)) {
+        if (assistantAt(rows, index)) {
+          assistantTurns++
+          lastSubstantive = "assistant"
+          lastAssistantPhase = String(row.payload.phase || "")
+          lastAssistantIncomplete = row.payload.status === "incomplete"
+        } else if (isToolItem(row.payload)) {
+          if (TOOL_CALLS.has(row.payload.type)) toolCalls++
+          lastSubstantive = "tool"
+        }
+        continue
+      }
+      if (row.type !== "event_msg" || !object(row.payload)) continue
+      if (row.payload.type === "task_started") {
+        sawTaskStarted = true
+      } else if (FINISHED_TYPES.has(row.payload.type)) {
+        end = index + 1
+        completedAt = String(row.timestamp || "")
+        const lastAgentMsg = String(row.payload.last_agent_message || "").trim()
+        if (lastAssistantIncomplete) {
+          status = "cut_short"
+        } else if (lastSubstantive === "tool" && !lastAgentMsg) {
+          status = "cut_short"
+        } else if (assistantTurns === 0 && toolCalls === 0 && !lastAgentMsg) {
+          status = "empty_complete"
+        } else if (assistantTurns === 0 && !lastAgentMsg) {
+          status = "cut_short"
+        } else {
+          status = "complete"
+        }
+        break
+      } else if (INTERRUPTED_TYPES.has(row.payload.type)) {
+        end = index + 1
+        status = "aborted"
+        completedAt = ""
+        break
+      }
+    }
+
+    if (status === "steered") {
+      if (i + 1 >= users.length) status = "open_tail"
+      else if (sawTaskStarted) status = "crashed"
+    }
+
+    return {
+      start,
+      end,
+      next,
+      text: user.text,
+      meaningful: isMeaningfulUser(user.text),
+      responsive: assistantTurns > 0 || toolCalls > 0,
+      assistantTurns,
+      toolCalls,
+      status,
+      finished: status === "complete",
+      finishedAt: status === "complete" ? completedAt : "",
+      lastAssistantPhase,
+      userAt: String(rows[start]?.timestamp || ""),
+    }
+  })
+}
+
+function metaIndexFor(rows, firstUserIndex) {
+  for (let index = 0; index < firstUserIndex; index++) {
+    if (rows[index].type === "session_meta") return index
+  }
+  return -1
+}
+
+function endsWithCleanAssistant(sliceRows) {
+  if (!sliceRows.length) return false
+  const last = sliceRows[sliceRows.length - 1]
+  if (last.type !== "event_msg" || !object(last.payload) || !FINISHED_TYPES.has(last.payload.type)) return false
+  const lastAgentMsg = String(last.payload.last_agent_message || "").trim()
+  for (let index = sliceRows.length - 2; index >= 0; index--) {
+    const row = sliceRows[index]
+    if (row.type !== "response_item" || !object(row.payload)) continue
+    if (row.payload.type === "message" && row.payload.role === "assistant" && contentText(row.payload.content)) {
+      return true
+    }
+    if (isToolItem(row.payload)) return Boolean(lastAgentMsg)
+  }
+  return Boolean(lastAgentMsg)
+}
+
+function evaluateCandidate(rows, segments, startSeg, endSeg, opts, reasons) {
+  const { minUsers, minAssistants, maxAssistants, allowTrivialUsers } = opts
+  const firstSeg = segments[startSeg]
+  const lastSeg = segments[endSeg]
+  if (!allowTrivialUsers && !firstSeg.meaningful) return null
+  if (lastSeg.status !== "complete" || lastSeg.assistantTurns < 1) return null
+
+  let responsiveUsers = 0
+  let meaningfulUsers = 0
+  let steeredTurns = 0
+  let emptyTurns = 0
+  let segAssistants = 0
+  for (let k = startSeg; k <= endSeg; k++) {
+    const seg = segments[k]
+    if (seg.status === "aborted" || seg.status === "crashed" || seg.status === "open_tail" || seg.status === "cut_short") {
+      return null
+    }
+    if (k < endSeg) {
+      if (seg.status === "steered") steeredTurns++
+      else if (seg.status === "empty_complete") emptyTurns++
+    }
+    segAssistants += seg.assistantTurns
+    if (seg.responsive) {
+      responsiveUsers++
+      if (seg.meaningful) meaningfulUsers++
+    }
+  }
+
+  if (segAssistants > maxAssistants) {
+    reasons.push(`assistant_turns=${segAssistants} exceeds ${maxAssistants}`)
+    return { exceededMax: true }
+  }
+  if (responsiveUsers < minUsers) return null
+  if (!allowTrivialUsers && meaningfulUsers < minUsers) return null
+  if (segAssistants < minAssistants) return null
+
+  const firstIndex = firstSeg.start
+  const selectedEnd = lastSeg.end
+  const sourcePart = rows.slice(firstIndex, selectedEnd)
+
+  // Reject any slice spanning an internal turn_aborted or injected handoff skill turn
+  for (const row of sourcePart) {
+    if (row.type === "event_msg" && object(row.payload) && INTERRUPTED_TYPES.has(row.payload.type)) {
+      return null
+    }
+    if (isHandoffInjectionRow(row)) return null
+  }
+  if (!endsWithCleanAssistant(sourcePart)) return null
+
+  let assistantTurns = 0
+  let compactions = 0
+  for (let index = firstIndex; index < selectedEnd; index++) {
+    const row = rows[index]
+    if (assistantAt(rows, index)) assistantTurns++
+    if (row.type === "compacted" || (row.type === "event_msg" && row.payload?.type === "context_compacted")) {
+      compactions++
+    }
+  }
+  if (assistantTurns > maxAssistants) {
+    reasons.push(`assistant_turns=${assistantTurns} exceeds ${maxAssistants}`)
+    return { exceededMax: true }
+  }
+  if (assistantTurns < minAssistants) return null
+
+  const metaIdx = metaIndexFor(rows, firstIndex)
+  const context = metaIdx >= 0 ? [rows[metaIdx]] : []
+  const sliceRows = [...context, ...sourcePart]
+  const pairing = toolPairing(sliceRows, { ignoreUnpaired: true })
+  if (pairing.unmatchedToolCalls) {
+    reasons.push(`slice@${firstIndex} 工具调用缺少输出: unmatched=${pairing.unmatchedToolCalls}`)
+    return null
+  }
+  if (pairing.orphanToolOutputs) {
+    reasons.push(`slice@${firstIndex} 工具输出缺少调用: orphan=${pairing.orphanToolOutputs}`)
+    return null
+  }
+  const minToolCalls = opts.minToolCalls ?? DEFAULTS.minToolCalls
+  if (pairing.toolCalls < minToolCalls) {
+    reasons.push(`coding_tools_unavailable: tool_calls=${pairing.toolCalls}, need=${minToolCalls}`)
+    return null
+  }
+
+  return {
+    startSeg,
+    endSeg,
+    startEvent: firstIndex,
+    endEvent: selectedEnd,
+    userTurns: endSeg - startSeg + 1,
+    responsiveUserTurns: responsiveUsers,
+    meaningfulUserTurns: meaningfulUsers,
+    assistantTurns,
+    toolCalls: pairing.toolCalls,
+    toolOutputs: pairing.toolOutputs,
+    steeredTurns,
+    emptyTurns,
+    compactions,
+    lastAssistantPhase: lastSeg.lastAssistantPhase || "",
+    startedAt: firstSeg.userAt,
+    finishedAt: lastSeg.finishedAt,
+    _rows: sliceRows,
+    _sourceEvents: sourcePart.length,
+    _contextEvents: context.length,
+    _metaIndex: metaIdx,
+  }
+}
+
+function compareStarts(left, right) {
+  const len = Math.min(left.length, right.length)
+  for (let i = 0; i < len; i++) {
+    if (left[i].startSeg !== right[i].startSeg) return left[i].startSeg - right[i].startSeg
+  }
+  return left.length - right.length
+}
+
+function isBetterPlan(candidate, current) {
+  if (candidate.count !== current.count) return candidate.count > current.count
+  // Tie-break on equal slice count: avoid dead 0-response filler turns,
+  // prefer starting earlier rather than skipping valid opening turns,
+  // then prefer compact slices (earliest valid completion) and fewer steered turns.
+  if (candidate.emptyPenalty !== current.emptyPenalty) return candidate.emptyPenalty < current.emptyPenalty
+  const startOrder = compareStarts(candidate.chosen, current.chosen)
+  if (startOrder !== 0) return startOrder < 0
+  if (candidate.spanPenalty !== current.spanPenalty) return candidate.spanPenalty < current.spanPenalty
+  if (candidate.steeredPenalty !== current.steeredPenalty) return candidate.steeredPenalty < current.steeredPenalty
+  return false
+}
+
+export function buildSlices(rows, options = {}) {
+  const minUsers = options.minUsers ?? DEFAULTS.minUsers
+  const minAssistants = options.minAssistants ?? DEFAULTS.minAssistants
+  const maxAssistants = options.maxAssistants ?? DEFAULTS.maxAssistants
+  const minToolCalls = options.minToolCalls ?? DEFAULTS.minToolCalls
+  const allowTrivialUsers = Boolean(options.allowTrivialUsers ?? DEFAULTS.allowTrivialUsers)
+  const opts = { minUsers, minAssistants, maxAssistants, minToolCalls, allowTrivialUsers }
+  const users = messagesOf(rows)
+  const segments = segmentsOf(rows, users)
+  const reasons = []
+
+  const n = segments.length
+  const dp = Array.from({ length: n + 1 }, () => ({
+    count: 0,
+    emptyPenalty: 0,
+    steeredPenalty: 0,
+    spanPenalty: 0,
+    chosen: [],
+  }))
+
+  for (let i = n - 1; i >= 0; i--) {
+    let best = dp[i + 1]
+    const first = segments[i]
+    const firstBlocked = first.status === "aborted" || first.status === "crashed" || first.status === "open_tail" || first.status === "cut_short"
+    if (!firstBlocked && (allowTrivialUsers || first.meaningful)) {
+      for (let j = i + 1; j < n; j++) {
+        const seg = segments[j]
+        if (seg.status === "aborted" || seg.status === "crashed" || seg.status === "open_tail" || seg.status === "cut_short") {
+          break
+        }
+        const cand = evaluateCandidate(rows, segments, i, j, opts, reasons)
+        if (!cand) continue
+        if (cand.exceededMax) break
+        const nextPlan = dp[j + 1]
+        const plan = {
+          count: 1 + nextPlan.count,
+          emptyPenalty: cand.emptyTurns + nextPlan.emptyPenalty,
+          steeredPenalty: cand.steeredTurns + nextPlan.steeredPenalty,
+          spanPenalty: (j - i + 1) + nextPlan.spanPenalty,
+          chosen: [cand, ...nextPlan.chosen],
+        }
+        if (isBetterPlan(plan, best)) best = plan
+      }
+    }
+    dp[i] = best
+  }
+
+  const slices = dp[0].chosen
+  const totalUsers = users.length
+  const meaningfulUsers = segments.filter((seg) => seg.meaningful).length
+  const totalAssistants = segments.reduce((sum, item) => sum + item.assistantTurns, 0)
+  return {
+    userTurns: totalUsers,
+    meaningfulUserTurns: meaningfulUsers,
+    assistantTurns: totalAssistants,
+    slices,
+    reasons: slices.length
+      ? []
+      : [...new Set(reasons.length ? reasons : summarizeReasons(users, segments, opts))],
+  }
+}
+
+function summarizeReasons(users, segments, { minUsers, minAssistants, maxAssistants, allowTrivialUsers }) {
+  const totalAssistants = segments.reduce((sum, item) => sum + item.assistantTurns, 0)
+  const responsiveMeaningful = segments.filter((seg) => seg.responsive && (allowTrivialUsers || seg.meaningful)).length
+  if (users.length < minUsers) return [`few_user_turns: users=${users.length}, need=${minUsers}`]
+  if (totalAssistants < minAssistants) return [`short_trajectory: assistant_turns=${totalAssistants}, need=${minAssistants}..${maxAssistants}`]
+  if (responsiveMeaningful < minUsers) {
+    return [`few_meaningful_user_turns: meaningful=${responsiveMeaningful}, users=${users.length}, need=${minUsers}`]
+  }
+  if (segments.some((seg) => seg.status === "cut_short")) {
+    return [`assistant_cut_short: no_eligible_slice, assistant_turns=${totalAssistants}, need=${minAssistants}..${maxAssistants}`]
+  }
+  return [`no_eligible_slice: assistant_turns=${totalAssistants}, need=${minAssistants}..${maxAssistants}`]
+}
+
+function positiveInt(value, name) {
+  const number = Number(value)
+  if (!Number.isInteger(number) || number <= 0) throw new Error(`${name} must be a positive integer`)
+  return number
+}
+
+function nonNegativeInt(value, name) {
+  const number = Number(value)
+  if (!Number.isInteger(number) || number < 0) throw new Error(`${name} must be a non-negative integer`)
+  return number
+}
+
+export function parseArgs(argv = [], env = process.env) {
+  const locations = defaultAgentLocations(env)
+  const opts = {
+    codexHome: locations.codex,
+    agentLocations: { ...locations },
+    client: "codex",
+    clients: ["codex"],
+    out: "",
+    apply: false,
+    verify: false,
+    json: false,
+    help: false,
+    session: "",
+    limit: 0,
+    ...DEFAULTS,
+  }
+  let explicitClient = false
+  const explicitLocationClients = new Set()
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    const next = () => {
+      if (i + 1 >= argv.length) throw new Error(`missing value for ${arg}`)
+      return argv[++i]
+    }
+    switch (arg) {
+      case "--apply": opts.apply = true; break
+      case "--verify": opts.verify = true; break
+      case "--allow-trivial-users": opts.allowTrivialUsers = true; break
+      case "--json": opts.json = true; break
+      case "-h":
+      case "--help": opts.help = true; break
+      case "--client":
+        opts.client = String(next()).trim().toLowerCase()
+        explicitClient = true
+        break
+      case "--codex-home":
+        opts.codexHome = resolve(next())
+        opts.agentLocations.codex = opts.codexHome
+        explicitLocationClients.add("codex")
+        break
+      case "--claude-home":
+        opts.agentLocations.claude = resolve(next())
+        explicitLocationClients.add("claude")
+        break
+      case "--opencode-db":
+        opts.agentLocations.opencode = resolve(next())
+        explicitLocationClients.add("opencode")
+        break
+      case "--pi-home":
+        opts.agentLocations.pi = resolve(next())
+        explicitLocationClients.add("pi")
+        break
+      case "--dsh-home":
+        opts.agentLocations.dsh = resolve(next())
+        explicitLocationClients.add("dsh")
+        break
+      case "--zcode-db":
+        opts.agentLocations.zcode = resolve(next())
+        explicitLocationClients.add("zcode")
+        break
+      case "--qoder-cn-home":
+        opts.agentLocations["qoder-cn"] = resolve(next())
+        explicitLocationClients.add("qoder-cn")
+        break
+      case "--qoder-home":
+        opts.agentLocations.qoder = resolve(next())
+        explicitLocationClients.add("qoder")
+        break
+      case "--qoderwork-home":
+        opts.agentLocations.qoderwork = resolve(next())
+        explicitLocationClients.add("qoderwork")
+        break
+      case "--qwenwork-home":
+        opts.agentLocations.qwenwork = resolve(next())
+        explicitLocationClients.add("qwenwork")
+        break
+      case "--workbuddy-home":
+        opts.agentLocations.workbuddy = resolve(next())
+        explicitLocationClients.add("workbuddy")
+        break
+      case "--antigravity-home":
+        opts.agentLocations.antigravity = resolve(next())
+        explicitLocationClients.add("antigravity")
+        break
+      case "--gemini-home":
+        opts.agentLocations.gemini = resolve(next())
+        explicitLocationClients.add("gemini")
+        break
+      case "--out": opts.out = resolve(next()); break
+      case "--session": opts.session = next(); break
+      case "--limit": opts.limit = positiveInt(next(), "--limit"); break
+      case "--min-users": opts.minUsers = positiveInt(next(), "--min-users"); break
+      case "--min-assistants": opts.minAssistants = positiveInt(next(), "--min-assistants"); break
+      case "--max-assistants": opts.maxAssistants = positiveInt(next(), "--max-assistants"); break
+      case "--min-tool-calls": opts.minToolCalls = nonNegativeInt(next(), "--min-tool-calls"); break
+      default: throw new Error(`unknown argument: ${arg}`)
+    }
+  }
+  if (explicitClient) {
+    opts.clients = parseClientList(opts.client)
+  } else if (explicitLocationClients.size > 0) {
+    opts.clients = [...explicitLocationClients]
+    opts.client = opts.clients.join(",")
+  }
+  if (opts.minUsers < 2) throw new Error("--min-users must be at least 2")
+  if (opts.minAssistants < 1) throw new Error("--min-assistants must be at least 1")
+  if (opts.maxAssistants < opts.minAssistants) {
+    throw new Error("--max-assistants must be greater than or equal to --min-assistants")
+  }
+  if (opts.apply && opts.verify) throw new Error("--apply and --verify cannot be combined")
+  if (!opts.out) opts.out = join(opts.codexHome, "quality-slices")
+  return opts
+}
+
+function walkJsonl(dir) {
+  if (!existsSync(dir)) return []
+  const out = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...walkJsonl(full))
+    else if (entry.isFile() && entry.name.endsWith(".jsonl")) out.push(full)
+  }
+  return out
+}
+
+function sessionIdFor(rows, file) {
+  for (const row of rows) {
+    if (row.type !== "session_meta" || !object(row.payload)) continue
+    const id = String(row.payload.id || row.payload.session_id || "")
+    if (id) return id
+  }
+  return basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
+}
+
+function threadSourceFor(rows, file) {
+  const fileId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)?.[1] || ""
+  const own = fileId
+    ? rows.find((row) => row.type === "session_meta" && String(row.payload?.id || "") === fileId)
+    : null
+  if (own?.payload?.thread_source) return String(own.payload.thread_source)
+  const metas = rows.filter((row) => row.type === "session_meta")
+  if (metas.some((row) => row.payload?.thread_source === "user")) return "user"
+  if (metas.some((row) => row.payload?.thread_source === "subagent")) return "subagent"
+  return "user"
+}
+
+function isContinuedPage(rows) {
+  return rows.some((row) => row.type === "session_meta" && row.payload?.history_base?.thread_id)
+}
+
+function badLineCount(text) {
+  let bad = 0
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    try {
+      const value = JSON.parse(line)
+      if (!object(value)) bad++
+    } catch {
+      bad++
+    }
+  }
+  return bad
+}
+
+function hashText(text) {
+  return createHash("sha256").update(text).digest("hex")
+}
+
+function relativeSource(codexHome, file) {
+  const path = relative(codexHome, file)
+  return (path && !path.startsWith("..") ? path : basename(file)).split("\\").join("/")
+}
+
+function publicSlice(slice, source, codexHome) {
+  const id = `slice-${hashText(`${source.sourceHash}:${slice.startEvent}:${slice.endEvent}`).slice(0, 16)}`
+  const startLine = source.rowLines[slice.startEvent] + 1
+  const endLine = source.rowLines[slice.endEvent - 1] + 1
+  const metaLine = slice._contextEvents && slice._metaIndex >= 0 && slice._metaIndex < source.rowLines.length
+    ? source.rawLines[source.rowLines[slice._metaIndex]]
+    : ""
+  const bodyText = [
+    ...(metaLine ? [metaLine] : []),
+    ...source.rawLines.slice(startLine - 1, endLine),
+  ].join("\n") + "\n"
+  const bodyHash = hashText(bodyText)
+  const sourceRows = slice._rows.slice(slice._rows.length - slice._sourceEvents)
+  const firstOrdinal = sourceRows[0]?.ordinal
+  const lastOrdinal = sourceRows.at(-1)?.ordinal
+  return {
+    manifest: {
+      id,
+      file: `slices/${id}.jsonl`,
+      source: {
+        client: source.client || "codex",
+        sessionId: sessionIdFor(slice._rows, source.file),
+        file: source.relativeFile || relativeSource(codexHome, source.file),
+        sha256: source.sourceHash,
+        forkedFrom: source.forkedFrom || "",
+      },
+      range: {
+        startEvent: slice.startEvent,
+        endEvent: slice.endEvent,
+        startLine,
+        endLine,
+        segmentStartLine: startLine,
+        segmentEndLine: endLine,
+        ordinalStart: firstOrdinal,
+        ordinalEnd: lastOrdinal,
+        leadingMetaEvents: slice._contextEvents,
+      },
+      userTurns: slice.userTurns,
+      responsiveUserTurns: slice.responsiveUserTurns,
+      meaningfulUserTurns: slice.meaningfulUserTurns,
+      assistantTurns: slice.assistantTurns,
+      toolCalls: slice.toolCalls,
+      toolOutputs: slice.toolOutputs,
+      steeredTurns: slice.steeredTurns,
+      compactions: slice.compactions,
+      lastAssistantPhase: slice.lastAssistantPhase,
+      startedAt: slice.startedAt,
+      finishedAt: slice.finishedAt,
+      sha256: bodyHash,
+    },
+    bodyText,
+  }
+}
+
+function scanFile(file, opts) {
+  const text = readFileSync(file, "utf8")
+  const badLines = badLineCount(text)
+  const rawLines = text.split(/\r?\n/)
+  const rows = []
+  const rowLines = []
+  for (let index = 0; index < rawLines.length; index++) {
+    const line = rawLines[index]
+    if (!line.trim()) continue
+    try {
+      const value = JSON.parse(line)
+      if (object(value)) {
+        rows.push(value)
+        rowLines.push(index)
+      }
+    } catch {
+      // A partially written trailing line is expected for active sessions.
+    }
+  }
+  const sessionId = sessionIdFor(rows, file)
+  const plan = buildSlices(rows, opts)
+  const threadSource = threadSourceFor(rows, file)
+  const fork = rows.find((row) => row.type === "session_meta" && row.payload?.forked_from_id)?.payload
+  if (threadSource !== "user") {
+    plan.slices = []
+    plan.reasons = [`non-user thread skipped: ${threadSource}`]
+  } else if (badLines > 0) {
+    plan.slices = []
+    plan.reasons = [`invalid JSON lines=${badLines}`]
+  } else if (fork) {
+    plan.slices = []
+    plan.reasons = [`forked session skipped: forked_from=${fork.forked_from_id}`]
+  } else if (isContinuedPage(rows)) {
+    plan.slices = []
+    const base = rows.find((row) => row.type === "session_meta" && row.payload?.history_base?.thread_id).payload.history_base
+    plan.reasons = [`continued rollout page skipped: history_base=${base.thread_id}`]
+  }
+  return {
+    client: "codex",
+    file,
+    sessionId,
+    sourceHash: hashText(text),
+    rawLines,
+    rowLines,
+    threadSource,
+    badLines,
+    forkedFrom: fork?.forked_from_id ? String(fork.forked_from_id) : "",
+    historyBase: rows.find((row) => row.type === "session_meta" && row.payload?.history_base?.thread_id)?.payload.history_base || null,
+    userTurns: plan.userTurns,
+    meaningfulUserTurns: plan.meaningfulUserTurns,
+    assistantTurns: plan.assistantTurns,
+    slices: plan.slices,
+    reasons: plan.reasons,
+  }
+}
+
+function scanNormalized(record, opts) {
+  const rows = Array.isArray(record.rows) ? record.rows : []
+  const rawLines = rows.map((row) => JSON.stringify(row))
+  const rowLines = rows.map((_, idx) => idx)
+  const plan = buildSlices(rows, opts)
+  if (record.threadSource && record.threadSource !== "user") {
+    plan.slices = []
+    plan.reasons = [`non-user thread skipped: ${record.threadSource}`]
+  } else if (record.forkedFrom) {
+    plan.slices = []
+    plan.reasons = [`forked session skipped: forked_from=${record.forkedFrom}`]
+  } else if (record.historyBase) {
+    plan.slices = []
+    plan.reasons = [`continued rollout page skipped: history_base=${record.historyBase}`]
+  }
+  return {
+    client: record.client,
+    file: record.file,
+    relativeFile: record.relativeFile,
+    sessionId: record.sessionId,
+    sourceHash: record.sourceHash || hashText(rawLines.join("\n")),
+    rawLines,
+    rowLines,
+    threadSource: record.threadSource || "user",
+    badLines: 0,
+    forkedFrom: record.forkedFrom || "",
+    historyBase: record.historyBase || null,
+    userTurns: plan.userTurns,
+    meaningfulUserTurns: plan.meaningfulUserTurns,
+    assistantTurns: plan.assistantTurns,
+    slices: plan.slices,
+    reasons: plan.reasons,
+  }
+}
+
+export function scanSlices(codexHome, options = {}) {
+  const clients = Array.isArray(options.clients) && options.clients.length
+    ? options.clients
+    : parseClientList(options.client || "codex", { defaultClients: SUPPORTED_CLIENTS })
+  const locations = {
+    ...(options.agentLocations || {}),
+    ...(codexHome ? { codex: codexHome } : {}),
+  }
+  const results = []
+  if (clients.includes("codex") && locations.codex) {
+    const roots = [join(locations.codex, "sessions"), join(locations.codex, "archived_sessions")]
+    const files = [...new Set(roots.flatMap(walkJsonl))].sort()
+    const selected = options.session ? files.filter((file) => {
+      const rows = parseJsonLines(file)
+      return sessionIdFor(rows, file) === options.session
+    }) : files
+    results.push(...selected.map((file) => scanFile(file, options)))
+  }
+  const otherClients = clients.filter((client) => client !== "codex")
+  if (otherClients.length) {
+    const normalized = scanOtherAgentNormalized(locations, otherClients, { session: options.session || "" })
+    results.push(...normalized.map((record) => scanNormalized(record, options)))
+  }
+  return results
+}
+
+export function verifyOutput(outDir) {
+  const resolvedOut = resolve(outDir)
+  const manifestPath = join(resolvedOut, "manifest.json")
+  const errors = []
+  if (!existsSync(manifestPath)) {
+    return { ok: false, out: resolvedOut, slicesChecked: 0, errors: [`manifest.json not found in ${resolvedOut}`] }
+  }
+  let manifest
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, "utf8"))
+  } catch (error) {
+    return { ok: false, out: resolvedOut, slicesChecked: 0, errors: [`invalid manifest.json: ${error?.message || error}`] }
+  }
+  const minUsers = manifest?.options?.minUsers ?? DEFAULTS.minUsers
+  const minAssistants = manifest?.options?.minAssistants ?? DEFAULTS.minAssistants
+  const maxAssistants = manifest?.options?.maxAssistants ?? DEFAULTS.maxAssistants
+  const minToolCalls = manifest?.options?.minToolCalls ?? 0
+  const allowTrivialUsers = Boolean(manifest?.options?.allowTrivialUsers)
+  const entries = Array.isArray(manifest?.slices) ? manifest.slices : []
+  const rangesBySource = new Map()
+
+  for (const entry of entries) {
+    const id = String(entry?.id || "unknown")
+    const slicePath = join(resolvedOut, String(entry?.file || ""))
+    if (!existsSync(slicePath)) {
+      errors.push(`${id}: missing slice file ${entry?.file}`)
+      continue
+    }
+    const text = readFileSync(slicePath, "utf8")
+    const actualHash = hashText(text)
+    if (entry.sha256 && actualHash !== entry.sha256) {
+      errors.push(`${id}: sha256 mismatch`)
+    }
+    const bad = badLineCount(text)
+    if (bad > 0) {
+      errors.push(`${id}: contains ${bad} invalid JSON line(s)`)
+      continue
+    }
+    const rows = parseJsonLines(slicePath)
+    if (!rows.length) {
+      errors.push(`${id}: empty slice`)
+      continue
+    }
+    if (entry.range?.leadingMetaEvents > 0 && rows[0].type !== "session_meta") {
+      errors.push(`${id}: first row is not session_meta`)
+    }
+    if (!endsWithCleanAssistant(rows)) {
+      errors.push(`${id}: does not end with a completed assistant response before task_complete`)
+    }
+    if (rows.some((row) => row.type === "event_msg" && INTERRUPTED_TYPES.has(row.payload?.type))) {
+      errors.push(`${id}: contains turn_aborted`)
+    }
+    if (rows.some(isHandoffInjectionRow)) {
+      errors.push(`${id}: contains injected handoff skill turn`)
+    }
+    const pairing = toolPairing(rows, { ignoreUnpaired: true })
+    if (pairing.unmatchedToolCalls > 0) {
+      errors.push(`${id}: unmatched tool calls=${pairing.unmatchedToolCalls}`)
+    }
+    if (pairing.orphanToolOutputs > 0) {
+      errors.push(`${id}: orphan tool outputs=${pairing.orphanToolOutputs}`)
+    }
+    if (pairing.toolCalls < minToolCalls) {
+      errors.push(`${id}: toolCalls=${pairing.toolCalls} < ${minToolCalls}`)
+    }
+    const users = messagesOf(rows)
+    const segments = segmentsOf(rows, users)
+    const responsiveUsers = segments.filter((seg) => seg.responsive).length
+    const meaningfulUsers = segments.filter((seg) => seg.responsive && seg.meaningful).length
+    const assistantTurns = rows.reduce((sum, _, idx) => sum + (assistantAt(rows, idx) ? 1 : 0), 0)
+    if (!allowTrivialUsers && users.length && !isMeaningfulUser(users[0].text)) {
+      errors.push(`${id}: opening user turn is trivial filler`)
+    }
+    if (responsiveUsers < minUsers) {
+      errors.push(`${id}: responsiveUserTurns=${responsiveUsers} < ${minUsers}`)
+    }
+    if (!allowTrivialUsers && meaningfulUsers < minUsers) {
+      errors.push(`${id}: meaningfulUserTurns=${meaningfulUsers} < ${minUsers}`)
+    }
+    if (assistantTurns < minAssistants || assistantTurns > maxAssistants) {
+      errors.push(`${id}: assistantTurns=${assistantTurns} outside ${minAssistants}..${maxAssistants}`)
+    }
+    if (typeof entry.assistantTurns === "number" && entry.assistantTurns !== assistantTurns) {
+      errors.push(`${id}: manifest assistantTurns=${entry.assistantTurns} != actual ${assistantTurns}`)
+    }
+    const sourceKey = String(entry.source?.file || entry.source?.sessionId || "")
+    if (sourceKey && entry.range) {
+      const list = rangesBySource.get(sourceKey) || []
+      list.push({ id, start: entry.range.startEvent, end: entry.range.endEvent })
+      rangesBySource.set(sourceKey, list)
+    }
+  }
+
+  for (const [sourceKey, list] of rangesBySource) {
+    list.sort((a, b) => a.start - b.start)
+    for (let i = 1; i < list.length; i++) {
+      if (list[i].start < list[i - 1].end) {
+        errors.push(`overlap in ${sourceKey}: ${list[i - 1].id} (${list[i - 1].start}..${list[i - 1].end}) and ${list[i].id} (${list[i].start}..${list[i].end})`)
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    out: resolvedOut,
+    slicesChecked: entries.length,
+    errors,
+  }
+}
+
+function writeJsonAtomic(path, value) {
+  mkdirSync(dirname(path), { recursive: true })
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
+  renameSync(temp, path)
+}
+
+function writeTextAtomic(path, text) {
+  mkdirSync(dirname(path), { recursive: true })
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(temp, text, { encoding: "utf8", mode: 0o600 })
+  renameSync(temp, path)
+}
+
+function ensureSafeOutput(out, codexHome) {
+  const resolved = resolve(out)
+  const home = resolve(codexHome)
+  if (resolved === home) throw new Error("--out must not equal --codex-home")
+  const roots = [join(home, "sessions"), join(home, "archived_sessions")].map((item) => resolve(item))
+  if (roots.some((root) => resolved === root || resolved.startsWith(root + sep))) {
+    throw new Error("--out must not be inside sessions or archived_sessions")
+  }
+  return resolved
+}
+
+function printHelp(write = (line) => console.log(line)) {
+  write(`用法：node scripts/quality-slices.mjs [选项]
+
+默认干跑；按真实用户消息边界切分本地会话，不修改源文件。支持 Codex 原生 rollout 以及其他 Agent 会话规范化切片。
+
+  --client <scope>        客户端范围：codex（默认）/ all / resumable / 逗号分隔列表（${SUPPORTED_CLIENTS.join(",")}）
+  --codex-home <dir>      本地 Codex 数据目录（默认 ~/.codex）
+  --claude-home <dir>     本地 Claude 数据目录（默认 ~/.claude）
+  --opencode-db <file>    本地 OpenCode SQLite 文件（默认 ~/.local/share/opencode/opencode.db）
+  --pi-home <dir>         本地 Pi Agent 目录（默认 ~/.pi/agent）
+  --dsh-home <dir>        本地 DSH 目录（默认 ~/.dsh）
+  --zcode-db <file>       本地 ZCode SQLite 文件（默认 ~/.zcode/cli/db/db.sqlite）
+  --qoder-cn-home <dir>   本地 Qoder CN 目录（默认 ~/.qoder-cn）
+  --qoder-home <dir>      本地 Qoder 目录（默认 ~/.qoder）
+  --qoderwork-home <dir>  本地 QoderWork 目录（默认 ~/.qoderworkcn）
+  --qwenwork-home <dir>   本地 QwenWork 目录（默认 ~/.qwenworkcn）
+  --workbuddy-home <dir>  本地 WorkBuddy 目录（默认 ~/.workbuddy）
+  --antigravity-home <dir> 本地 Antigravity 目录（默认 ~/.gemini/antigravity）
+  --gemini-home <dir>     本地 Gemini CLI 目录（默认 ~/.gemini）
+  --out <dir>             输出目录（默认 <codex-home>/quality-slices）
+  --apply                 写入 manifest.json 与 slices/*.jsonl，并自动执行落盘校验
+  --verify                只读校验输出目录中的 manifest.json 与全部切片文件
+  --session <id>          只处理指定会话
+  --limit <N>             最多输出 N 个切片
+  --min-users <N>         每片至少 N 条有意义且有回复的真实用户消息（默认 2，最小 2）
+  --min-assistants <N>    每片至少 N 条助手消息（默认 15）
+  --max-assistants <N>    每片最多 N 条助手消息（默认 100）
+  --min-tool-calls <N>    每片至少 N 次配对编码工具调用（默认 1；传 0 允许无工具纯聊天切片）
+  --allow-trivial-users   允许「继续/ok」等短续跑口令计入用户轮次与片首（默认关闭）
+  --json                  输出机器可读结果
+  -h, --help              显示帮助`)
+}
+
+export function run(argv = process.argv.slice(2), io = {}, deps = {}) {
+  const stdout = io.stdout || ((text) => process.stdout.write(text))
+  const opts = parseArgs(argv, deps.env || process.env)
+  if (opts.help) {
+    printHelp((line) => stdout(`${line}\n`))
+    return { exitCode: 0, summary: null }
+  }
+  if (opts.verify) {
+    const verification = verifyOutput(opts.out)
+    if (opts.json) stdout(JSON.stringify(verification, null, 2) + "\n")
+    else {
+      const lines = [
+        `[quality-slices] mode=verify ok=${verification.ok} slices=${verification.slicesChecked} errors=${verification.errors.length} out=${verification.out}`,
+        ...verification.errors.map((err) => `- ${err}`),
+      ]
+      stdout(lines.join("\n") + "\n")
+    }
+    return { exitCode: verification.ok ? 0 : 1, summary: verification }
+  }
+  const codexHome = deps.codexHome || opts.codexHome
+  const scan = deps.scanSlices || scanSlices
+  const scanned = scan(codexHome, opts)
+  const all = []
+  for (const source of scanned) {
+    for (const slice of source.slices) {
+      const output = publicSlice(slice, source, codexHome)
+      all.push({ ...output, source })
+    }
+  }
+  const limited = opts.limit ? all.slice(0, opts.limit) : all
+  const manifestSlices = limited.map((item) => item.manifest)
+  const ineligible = scanned.filter((source) => source.slices.length === 0).map((source) => ({
+    client: source.client || "codex",
+    sessionId: source.sessionId,
+    file: source.relativeFile || relativeSource(codexHome, source.file),
+    userTurns: source.userTurns,
+    meaningfulUserTurns: source.meaningfulUserTurns,
+    assistantTurns: source.assistantTurns,
+    threadSource: source.threadSource,
+    badLines: source.badLines,
+    forkedFrom: source.forkedFrom || "",
+    historyBase: source.historyBase || null,
+    reasons: source.reasons,
+  }))
+  const byClient = {}
+  for (const source of scanned) {
+    const c = source.client || "codex"
+    if (!byClient[c]) byClient[c] = { sessions: 0, eligible: 0, slices: 0 }
+    byClient[c].sessions++
+  }
+  const eligibleFilesByClient = new Map()
+  for (const item of limited) {
+    const c = item.manifest.source.client || "codex"
+    if (!byClient[c]) byClient[c] = { sessions: 0, eligible: 0, slices: 0 }
+    byClient[c].slices++
+    const set = eligibleFilesByClient.get(c) || new Set()
+    set.add(item.source.file)
+    eligibleFilesByClient.set(c, set)
+  }
+  for (const [c, set] of eligibleFilesByClient) byClient[c].eligible = set.size
+  const summary = {
+    mode: opts.apply ? "apply" : "dry-run",
+    client: opts.client,
+    clients: opts.clients,
+    codexHome,
+    out: opts.apply ? ensureSafeOutput(opts.out, codexHome) : opts.out,
+    sessionsScanned: scanned.length,
+    eligibleSessions: new Set(limited.map((item) => item.source.file)).size,
+    slices: manifestSlices.length,
+    byClient,
+    userTurns: manifestSlices.reduce((sum, item) => sum + item.userTurns, 0),
+    meaningfulUserTurns: manifestSlices.reduce((sum, item) => sum + item.meaningfulUserTurns, 0),
+    assistantTurns: manifestSlices.reduce((sum, item) => sum + item.assistantTurns, 0),
+    toolCalls: manifestSlices.reduce((sum, item) => sum + item.toolCalls, 0),
+    toolOutputs: manifestSlices.reduce((sum, item) => sum + item.toolOutputs, 0),
+    ineligibleSessions: ineligible.length,
+    slicesDetail: manifestSlices,
+    ineligible,
+  }
+  if (opts.apply) {
+    const out = summary.out
+    if (opts.session || opts.limit) {
+      const currentFiles = new Set(manifestSlices.map((item) => item.file))
+      const manifestPath = join(out, "manifest.json")
+      if (existsSync(manifestPath)) {
+        let prior
+        try {
+          prior = JSON.parse(readFileSync(manifestPath, "utf8"))
+        } catch {
+          throw new Error("existing manifest.json is invalid; use a fresh --out for --session/--limit")
+        }
+        const outside = (Array.isArray(prior.slices) ? prior.slices : [])
+          .filter((item) => !currentFiles.has(item.file))
+        if (outside.length) {
+          throw new Error("--session/--limit cannot overwrite existing output with other slices; use a fresh --out")
+        }
+      }
+      const slicesDir = join(out, "slices")
+      const existing = existsSync(slicesDir) ? readdirSync(slicesDir) : []
+      if (existing.some((name) => name.endsWith(".jsonl") && !currentFiles.has(`slices/${name}`))) {
+        throw new Error("--session/--limit cannot overwrite existing output with other slices; use a fresh --out")
+      }
+    }
+    mkdirSync(join(out, "slices"), { recursive: true })
+    if (!opts.session && !opts.limit) {
+      const existing = existsSync(join(out, "slices")) ? readdirSync(join(out, "slices")) : []
+      for (const name of existing) {
+        if (/^slice-[0-9a-f]{16}\.jsonl$/.test(name) && !manifestSlices.some((item) => item.file === `slices/${name}`)) {
+          const stale = join(out, "slices", name)
+          if (lstatSync(stale).isFile()) unlinkSync(stale)
+        }
+      }
+    }
+    for (const item of limited) {
+      const target = join(out, item.manifest.file)
+      if (!existsSync(target) || readFileSync(target, "utf8") !== item.bodyText) {
+        writeTextAtomic(target, item.bodyText)
+      }
+    }
+    const manifest = {
+      version: MANIFEST_VERSION,
+      privacy: {
+        containsConversationContent: true,
+        outputDirectory: relative(codexHome, out).split("\\").join("/") || ".",
+      },
+      options: {
+        client: opts.client,
+        clients: opts.clients,
+        minUsers: opts.minUsers,
+        minAssistants: opts.minAssistants,
+        maxAssistants: opts.maxAssistants,
+        minToolCalls: opts.minToolCalls,
+        allowTrivialUsers: opts.allowTrivialUsers,
+        session: opts.session || "",
+        limit: opts.limit,
+      },
+      summary: {
+        sessionsScanned: summary.sessionsScanned,
+        eligibleSessions: summary.eligibleSessions,
+        slices: summary.slices,
+        byClient: summary.byClient,
+        userTurns: summary.userTurns,
+        meaningfulUserTurns: summary.meaningfulUserTurns,
+        assistantTurns: summary.assistantTurns,
+        toolCalls: summary.toolCalls,
+        toolOutputs: summary.toolOutputs,
+        ineligibleSessions: summary.ineligibleSessions,
+      },
+      slices: manifestSlices,
+      ineligible,
+    }
+    const manifestText = JSON.stringify(manifest, null, 2) + "\n"
+    const manifestPath = join(out, "manifest.json")
+    if (!existsSync(manifestPath) || readFileSync(manifestPath, "utf8") !== manifestText) {
+      writeJsonAtomic(manifestPath, manifest)
+    }
+    const verification = verifyOutput(out)
+    summary.verification = verification
+    if (!verification.ok) {
+      throw new Error(`post-apply verification failed: ${verification.errors.join("; ")}`)
+    }
+  }
+  if (opts.json) stdout(JSON.stringify(summary, null, 2) + "\n")
+  else {
+    const lines = [
+      `[quality-slices] mode=${summary.mode} client=${summary.client} sessions=${summary.sessionsScanned} eligible=${summary.eligibleSessions} slices=${summary.slices} users=${summary.userTurns} meaningful=${summary.meaningfulUserTurns} assistants=${summary.assistantTurns} tool_calls=${summary.toolCalls} tool_outputs=${summary.toolOutputs}`,
+    ]
+    if (Object.keys(summary.byClient).length > 1) {
+      lines.push("by_client: " + Object.entries(summary.byClient).map(([c, s]) => `${c}(sessions=${s.sessions},eligible=${s.eligible},slices=${s.slices})`).join(" "))
+    }
+    for (const item of manifestSlices) {
+      lines.push(`- ${item.id} [${item.source.client || "codex"}] ${item.source.sessionId || "-"} users=${item.userTurns}(meaningful=${item.meaningfulUserTurns}) assistants=${item.assistantTurns} range=${item.range.startEvent}..${item.range.endEvent}`)
+    }
+    if (summary.ineligibleSessions) lines.push(`ineligible=${summary.ineligibleSessions}`)
+    if (summary.verification) lines.push(`verify=ok (${summary.verification.slicesChecked} slices)`)
+    stdout(lines.join("\n") + "\n")
+  }
+  return { exitCode: 0, summary }
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+if (isMain) {
+  try {
+    const result = run()
+    process.exitCode = result.exitCode
+  } catch (error) {
+    console.error(`[quality-slices] ${error?.message || error}`)
+    process.exitCode = 1
+  }
+}

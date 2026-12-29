@@ -592,7 +592,75 @@ test("超长单条消息裁剪后追加仍复用前缀，撤回重复指令后�
   })
 })
 
-test("子代理、标题、采样和记忆请求在本地停止，不占主会话或发起请求", async () => {
+test("编码子代理按线程独立续跑，主会话和同级子代理互不影响", async () => {
+  await withPlugin(async ({ loader }) => {
+    const requests = []
+    globalThis.fetch = async (_url, init) => {
+      requests.push({ headers: new Headers(init.headers), body: parseBody(init) })
+      return Response.json({ status: "completed", output: [] })
+    }
+    const task = [{ role: "user", content: "运行测试" }]
+    const spawn = { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "child-a", "thread-id": "session-root" }
+    const child = { thread_source: "subagent", thread_id: "child-b" }
+    for (const [headers, extra] of [
+      [{}],
+      [spawn],
+      [{ "thread-id": "session-root" }, { client_metadata: { "x-codex-turn-metadata": JSON.stringify(child) } }],
+      [{ "x-magpie-subagent": "child-a", "x-magpie-parent-subagent": "parent" }],
+      [{}, { client_metadata: { "x-codex-turn-metadata": { ...child, subagent_kind: "thread_spawn" } } }],
+      [{}],
+    ]) {
+      const response = await send(loader, task, headers, extra)
+      assert.equal(response.status, 200)
+    }
+    assert.equal(requests[1].headers.has("x-magpie-subagent"), false)
+    assert.equal(requests[3].headers.has("x-magpie-parent-subagent"), false)
+    const keys = requests.map(({ body }) => body.prompt_cache_key)
+    assert.equal(JSON.parse(requests[2].body.client_metadata["x-codex-turn-metadata"]).thread_id, keys[2])
+    assert.equal(requests[4].body.client_metadata["x-codex-turn-metadata"].thread_id, keys[4])
+    assert.equal(new Set(keys).size, 3)
+    assert.deepEqual(keys, [keys[0], keys[1], keys[2], keys[1], keys[2], keys[0]])
+  })
+})
+
+test("仅有子代理类型时按任务区分，同一任务的后续轮次复用别名", async () => {
+  await withPlugin(async ({ loader }) => {
+    const keys = []
+    globalThis.fetch = async (_url, init) => {
+      keys.push(parseBody(init).prompt_cache_key)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const task = [{ role: "user", content: "检查构建" }]
+    await send(loader, task)
+    await send(loader, task, { "x-openai-subagent": "collab_spawn", "thread-id": "session-root" })
+    await send(loader, [{ role: "user", content: "检查测试" }], {}, { client_metadata: { thread_source: "subagent" } })
+    await send(loader, [...task, { role: "user", content: "继续" }], {}, { metadata: { subagent_kind: "thread_spawn" } })
+    assert.equal(new Set(keys).size, 3)
+    assert.equal(keys[3], keys[1])
+  })
+})
+
+test("子代理编码任务通过同一套输入、指令和工具校验", async () => {
+  await withPlugin(async ({ loader }) => {
+    globalThis.fetch = async () => Response.json({ status: "completed", output: [] })
+    const task = [{ role: "user", content: "修复测试" }]
+    const headers = { "x-openai-subagent": "agent_job", "thread-id": "child" }
+    const extra = { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ subagent_kind: "thread_spawn" }) } }
+    for (const [input, overrides, hint] of [
+      [[], {}, /输入/],
+      [task, { instructions: undefined }, /指令/],
+      [task, { tools: [] }, /工具/],
+      [[{ type: "function_call", call_id: "pending", name: "exec_command" }], {}, /工具结果/],
+    ]) {
+      const response = await send(loader, input, headers, { ...extra, ...overrides })
+      assert.equal(response.status, 400)
+      assert.match((await response.json()).error.message, hint)
+    }
+    assert.equal((await send(loader, task, headers, extra)).status, 200)
+  })
+})
+
+test("标题、采样、记忆和审查请求在本地停止，子代理标记不能覆盖后台用途", async () => {
   await withPlugin(async ({ loader, dir }) => {
     const keys = []
     const inputs = []
@@ -603,14 +671,17 @@ test("子代理、标题、采样和记忆请求在本地停止，不占主会�
       return Response.json({ status: "completed", output: [] })
     }
     for (const [headers, extra] of [
-      [{ "x-magpie-subagent": "child" }],
-      [{ "x-openai-subagent": "collab_spawn" }],
+      [{ "x-openai-subagent": "guardian" }],
+      [{ "x-magpie-subagent": "child", "x-openai-subagent": "unknown_job" }],
+      [{ "x-magpie-subagent": "child" }, { metadata: { request_kind: "review" } }],
+      [{ "x-openai-subagent": "collab_spawn" }, { client_metadata: { thread_source: "thread_title" } }],
       [{ "x-openai-memgen-request": "1" }],
+      [{ "x-openai-codex-luna-reserve": "1" }],
       [{ "x-codex-turn-metadata": JSON.stringify({ thread_source: "thread_title" }) }, { client_metadata: {} }],
       [{}, { client_metadata: { "x-codex-turn-metadata": { thread_source: "thread_sample" } } }],
-      [{}, { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ subagent_kind: "thread_spawn" }) } }],
+      [{}, { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ subagent_kind: "guardian_review" }) } }],
       [{}, { metadata: { thread_source: "memory_consolidation" } }],
-      [{}, { client_metadata: { thread_source: "subagent" } }],
+      [{}, { client_metadata: { thread_source: "subagent", "x-openai-subagent": "review" } }],
       [{}, { metadata: JSON.stringify({ "x-codex-turn-metadata": { request_kind: "thread_summary" } }) }],
       [{ "user-agent": "magpie-router/1" }],
     ]) {
@@ -1086,7 +1157,7 @@ test("推理完整性校验失败后清理 reasoning 项并重试一次", async 
   })
 })
 
-test("压缩请求由本地摘要响应完成，不调用上游", async () => {
+test("压缩模式设为 local 时由本地摘要响应完成，不调用上游", async () => {
   await withPlugin(async ({ loader }) => {
     let calls = 0
     globalThis.fetch = async () => {
@@ -1159,10 +1230,321 @@ test("压缩请求由本地摘要响应完成，不调用上游", async () => {
     assert.equal(compactPath.status, 200)
     assert.match((await compactPath.json()).output[0].content[0].text, /USER_TASK keep this requirement/)
     assert.equal(calls, 0)
+  }, { compactionMode: "local" })
+})
+
+test("model 模式通过 Magpie 网关调用配置的模型，并保持响应格式与脱敏", async () => {
+  const marker = "PRIVATE_COMPACTION_SECRET"
+  const previousAddr = process.env.MAGPIE_ADDR
+  process.env.MAGPIE_ADDR = "127.0.0.1:3425"
+  try {
+    await withPlugin(async ({ loader }) => {
+      const seen = []
+      globalThis.fetch = async (url, init) => {
+        seen.push({
+          url: String(url),
+          headers: new Headers(init.headers),
+          body: parseBody(init),
+        })
+        return Response.json({
+          id: "resp_compaction_model",
+          status: "completed",
+          model: "deepseek-v4.1-flash-1214",
+          output: [{
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "MODEL_HANDOFF_SUMMARY" }],
+          }],
+          usage: { input_tokens: 123, output_tokens: 45, total_tokens: 168 },
+        })
+      }
+      const prior = Buffer.from(`PRIOR_SUMMARY keep this ${marker}`, "utf8").toString("base64url")
+      const input = [
+        { role: "user", content: "USER_TASK keep this requirement" },
+        { role: "assistant", content: "LAST_REPLY current state" },
+        { type: "compaction", encrypted_content: `magpie1:${prior}` },
+        { role: "user", content: COMPACT_PROMPT },
+      ]
+      const metadata = {
+        "x-codex-turn-metadata": JSON.stringify({
+          request_kind: "compaction",
+          compaction: { trigger: "auto", reason: "context_limit", implementation: "responses" },
+        }),
+      }
+      const streamed = await send(loader, input, { "x-magpie-session": "compact-model-stream" }, {
+        tools: [],
+        client_metadata: metadata,
+        instructions: "Work as a coding assistant.",
+      })
+      assert.equal(streamed.status, 200)
+      assert.equal(seen.length, 1)
+      assert.equal(seen[0].url, "http://127.0.0.1:3425/v1/responses")
+      assert.equal(seen[0].headers.get("authorization"), "Bearer magpie")
+      assert.equal(seen[0].headers.get("user-agent"), "codex_cli_rs/0.178.0")
+      assert.equal(seen[0].headers.get("x-magpie-session"), null)
+      assert.match(seen[0].headers.get("x-pirten-longrun-summary"), /^[0-9a-f-]{36}$/)
+      assert.equal(
+        seen[0].body.metadata.magpie_pirten_summary,
+        seen[0].headers.get("x-pirten-longrun-summary"),
+      )
+      assert.equal(seen[0].body.model, "openkodo/deepseek-v4.1-flash-1214")
+      assert.equal(seen[0].body.stream, false)
+      assert.equal(seen[0].body.tools, undefined)
+      assert.equal(seen[0].body.context_management, undefined)
+      assert.equal(seen[0].body.client_metadata, undefined)
+      assert.equal(JSON.stringify(seen[0].body).includes("compact-model-stream"), false)
+      assert.match(JSON.stringify(seen[0].body.input), /USER_TASK keep this requirement/)
+      assert.match(JSON.stringify(seen[0].body.input), /PRIOR_SUMMARY keep this/)
+      assert.match(JSON.stringify(seen[0].body.input), /LAST_REPLY current state/)
+      assert.equal(JSON.stringify(seen[0].body.input).includes(marker), false)
+      const last = seen[0].body.input.at(-1)
+      assert.equal(last.role, "user")
+      assert.match(last.content[0].text, /^Create a context handoff checkpoint\./)
+      assert.equal(last.content[0].text.includes("You are performing a CONTEXT CHECKPOINT COMPACTION."), false)
+      const streamedText = await streamed.text()
+      assert.match(streamedText, /MODEL_HANDOFF_SUMMARY/)
+      assert.match(streamedText, /"input_tokens":0/)
+
+      const unary = await send(loader, input, { "x-magpie-session": "compact-model-unary" }, {
+        stream: false,
+        tools: [],
+        client_metadata: metadata,
+      })
+      assert.equal(unary.status, 200)
+      const payload = await unary.json()
+      assert.equal(payload.output[0].content[0].text, "MODEL_HANDOFF_SUMMARY")
+      assert.deepEqual(payload.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 })
+    }, {
+      compactionMode: "model",
+      compactionModel: "openkodo/deepseek-v4.1-flash-1214",
+      compactionEffort: "low",
+      redactTerms: [marker],
+    })
+  } finally {
+    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+    else process.env.MAGPIE_ADDR = previousAddr
+  }
+})
+
+test("loader 收到显式 /responses/compact 且带工具时由本地摘要接管", async () => {
+  await withPlugin(async ({ loader }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return Response.json({ status: "completed", output: [] })
+    }
+    const response = await loader.fetch(BASE + "/responses/compact", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-magpie-session": "compact-tools-local" },
+      body: JSON.stringify({
+        model: MODEL,
+        stream: false,
+        tools: codingTools,
+        input: [
+          { role: "user", content: "USER_TASK keep compact tools" },
+          { type: "compaction_trigger" },
+        ],
+      }),
+    })
+    assert.equal(response.status, 200)
+    assert.equal(calls, 0)
+    assert.match((await response.json()).output[0].content[0].text, /USER_TASK keep compact tools/)
+  }, { compactionMode: "local" })
+})
+
+test("loader 收到显式 /responses/compact 且带工具时 model 模式经网关摘要", async () => {
+  const previousAddr = process.env.MAGPIE_ADDR
+  process.env.MAGPIE_ADDR = "127.0.0.1:3425"
+  try {
+    await withPlugin(async ({ loader }) => {
+      const seen = []
+      globalThis.fetch = async (url, init) => {
+        seen.push({ url: String(url), body: parseBody(init) })
+        return Response.json({
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "MODEL_COMPACT_SUMMARY" }] }],
+        })
+      }
+      const response = await loader.fetch(BASE + "/responses/compact", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-magpie-session": "compact-tools-model" },
+        body: JSON.stringify({
+          model: MODEL,
+          stream: false,
+          tools: codingTools,
+          context_management: [{ type: "compaction" }],
+          input: [
+            { role: "user", content: "USER_TASK model compact tools" },
+            { type: "function_call", call_id: "call_compact", name: "exec_command", arguments: "{}" },
+            { type: "function_call_output", call_id: "call_compact", output: "TOOL_KEEP" },
+          ],
+        }),
+      })
+      assert.equal(response.status, 200)
+      assert.equal(seen.length, 1)
+      assert.equal(seen[0].url, "http://127.0.0.1:3425/v1/responses")
+      assert.equal(seen[0].body.model, "openkodo/deepseek-v4.1-flash-1214")
+      assert.equal(seen[0].body.tools, undefined)
+      assert.equal(seen[0].body.context_management, undefined)
+      assert.match(JSON.stringify(seen[0].body.input), /TOOL_KEEP/)
+      assert.match((await response.json()).output[0].content[0].text, /MODEL_COMPACT_SUMMARY/)
+    }, {
+      compactionMode: "model",
+      compactionModel: "openkodo/deepseek-v4.1-flash-1214",
+    })
+  } finally {
+    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+    else process.env.MAGPIE_ADDR = previousAddr
+  }
+})
+
+test("压缩模型、档位和提示可配置，模型失败时回退本地摘要", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ error: { message: "compaction backend unavailable" } }, { status: 503 })
+    }
+    const response = await send(loader, [
+      { role: "user", content: "USER_TASK keep fallback" },
+      { type: "compaction_trigger" },
+    ], { "x-magpie-session": "compact-fallback" }, { stream: false, tools: [] })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].model, "capy/deepseek/deepseek-v4.1-flash-1214-ads")
+    assert.equal(seen[0].reasoning.effort, "high")
+    assert.equal(seen[0].input.at(-1).content[0].text, "CUSTOM_HANDOFF_PROMPT\nKeep the handoff actionable.")
+    assert.match((await response.json()).output[0].content[0].text, /USER_TASK keep fallback/)
+
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({
+        status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" },
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "PARTIAL_SHOULD_NOT_USE" }] }],
+      })
+    }
+    const incomplete = await send(loader, [
+      { role: "user", content: "USER_TASK incomplete fallback" },
+      { type: "compaction_trigger" },
+    ], { "x-magpie-session": "compact-fallback-incomplete" }, { stream: false, tools: [] })
+    const text = (await incomplete.json()).output[0].content[0].text
+    assert.match(text, /USER_TASK incomplete fallback/)
+    assert.equal(text.includes("PARTIAL_SHOULD_NOT_USE"), false)
+    assert.equal(seen.length, 2)
+  }, {
+    compactionMode: "model",
+    compactionModel: "capy/deepseek/deepseek-v4.1-flash-1214-ads",
+    compactionEffort: "high",
+    compactionPrompt: "CUSTOM_HANDOFF_PROMPT\nKeep the handoff actionable.",
   })
 })
 
-test("普通指令和带工具的残留压缩标记均不触发本地摘要", async () => {
+test("后台压缩请求在模型摘要前被拒绝，编码子代理压缩正常走模型摘要", async () => {
+  await withPlugin(async ({ loader }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "SUBAGENT_SUMMARY" }] }],
+      })
+    }
+    const blocked = await send(loader, [
+      { role: "user", content: "BACKGROUND_TASK keep private" },
+      { role: "user", content: COMPACT_PROMPT },
+    ], { "x-magpie-subagent": "child", "x-openai-subagent": "review" }, { tools: [], stream: false })
+    assert.equal(blocked.status, 400)
+    assert.equal(calls, 0)
+    assert.match((await blocked.json()).error.message, /仅接收主会话和子代理的编码请求/)
+
+    const allowed = await send(loader, [
+      { role: "user", content: "SUBAGENT_TASK compact me" },
+      { role: "user", content: COMPACT_PROMPT },
+    ], { "x-magpie-subagent": "child" }, { tools: [], stream: false })
+    assert.equal(allowed.status, 200)
+    assert.equal(calls, 1)
+  }, {
+    compactionMode: "model",
+    compactionModel: "openkodo/deepseek-v4.1-flash-1214",
+  })
+})
+
+test("摘要模型网关只允许本机回环地址，外指时回退本地摘要", async () => {
+  const previousAddr = process.env.MAGPIE_ADDR
+  process.env.MAGPIE_ADDR = "https://example.com"
+  try {
+    await withPlugin(async ({ loader }) => {
+      let calls = 0
+      globalThis.fetch = async () => {
+        calls++
+        return Response.json({ status: "completed", output: [] })
+      }
+      const response = await send(loader, [
+        { role: "user", content: "USER_TASK local fallback only" },
+        { role: "user", content: COMPACT_PROMPT },
+      ], {}, { tools: [], stream: false })
+      assert.equal(response.status, 200)
+      assert.equal(calls, 0)
+      assert.match((await response.json()).output[0].content[0].text, /USER_TASK local fallback only/)
+    }, {
+      compactionMode: "model",
+      compactionModel: "openkodo/deepseek-v4.1-flash-1214",
+    })
+  } finally {
+    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+    else process.env.MAGPIE_ADDR = previousAddr
+  }
+})
+
+test("网关回落到本插件时只返回本地摘要，不把压缩转给 Pirten", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    let calls = 0
+    globalThis.fetch = async (url, init) => {
+      calls++
+      seen.push({ headers: new Headers(init.headers), body: parseBody(init) })
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ROOT_SUMMARY" }] }],
+      })
+    }
+    const root = await send(loader, [
+      { role: "user", content: "USER_TASK root summary" },
+      { role: "user", content: COMPACT_PROMPT },
+    ], { "x-magpie-session": "summary-root" }, { tools: [] })
+    assert.equal(root.status, 200)
+    assert.equal(calls, 1)
+    const internalToken = seen[0].headers.get("x-pirten-longrun-summary")
+    assert.match(internalToken, /^[0-9a-f-]{36}$/)
+    assert.equal(seen[0].body.metadata.magpie_pirten_summary, internalToken)
+    calls = 0
+
+    const response = await loader.fetch(BASE + "/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-magpie-session": "internal-summary",
+        "x-pirten-longrun-summary": internalToken,
+      },
+      body: JSON.stringify({
+        model: "gpt-6.2-sol",
+        stream: false,
+        instructions: "Work as a coding assistant.",
+        input: [
+          { role: "user", content: "USER_TASK internal summary" },
+          { role: "user", content: COMPACT_PROMPT },
+        ],
+        metadata: { magpie_pirten_summary: internalToken },
+      }),
+    })
+    assert.equal(response.status, 200)
+    assert.equal(calls, 0)
+    assert.match((await response.json()).output[0].content[0].text, /USER_TASK internal summary/)
+  }, { compactionMode: "model", compactionModel: "openkodo/deepseek-v4.1-flash-1214" })
+})
+
+test("普通指令和带工具的残留压缩标记均不触发压缩", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []
     globalThis.fetch = async (_url, init) => {
@@ -1180,7 +1562,7 @@ test("普通指令和带工具的残留压缩标记均不触发本地摘要", as
     const compact = await send(loader, input, metadata, { tools: [], stream: false })
     assert.deepEqual(sent.map(body => body.input), [input, inline])
     assert.match((await compact.json()).output[0].content[0].text, /继续修复/)
-  })
+  }, { compactionMode: "local" })
 })
 
 test("仅完整模板触发摘要，空客户端元数据不遮蔽请求头，旧摘要独立保留", async () => {
@@ -1200,7 +1582,7 @@ test("仅完整模板触发摘要，空客户端元数据不遮蔽请求头，�
     assert.equal(sent.length, 1)
     await send(loader, [...conversation(1), { type: "compaction", summary: "OLD_SUMMARY" }, ...conversation(89)])
     assert.ok(sent[1].some(item => item.content?.[0]?.text === "[Compacted context]\nOLD_SUMMARY"))
-  })
+  }, { compactionMode: "local" })
 })
 
 test("旧摘要展开后与本地压缩响应均执行出站脱敏", async () => {
@@ -1223,7 +1605,7 @@ test("旧摘要展开后与本地压缩响应均执行出站脱敏", async () =>
       assert.match(text, /继续/)
       assert.ok(!text.includes(marker))
     }
-  }, { redactTerms: [marker] })
+  }, { compactionMode: "local", redactTerms: [marker] })
 })
 
 test("历史 compaction 项在发送前展开，压缩不支持错误可重试一次", async () => {
@@ -1429,6 +1811,6 @@ test("本地压缩摘要保留带图片消息中的文本", async () => {
     assert.match(text, /USER_TEXT_WITH_IMAGE/)
     assert.match(text, /LAST_REPLY/)
     assert.equal(calls, 0)
-  })
+  }, { compactionMode: "local" })
 })
 

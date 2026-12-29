@@ -1,0 +1,595 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import * as zlib from "node:zlib"
+
+import {
+  decompressZstdFrames,
+  parseClientList,
+  readAntigravityRollout,
+  readDshRollout,
+  readGeminiSession,
+  readOpenCodeDb,
+  readPiRollout,
+  readWorkBuddyRollout,
+  readZCodeDb,
+  RESUMABLE_CLIENTS,
+  SUPPORTED_CLIENTS,
+} from "../src/agent-sessions.mjs"
+import {
+  buildOpenCodeResumeArgs,
+  buildPiResumeArgs,
+  run as runRepair,
+} from "../scripts/quality-repair.mjs"
+import {
+  parseArgs as parseSliceArgs,
+  run as runSlices,
+  verifyOutput,
+} from "../scripts/quality-slices.mjs"
+
+const require = createRequire(import.meta.url)
+
+function jsonl(rows) {
+  return rows.map((row) => JSON.stringify(row)).join("\n") + "\n"
+}
+
+function makeTempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+}
+
+test("parseClientList 支持 all、resumable、逗号分隔列表并拒绝未知客户端", () => {
+  assert.deepEqual(parseClientList("all"), SUPPORTED_CLIENTS)
+  assert.deepEqual(parseClientList("resumable"), [...RESUMABLE_CLIENTS])
+  assert.deepEqual(parseClientList("codex,opencode,claude,opencode"), ["codex", "opencode", "claude"])
+  assert.throws(() => parseClientList("unknown-agent"), /unsupported client/)
+})
+
+test("OpenCode v1 与 v2 SQLite 支持扫描、续跑参数构建、--any-model 过滤与高质量切片校验", () => {
+  let sqlite
+  try { sqlite = require("node:sqlite") } catch { return }
+  const { dir, cleanup } = makeTempDir("agent-opencode-")
+  const dbPath = join(dir, "opencode.db")
+  const outDir = join(dir, "slices-out")
+  try {
+    const db = new sqlite.DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT, directory TEXT,
+        title TEXT, tokens_input INTEGER, tokens_cache_read INTEGER,
+        time_created INTEGER, time_updated INTEGER, time_busy INTEGER
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+        time_created INTEGER, time_updated INTEGER, data TEXT
+      );
+      CREATE TABLE session_part (
+        message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT,
+        time_created INTEGER, time_updated INTEGER, data TEXT
+      );
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+        tokens_input INTEGER, tokens_cache_read INTEGER,
+        time_created INTEGER, time_updated INTEGER
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+      );
+      CREATE TABLE part (
+        id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+      );
+    `)
+
+    const baseMs = Date.parse("2026-12-28T10:00:00.000Z")
+    // v2 主会话：2 轮有意义用户 + 15 轮助手（含 1 组配对工具）
+    db.prepare("INSERT INTO session_v2 VALUES (?, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL)").run(
+      "ses_v2_main", "fixture-v2", "V2 Main", 12000, 3000, baseMs, baseMs + 60_000,
+    )
+    const insMsg2 = db.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)")
+    const insPart2 = db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    let seq = 1
+    insMsg2.run("m_u1", "ses_v2_main", "user", seq++, baseMs + 1000, baseMs + 1000, JSON.stringify({ text: "排查 OpenCode 连接池泄漏" }))
+    for (let i = 0; i < 14; i++) {
+      const mid = `m_a1_${i}`
+      const finish = i === 13 ? "stop" : "tool-calls"
+      insMsg2.run(mid, "ses_v2_main", "assistant", seq++, baseMs + 2000 + i * 1000, baseMs + 2500 + i * 1000, JSON.stringify({
+        model: { providerID: "magpie", id: "auto/deepseek-v4.1-flash" },
+        tokens: { input: 5000 + i * 100, cache: { read: 2000, write: 0 } },
+        finish,
+        time: { completed: baseMs + 2500 + i * 1000 },
+      }))
+      insPart2.run(mid, "ses_v2_main", 0, "text", null, baseMs + 2100 + i * 1000, baseMs + 2200 + i * 1000, JSON.stringify({ type: "text", text: `步骤 ${i + 1}` }))
+      if (i === 0) {
+        insPart2.run(mid, "ses_v2_main", 1, "tool", "call_oc_1", baseMs + 2200, baseMs + 2400, JSON.stringify({
+          type: "tool",
+          id: "call_oc_1",
+          name: "execute",
+          state: { status: "completed", input: { cmd: "git status" }, output: "clean" },
+        }))
+      }
+    }
+    insMsg2.run("m_u2", "ses_v2_main", "user", seq++, baseMs + 20_000, baseMs + 20_000, JSON.stringify({ text: "验证修复后并发是否稳定" }))
+    insMsg2.run("m_a2", "ses_v2_main", "assistant", seq++, baseMs + 21_000, baseMs + 22_000, JSON.stringify({
+      model: { providerID: "magpie", id: "auto/deepseek-v4.1-flash" },
+      tokens: { input: 7000, cache: { read: 2000, write: 0 } },
+      finish: "stop",
+      time: { completed: baseMs + 22_000 },
+    }))
+    insPart2.run("m_a2", "ses_v2_main", 0, "text", null, baseMs + 21_100, baseMs + 22_000, JSON.stringify({ type: "text", text: "并发压测全部通过" }))
+
+    // v2 子代理会话（有 parent_id，应被跳过）
+    db.prepare("INSERT INTO session_v2 VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL)").run(
+      "ses_v2_sub", "ses_v2_main", "fixture-v2", "V2 Sub", 1000, 0, baseMs, baseMs + 5000,
+    )
+    insMsg2.run("ms_u1", "ses_v2_sub", "user", 1, baseMs + 1000, baseMs + 1000, JSON.stringify({ text: "子代理" }))
+
+    // v1 主会话：2 轮有意义用户 + 15 轮助手
+    db.prepare("INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?, ?, ?)").run(
+      "ses_v1_main", "fixture-v1", "V1 Main", 8000, 1000, baseMs - 100_000, baseMs - 50_000,
+    )
+    const insMsg1 = db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)")
+    const insPart1 = db.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)")
+    insMsg1.run("v1_u1", "ses_v1_main", baseMs - 90_000, baseMs - 90_000, JSON.stringify({ role: "user" }))
+    insPart1.run("p1_u1", "v1_u1", "ses_v1_main", baseMs - 90_000, baseMs - 90_000, JSON.stringify({ type: "text", text: "优化构建脚本" }))
+    for (let i = 0; i < 14; i++) {
+      const mid = `v1_a1_${i}`
+      insMsg1.run(mid, "ses_v1_main", baseMs - 89_000 + i * 1000, baseMs - 88_500 + i * 1000, JSON.stringify({
+        role: "assistant",
+        providerID: "opencode-go",
+        modelID: "glm-5.2",
+        finish: i === 13 ? "stop" : "tool-calls",
+        time: { completed: baseMs - 88_500 + i * 1000 },
+      }))
+      insPart1.run(`p_${mid}`, mid, "ses_v1_main", baseMs - 89_000 + i * 1000, baseMs - 88_500 + i * 1000, JSON.stringify({ type: "text", text: `v1 回复 ${i + 1}` }))
+      if (i === 0) {
+        insPart1.run(`pt_${mid}`, mid, "ses_v1_main", baseMs - 88_900, baseMs - 88_700, JSON.stringify({
+          type: "tool",
+          tool: "read",
+          callID: "v1_call_1",
+          state: { status: "completed", input: { filePath: "package.json" }, output: "{}" },
+        }))
+      }
+    }
+    insMsg1.run("v1_u2", "ses_v1_main", baseMs - 60_000, baseMs - 60_000, JSON.stringify({ role: "user" }))
+    insPart1.run("p1_u2", "v1_u2", "ses_v1_main", baseMs - 60_000, baseMs - 60_000, JSON.stringify({ type: "text", text: "补齐回滚步骤" }))
+    insMsg1.run("v1_a2", "ses_v1_main", baseMs - 59_000, baseMs - 58_000, JSON.stringify({
+      role: "assistant",
+      providerID: "opencode-go",
+      modelID: "glm-5.2",
+      finish: "stop",
+      time: { completed: baseMs - 58_000 },
+    }))
+    insPart1.run("p_v1_a2", "v1_a2", "ses_v1_main", baseMs - 59_000, baseMs - 58_000, JSON.stringify({ type: "text", text: "已补充回滚步骤" }))
+    db.close()
+
+    const recs = readOpenCodeDb(dbPath)
+    assert.equal(recs.length, 3)
+
+    // quality-repair --scan-local --any-model 命中 v2 与 v1 主会话并排除子代理
+    const repairDry = runRepair(["--scan-local", "--any-model", "--opencode-db", dbPath], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(repairDry.exitCode, 0)
+    assert.equal(repairDry.summary.selected, 2)
+    assert.equal(repairDry.summary.wouldApply, 2)
+    assert.deepEqual(repairDry.summary.results.map((r) => r.sessionId).sort(), ["ses_v1_main", "ses_v2_main"])
+
+    // OpenCode 续跑参数严格校验 Pirten 模型，并支持可选 provider 前缀
+    assert.deepEqual(
+      buildOpenCodeResumeArgs({ provider: "pirten-longrun", model: "gpt-6.3-astra", prompt: "追问", sessionId: "ses_v2_main" }),
+      ["run", "--session", "ses_v2_main", "-m", "pirten-longrun/gpt-6.3-astra", "追问"],
+    )
+    assert.deepEqual(
+      buildOpenCodeResumeArgs({ provider: "pirten-longrun", model: "gpt-6.3-astra", prompt: "追问", sessionId: "ses_v2_main", opencodeModelPrefix: "magpie" }),
+      ["run", "--session", "ses_v2_main", "-m", "magpie/pirten-longrun/gpt-6.3-astra", "追问"],
+    )
+    assert.throws(
+      () => buildOpenCodeResumeArgs({ provider: "openkodo", model: "deepseek-v4.1-flash-1214", prompt: "x", sessionId: "ses_v2_main" }),
+      /Pirten/,
+    )
+
+    // quality-slices 可从 OpenCode SQLite 直接切片并通过落盘校验
+    const sliced = runSlices(["--opencode-db", dbPath, "--out", outDir, "--apply"], { stdout: () => {} })
+    assert.equal(sliced.exitCode, 0)
+    assert.equal(sliced.summary.slices, 2)
+    assert.equal(sliced.summary.byClient.opencode.slices, 2)
+    assert.equal(verifyOutput(outDir).ok, true)
+  } finally {
+    cleanup()
+  }
+})
+
+test("多 Agent 统一兼容：Pi、Qoder CN、WorkBuddy、Antigravity 与 Gemini CLI 扫描与切片校验", () => {
+  const { dir, cleanup } = makeTempDir("agent-multi-")
+  try {
+    const piHome = join(dir, "pi")
+    const qoderCnHome = join(dir, "qoder-cn")
+    const wbHome = join(dir, "workbuddy")
+    const agHome = join(dir, "antigravity")
+    const geminiHome = join(dir, "gemini")
+    const outDir = join(dir, "slices-out")
+
+    // 1. Pi session
+    const piDir = join(piHome, "sessions", "proj-a")
+    mkdirSync(piDir, { recursive: true })
+    const piId = "11111111-2222-7333-8444-555555555555"
+    const piFile = join(piDir, `2026-12-28T10-00-00-000Z_${piId}.jsonl`)
+    writeFileSync(piFile, jsonl([
+      { type: "session", version: 3, id: piId, timestamp: "2026-12-28T10:00:00.000Z", cwd: "fixture-pi" },
+      { type: "model_change", id: "mc1", timestamp: "2026-12-28T10:00:01.000Z", provider: "opencode-go", modelId: "deepseek-v4-pro" },
+      { type: "message", timestamp: "2026-12-28T10:00:02.000Z", message: { role: "user", content: [{ type: "text", text: "梳理 Pi 路由模块" }] } },
+      {
+        type: "message",
+        timestamp: "2026-12-28T10:01:00.000Z",
+        message: {
+          role: "assistant",
+          provider: "opencode-go",
+          model: "deepseek-v4-pro",
+          stopReason: "toolUse",
+          content: [{ type: "text", text: "读取路由配置" }, { type: "toolCall", id: "pi_c1", name: "read", arguments: { path: "a.ts" } }],
+        },
+      },
+      { type: "message", timestamp: "2026-12-28T10:01:00.500Z", message: { role: "toolResult", toolCallId: "pi_c1", toolName: "read", content: [{ type: "text", text: "ok" }] } },
+      ...Array.from({ length: 13 }, (_, i) => ({
+        type: "message",
+        timestamp: `2026-12-28T10:01:${String(i + 1).padStart(2, "0")}.000Z`,
+        message: {
+          role: "assistant",
+          provider: "opencode-go",
+          model: "deepseek-v4-pro",
+          stopReason: i === 12 ? "stop" : "toolUse",
+          content: [{ type: "text", text: `分析步骤 ${i + 2}` }],
+        },
+      })),
+      { type: "message", timestamp: "2026-12-28T10:05:00.000Z", message: { role: "user", content: [{ type: "text", text: "补齐异常分支说明" }] } },
+      { type: "message", timestamp: "2026-12-28T10:05:10.000Z", message: { role: "assistant", provider: "opencode-go", model: "deepseek-v4-pro", stopReason: "stop", content: [{ type: "text", text: "异常分支已核对完毕" }] } },
+    ]))
+    assert.equal(readPiRollout(piFile).summary.meaningfulUserTurns, 2)
+    assert.deepEqual(
+      buildPiResumeArgs({ provider: "pirten-longrun", model: "gpt-6.3-astra", effort: "low", prompt: "复核", sessionId: piId, file: piFile }),
+      ["-p", "--session", piFile, "--model", "pirten-longrun/gpt-6.3-astra:low", "复核"],
+    )
+
+    // 2. Qoder CN (Claude 兼容格式)
+    const qDir = join(qoderCnHome, "projects", "demo")
+    mkdirSync(qDir, { recursive: true })
+    const qId = "22222222-3333-7444-8555-666666666666"
+    writeFileSync(join(qDir, `${qId}.jsonl`), jsonl([
+      { type: "workspace-directories", sessionId: qId, directories: ["fixture-qoder"] },
+      { type: "runtime-config", sessionId: qId, model: "qfmodel", timestamp: Date.parse("2026-12-28T11:00:00.000Z") },
+      { type: "user", timestamp: "2026-12-28T11:00:01.000Z", sessionId: qId, isSidechain: false, message: { role: "user", content: [{ type: "text", text: "检查客户端帧同步" }] } },
+      ...Array.from({ length: 14 }, (_, i) => ([
+        {
+          type: "assistant",
+          timestamp: `2026-12-28T11:01:${String(i).padStart(2, "0")}.000Z`,
+          sessionId: qId,
+          isSidechain: false,
+          message: {
+            id: `q_${i}`,
+            role: "assistant",
+            model: "qfmodel",
+            stop_reason: i === 13 ? "end_turn" : "tool_use",
+            content: i === 0
+              ? [{ type: "text", text: `qoder 步骤 ${i + 1}` }, { type: "tool_use", id: "q_c1", name: "Read", input: { path: "sync.rs" } }]
+              : [{ type: "text", text: `qoder 步骤 ${i + 1}` }],
+          },
+        },
+        ...(i === 0 ? [{
+          type: "user",
+          timestamp: "2026-12-28T11:01:00.500Z",
+          sessionId: qId,
+          isSidechain: false,
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "q_c1", content: "ok" }] },
+        }] : []),
+      ])).flat(),
+      { type: "user", timestamp: "2026-12-28T11:05:00.000Z", sessionId: qId, isSidechain: false, message: { role: "user", content: [{ type: "text", text: "验证丢包恢复逻辑" }] } },
+      { type: "assistant", timestamp: "2026-12-28T11:05:10.000Z", sessionId: qId, isSidechain: false, message: { id: "q_last", role: "assistant", model: "qfmodel", stop_reason: "end_turn", content: [{ type: "text", text: "丢包重传验证通过" }] } },
+    ]))
+
+    // 3. WorkBuddy (含 system-reminder 清理 + task-notification 跳过 + 工具配对)
+    const wbDir = join(wbHome, "projects", "demo")
+    mkdirSync(wbDir, { recursive: true })
+    const wbId = "33333333-4444-7555-8666-777777777777"
+    const wbFile = join(wbDir, `${wbId}.jsonl`)
+    writeFileSync(wbFile, jsonl([
+      { type: "session-meta", sessionId: wbId, timestamp: Date.parse("2026-12-28T12:00:00.000Z") },
+      { type: "message", role: "user", sessionId: wbId, cwd: "fixture-wb", timestamp: Date.parse("2026-12-28T12:00:01.000Z"), content: [{ type: "input_text", text: "<system-reminder data-role=\"user-context\">meta</system-reminder>\n分析登录态刷新异常" }] },
+      { type: "message", role: "user", sessionId: wbId, timestamp: Date.parse("2026-12-28T12:00:02.000Z"), content: [{ type: "input_text", text: "<task-notification>\n<task-id>t1</task-id>\n</task-notification>" }] },
+      { type: "function_call", callId: "wb_c1", name: "PowerShell", arguments: "{}", timestamp: Date.parse("2026-12-28T12:00:03.000Z") },
+      { type: "function_call_result", callId: "wb_c1", name: "PowerShell", output: { type: "text", text: "ok" }, timestamp: Date.parse("2026-12-28T12:00:04.000Z") },
+      ...Array.from({ length: 14 }, (_, i) => ({
+        type: "message",
+        role: "assistant",
+        timestamp: Date.parse("2026-12-28T12:01:00.000Z") + i * 1000,
+        content: [{ type: "output_text", text: `wb 分析 ${i + 1}` }],
+      })),
+      { type: "acp-terminal-state", stopReason: "end_turn", timestamp: Date.parse("2026-12-28T12:02:00.000Z") },
+      { type: "message", role: "user", sessionId: wbId, timestamp: Date.parse("2026-12-28T12:03:00.000Z"), content: [{ type: "input_text", text: "确认过期时钟偏差处理" }] },
+      { type: "message", role: "assistant", timestamp: Date.parse("2026-12-28T12:03:10.000Z"), content: [{ type: "output_text", text: "已加上 30 秒偏差缓冲" }] },
+      { type: "acp-terminal-state", stopReason: "end_turn", timestamp: Date.parse("2026-12-28T12:03:11.000Z") },
+    ]))
+    assert.equal(readWorkBuddyRollout(wbFile).summary.meaningfulUserTurns, 2)
+
+    // 4. Antigravity transcript_full.jsonl
+    const agId = "44444444-5555-7666-8777-888888888888"
+    const agLogs = join(agHome, "brain", agId, ".system_generated", "logs")
+    mkdirSync(agLogs, { recursive: true })
+    const agFile = join(agLogs, "transcript_full.jsonl")
+    writeFileSync(agFile, jsonl([
+      { step_index: 0, type: "USER_INPUT", created_at: "2026-12-28T13:00:00.000Z", content: "<USER_REQUEST>\n优化缓存命中率\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>" },
+      { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-28T13:00:05.000Z", model: "gemini-4-neon-high", input_tokens: 10000, content: "先查看热点路径", tool_calls: [{ name: "read_file", args: { path: "cache.rs" } }] },
+      { step_index: 2, type: "GENERIC", created_at: "2026-12-28T13:00:06.000Z", content: "file content ok" },
+      ...Array.from({ length: 13 }, (_, i) => ({
+        step_index: 3 + i,
+        type: "PLANNER_RESPONSE",
+        created_at: `2026-12-28T13:01:${String(i).padStart(2, "0")}.000Z`,
+        model: "gemini-4-neon-high",
+        input_tokens: 11000 + i * 100,
+        content: `优化步骤 ${i + 1}`,
+        tool_calls: [],
+      })),
+      { step_index: 20, type: "USER_INPUT", created_at: "2026-12-28T13:05:00.000Z", content: "<USER_REQUEST>\n给出基准压测结论\n</USER_REQUEST>" },
+      { step_index: 21, type: "PLANNER_RESPONSE", created_at: "2026-12-28T13:05:10.000Z", model: "gemini-4-neon-high", input_tokens: 15000, content: "命中率提升至 96%", tool_calls: [] },
+    ]))
+    assert.equal(readAntigravityRollout(agFile).summary.meaningfulUserTurns, 2)
+
+    // 5. Gemini CLI session-*.json
+    const gemChats = join(geminiHome, "tmp", "proj-hash", "chats")
+    mkdirSync(gemChats, { recursive: true })
+    const gemFile = join(gemChats, "session-2026-12-28-gem1.json")
+    writeFileSync(gemFile, JSON.stringify({
+      sessionId: "gem-session-1",
+      startTime: "2026-12-28T14:00:00.000Z",
+      lastUpdated: "2026-12-28T14:05:10.000Z",
+      messages: [
+        { type: "user", timestamp: "2026-12-28T14:00:00.000Z", content: "检查 SQL 索引选择" },
+        ...Array.from({ length: 14 }, (_, i) => ({
+          type: "gemini",
+          timestamp: `2026-12-28T14:01:${String(i).padStart(2, "0")}.000Z`,
+          model: "gemini-2.5-pro",
+          content: `索引分析 ${i + 1}`,
+          toolCalls: i === 0 ? [{ id: "g_c1", name: "run_shell", args: { cmd: "explain" }, result: "IDX_OK", status: "success" }] : [],
+        })),
+        { type: "user", timestamp: "2026-12-28T14:05:00.000Z", content: "确认覆盖索引大小" },
+        { type: "gemini", timestamp: "2026-12-28T14:05:10.000Z", model: "gemini-2.5-pro", content: "覆盖索引约 12MB" },
+      ],
+    }))
+    assert.equal(readGeminiSession(gemFile).summary.meaningfulUserTurns, 2)
+
+    // quality-repair --scan-local --any-model：Pi 可续跑 (would_apply)，只读客户端安全标 skipped (read-only)
+    const repairDry = runRepair([
+      "--scan-local", "--any-model",
+      "--pi-home", piHome,
+      "--qoder-cn-home", qoderCnHome,
+      "--workbuddy-home", wbHome,
+      "--antigravity-home", agHome,
+      "--gemini-home", geminiHome,
+    ], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(repairDry.exitCode, 0)
+    assert.equal(repairDry.summary.selected, 5)
+    assert.equal(repairDry.summary.wouldApply, 1)
+    assert.equal(repairDry.summary.skipped, 4)
+    assert.equal(repairDry.summary.results.find((r) => r.client === "pi").status, "would_apply")
+    for (const ro of ["qoder-cn", "workbuddy", "antigravity", "gemini"]) {
+      const row = repairDry.summary.results.find((r) => r.client === ro)
+      assert.equal(row.status, "skipped")
+      assert.match(row.reason, /read-only/)
+    }
+
+    // quality-slices：5 个 Agent 全部可产出通过严格落盘校验的切片
+    const parsedSlice = parseSliceArgs([
+      "--pi-home", piHome,
+      "--qoder-cn-home", qoderCnHome,
+      "--workbuddy-home", wbHome,
+      "--antigravity-home", agHome,
+      "--gemini-home", geminiHome,
+      "--out", outDir,
+    ])
+    assert.deepEqual(parsedSlice.clients.sort(), ["antigravity", "gemini", "pi", "qoder-cn", "workbuddy"])
+
+    const sliced = runSlices([
+      "--pi-home", piHome,
+      "--qoder-cn-home", qoderCnHome,
+      "--workbuddy-home", wbHome,
+      "--antigravity-home", agHome,
+      "--gemini-home", geminiHome,
+      "--out", outDir,
+      "--apply",
+    ], { stdout: () => {} })
+    assert.equal(sliced.exitCode, 0)
+    assert.equal(sliced.summary.slices, 5)
+    assert.equal(sliced.summary.byClient.pi.slices, 1)
+    assert.equal(sliced.summary.byClient["qoder-cn"].slices, 1)
+    assert.equal(sliced.summary.byClient.workbuddy.slices, 1)
+    assert.equal(sliced.summary.byClient.antigravity.slices, 1)
+    assert.equal(sliced.summary.byClient.gemini.slices, 1)
+    assert.equal(verifyOutput(outDir).ok, true)
+  } finally {
+    cleanup()
+  }
+})
+
+test("DSH 多帧 zstd 会话与 ZCode SQLite 会话支持扫描、子代理过滤与高质量切片校验", () => {
+  const { dir, cleanup } = makeTempDir("agent-dsh-zcode-")
+  const dshHome = join(dir, "dsh")
+  const zcodeDb = join(dir, "zcode", "cli", "db", "db.sqlite")
+  const outDir = join(dir, "slices-out")
+  try {
+    // 1. DSH 多帧拼接 .jsonl.zstd（主会话 + 子代理会话 + 版本去重 v4 优于 v0）
+    const mainDir = join(dshHome, "sessions", "--fixture--", "session-dsh-main-1")
+    const subDir = join(dshHome, "sessions", "--fixture--", "subagent-dsh-1")
+    mkdirSync(mainDir, { recursive: true })
+    mkdirSync(subDir, { recursive: true })
+
+    const baseMs = Date.parse("2026-12-28T15:00:00.000Z")
+    const mainRows = [
+      { type: "session", version: 4, id: "session-dsh-main-1", createdAt: baseMs, cwd: "fixture-dsh", delegationDepth: 0 },
+      { type: "request/header", seq: 1, time: baseMs + 100, data: { header: { config: { provider: "magpie", model: "auto/deepseek-v4.1-flash" } } } },
+      { type: "turn/start", seq: 2, time: baseMs + 200, data: { turn: 1 } },
+      { type: "user/message", seq: 3, time: baseMs + 210, data: { source: { kind: "user" }, content: [{ type: "text", text: "排查多帧 zstd 读取性能" }] } },
+      // 注入的运行时上下文应被忽略
+      { type: "user/message", seq: 4, time: baseMs + 215, data: { source: { kind: "runtime" }, content: [{ type: "text", text: "Current runtime context. snapshot" }] } },
+      { type: "assistant/message", seq: 5, time: baseMs + 300, data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "先读取性能日志" }, { type: "tool-call", id: "dsh_c1", name: "pwsh" }] } } },
+      { type: "tool/call", seq: 6, time: baseMs + 310, data: { turn: 1, step: 1, callId: "dsh_c1", name: "pwsh", arguments: "{\"cmd\":\"ls\"}" } },
+      { type: "tool/result", seq: 7, time: baseMs + 320, data: { turn: 1, step: 1, message: { role: "tool", toolCallId: "dsh_c1", content: [{ type: "text", text: "ok" }] } } },
+      ...Array.from({ length: 13 }, (_, i) => ({
+        type: "assistant/message",
+        seq: 10 + i,
+        time: baseMs + 1000 + i * 500,
+        data: { turn: 1, step: i + 2, message: { role: "assistant", content: [{ type: "text", text: `dsh 步骤 ${i + 2}` }] } },
+      })),
+      { type: "turn/end", seq: 30, time: baseMs + 9000, data: { turn: 1, reason: { kind: "completed" } } },
+      { type: "turn/start", seq: 31, time: baseMs + 10_000, data: { turn: 2 } },
+      { type: "user/message", seq: 32, time: baseMs + 10_010, data: { source: { kind: "user" }, content: [{ type: "text", text: "确认流式解压内存峰值" }] } },
+      { type: "assistant/message", seq: 33, time: baseMs + 10_500, data: { turn: 2, step: 1, message: { role: "assistant", content: [{ type: "text", text: "峰值稳定在 20MB 以内" }] } } },
+      { type: "turn/end", seq: 34, time: baseMs + 10_600, data: { turn: 2, reason: { kind: "completed" } } },
+    ]
+    const compress = (rows) => {
+      if (typeof zlib.zstdCompressSync !== "function") return Buffer.from(jsonl(rows), "utf8")
+      // 按多帧拼接模拟真实 dsh 追加写入
+      return Buffer.concat(rows.map((row) => zlib.zstdCompressSync(Buffer.from(JSON.stringify(row) + "\n", "utf8"))))
+    }
+    const ext = typeof zlib.zstdCompressSync === "function" ? ".zstd" : ""
+    const v4File = join(mainDir, `session.v4.jsonl${ext}`)
+    writeFileSync(v4File, compress(mainRows))
+    // 写入旧版占位文件，确认同目录按高版本去重
+    writeFileSync(join(mainDir, `session.jsonl${ext}`), compress([mainRows[0]]))
+    // 写入子代理会话，确认被跳过
+    writeFileSync(join(subDir, `session.v4.jsonl${ext}`), compress([
+      { type: "session", version: 4, id: "subagent-dsh-1", createdAt: baseMs, cwd: "fixture-dsh", origin: "subagent", parentSession: "session-dsh-main-1", delegationDepth: 1 },
+      ...mainRows.slice(1),
+    ]))
+
+    if (typeof zlib.zstdCompressSync === "function") {
+      const multiBuf = Buffer.concat([
+        zlib.zstdCompressSync(Buffer.from("line1\n")),
+        zlib.zstdCompressSync(Buffer.from("line2\n")),
+      ])
+      assert.equal(decompressZstdFrames(multiBuf), "line1\nline2\n")
+      assert.equal(decompressZstdFrames(multiBuf, { maxFrames: 1 }), "line1\n")
+    }
+
+    const dshParsed = readDshRollout(v4File)
+    assert.equal(dshParsed.summary.client, "dsh")
+    assert.equal(dshParsed.summary.meaningfulUserTurns, 2)
+    assert.equal(dshParsed.summary.assistantTurns, 15)
+
+    // 2. ZCode SQLite (session / message / part)
+    let hasSqlite = false
+    try {
+      const sqlite = require("node:sqlite")
+      hasSqlite = Boolean(sqlite?.DatabaseSync)
+      if (hasSqlite) {
+        mkdirSync(join(dir, "zcode", "cli", "db"), { recursive: true })
+        const db = new sqlite.DatabaseSync(zcodeDb)
+        db.exec(`
+          CREATE TABLE session (
+            id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+            tokens_input INTEGER, tokens_cache_read INTEGER,
+            time_created INTEGER, time_updated INTEGER
+          );
+          CREATE TABLE message (
+            id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+          );
+          CREATE TABLE part (
+            id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+          );
+        `)
+        db.prepare("INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?, ?, ?)").run(
+          "sess_zcode_1", "fixture-zcode", "ZCode Session", 9000, 1000, baseMs, baseMs + 20_000,
+        )
+        const insM = db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)")
+        const insP = db.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)")
+        insM.run("zm_u1", "sess_zcode_1", baseMs + 100, baseMs + 100, JSON.stringify({ role: "user" }))
+        insP.run("zp_u1", "zm_u1", "sess_zcode_1", baseMs + 100, baseMs + 100, JSON.stringify({ type: "text", text: "重构 ZCode 恢复脚本" }))
+        for (let i = 0; i < 14; i++) {
+          const mid = `zm_a1_${i}`
+          insM.run(mid, "sess_zcode_1", baseMs + 500 + i * 500, baseMs + 700 + i * 500, JSON.stringify({
+            role: "assistant",
+            providerID: "zcode",
+            modelID: "deepseek-v4.1-flash",
+            finish: i === 13 ? "stop" : "tool-calls",
+            time: { completed: baseMs + 700 + i * 500 },
+          }))
+          insP.run(`zp_${mid}`, mid, "sess_zcode_1", baseMs + 500 + i * 500, baseMs + 700 + i * 500, JSON.stringify({ type: "text", text: `zcode 步骤 ${i + 1}` }))
+          if (i === 0) {
+            insP.run(`zpt_${mid}`, mid, "sess_zcode_1", baseMs + 550, baseMs + 650, JSON.stringify({
+              type: "tool",
+              tool: "Edit",
+              callID: "zc_call_1",
+              state: { status: "completed", input: { file_path: "a.py" }, output: "ok" },
+            }))
+          }
+        }
+        insM.run("zm_u2", "sess_zcode_1", baseMs + 15_000, baseMs + 15_000, JSON.stringify({ role: "user" }))
+        insP.run("zp_u2", "zm_u2", "sess_zcode_1", baseMs + 15_000, baseMs + 15_000, JSON.stringify({ type: "text", text: "补充幂等校验测试" }))
+        insM.run("zm_a2", "sess_zcode_1", baseMs + 16_000, baseMs + 16_500, JSON.stringify({
+          role: "assistant",
+          providerID: "zcode",
+          modelID: "deepseek-v4.1-flash",
+          finish: "stop",
+          time: { completed: baseMs + 16_500 },
+        }))
+        insP.run("zp_a2", "zm_a2", "sess_zcode_1", baseMs + 16_000, baseMs + 16_500, JSON.stringify({ type: "text", text: "幂等测试已通过" }))
+        db.close()
+        assert.equal(readZCodeDb(zcodeDb).length, 1)
+      }
+    } catch {}
+
+    const expectedCount = hasSqlite ? 2 : 1
+    const cliFlags = ["--dsh-home", dshHome, ...(hasSqlite ? ["--zcode-db", zcodeDb] : [])]
+
+    const repairDry = runRepair(["--scan-local", "--any-model", ...cliFlags], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(repairDry.exitCode, 0)
+    assert.equal(repairDry.summary.selected, expectedCount)
+    assert.equal(repairDry.summary.skipped, expectedCount)
+    assert.ok(repairDry.summary.results.every((r) => /read-only/.test(r.reason)))
+
+    const sliced = runSlices([...cliFlags, "--out", outDir, "--apply"], { stdout: () => {} })
+    assert.equal(sliced.exitCode, 0)
+    assert.equal(sliced.summary.slices, expectedCount)
+    assert.equal(sliced.summary.byClient.dsh.slices, 1)
+    if (hasSqlite) assert.equal(sliced.summary.byClient.zcode.slices, 1)
+    assert.equal(verifyOutput(outDir).ok, true)
+  } finally {
+    cleanup()
+  }
+})
+
+test("多 Agent 中 stop_reason=max_tokens 或 finish=length 的截断回复不会进入切片", () => {
+  const { dir, cleanup } = makeTempDir("agent-cut-short-")
+  const claudeHome = join(dir, "claude")
+  const proj = join(claudeHome, "projects", "demo")
+  mkdirSync(proj, { recursive: true })
+  const sid = "55555555-6666-7777-8888-999999999999"
+  try {
+    writeFileSync(join(proj, `${sid}.jsonl`), jsonl([
+      { type: "user", timestamp: "2026-12-28T16:00:00.000Z", sessionId: sid, isSidechain: false, message: { role: "user", content: "分析内存泄漏" } },
+      { type: "assistant", timestamp: "2026-12-28T16:00:05.000Z", sessionId: sid, isSidechain: false, message: { id: "c0", role: "assistant", model: "claude-sonnet", stop_reason: "tool_use", content: [{ type: "text", text: "读取快照" }, { type: "tool_use", id: "t1", name: "Read", input: { path: "heap.json" } }] } },
+      { type: "user", timestamp: "2026-12-28T16:00:06.000Z", sessionId: sid, isSidechain: false, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } },
+      ...Array.from({ length: 13 }, (_, i) => ({
+        type: "assistant",
+        timestamp: `2026-12-28T16:01:${String(i).padStart(2, "0")}.000Z`,
+        sessionId: sid,
+        isSidechain: false,
+        message: { id: `c_${i + 1}`, role: "assistant", model: "claude-sonnet", stop_reason: i === 12 ? "end_turn" : "tool_use", content: [{ type: "text", text: `步骤 ${i + 2}` }] },
+      })),
+      { type: "user", timestamp: "2026-12-28T16:05:00.000Z", sessionId: sid, isSidechain: false, message: { role: "user", content: "输出完整补丁" } },
+      { type: "assistant", timestamp: "2026-12-28T16:05:10.000Z", sessionId: sid, isSidechain: false, message: { id: "c_trunc", role: "assistant", model: "claude-sonnet", stop_reason: "max_tokens", content: [{ type: "text", text: "补丁到一半被截断..." }] } },
+    ]))
+    const res = runSlices(["--claude-home", claudeHome], { stdout: () => {} })
+    assert.equal(res.summary.slices, 0)
+  } finally {
+    cleanup()
+  }
+})

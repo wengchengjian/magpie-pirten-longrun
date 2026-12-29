@@ -36,7 +36,7 @@ var OPAQUE_FIELDS = {
 var PIRTEN_REF_RE = /pirten_ref:v1:[A-Za-z0-9_-]*/g;
 var MAX_ARCHIVE_DEPTH = 8;
 // Match Magpie's codexCompactPrompt (openai/codex, prompts/templates/compact).
-var COMPACT_PROMPT = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+export var COMPACT_PROMPT = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
 Include:
 - Current progress and key decisions made
@@ -244,6 +244,21 @@ export function isRepeatedDeveloper(item, counts) {
 
 function protectedMessage(item) {
   return message(item) && (item.role === 'system' || (item.role === 'developer' && !volatileDeveloper(item)));
+}
+
+var AGENTS_INSTRUCTION_RE = /^#\s+AGENTS\.md\s+instructions(?:\s+for\s+[^\r\n]+)?(?:\r?\n|$)/;
+
+export function isAgentsInstruction(item) {
+  if (!message(item) || item.role !== 'user' || isCheckpoint(item)) return false;
+  var text = messageText(item);
+  if (text === null) return false;
+  text = text.trim();
+  return AGENTS_INSTRUCTION_RE.test(text) && text.indexOf('<INSTRUCTIONS>') !== -1;
+}
+
+export function agentsInstructionKey(item) {
+  if (!isAgentsInstruction(item)) return null;
+  return messageText(item).trim();
 }
 
 export function hasInstructions(item) {
@@ -531,17 +546,17 @@ function hasCompactionMetadata(body, headers) {
   return false;
 }
 
-function isCompactionPrompt(text) {
+export function isCompactionPrompt(text) {
   return !!text && text.trim().replace(/\r\n/g, '\n') === COMPACT_PROMPT;
 }
 
 export function isCompactionRequest(body, headers, path) {
   if (!object(body)) return false;
+  if (typeof path === 'string' && /\/responses\/compact\/?(?:\?|$)/.test(path)) return true;
   if (Array.isArray(body.tools) && body.tools.length) return false;
   if (Array.isArray(body.input) && body.input.some(function (item) {
     return object(item) && item.type === 'additional_tools';
   })) return false;
-  if (typeof path === 'string' && /\/responses\/compact\/?(?:\?|$)/.test(path)) return true;
   if (hasCompactionMetadata(body, headers)) return true;
   if (typeof body.input === 'string') return isCompactionPrompt(body.input);
   if (!Array.isArray(body.input)) return false;
@@ -809,7 +824,7 @@ function checkpointText(item) {
   return item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length);
 }
 
-function checkpoint(items, options) {
+export function checkpoint(items, options) {
   var priorCheckpoints = options && options.priorCheckpoints || 0;
   var sourceId = options && options.sourceId || ('c' + (priorCheckpoints + 1));
   var records = [];
@@ -844,6 +859,7 @@ function checkpoint(items, options) {
 // Process histories on either side of an instruction without moving it into a checkpoint.
 export function historyRanges(input, splitCheckpoints) {
   var counts = Object.create(null);
+  var seenAgents = Object.create(null);
   var ranges = [];
   var pending = new Set();
   var groupStart = 0;
@@ -860,9 +876,13 @@ export function historyRanges(input, splitCheckpoints) {
     if (own(PAIR_CALLS, item.type)) pending.add(callId(item));
     if (own(CALL_OUTPUTS, item.type)) pending.delete(callId(item));
     var block = item.role === 'user' && Array.isArray(item.content) && item.content[0];
+    var agentsKey = agentsInstructionKey(item);
+    var preserveAgents = agentsKey !== null && !seenAgents[agentsKey];
+    if (agentsKey !== null) seenAgents[agentsKey] = true;
     if (item.type === 'additional_tools' || item.type === 'compaction' || item.type === 'compaction_summary'
       || (block && typeof block.text === 'string' && block.text.startsWith(COMPACTED_PREFIX))
       || (splitCheckpoints && isCheckpoint(item))
+      || preserveAgents
       || (protectedMessage(item) && (i === start || !isRepeatedDeveloper(item, counts)))) {
       if (start < groupStart) ranges.push({ start: start, end: groupStart });
       start = i + 1;
