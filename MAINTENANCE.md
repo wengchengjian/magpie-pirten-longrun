@@ -9,40 +9,47 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | npm 包名 | `magpie-pirten-longrun` |
-| 当前版本 | `0.1.7` |
+| 当前版本 | `0.1.13` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
-## 二、当前状态（2026-12-29）
+## 二、当前状态（2026-12-30）
 
 ```text
-分支        fix/issue-7-guardian-review（本地工作区含 v0.1.7 GitHub 自动会话与双质量门改动）
-版本        0.1.7（未提交/未发布）
-本批新增    scripts/task-runner.mjs GitHub 发现/克隆/双质量门 · scripts/pirten-quality.mjs 质量接口 · src/browser-local-storage.mjs 浏览器凭据只读解析 · src/proxy.mjs 共享代理
+分支        fix/issue-7-guardian-review（本地工作区含 v0.1.13 task-runner 原项目提交/锁/台账）
+版本        0.1.13
+本批新增    scripts/task-runner.mjs 原项目自动提交/跨进程仓库锁/跨轮台账去重 · scripts/pirten-quality.mjs 质量接口 · src/browser-local-storage.mjs 浏览器凭据只读解析 · src/proxy.mjs 共享代理 · src/silent-followup.mjs 质量守卫结构化日志
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 12 个 |
-| `tests/` | 13 个 / 256 条（`node --test` 全过） |
+| `tests/` | 13 个 / 358 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 41 条 |
+| AGENTS-REFERENCE.md 坑表 | 42 条 |
 
-本批（`0.1.7`）扩展 `scripts/task-runner.mjs`：新增 `--github-search` 预置关键词/话题搜索、stars/更新时间/语言/大小过滤、`mirror_url` 过滤、固定每页 100 条的分页与按关键词轮转、隔离浅克隆与 commit 记录、`--github-workdir` 复用（校验 `origin` 与干净工作树，否则跳过）、系统代理自动发现（环境变量优先、Windows 系统代理兜底并缓存 60 秒）、本地 + 远程双质量门（本地复用 `scripts/quality-slices.mjs` 的 rollout 解析语义，按真实退出码及 blocked/running/Script failed 文案区分 shell 状态，同一用户段取最后一条 `task_complete`，仅看收尾消息判断空取证；Pirten 模型本地通过后由 `scripts/pirten-quality.mjs` 读取远程质量接口并按 `task_complete` ±2000ms 唯一匹配 `verdict=pass`）、`--verify-session` / `--min-session-tool-calls` / `--codex-home` / `--github-max-continuations` / `--github-quality-time-budget-ms` / `--remote-quality-timeout-ms` / `--auth-token-file`，以及超时进程退出修复；`--github-search` 默认禁用远程 `verifyCmd`，需显式 `--allow-github-verify-cmd` 才自动运行。自动会话默认 `low`，`--github-search` 默认 5 分钟单任务质量总预算，手动 `--tasks --verify-session` 仅显式传参才启用该预算；质量门默认 `15..100` 个助手消息，按阶段输出源码取证结论并在不足时同会话自动续审。`scripts/pirten-quality.mjs` 支持只读浏览器 `auth_token` 发现、完整浏览器 UA、系统代理、异步有界 curl、轮询指数退避、重复游标报错和鉴权失败重新读取；`git`/`codex`/`verifyCmd` 子进程剥离 `PIRTEN_AUTH_TOKEN`、`PIRTEN_AUTH_TOKEN_FILE`、`GITHUB_TOKEN`、`GH_TOKEN`，GitHub `Authorization` 走 curl stdin。`auto/deepseek-v4.1-flash` 在 `vercel/serve-handler` 实测 127.6 秒通过，`users=2 / meaningful=2 / assistants=19 / tools=19`；Pirten Astra 实测 `ohmyzsh` / `ponytail` / `testify` 三条远程记录均 `pass`，完成时间匹配误差 174 / 261 / 419ms。
+本批（`0.1.13`）扩展 `scripts/task-runner.mjs`：新增 `--commit-changes` / `commitChanges` 原项目原地提交，强制 `verifyCmd`、干净工作区与 HEAD 基线，只在验证与适用远程质量通过后，仅允许源码与测试目录夹具/快照，用临时 Git 索引从验证快照重建树并比对摘要/树，再以 `commit-tree` + `update-ref` CAS 提交并记录 `commitBefore`/`commitAfter`/`commitStatus`，不自动 push；提交后索引同步失败仍保留实际 `commitAfter`。新增校验 git `origin` 的仓库身份（含相对本地 remote）、唯一候选票据跨进程锁（回收同机死 PID 与超时异机租约）、状态文件锁、持久 `--repo-ledger`（按工作区基目录共享，`baseDir` 在 git 工作区时移到 `~/.codex/task-runner/<hash>`）和同批/跨轮同仓去重，失败只允许同状态同任务续跑；状态/报告默认按清单路径或发现预设/模型隔离；远程歧义或超时在自动提交模式下记为 `deferred` 并保留现场，待核或远端失败重试必须保留 `--verify-session` 与原模型；GitHub 搜索和本地扫描会跳过台账已占用仓库。同步 `pirten-quality` 协调技能为原项目目录串行提交、跨轮唯一仓库与跨进程锁口径。
 
-已验证（0.1.7 工作区）：
+本批（`0.1.7`）扩展 `scripts/task-runner.mjs`：新增 `--github-search` 预置关键词/话题搜索、stars/更新时间/语言/大小过滤、`mirror_url` 过滤、固定每页 100 条的分页与按关键词轮转、隔离浅克隆与 commit 记录、`--github-workdir` 复用（校验 `origin` 与干净工作树，否则跳过）、系统代理自动发现（环境变量优先、Windows 系统代理兜底并缓存 60 秒）、本地 + 远程双质量门（本地复用 `scripts/quality-slices.mjs` 的 rollout 解析语义，按真实退出码及 blocked/running/Script failed 文案区分 shell 状态，同一用户段取最后一条 `task_complete`，仅看收尾消息判断空取证；Pirten 模型以远程结算为准，本地异常记为 `WARN`，由 `scripts/pirten-quality.mjs` 读取远程质量接口并按 `task_complete` ±2000ms 唯一匹配 `verdict=pass`）、`--verify-session` / `--min-session-tool-calls` / `--codex-home` / `--github-max-continuations` / `--github-quality-time-budget-ms` / `--remote-quality-timeout-ms` / `--auth-token-file`，以及超时进程退出修复；`--github-search` 默认禁用远程 `verifyCmd`，需显式 `--allow-github-verify-cmd` 才自动运行。自动会话默认 `low`，`--github-search` 和 `engineering` 默认 8 分钟单任务质量总预算，其他手动 `--tasks --verify-session` 仅显式传参才启用该预算；本地检查默认 `15..100` 轮助手回复，Codex 按响应标识合并文本与工具调用，仅按本地结果判定的非工程任务会因轮次或工具调用不足而自动续审。`scripts/pirten-quality.mjs` 支持只读浏览器 `auth_token` 发现、完整浏览器 UA、系统代理、异步有界 curl、轮询指数退避、重复游标报错和鉴权失败重新读取；`git`/`codex`/`verifyCmd` 子进程剥离 `PIRTEN_AUTH_TOKEN`、`PIRTEN_AUTH_TOKEN_FILE`、`GITHUB_TOKEN`、`GH_TOKEN`，GitHub `Authorization` 走 curl stdin。`auto/deepseek-v4.1-flash` 在 `vercel/serve-handler` 实测 127.6 秒通过，`users=2 / meaningful=2 / assistants=19 / tools=19`；Pirten Astra 实测 `ohmyzsh` / `ponytail` / `testify` 三条远程记录均 `pass`，完成时间匹配误差 174 / 261 / 419ms。
 
-- `node --test tests/*.test.mjs`：256 通过 / 0 失败（含 GitHub 分页与 `mirror_url`、克隆复用校验、默认禁用远程 verifyCmd、代理缓存、子进程凭据剥离、curl stdin 鉴权、真实退出码/blocked/running 解析、最后 `task_complete` 口径、收尾空取证、15 轮质量门、自动续审、本地 + 远程双门、远程鉴权刷新、异步轮询退避，以及浏览器 LevelDB `.ldb/.log`、Snappy 回拷、多块表、墓碑与分片日志测试）；
+已验证（0.1.13 工作区）：
+
+- `node --test tests/*.test.mjs`：358 通过 / 0 失败（含仓库身份归一化与相对本地 remote、跨批台账去重、真实双进程锁、失效锁接管、共享状态锁、原项目自动提交与树校验、无变更/未初始化仓库/CAS 冲突提交边界、验证失败续跑、验证后改动拦截、远端歧义/失败重试质量门、默认产物路径隔离，以及质量守卫日志、双质量门、GitHub 克隆、代理与浏览器凭据测试）；
+- `node --test tests/task-runner.test.mjs`：64 通过 / 0 失败；
+- 并发 8 个 Pirten Astra 工程会话，基线、回归、修复后退出码均为 `0 / 1 / 0`。首次五分钟内通过 5 个，其余 3 个在原会话超时续跑后通过。复查时 8 个会话均唯一匹配到独立的远程 `pass`，本地判断一致，助手轮数相差 0～1 轮。
 - `node scripts/pirten-quality.mjs`：通过本机 Chrome `auth_token` 实读 3 条记录（3/3 pass）；`--session 01a2c1f3-89db-7543-80ff-c0a0ef393c72` 匹配 `pass`，误差 174ms；
-- `node scripts/quality-slices.mjs --verify`：20 个切片全部通过落盘一致性与质量校验；
+- `node scripts/quality-slices.mjs --verify --out <本轮切片目录>` 校验 8 个切片全部通过，含 3 个跨中断后完成的会话。每个切片有 2 次有效提问。
 - `node scripts/check.mjs .`：45 通过 / 0 失败；
-- `check-error-codes`、`check-ua`、`privacy-scan`：通过；
+- `check-error-codes`、`check-ua`、`privacy-scan`：通过（privacy-scan 0 处）；
 - `git -c core.whitespace=cr-at-eol diff --check`：退出 0；
-- `npm pack --dry-run`：23 个文件，质量接口/补全/切片脚本与新增 `browser-local-storage` / `proxy` 模块均在包内。
+- `npm pack --dry-run`：25 个文件，质量接口/补全/切片脚本与新增 `browser-local-storage` / `proxy` 模块均在包内。
 
 ## 三、下一步
 
-- 用户复核工作区改动后再决定是否提交、推送和发布；当前没有创建提交或发行版本。
+- 变更尚未提交或发布；`check-maintenance` 仍提示当前版本 `0.1.13` 缺少本地/远端 tag，需按发布流程创建功能分支 PR 后在发布阶段打 tag。`check-docs` 仍有仓库既有模板版本与缺失链接告警，不属于本批改动。
+- 用户复核后提交并按 `UPDATING.md` 走 PR；发布前补 `v0.1.13` tag，再复核维护检查。
+- 后续复查按同一会话的远程结算核对本地告警，分别统计首次五分钟达标率和超时后恢复次数。
+- 本机 Magpie 已同步 `0.1.10` 并在 `app.log` 验证 `quality_guard` 落盘；后续可用 `magpie log -n 100 | Select-String '"event":"quality_guard"'` 复查。
 - `scripts/pirten-quality.mjs` 现在只读使用 `free.pirten.com` 的浏览器 `auth_token`；站点换域或登录态失效时只需重新登录浏览器，脚本不写回也不刷新令牌。
 - 在真实 Magpie + Codex 会话里验证一次 `compactionMode: "model"` 的自动压缩；质量切片产物仍为本地快照，需实际重放调用后才会新增 Pirten 质量记录。
 

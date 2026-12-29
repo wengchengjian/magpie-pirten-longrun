@@ -38,7 +38,7 @@ import {
   SUPPORTED_CLIENTS,
 } from "../src/agent-sessions.mjs"
 import { fetchQuality } from "./pirten-quality.mjs"
-import { contentText as sliceContentText, isMeaningfulUser, isRealUser, toolPairing } from "./quality-slices.mjs"
+import { assistantTurnRows, contentText, isMeaningfulUser, isRealUser, toolPairing } from "./quality-slices.mjs"
 
 export { isPirtenModelRef }
 export { fetchQuality }
@@ -56,13 +56,6 @@ const DEFAULT_MATCH_TOLERANCE_MS = 3 * 60 * 1000
 const DEFAULT_COMPLETION_TOLERANCE_MS = 1_000
 const DEFAULT_SCAN_MIN_ASSISTANTS = 15
 const MAX_APPLY_PER_RUN = 10
-const SKIP_USER_PREFIXES = [
-  "# AGENTS.md",
-  "<environment_context>",
-  "<app-context>",
-  "<turn_aborted>",
-  "Delegated task finished",
-]
 const STATE_VERSION = 1
 const PLUGIN_OPTION_KEYS = new Set(Object.keys(DEFAULT_OPTIONS))
 
@@ -474,7 +467,9 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
 
 function positiveInt(value, name) {
   const n = Number(value)
-  if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`)
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`${name} must be a positive integer`)
+  }
   return n
 }
 
@@ -563,13 +558,16 @@ export function dedupeQualityRecords(rows) {
   const map = new Map()
   for (const row of rows || []) {
     if (!row || typeof row !== "object") continue
-    map.set(qualityRecordKey(row), row)
+    const key = qualityRecordKey(row)
+    if (row.retracted !== true && map.get(key)?.retracted === true) continue
+    map.set(key, row)
   }
   return [...map.values()]
 }
 
 export function selectRepairRecords(records, { recordedAt = "" } = {}) {
   return dedupeQualityRecords(records).filter((record) => {
+    if (record.retracted === true) return false
     if (record.reason_code !== "few_user_turns") return false
     if (record.verdict !== "fail") return false
     if (recordedAt && record.recorded_at !== recordedAt) return false
@@ -597,25 +595,6 @@ function parseJsonLines(file) {
   return out
 }
 
-function textOfContent(content) {
-  if (typeof content === "string") return content.trim()
-  if (!Array.isArray(content)) return ""
-  return content
-    .map((part) => {
-      if (typeof part === "string") return part
-      if (part && typeof part === "object" && typeof part.text === "string") return part.text
-      return ""
-    })
-    .filter(Boolean)
-    .join("\n")
-    .trim()
-}
-
-function isCountableUser(text) {
-  if (!text) return false
-  return !SKIP_USER_PREFIXES.some((prefix) => text.startsWith(prefix))
-}
-
 export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
   if (!summary) return false
   if (summary.threadSource && summary.threadSource !== "user") return false
@@ -629,6 +608,7 @@ export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
 
 export function summarizeRollout(file) {
   const rows = parseJsonLines(file)
+  const turns = assistantTurnRows(rows)
   const fileSessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
   let sessionId = ""
   let metaSessionId = ""
@@ -715,29 +695,25 @@ export function summarizeRollout(file) {
       }
       continue
     }
-    if (row.type !== "response_item" || payload.type !== "message") continue
-    const role = payload.role
-    if (role !== "user" && role !== "assistant") continue
-    const text = textOfContent(payload.content)
-    if (!text) continue
+    if (row.type !== "response_item") continue
+    const role = turns.has(row) ? "assistant" : payload.role
+    const text = contentText(payload.content)
     if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
     if (role === "user") {
-      const normalized = sliceContentText(payload.content)
-      const real = isRealUser(normalized)
-      const meaningful = isMeaningfulUser(normalized)
-      if (real) realUserTurns++
+      if (payload.type !== "message" || !isRealUser(text)) continue
+      const meaningful = isMeaningfulUser(text)
+      realUserTurns++
       if (meaningful) meaningfulUserTurns++
-      if (real || meaningful) {
-        pendingUser = { real, meaningful, countedForPirten: false }
-        flushPendingUser(currentModel)
-      }
-      if (!isCountableUser(text)) continue
-    } else if (role === "assistant") {
+      pendingUser = { real: true, meaningful, countedForPirten: false }
+      flushPendingUser(currentModel)
+    } else if (turns.has(row)) {
       assistantTurns++
       if (isPirtenModelRef(currentModel)) {
         pirtenAssistantTurns++
         flushPendingUser(currentModel)
       }
+    } else {
+      continue
     }
     const time = ts ? Date.parse(ts) : Number.NaN
     events.push({ role, text, time: Number.isFinite(time) ? time : 0 })
@@ -780,6 +756,7 @@ export function summarizeRollout(file) {
     lastActivityAt,
     lastInputTokens,
     unmatchedToolCalls: pairing.unmatchedToolCalls,
+    orphanToolOutputs: pairing.orphanToolOutputs,
     taskOpen,
     blocked,
   }
@@ -798,6 +775,10 @@ function walkJsonl(dir) {
     else if (entry.isFile() && entry.name.endsWith(".jsonl")) out.push(full)
   }
   return out
+}
+
+function fileNameSessionId(file) {
+  return basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
 }
 
 export function scanRollouts(codexHome, {
@@ -819,7 +800,8 @@ export function scanRollouts(codexHome, {
   if (selectedClients.includes("codex") && locations.codex) {
     const roots = [join(locations.codex, "sessions"), join(locations.codex, "archived_sessions")]
     const files = [...new Set(roots.flatMap(walkJsonl))]
-    for (const file of files) {
+    const matchingFiles = sessionId ? files.filter((file) => fileNameSessionId(file) === sessionId) : files
+    for (const file of matchingFiles) {
       const summary = summarizeRollout(file)
       if (summary.sessionId && (!sessionId || summary.sessionId === sessionId)) {
         results.push(summary)
@@ -1071,37 +1053,35 @@ function appendRepairEvent(record, sessionId, outcome, detail = "") {
   }
 }
 
+function hasCompletionAt(summary, recordedMs) {
+  return (summary.taskCompletes || []).some(({ time }) => Math.abs(time - recordedMs) <= DEFAULT_COMPLETION_TOLERANCE_MS)
+}
+
 export function planRepairs(records, rollouts, opts) {
   const selected = selectRepairRecords(records, { recordedAt: opts.recordedAt })
   if (opts.session) {
     const summary = rollouts.find((item) => item.sessionId === opts.session)
     if (!summary) return [{ record: selected[0] || {}, status: "unmatched", candidates: [], summary: null }]
     if (selected.length > 1) {
-      const recordedMs = Date.parse(opts.recordedAt || "")
-      const completionMatches = Number.isFinite(recordedMs)
-        ? selected.filter((record) => (summary.taskCompletes || []).some((completion) => Math.abs(completion.time - recordedMs) <= DEFAULT_COMPLETION_TOLERANCE_MS))
-        : []
-      if (completionMatches.length !== 1) {
-        throw new Error(`--session matches ${selected.length} quality records; pass --recorded-at <ISO>`)
-      }
-      const record = completionMatches[0]
-      const snapshot = snapshotAt(summary, Date.parse(record.recorded_at))
-      return [{
-        record,
-        status: hasLaterCompletedUser(summary, Date.parse(record.recorded_at)) ? "already_remediated" : "matched",
-        summary,
-        snapshot,
-        matchType: "explicit_session",
-        deltaMs: 0,
-        candidates: [{ summary }],
-      }]
+      throw new Error(`--session matches ${selected.length} quality records; pass --recorded-at <ISO>`)
     }
     if (selected.length === 0) throw new Error("no pending few_user_turns record found for --session")
     const record = selected[0]
-    const snapshot = snapshotAt(summary, Date.parse(record.recorded_at))
+    const recordedMs = Date.parse(record.recorded_at)
+    if (!hasCompletionAt(summary, recordedMs)) {
+      const matchesRetracted = dedupeQualityRecords(records).some((row) => (
+        row.retracted === true && row.reason_code === "few_user_turns" && row.verdict === "fail"
+        && hasCompletionAt(summary, Date.parse(row.recorded_at))
+      ))
+      const matchesOther = rollouts.some((item) => isAutoMatchCandidate(item) && hasCompletionAt(item, recordedMs))
+      if (matchesRetracted || matchesOther) {
+        return [{ record, status: "unmatched", candidates: [], summary: null }]
+      }
+    }
+    const snapshot = snapshotAt(summary, recordedMs)
     return [{
       record,
-      status: hasLaterCompletedUser(summary, Date.parse(record.recorded_at)) ? "already_remediated" : "matched",
+      status: hasLaterCompletedUser(summary, recordedMs) ? "already_remediated" : "matched",
       summary,
       snapshot,
       matchType: "explicit_session",
@@ -1235,6 +1215,9 @@ function preflight(match, opts) {
   if (summary.taskOpen) return "session still has an active task"
   if (summary.unmatchedToolCalls > 0) {
     return `session has ${summary.unmatchedToolCalls} unmatched tool call(s) (Missing tool result risk)`
+  }
+  if (summary.orphanToolOutputs > 0) {
+    return `session has ${summary.orphanToolOutputs} orphan tool output(s)`
   }
   if (summary.blocked) return "session is blocked by cyber policy"
   if (!existsSync(summary.file)) return "rollout file missing"
@@ -1371,20 +1354,38 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   }
   try {
     const state = loadState(statePath)
-    const rollouts = scan(opts.sessionsDir, {
-      claudeHome: opts.claudeHome,
-      client: opts.client,
-      clients: opts.clients,
-      agentLocations: opts.agentLocations,
-    })
+    const rollouts = () => {
+      if (opts.session && opts.clients.length > 1) {
+        for (const client of opts.clients) {
+          const found = scan(opts.sessionsDir, {
+            claudeHome: opts.claudeHome,
+            client,
+            clients: [client],
+            agentLocations: opts.agentLocations,
+            sessionId: opts.session,
+          })
+          if (found.length) return found
+        }
+        return []
+      }
+      return scan(opts.sessionsDir, {
+        claudeHome: opts.claudeHome,
+        client: opts.client,
+        clients: opts.clients,
+        agentLocations: opts.agentLocations,
+        sessionId: opts.session,
+      })
+    }
     let plans
     if (opts.direct) {
-      plans = planDirectRepair(rollouts, opts)
+      plans = planDirectRepair(rollouts(), opts)
     } else if (opts.scanLocal) {
-      plans = planLocalScans(rollouts, opts, deps.now ? deps.now() : Date.now())
+      plans = planLocalScans(rollouts(), opts, deps.now ? deps.now() : Date.now())
     } else {
       const records = await loadQuality(opts)
-      plans = planRepairs(records, rollouts, opts)
+      plans = selectRepairRecords(records, { recordedAt: opts.recordedAt }).length || opts.session
+        ? planRepairs(records, rollouts(), opts)
+        : []
     }
     const results = []
     let applied = 0

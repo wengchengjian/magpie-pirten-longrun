@@ -1,18 +1,48 @@
 # 更新记录
 
+## 0.1.13 — 2026-12-30
+
+- `task-runner` 新增原项目原地自动提交：`--commit-changes` / 任务字段 `commitChanges` 强制要求 `verifyCmd`、干净工作区与匹配的 HEAD，只提交验证快照中的源码与测试目录夹具/快照且不推送远端；提交用临时 Git 索引重建树并比对摘要/树后以 `commit-tree` + `update-ref` CAS 推进 HEAD，验证后的二次改动、验证配置、锁文件和根目录非代码产物会阻止提交，`audit` 禁用自动提交，`tests`/`hygiene` 无 `verifyCmd` 时禁用；状态与报告记录 `commitBefore`、`commitAfter`、`commitStatus` 和变更文件，提交后索引同步失败仍保留实际 `commitAfter`。清单 `defaults.commitChanges` 不再被未传 `--commit-changes` 覆盖。
+- 新增唯一候选票据跨进程锁、状态文件锁与持久仓库台账：每个进程只创建/删除自己的锁候选文件，回收同机死 PID 与超时异机租约，消除旧锁清理的替换窗口；校核 `repoUrl` 与实际 git `origin`（兼容 `git+https` / `git+ssh`、默认 SSH 端口与相对本地 remote），非 git 目录按真实路径识别；同仓跨进程等待、同批/跨轮去重，失败只允许同状态同任务续跑。默认产物按清单路径或扫描/GitHub 预设与模型隔离，`--repo-ledger` 在同一工作区基目录共享并落在 `.task-runner-repo-ledger.json`，基目录若位于 git 工作区则自动移到 `~/.codex/task-runner/<hash>`；直接 API 调用的默认台账与锁也留在工作区外；GitHub 搜索与本地扫描会排除已用仓库。
+- 远程质量歧义或超时在自动提交模式下记为 `commitStatus=deferred`，不提前提交并保留现场；`deferred` 或远端失败后的重试必须保留原 `--verify-session` 与原模型，否则跳过且不提交；待远程明确通过后再提交。
+- 同步 `pirten-quality` 协调技能：改为原项目目录串行执行和提交，禁用每任务/每轮重建 worktree 与干净副本，改为跨轮唯一仓库台账并更新提交、失败续跑与验收口径。
+
+## 0.1.12 — 2026-12-30
+
+- `task-runner` 将远程质量匹配歧义与质量接口超时降级为 `WARN`/待核，不再覆盖已完成会话的 `done` 状态或计入 `failed`；明确的远程失败、缺失记录和鉴权失败仍阻断。报告与状态文件保留待核原因，供批次验收区分。
+- 同步 `pirten-quality` 协调技能：固定库池按并发准备溢出待执行队列并要求独立干净副本，批量结算默认一次读取质量接口列表，避免逐会话查询与运行中换库。
+
+## 0.1.11 — 2026-12-30
+
+- 将 `task-runner` 的单进程并发上限从 8 提升到 32。
+
+## 0.1.10 — 2026-12-30
+
+- 质量守卫新增结构化日志：通过 Magpie 插件日志记录跳过、调度、取消、发送、失败和账号冷却/熔断事件，包含模式、来源、轮次、耗时与 HTTP 状态。日志只写入会话与账号的 12 位 SHA-256 摘要，不记录提示词、密钥或会话原文；`silentFollowupMode: "off"` 时不输出。
+
+## 0.1.9 — 2026-12-29
+
+- 工程任务超时后沿用已保存的会话 ID 和失败回归摘要，复验前核对测试文件。质量记录去重时保留已撤回状态，工具输出只能与此前的同类调用配对。
+- 单会话查询、批量验收和切片校验统一识别完成的原请求重试。切片保留中断前后的事件，合并重复提问的有效轮次，并记录恢复次数。
+- 批量验收同时检查远程记录和本地会话的唯一性。多个会话命中一条记录时标记为 `ambiguous`，超时返回的结算不计为通过。反查待判定卡片只列候选。
+- 修复指定续审会话与多个其他会话的完成时间冲突时选错对象的问题。统一收尾时间无效时的状态，并将内建搜索计入分段工具数和独立响应轮数。
+
 ## 0.1.7 — 2026-12-29
 
 - 修复 #2 中触限换会话后重发旧历史的问题。100 次调用或 100 轮触限时，只在真实用户请求处通过任务摘要交接，工具执行中提示新开会话。250K 重试沿用原会话。
 - 预算裁剪与轮数折叠优先保留最近两次真实问答及最近 15 轮，客户端压缩后按账号、会话和摘要指纹恢复配对的对话与工具记录。
+- 修复压缩后会话被 Pirten 记为 `covered / unverified_history` 的问题：识别 Codex 摘要前保留的旧用户消息，首次接入或客户端回传摘要时只保留会话指令、当前摘要与当前请求；对无法确认交接点的请求停止转发或提示在新会话中续接。`scripts/pirten-quality.mjs` 新增 `--locate`，可按状态、冷静期截止、录制/结算时间及用户/助手轮数反查本地会话，并支持离线质量快照；中文状态 `不计入` 映射为 `covered`。
 
 - 新增 `scripts/pirten-quality.mjs`：封装 `https://free.pirten.com/contribute/quality` 分页读取、通过率/最近记录输出与 `--session <uuid>` 远程质量核对；移除返回数据中的 `retract_token` / `advisory_token`。支持 `PIRTEN_AUTH_TOKEN`、`--auth-token-file` / `PIRTEN_AUTH_TOKEN_FILE`，以及只读解析本机 Chrome / Edge / Brave / Chromium LevelDB（含 Snappy 回拷、多块表、墓碑与分片日志）中 `free.pirten.com` 的 `auth_token`；自动按浏览器 `Last Version` 生成匹配 UA（无浏览器时回退 Chrome 159），并复用系统代理解析。远程请求改为异步 curl 且有界超时，轮询指数退避，分页游标重复显式报错，坏令牌文件快速失败。
-- 扩展本地 + 远程双质量门：`task-runner` 本地会话门通过后，Pirten 模型自动请求 Pirten 质量接口，以最终 `task_complete` 与远程 `recorded_at` ±2 秒唯一匹配，要求远程 `verdict=pass`；远程失败、缺失、pending、ambiguous 或登录态错误都会阻止任务标记 `done`。状态文件与 Markdown 报告新增 `remoteQuality` / `Remote quality` / `Remote Quality` 列；新增 `--remote-quality-timeout-ms`（默认 60 秒，每次请求受剩余预算约束）与 `--auth-token-file`。非 Pirten 模型显式记录 `SKIPPED (not applicable)`。
+- `task-runner` 对 Pirten 模型以远程质量接口为准。本地检查失败记为 `WARN` 并保留原因，直接核对远程结算。以最后一个用户段的最终 `task_complete` 与远程 `recorded_at` ±2 秒唯一匹配，要求远程 `verdict=pass`；远程失败、缺失、pending、ambiguous 或登录态错误都会阻止任务标记 `done`。状态文件与 Markdown 报告新增 `remoteQuality` / `Remote quality` / `Remote Quality` 列；新增 `--remote-quality-timeout-ms`（默认 60 秒，每次请求受剩余预算约束）与 `--auth-token-file`。非 Pirten 模型按本地结果判定，远程栏记录 `SKIPPED (not applicable)`。
+- 本地质量检查、切片和续审按 Codex 响应 ID 合并同一次回复的文本与工具调用，单列文本消息数。修复工具类型错配、缺失 ID、嵌套退出码和已撤回记录误入续审的问题。远程匹配出现多条候选时按剩余预算重查，零等待执行一次有超时限制的查询。
+- 修复 Go 测试输出中单独一行 `FAIL` 导致包名解析错误的问题。单会话查询与批量验收统一使用末段收尾时间，五分钟目标仅统计首次通过且收尾时间有效、未晚于任务结束的任务。
 - 修复 `quality-repair` 与远程质量接口的读取问题：共享请求层改用完整浏览器版本 UA（此前 `Mozilla/5.0` 会触发 401）、自动发现系统代理、支持浏览器 `auth_token` 回退与分页去重；`quality-repair` 的接口读取统一委托给 `scripts/pirten-quality.mjs`，并随请求层改为异步。
 - 扩展 `scripts/task-runner.mjs`：新增 `--github-search` 按 `general` / `systems` / `frontend` / `devtools` 预置关键词轮转搜索 GitHub 公开开源仓库，默认过滤归档、fork、`mirror_url`、template、无语言/无许可证及超大仓库；支持 stars、最近更新时间、语言、仓库大小、关键词覆盖、`--github-per-keyword`（固定每页 100 条，最多 10 页即 1000 条）与结果数限制。`--github-search` 默认禁用自动生成的 `verifyCmd`，避免在宿主机直接执行不可信仓库测试脚本；需显式 `--allow-github-verify-cmd` 才放行。
 - 新增隔离浅克隆与提交固定：搜索结果按 `owner--repo` 克隆到 `--github-workdir`（默认系统临时目录），记录 `repoUrl`、精确 `commit`、技术栈与测试命令；复用已有克隆前校验 `origin` 与工作树干净，不匹配或脏工作区会跳过，克隆失败会清理残留并跳过单个失败仓库。
 - 新增强制系统代理解析：显式 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 优先，否则在 Windows 读取 `Internet Settings` 系统代理并生成 `NO_PROXY`（系统代理读取缓存 60 秒）；统一注入 `git`、`codex` 子进程，GitHub 搜索按协议选择 HTTP/HTTPS 代理。GitHub `Authorization` 通过 `curl --config -` 从 stdin 传入，不出现在命令行。
 - 清理宿主注入的 Codex/T3/Browser-Use 会话与 CI 变量，并剥离 `PIRTEN_AUTH_TOKEN`、`PIRTEN_AUTH_TOKEN_FILE`、`GITHUB_TOKEN`、`GH_TOKEN`，避免凭据传给子 Codex 或被审查仓库的 `verifyCmd`；`audit` 默认改用 `workspace-write` 沙箱保证只读命令可执行。shell 成功/失败按真实退出码、blocked/running/Script failed 文案与对象化输出判定，正常 `Error:` 日志不误判；质量门拦截 shell 全被拦截、仍在运行或失败且无成功替代工具，或仅收尾明确报告空取证的会话；同一用户段的完成时间统一取最后一条 `task_complete`。
-- 新增会话质量门：`--github-search` 默认在任务完成后复用 `scripts/quality-slices.mjs` 检查真实用户轮次、有意义轮次、助手回复、工具调用配对和完整 `task_complete` 收尾，默认要求 `15..100` 个助手消息；只缺少轮次或工具数时，会在同一会话内按需续审，默认最多 16 次，达到 15 轮即停，429 退避不能突破时间盒。`--github-search` 默认启用 5 分钟单任务质量总预算（覆盖首轮、复核、续审、验收与远程门），手动 `--tasks --verify-session` 仅显式传 `--github-quality-time-budget-ms` 才启用；指标、attempt 与续审耗时写入状态文件与 Markdown 报告。
+- 新增会话质量门：`--github-search` 默认在任务完成后复用 `scripts/quality-slices.mjs` 检查真实用户轮次、有意义轮次、助手回复、工具调用配对和完整 `task_complete` 收尾，默认要求 `15..100` 个助手消息；由本地判定的非工程任务只缺少助手消息或工具调用时，会在同一会话内按需续审，默认最多 16 次，达到 15 轮即停，429 退避不能突破时间盒。`--github-search` 和 `engineering` 默认启用 8 分钟单任务质量总预算（覆盖首轮、复核、续审、验收与远程门），其他手动 `--tasks --verify-session` 仅显式传 `--github-quality-time-budget-ms` 才启用；指标、attempt 与续审耗时写入状态文件与 Markdown 报告。
 - 自动会话默认推理档位设为 `low`，审查预设收敛为限文件、限轮次、2 分钟时间盒；修复子进程超时后未退出导致延迟回报的问题，并新增 `--verify-session`、`--no-verify-session`、`--min-session-tool-calls`、`--codex-home`、`--github-max-continuations`、`--github-quality-time-budget-ms` 与 GitHub 发现相关 CLI 选项。
 - DeepSeek 实测：`auto/deepseek-v4.1-flash`（`low`）在 `vercel/serve-handler` 上完成“GitHub 搜索 → 浅克隆 → 两轮分阶段审查 → 质量门”全链路，127.6 秒通过，`users=2 / meaningful=2 / assistants=19 / tools=19`、无需额外续审，满足 `15..100` 助手消息且低于 5 分钟目标。
 - Pirten 实测：`pirten-longrun/gpt-6.3-astra` 三条会话均已在质量接口结算为 `pass`；`pirten-quality.mjs --session` 读取本机 Chrome `auth_token` 后按完成时间匹配成功，误差 174 / 261 / 419ms。

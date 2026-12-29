@@ -450,6 +450,20 @@ test("fetchPirtenQuality 分页拉取 recent/retractable、去重并移除撤回
   )
 })
 
+test("fetchPirtenQuality 在首页或后续页收到 HTTP 200 错误载荷时抛出异常", async () => {
+  const opts = { resolvedAuth: { token: "test-token" }, proxyResolved: true }
+  const failure = { error: { code: "service_unavailable", message: "maintenance" } }
+  const firstPage = { recent: [{ verdict: "pass" }], next_cursor: "next" }
+  for (const initial of [failure, firstPage]) {
+    const request = (url) => ({
+      status: 0,
+      httpStatus: 200,
+      stdout: JSON.stringify(url.includes("cursor=next") ? failure : initial),
+    })
+    await assert.rejects(fetchPirtenQuality(opts, request), /maintenance/)
+  }
+})
+
 test("matchRemoteQualityRecord 按完成时间匹配且不依赖远程轮数口径", () => {
   const base = {
     recorded_at: "2026-12-29T13:36:58Z",
@@ -574,6 +588,189 @@ test("checkRemoteQuality 轮询到 pass，遇 fail 或缺失失败，非 Pirten 
   assert.equal(skipped.status, "skipped")
 })
 
+test("checkRemoteQuality 在 finishedAt 无法解析时返回 invalid 且不读取报告", async () => {
+  let fetchCalls = 0
+  const result = await checkRemoteQuality({
+    model: "pirten-longrun/gpt-6.3-astra",
+    finishedAt: "not-a-date",
+    timeoutMs: 0,
+    fetchReport: async () => {
+      fetchCalls++
+      throw new Error("remote report unavailable")
+    },
+  })
+  assert.equal(fetchCalls, 0)
+  assert.equal(result.ok, false)
+  assert.equal(result.status, "invalid")
+  assert.equal(result.attempts, 0)
+  assert.equal(result.record, null)
+  assert.equal(result.verdict, null)
+  assert.equal(result.matchDeltaMs, null)
+})
+
+test("缺少收尾时间与无效时间统一为 invalid", async () => {
+  const result = await checkRemoteQuality({ fetchReport: () => assert.fail("不应读取报告") })
+  assert.equal(result.status, "invalid")
+  assert.equal(result.attempts, 0)
+})
+
+test("远程结算晚于轮询或任务截止时间时拒绝迟到的 pass", async () => {
+  for (const options of [{ timeoutMs: 50 }, { timeoutMs: 0, deadlineMs: 50 }]) {
+    let time = 0
+    const result = await checkRemoteQuality({
+      ...options,
+      finishedAt: 0,
+      now: () => time,
+      fetchReport: async () => {
+        time += 75
+        return [{ recorded_at: new Date(0).toISOString(), verdict: "pass" }]
+      },
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.status, "error")
+    assert.match(result.reasons[0], /timed out/)
+    assert.equal(result.record, null)
+  }
+})
+
+test("checkRemoteQuality 零等待只查询一次，分页仍受任务剩余时间约束", async () => {
+  for (const deadlineMs of [null, 1500]) {
+    const budgets = []
+    let time = 1000
+    const result = await checkRemoteQuality({
+      finishedAt: "2026-12-29T13:36:58Z",
+      timeoutMs: 0,
+      deadlineMs,
+      now: () => time,
+      resolvedAuth: { token: "fixture" },
+      proxy: "http://127.0.0.1:1",
+      request: async (_url, { timeoutMs }) => {
+        budgets.push(timeoutMs)
+        time += 100
+        const next_cursor = budgets.length === 1 ? "next" : ""
+        return { status: 0, httpStatus: 200, stdout: JSON.stringify({ recent: [], next_cursor }) }
+      },
+    })
+    assert.deepEqual(budgets, deadlineMs ? [500, 400] : [30_000, 29_900])
+    assert.equal(result.attempts, 1)
+    assert.equal(result.status, "missing")
+  }
+})
+
+test("checkRemoteQuality 跨页同键记录撤回优先，顺序无关，普通重复记录仍通过", async () => {
+  const finishedAt = "2026-12-29T13:36:58Z"
+  const pass = { recorded_at: finishedAt, verdict: "pass" }
+  const retracted = { ...pass, retracted: true }
+  for (const [first, second, expected] of [
+    [pass, pass, "pass"],
+    [pass, retracted, "retracted"],
+    [retracted, pass, "retracted"],
+  ]) {
+    const result = await checkRemoteQuality({
+      finishedAt,
+      timeoutMs: 0,
+      resolvedAuth: { token: "fixture" },
+      proxy: "http://127.0.0.1:1",
+      request: (url) => {
+        const page = url.includes("cursor=next")
+          ? { recent: [second] }
+          : { recent: [first], next_cursor: "next" }
+        return { status: 0, httpStatus: 200, stdout: JSON.stringify(page) }
+      },
+    })
+    assert.equal(result.status, expected)
+    assert.equal(result.ok, expected === "pass")
+    assert.equal(result.record.retracted, expected === "retracted")
+  }
+})
+
+test("checkRemoteQuality 接受时间戳零值", async () => {
+  const result = await checkRemoteQuality({
+    finishedAt: 0,
+    timeoutMs: 0,
+    fetchReport: async () => [{ recorded_at: new Date(0).toISOString(), verdict: "pass" }],
+  })
+  assert.equal(result.status, "pass")
+  assert.equal(result.finishedAt, 0)
+})
+
+test("checkRemoteQuality 首轮 pending 后只返回最新一轮的匹配结果", async () => {
+  const first = { recorded_at: "2026-12-29T13:36:58Z", verdict: "pending" }
+  const second = { ...first, recorded_at: "2026-12-29T13:36:59Z" }
+  const poll = async (records) => {
+    let nowMs = 0
+    const result = await checkRemoteQuality({
+      finishedAt: "2026-12-29T13:36:58.419Z",
+      timeoutMs: 200,
+      pollIntervalMs: 100,
+      now: () => nowMs,
+      sleepImpl: async (ms) => { nowMs += ms },
+      fetchReport: async () => ({ records: nowMs === 0 ? [first] : records }),
+    })
+    assert.equal(result.attempts, 2)
+    assert.equal(result.ok, false)
+    return result
+  }
+
+  const pending = await poll([second])
+  assert.equal(pending.status, "pending")
+  assert.equal(pending.verdict, "pending")
+  assert.equal(pending.record.recordedAt, second.recorded_at)
+  assert.equal(pending.matchDeltaMs, 581)
+
+  const ambiguous = await poll([first, second])
+  assert.equal(ambiguous.status, "ambiguous")
+  const missing = await poll([])
+  assert.equal(missing.status, "missing")
+  for (const result of [ambiguous, missing]) {
+    assert.equal(result.verdict, null)
+    assert.equal(result.record, null)
+    assert.equal(result.matchDeltaMs, null)
+  }
+})
+
+test("checkRemoteQuality 离线会话核对跳过登录、代理与网络，只接受唯一匹配", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-offline-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const qualityFile = join(dir, "quality.json")
+  const finishedAt = "2026-12-29T13:36:58Z"
+  const pass = { recorded_at: finishedAt, verdict: "pass" }
+  const check = () => checkRemoteQuality({
+    sessionId: "offline", model: "pirten", finishedAt, timeoutMs: 0, qualityFile,
+    authTokenFile: join(dir, "missing-token.txt"), browserCreds: false,
+    env: { get HTTP_PROXY() { assert.fail("离线核对不应读取代理") } },
+    request: () => assert.fail("离线核对不应发起请求"),
+  })
+
+  await writeFile(qualityFile, JSON.stringify({ records: [pass] }))
+  const matched = await check()
+  assert.equal(matched.status, "pass", matched.reasons.join("; "))
+  assert.equal(matched.matchDeltaMs, 0)
+
+  await writeFile(qualityFile, JSON.stringify({ records: [pass, { ...pass, verdict: "pending" }] }))
+  const ambiguous = await check()
+  assert.equal(ambiguous.status, "ambiguous")
+  assert.equal(ambiguous.ok, false)
+})
+
+test("checkRemoteQuality 临时多条记录时等到唯一匹配，超时仍歧义则拒绝", async () => {
+  const finishedAt = "2026-12-29T13:36:58Z"
+  const pass = { recorded_at: finishedAt, verdict: "pass" }
+  const both = [pass, { ...pass, verdict: "pending" }]
+  for (const records of [[pass], both]) {
+    let time = 0
+    const result = await checkRemoteQuality({
+      finishedAt, timeoutMs: 200, pollIntervalMs: 100,
+      now: () => time,
+      sleepImpl: async ms => { time += ms },
+      fetchReport: async () => time === 0 ? both : records,
+    })
+    assert.equal(result.attempts, 2)
+    assert.equal(result.status, records === both ? "ambiguous" : "pass")
+    assert.equal(result.ok, records !== both)
+  }
+})
+
 test("checkRemoteQuality 轮询指数退避且不越过总超时", async () => {
   let nowMs = 0
   const sleeps = []
@@ -607,6 +804,16 @@ test("pirten-quality CLI 参数解析与校验", () => {
   assert.throws(() => parseCliArgs(["--unknown"]), /Unknown option/)
 })
 
+test("pirten-quality 等待时间参数 --wait-ms 只接受非负安全整数，0 表示单次检查", () => {
+  for (const ms of [0, 1500, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(parseCliArgs(["--wait-ms", String(ms)]).waitMs, ms)
+  }
+  assert.throws(() => parseCliArgs(["--wait-ms"]), /--wait-ms/)
+  for (const value of ["", "   ", "1.0", "1.5", "-1", "Infinity", "9007199254740992"]) {
+    assert.throws(() => parseCliArgs(["--wait-ms", value]), /--wait-ms/, JSON.stringify(value))
+  }
+})
+
 test("--locate 按卡片四项筛选，按录制秒反查进行中的 Pirten 会话，保留歧义", async (t) => {
   const home = await mkdtemp(join(tmpdir(), "pirten-locate-"))
   t.after(() => rm(home, { recursive: true, force: true }))
@@ -637,9 +844,10 @@ test("--locate 按卡片四项筛选，按录制秒反查进行中的 Pirten 会
   await writeSession("sessions", "first", "pirten-longrun/gpt-6.3-astra")
   await writeSession("sessions", "other-model", "auto/deepseek-v4.1-flash")
   const found = await lookup()
-  assert.equal(found.exitCode, 0)
-  assert.equal(found.status, "matched")
-  assert.equal(found.sessionId, "first")
+  assert.equal(found.exitCode, 1)
+  assert.equal(found.status, "ambiguous")
+  assert.equal(found.sessionId, null)
+  assert.equal(found.candidates[0].sessionId, "first")
   assert.equal(found.records[0].reasonLabel, "助手的回复中途结束了")
   assert.equal(found.candidates[0].deltaMs, 304)
   await writeSession("archived_sessions", "second", "pirten/gpt-6.3-astra")
@@ -772,6 +980,19 @@ test("pirten-quality --session 读取最终 task_complete 并在坏令牌文件�
     assert.equal(JSON.parse(output).local.assistantTurns, 15)
     assert.equal(result.result.status, "error")
     assert.equal(result.result.finishedAt, "2026-12-29T10:00:24.500Z")
+
+    const snapshot = join(home, "quality.json")
+    await writeFile(snapshot, JSON.stringify([{ recorded_at: result.result.finishedAt, verdict: "pass" }]))
+    const resumed = [...rows.slice(0, 3), { type: "event_msg", payload: { type: "task_started" } }, ...rows.slice(1)]
+    await writeFile(file, resumed.map(row => JSON.stringify(row)).join("\n"))
+    output = ""
+    await runCli(["--session", sid, "--codex-home", home, "--quality-file", snapshot, "--json"], {
+      stdout: text => { output += text },
+    })
+    const { local } = JSON.parse(output)
+    assert.equal(local.status, "complete")
+    assert.equal(local.recoveredSegments, 1)
+    assert.equal(local.assistantTurns, 16)
 
     delete rows.at(-1).timestamp
     await writeFile(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n")

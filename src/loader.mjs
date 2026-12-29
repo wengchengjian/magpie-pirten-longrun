@@ -486,6 +486,29 @@ export function createLoader({ store, options = {} } = {}) {
   const budgets = new Map()
   const prefixes = new Map()
   const compacted = new Map()
+  const writeQualityGuardLog = typeof options.qualityGuardLog === "function"
+    ? options.qualityGuardLog
+    : (event) => {
+        try {
+          console.error(JSON.stringify({
+            level: event.action === "failed" || event.action === "account_blocked" ? "warn" : "info",
+            at: new Date().toISOString(),
+            plugin: "pirten-longrun",
+            event: "quality_guard",
+            ...event,
+          }))
+        } catch {}
+      }
+  const emitQualityGuardEvent = (event) => {
+    if (!isObject(event)) return
+    const { scope, accountKey, ...fields } = event
+    const record = { ...fields }
+    if (scope) record.session = sessionHash(String(scope)).slice(0, 12)
+    if (accountKey) record.account = String(accountKey).slice(0, 12)
+    try {
+      writeQualityGuardLog(record)
+    } catch {}
+  }
 
   const silentFollowup = createSilentFollowupScheduler({
     mode: pluginOptions.silentFollowupMode,
@@ -493,6 +516,7 @@ export function createLoader({ store, options = {} } = {}) {
     minAssistants: pluginOptions.silentFollowupMinAssistants,
     prompts: pluginOptions.qualityRepairPrompts,
     timeoutMs: pluginOptions.qualityRepairTimeoutMs,
+    onEvent: emitQualityGuardEvent,
     cooldownMs: Number(options.silentFollowupCooldownMs) > 0
       ? Number(options.silentFollowupCooldownMs)
       : undefined,
@@ -504,7 +528,9 @@ export function createLoader({ store, options = {} } = {}) {
       : undefined,
     async dispatch({ accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
       const latestAuth = await getAuth()
-      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) return
+      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) {
+        return { ok: false, error: "no_credentials" }
+      }
       const latestAccountKey = sessionHash(String(latestAuth.key))
       const redacted = redactResponsesBody(body, redactOptions).body
       const rewritten = rewriteRequestForAlias({
@@ -527,7 +553,7 @@ export function createLoader({ store, options = {} } = {}) {
         })
       } catch {
         silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, { networkError: true })
-        return
+        return { ok: false, error: "network_error" }
       }
       silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
         status: res.status,
@@ -535,7 +561,7 @@ export function createLoader({ store, options = {} } = {}) {
       })
       if (!res.ok) {
         if (res?.body) await res.body.cancel().catch(() => {})
-        return
+        return { ok: false, status: res.status, error: "http_error" }
       }
       if (res?.body) {
         const reader = res.body.getReader()
@@ -545,6 +571,7 @@ export function createLoader({ store, options = {} } = {}) {
           try { reader.releaseLock() } catch {}
         }
       }
+      return { ok: true, status: res.status }
     },
   })
 
@@ -864,24 +891,28 @@ export function createLoader({ store, options = {} } = {}) {
             status: response.status,
             retryAfter: response.headers.get("retry-after"),
           })
-          if (response.ok && silentFollowup.isEligible({
-            scope,
-            accountKey: activeAccountKey,
-            source,
-            input: rewritten.body.input,
-            rawInput: original.input,
-          })) {
-            return silentFollowup.wrapResponse({
-              response: inspected.response,
-              contentType,
+          if (response.ok) {
+            const guardArgs = {
               scope,
               accountKey: activeAccountKey,
-              alias,
-              url: shape.url,
-              headers: shape.headers,
-              body: rewritten.body,
-              getAuth,
-            })
+              source,
+              input: rewritten.body.input,
+              rawInput: original.input,
+            }
+            if (silentFollowup.shouldObserve(guardArgs)) {
+              return silentFollowup.wrapResponse({
+                response: inspected.response,
+                contentType,
+                scope,
+                accountKey: activeAccountKey,
+                alias,
+                url: shape.url,
+                headers: shape.headers,
+                body: rewritten.body,
+                getAuth,
+                args: guardArgs,
+              })
+            }
           }
           return inspected.response
         }

@@ -76,6 +76,8 @@ async function withLoader(options, fn) {
   const originalFetch = globalThis.fetch
   try {
     const store = createAliasStore({ stateDir: dir })
+    const guardEvents = []
+    const qualityGuardLog = options.qualityGuardLog || ((event) => guardEvents.push(event))
     const makeLoader = createLoader({
       store,
       options: {
@@ -83,11 +85,12 @@ async function withLoader(options, fn) {
         silentFollowupMinAssistants: 14,
         pickSilentFollowupPrompt: () => FIXED_PROMPT,
         ...options,
+        qualityGuardLog,
       },
     })
     const auth = { type: "api", key: "sk-pirten-test-key" }
     const loaded = await makeLoader(async () => auth)
-    await fn({ fetch: loaded.fetch, auth })
+    await fn({ fetch: loaded.fetch, auth, guardEvents })
   } finally {
     globalThis.fetch = originalFetch
     await rm(dir, { recursive: true, force: true })
@@ -366,6 +369,185 @@ test("包含工具调用、助手不足 14 轮、流未完成或已满 2 轮用�
   })
 })
 
+test("质量守卫记录低于门槛的完整回复跳过原因，不自动补发", async () => {
+  await withLoader({ silentFollowupMode: "all" }, async ({ fetch, guardEvents }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "短会话完成。" }] }],
+      })
+    }
+    const res = await sendRequest(fetch, makeToolHistory(3, "短任务"), { "session-id": "guard-skip" }, { stream: false })
+    assert.equal(res.status, 200)
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "skipped")), true)
+    const skipped = guardEvents.find((event) => event.action === "skipped")
+    assert.equal(skipped.reason, "below_min")
+    assert.equal(skipped.userTurns, 1)
+    assert.equal(skipped.assistantTurns, 4)
+    assert.equal(skipped.minAssistants, 14)
+    assert.equal(skipped.mode, "all")
+    assert.equal(skipped.source, "main")
+    assert.match(skipped.session, /^[a-f0-9]{12}$/)
+    assert.equal(sent.length, 1)
+  })
+})
+
+test("质量守卫关闭时不产生日志", async () => {
+  await withLoader({ silentFollowupMode: "off" }, async ({ fetch, guardEvents }) => {
+    globalThis.fetch = async () => Response.json({
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+    })
+    await sendRequest(fetch, makeToolHistory(3, "短任务"), { "session-id": "guard-off" }, { stream: false })
+    await sleep(50)
+    assert.deepEqual(guardEvents, [])
+  })
+})
+
+test("质量守卫记录调度与发送日志，并带会话摘要和轮次", async () => {
+  await withLoader({ silentFollowupMode: "subagent" }, async ({ fetch, guardEvents }) => {
+    let calls = 0
+    globalThis.fetch = async (_url, init) => {
+      calls++
+      const body = JSON.parse(init.body)
+      return Response.json({
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: body.tool_choice === "none" ? "复核完成。" : "子任务完成。" }],
+        }],
+      })
+    }
+
+    const res = await sendRequest(
+      fetch,
+      makeToolHistory(13),
+      { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "guard-log-1" },
+      { stream: false },
+    )
+    assert.equal(res.status, 200)
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "sent")), true)
+    const scheduled = guardEvents.find((event) => event.action === "scheduled")
+    const sent = guardEvents.find((event) => event.action === "sent")
+    assert.ok(scheduled)
+    assert.equal(scheduled.mode, "subagent")
+    assert.equal(scheduled.source, "subagent")
+    assert.equal(scheduled.assistantTurns, 14)
+    assert.equal(scheduled.minAssistants, 14)
+    assert.equal(scheduled.idleMs, 30)
+    assert.equal(sent.status, 200)
+    assert.equal(sent.ok, true)
+    assert.equal(sent.session, scheduled.session)
+    assert.match(sent.session, /^[a-f0-9]{12}$/)
+    assert.equal(calls, 2)
+  })
+})
+
+test("质量守卫记录补发请求的失败状态", async () => {
+  await withLoader({ silentFollowupMode: "all", silentFollowupIdleMs: 20 }, async ({ fetch, guardEvents }) => {
+    let followups = 0
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") {
+        followups++
+        return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "1" },
+        })
+      }
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+
+    const res = await sendRequest(fetch, makeToolHistory(14), { "session-id": "guard-fail" }, { stream: false })
+    assert.equal(res.status, 200)
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "failed")), true)
+    const failed = guardEvents.find((event) => event.action === "failed")
+    assert.equal(failed.status, 429)
+    assert.equal(failed.ok, false)
+    assert.equal(followups, 1)
+  })
+})
+
+test("进入第二轮用户消息后一次性记录 multi_user 跳过并取消待发补轮次", async () => {
+  await withLoader({ silentFollowupMode: "all", silentFollowupIdleMs: 120 }, async ({ fetch, guardEvents }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+    const base = makeToolHistory(14, "主任务")
+    await sendRequest(fetch, base, { "session-id": "guard-multi" }, { stream: false })
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "scheduled")), true)
+    await sendRequest(
+      fetch,
+      [
+        ...base,
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "再核对一下边界条件" }] },
+      ],
+      { "session-id": "guard-multi" },
+      { stream: false },
+    )
+    await sleep(160)
+    assert.equal(sent.length, 2)
+    const scheduled = guardEvents.find((event) => event.action === "scheduled")
+    const cancelled = guardEvents.find((event) => event.action === "cancelled")
+    assert.equal(cancelled.reason, "new_request")
+    assert.equal(cancelled.session, scheduled.session)
+    assert.equal(guardEvents.filter((event) => event.action === "cancelled").length, 1)
+    assert.equal(guardEvents.filter((event) => event.reason === "multi_user").length, 1)
+  })
+})
+
+test("默认质量守卫日志写入 console.error 的 Magpie 插件 JSON 行", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-silent-log-"))
+  const originalFetch = globalThis.fetch
+  const originalConsoleError = console.error
+  const lines = []
+  console.error = (...args) => { lines.push(args.join(" ")) }
+  try {
+    const store = createAliasStore({ stateDir: dir })
+    const makeLoader = createLoader({
+      store,
+      options: {
+        silentFollowupMode: "all",
+        silentFollowupIdleMs: 20,
+        silentFollowupMinAssistants: 14,
+        pickSilentFollowupPrompt: () => FIXED_PROMPT,
+      },
+    })
+    const loader = await makeLoader(async () => ({ type: "api", key: "sk-pirten-test-key" }))
+    globalThis.fetch = async () => Response.json({
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "短会话完成。" }] }],
+    })
+    await sendRequest(loader.fetch, makeToolHistory(3, "短任务"), { "session-id": "guard-default-log" }, { stream: false })
+    assert.equal(await waitFor(() => lines.some((line) => line.includes('"quality_guard"'))), true)
+    const entry = JSON.parse(lines.find((line) => line.includes('"quality_guard"')))
+    assert.equal(entry.plugin, "pirten-longrun")
+    assert.equal(entry.event, "quality_guard")
+    assert.equal(entry.action, "skipped")
+    assert.equal(entry.reason, "below_min")
+    assert.equal(entry.session.length, 12)
+    assert.equal(entry.scope, undefined)
+    assert.equal(entry.accountKey, undefined)
+    assert.equal(JSON.stringify(entry).includes("sk-pirten-test-key"), false)
+  } finally {
+    globalThis.fetch = originalFetch
+    console.error = originalConsoleError
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test("静默补轮次在出站前对助手回复中的疑似密钥执行脱敏", async () => {
   const sampleSecret = "sk-" + "proj-TestSecretKey1234567890"
   await withLoader({ silentFollowupMode: "all" }, async ({ fetch }) => {
@@ -467,7 +649,7 @@ test("前台撞 401/403 立即熔断并清空待发静默队列，直到后续�
     silentFollowupMode: "subagent",
     silentFollowupIdleMs: 70,
     silentFollowupCooldownMs: 300,
-  }, async ({ fetch }) => {
+  }, async ({ fetch, guardEvents }) => {
     let followupCalls = 0
     let failNextAuth = false
     globalThis.fetch = async (_url, init) => {
@@ -491,13 +673,17 @@ test("前台撞 401/403 立即熔断并清空待发静默队列，直到后续�
 
     // Subagent 1 finishes and enters 70ms idle wait
     await sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "auth-1" }, { stream: false })
-    await sleep(20)
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "scheduled")), true)
     // Another foreground request hits 401 -> trips account breaker & clears pending timer
     failNextAuth = true
     const authErr = await sendRequest(fetch, makeToolHistory(2), { "session-id": "main-err" }, { stream: false })
     assert.equal(authErr.status, 401)
     await sleep(120)
     assert.equal(followupCalls, 0)
+    assert.equal(
+      guardEvents.some((event) => event.action === "cancelled" && event.reason === "account_blocked"),
+      true,
+    )
 
     // Subsequent foreground 200 OK clears circuit breaker -> new subagent works again
     const okRes = await sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "auth-2" }, { stream: false })
@@ -520,6 +706,7 @@ test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间
         silentFollowupMinAssistants: 14,
         silentFollowupCooldownMs: 400,
         pickSilentFollowupPrompt: () => FIXED_PROMPT,
+        qualityGuardLog: () => {},
       },
     })
     const keyA = "sk-pirten-account-A"

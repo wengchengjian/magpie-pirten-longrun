@@ -177,10 +177,19 @@ magpie plugin options magpie-pirten-longrun off
 | `qualityRepairPromptPrefix` | `"[quality-repair]"` | 追加到追问指令开头的固定前缀，便于 grep 检索；设为 `""` 可关闭 |
 | `qualityRepairTimeoutMs` | `120000` | 单次 `codex exec resume` 或后台静默补轮次超时 |
 | `silentFollowupMode` | `"off"` | 空闲静默补第 2 轮开关：`"off"` 关闭、`"subagent"` 仅对编码子代理与 T3 Code 子线程生效、`"all"` 对全部单轮长会话生效 |
-| `silentFollowupIdleMs` | `45000` | 子代理产出最终纯文本回复后的空闲等待毫秒数（10~600000）；期间若收到同会话新请求则自动取消 |
+| `silentFollowupIdleMs` | `45000` | 会话产出最终纯文本回复后的空闲等待毫秒数（10~600000）；期间若收到同会话新请求则自动取消 |
 | `silentFollowupMinAssistants` | `14` | 触发静默补轮次前（含刚完成的最终回复）所需的最少助手轮数（1~98，默认 14 使补轮次后 ≥ 15 轮且 ≤ 99 轮） |
 
 开启 `silentFollowupMode`（如 `"subagent"`）后，插件在返回原始回复给客户端时零阻塞、零修改；仅当会话产出完整纯文本收尾（无工具调用、未截断）、真实用户轮数仍为 1、助手轮数达到阈值且空闲满 `silentFollowupIdleMs` 后，才按 FIFO 串行排队并复用原 `alias`、`tool_choice: "none"` 静默补发 1 条随机只读复核提示（从 `qualityRepairPrompts` 抽取、不写回客户端会话，出站同样走脱敏，每会话最多触发 1 次，且前台有在飞请求时自动顺延）。同时内置**按账号（`keyHash`）隔离的错误码冷却与熔断保护**：前台或静默请求任一端收到 `429` 时按 `max(Retry-After, 60s)` 指数退避（连续 2 次清空该账号待发队列），收到 `401`/`403` 或连续 2 次 `5xx`/网络异常时立即熔断并清空待发队列，直到该账号后续出现正常 `200 OK` 才恢复，绝不往报错接口上盲发。
+
+质量守卫把运行记录以 JSON 写入 Magpie 插件日志：
+
+```powershell
+magpie log -n 100 | Select-String '"event":"quality_guard"'
+magpie log --path
+```
+
+`action` 记录 `skipped`、`scheduled`、`cancelled`、`deferred`、`sent`、`failed` 以及账号的 `account_cooldown`、`account_blocked`、`account_recovered`。每条事件带模式、来源（`main` / `subagent`）、用户与助手轮次、最低门槛、耗时和 HTTP 状态；低于门槛的跳过记录 `below_min`，也可区分 `above_max`、`multi_user` 和 `empty_prompt`。`session` 与 `account` 只写 SHA-256 摘要前 12 位，不记录原始会话 ID、API 密钥、提示词或对话内容；`silentFollowupMode: "off"` 时不产生日志。
 
 `compactionModel` 可以是任意非 Pirten 的 Magpie `<provider>/<model>`，直接配置 `pirten-longrun`、`pirten` 或 `pirten-2` 会在加载时报错。摘要请求通过本机回环 `MAGPIE_ADDR` 指向的 Magpie 网关调用，回环请求的本地网关密钥由 Magpie 插件宿主自动补齐。若被路由组或 fallback 再次送回本插件，内部标记会让它直接返回本地摘要，不再触发一次压缩，也不会把摘要请求发给 Pirten。
 
@@ -196,11 +205,14 @@ Pirten 不支持原生压缩接口。`compactionMode: "model"` 不调用 `/respo
 npm run pirten-quality
 npm run pirten-quality -- --json
 npm run pirten-quality -- --session 01a2c1f3-89db-7543-80ff-c0a0ef393c72
+npm run pirten-quality -- --locate --status 不计入 --judged-at "2026-12-30 00:13+08:00" --user-turns 4 --assistant-turns 15
 ```
 
 - **登录态只读发现**：Token 优先级为 `PIRTEN_AUTH_TOKEN` > `--auth-token-file` / `PIRTEN_AUTH_TOKEN_FILE` > 本机 Chrome / Edge / Brave / Chromium 的 `Local Storage/leveldb` 中 `https://free.pirten.com` 的 `auth_token`。浏览器读取是只读的 LevelDB `.ldb/.log` 解析（支持 Snappy），只匹配该站点该键，不扫描或输出其它站点数据；Token 不写入日志或产物，JSON 输出会移除 `retract_token` / `advisory_token`。
 - **浏览器版本 UA 绑定**：Pirten 会把 `auth_token` 与浏览器 UA 绑定；脚本从读取凭据的浏览器 `Last Version` 生成完整 UA（如 Chrome 159，未检测到浏览器时回退 Chrome 159），也可用 `--user-agent` 或 `PIRTEN_USER_AGENT` 覆盖。网络请求自动沿用 `HTTP_PROXY` / `HTTPS_PROXY` / Windows 系统代理（系统代理读取缓存 60 秒）。
-- **会话核对**：`--session <uuid>` 读取本地 Codex rollout 的最后一次 `task_complete`，按远程 `recorded_at` ±2000ms 唯一匹配质量记录，再要求 `verdict=pass`；多条记录落在窗口内会报告 ambiguous，不猜测。远程记录没有 session id，且远程轮次口径与本地不同（常见为远程 `user_turns=4` 而本地真实用户轮次为 2），因此不使用轮数做强制相等匹配。轮询采用有界异步请求与指数退避，分页游标重复会直接报错，不会静默截断结果。
+- **会话核对**：`--session <uuid>` 读取本地 Codex rollout 最后一个用户段的最终 `task_complete`。缺少有效时间时停止核对。按远程 `recorded_at` ±2000ms 唯一匹配质量记录，再要求 `verdict=pass`；多条记录落在窗口内会报告 ambiguous，不猜测。远程记录没有 session id，且远程轮次口径与本地不同（常见为远程 `user_turns=4` 而本地真实用户轮次为 2），因此不使用轮数做强制相等匹配。轮询采用有界异步请求与指数退避，分页游标重复会直接报错，不会静默截断结果。
+- **批量列表核对**：`npm run pirten-quality -- --json` 一次返回合并全部分页后的 `summary` 与 `records`。批次验收用 `records[].recorded_at` 与各会话最终 `task_complete` 时间按 ±2 秒唯一匹配，默认不逐会话调用 `--session`；只有单个会话需要专项排障时才使用 `--session`。
+- **卡片反查（`--locate`）**：按状态（`判定中`→`pending`、`合格`→`pass`、`未通过`→`fail`、`不计入`→`covered`）、冷静期截止（`--deadline`）/录制时间（`--recorded-at`）/结算时间（`--judged-at`）三选一，以及 `--user-turns` / `--assistant-turns` 反查本地 Codex 会话。有远程卡片时按 `recorded_at` ±2000ms 匹配 rollout；无远程卡片时回退到冷静期窗口的本地候选并标注“仅本地候选”。多个候选或仍处于 `pending` 的卡片保持 `ambiguous`，不猜测唯一会话；可用 `--quality-file` 离线复现。
 - **接口排错**：401/403、缺失或无法读取令牌文件、令牌过期都会快速失败并提示重新登录；缺少登录态会提示到 `https://free.pirten.com/quality` 登录或设置 `PIRTEN_AUTH_TOKEN`。
 
 ## 质量补轮次脚本
@@ -250,9 +262,10 @@ npm run quality-slices -- --min-users 2 --min-assistants 15 --max-assistants 100
 npm run quality-slices -- --codex-home /path/to/.codex --out /path/to/quality-slices --apply
 ```
 
-- 本地切片质量门默认要求每个切片至少 `2` 条有意义且有回复的真实用户消息（默认排除「继续/ok/行/可以/谢谢/你好/yes/?/...」等低信息确认词或纯符号；可用 `--allow-trivial-users` 显式放开），助手消息数在 `15..100`，且默认至少包含 `1` 次配对编码工具调用（`--min-tool-calls`，传 `0` 可放开纯聊天切片）；`--min-users`、`--min-assistants`、`--max-assistants` 可调整，但用户数不会低于 2。
-- 只在真实用户边界切片，并采用动态规划（DP）在互不重叠前提下最大化高质量切片数；同一任务内的正常插话引导（无 `turn_aborted`、无新 `task_started` 中断、最终完整收尾且工具配对无缺口）会被识别为连续多轮，而不把工具调用、`reasoning`、`agent_message`、`item_completed` 或 `# AGENTS.md` / `<environment_context>` / `<turn_aborted>` / `<skill>` / 协作通知算作轮次；前向终结扫描避免吞入后续 `/handoff` 技能轮次；附件包装会提取 `## My request:` 后的真实请求，纯 handoff/路径注入默认排除。
-- 严格拦截「助手回复截断」：切片末尾必须以完整助手消息 + `task_complete` 收尾，排除工具输出后空 `task_complete` 断流、Codex `status=incomplete`、多 Agent `stop_reason=max_tokens`/`finish=length` 硬截断、无回复用户轮次、崩溃重开任务及含 `turn_aborted` 的范围。
+- 本地切片质量门默认要求每个切片至少 `2` 条有意义且有回复的真实用户消息（默认排除「继续/ok/行/可以/谢谢/你好/yes/?/...」等低信息确认词或纯符号；可用 `--allow-trivial-users` 显式放开），助手回复轮次在 `15..100`，且默认至少包含 `1` 次配对编码工具调用（`--min-tool-calls`，传 `0` 可放开纯聊天切片）；`--min-users`、`--min-assistants`、`--max-assistants` 可调整，但用户数不会低于 2。
+- 只在真实用户边界切片，并采用动态规划（DP）在互不重叠前提下最大化高质量切片数；同一任务内的正常插话引导（无 `turn_aborted`、无新 `task_started` 中断、最终完整收尾且工具配对无缺口）会被识别为连续多轮。单独的 `reasoning`、`agent_message`、`item_completed` 和 `# AGENTS.md` / `<environment_context>` / `<turn_aborted>` / `<skill>` / 协作通知均不计轮次；前向终结扫描避免吞入后续 `/handoff` 技能轮次；附件包装会提取 `## My request:` 后的真实请求，纯 handoff/路径注入默认排除。
+- 严格拦截「助手回复截断」：切片末尾必须以完整助手消息 + `task_complete` 收尾，排除工具输出后空 `task_complete` 断流、Codex `status=incomplete`、多 Agent `stop_reason=max_tokens`/`finish=length` 硬截断、无回复用户轮次、未恢复的崩溃段及含 `turn_aborted` 的范围。
+- 原会话中断后，紧接着重试同一请求并以带有效时间的 `task_complete` 收尾时，会话检查与切片校验都记为已恢复。工程修复阶段可使用编排器生成的同一任务续跑提示。切片保留两次尝试的原始事件和工具记录，有效提问只算一次。`recoveredSegments` 记录恢复次数。
 - 非 `user` 线程、子代理、fork、带 `history_base` 的续写页、含坏 JSON 行或任何普通工具调用/输出未配对（含 `spawn_agent`）的范围默认跳过并在 manifest 记录原因；仅内建 `web_search_call` 按其协议允许没有普通 output，不会补造第二条用户消息。
 - 每个切片保留原事件顺序、实际位置的 `session_meta`、范围内全部工具调用/输出与 `task_complete`，manifest 记录源文件相对路径、SHA-256、物理行号、ordinal、用户/有意义用户/助手与工具计数、插话与压缩次数、末轮阶段、时间范围、输出 SHA-256。
 - 输出目录包含 `manifest.json` 和 `slices/<slice-id>.jsonl`；`--apply` 写入后自动执行落盘一致性校验，也可随时运行 `--verify` 独立审计（校验 SHA-256、JSON 合法性、首尾完整性、工具配对、门槛与无重叠）；切片文件含原始对话内容，默认写到 `~/.codex/quality-slices`（位于 Codex 数据目录内，不在仓库或源 sessions/archived_sessions 中）。源 rollout 不会被修改，重复 `--apply` 结果幂等；`--session` / `--limit` 不会覆盖已有其它切片的输出目录，需使用新的 `--out`。
@@ -270,13 +283,13 @@ npm run task-runner -- --tasks tasks.json --apply --concurrency 2 --model openko
 
 # 方式 2：自动扫描本机自有项目根目录（无需手写 tasks.json）
 npm run task-runner -- --scan-repos D:\workspace --preset audit --exclude crawler --out tasks.json
-npm run task-runner -- --scan-repos D:\workspace --preset tests --clean-only --apply --concurrency 2
+npm run task-runner -- --scan-repos D:\workspace --preset tests --clean-only --apply --commit-changes --repo-ledger D:\workspace\repo-ledger.json --concurrency 2
 
-# 方式 3：搜索并隔离克隆全 GitHub 常规开源仓库（预置关键词，自动保存 commit 与质量指标）
-npm run task-runner -- --github-search --github-keyword-preset general --limit 3 --preset audit --out tasks.json
-npm run task-runner -- --github-search --github-keyword-preset general --limit 1 --preset engineering --model pirten-longrun/gpt-6.3-astra --effort low --out engineering.json
+# 方式 3：搜索并浅克隆到持久原始仓库目录（台账过滤已用同仓，自动保存 commit 与质量指标）
+npm run task-runner -- --github-search --github-keyword-preset general --limit 3 --preset audit --github-workdir D:\workspace\repos --repo-ledger D:\workspace\repo-ledger.json --out tasks.json
+npm run task-runner -- --github-search --github-keyword-preset general --limit 1 --preset engineering --model pirten-longrun/gpt-6.3-astra --effort low --github-workdir D:\workspace\repos --repo-ledger D:\workspace\repo-ledger.json --commit-changes --out engineering.json
 # 核对仓库、提交和验收命令，准备好项目依赖，按需在清单里指定已知问题
-npm run task-runner -- --tasks engineering.json --apply --verify-session
+npm run task-runner -- --tasks engineering.json --repo-ledger D:\workspace\repo-ledger.json --commit-changes --apply --verify-session
 
 # 方式 4：从搜索结果生成独立清单后，分批运行
 npm run task-runner -- --tasks tasks.json --only serve-audit --apply --model openkodo/deepseek-v4.1-flash-1214 --effort low --verify-session
@@ -285,19 +298,24 @@ npm run task-runner -- --tasks tasks.json --only serve-audit --apply --model ope
 - **GitHub 发现（`--github-search`）**：使用 GitHub Search API 按预置关键词/话题搜索公开仓库，默认过滤 `archived`、`fork`、`mirror_url`、`template`、无语言或无有效许可证仓库，并支持 `--github-min-stars`、`--github-updated-days`、`--github-language`、`--github-max-size-kb`、`--github-keywords`、`--github-keyword-preset` 与 `--github-per-keyword`（固定每页 100 条，超过 100 时自动翻页，最多 10 页即 1000 条）。结果按关键词轮转保留多样性，去重后限定数量。`--github-search` 默认禁用自动探测出的 `verifyCmd`，避免在宿主机执行不可信仓库的测试脚本；只有显式传 `--allow-github-verify-cmd` 才自动运行，或先 `--out tasks.json` 人工确认后再执行。
 - **系统代理自动发现**：网络调用统一解析代理环境，优先级为 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 显式环境变量 > Windows 当前用户 `Internet Settings` 系统代理；自动生成 `NO_PROXY`（默认 `localhost,127.0.0.1,::1`），并注入 `codex`、`git` 子进程。GitHub 搜索与 Pirten 质量接口均通过系统 `curl` 读取同一套代理配置；GitHub 搜索自动携带 `gh auth token` / `GITHUB_TOKEN` / `GH_TOKEN`，`Authorization` 通过 `curl --config -` 从 stdin 传入，不出现在进程命令行。
 - **关键词预置**：内置 `general`（`cli`、`sdk`、`parser`、`compiler`、`database`、`web-framework`、`developer-tools`、`testing`）、`systems`、`frontend`、`devtools` 四组，可用 `--github-keywords` 完全覆盖。默认 `updatedWithinDays=365`、`minStars=500`、`maxSizeKb=20000`，用于覆盖全 GitHub 常规活跃开源项目并避开超大仓库。
-- **隔离浅克隆**：搜索结果自动执行 `git clone --depth 1 --single-branch --no-tags` 到 `--github-workdir`（默认系统临时目录），记录 `repoUrl`、精确 `commit`、技术栈和测试命令；不污染本地工作区。已存在的克隆仅在 `origin` 与目标仓库一致且工作树干净时复用，否则跳过，避免在脏克隆或错误仓库上继续审查；克隆失败会清理残留目录并跳过而不拖垮整批。
+- **持久浅克隆**：搜索结果自动执行 `git clone --depth 1 --single-branch --no-tags` 到 `--github-workdir`（默认系统临时目录），记录 `repoUrl`、精确 `commit`、技术栈和测试命令。已存在的克隆仅在 `origin` 与目标仓库一致且工作树干净时复用，否则跳过，避免在脏克隆或错误仓库上继续审查；克隆失败会清理残留目录并跳过而不拖垮整批。传入 `--commit-changes` 时直接在这个持久原项目目录提交，不创建 worktree 或每轮复制干净副本。
+- **同仓跨进程锁与台账去重**：仓库身份优先校核规范化 `repoUrl` 与 git `origin`，否则取 `origin` 或原项目真实路径（非 git 目录始终按真实路径识别，不采信无法核验的 `repoUrl`）；规范化时兼容 `git+https` / `git+ssh`、HTTPS、SSH、`.git`、尾斜杠、URL 凭据、相对本地 remote 和本地子目录。每个仓库、状态文件与台账按路径哈希创建跨进程候选票据锁：每个进程只创建/删除自己的唯一候选文件，同机死进程或超时异机租约会先被回收，再按票据与竞选令牌选出唯一持有者；后到的 `task-runner` 会等待并在持锁后复查台账；同一仓库在一个清单、同一或不同 `cwd` 路径、跨轮次和跨进程中只允许一个任务占用。共享状态文件也会单独加锁，避免并发进程覆盖彼此结果。默认运行基目录为 `baseDir`，若其中是 git 工作区则改写到 `~/.codex/task-runner/<hash>`，避免自动提交把运行产物带进仓库；台账固定写到该基目录的 `.task-runner-repo-ledger.json`（也可用 `--repo-ledger <file>` 指定），由同一工作区的不同清单/模型共享；状态与报告按清单路径或发现预设/模型等来源标识写入独立子目录，互不覆盖。`--github-search` 会先排除台账里已有的仓库。失败或中断只允许同一状态文件和同一 `taskId` 用 `--retry-failed` 续跑，新任务或新轮次命中同仓直接跳过。
+- **原项目自动提交**：`--commit-changes`（或任务字段 `commitChanges: true`）要求目标必须是干净、HEAD 与 `commit` 一致的 git 工作区，并强制存在 `verifyCmd`；`audit` 预设始终禁用自动提交，`tests`/`hygiene` 在没有 `verifyCmd` 时不会生成可自动提交任务。Codex 阶段保持未提交 diff，只有验证与适用远程质量门通过后，才由编排器用临时 Git 索引从验证快照重建树对象，比对摘要与树无误后以 `commit-tree` + `update-ref` CAS 提交到原项目，记录 `commitBefore`、`commitAfter`、`commitStatus` 与文件列表。只允许源码文件（含常见 JVM/.NET/Ruby/PHP/Go/Python/JS 等语言及 SQL）和测试目录下的夹具/快照；验证配置、锁文件、根目录非代码文件或验证后的二次改动会阻止提交。提交使用 `task-runner: <taskId>`，不会 push；若提交已推进 HEAD 但后续索引同步失败，仍记录实际 `commitAfter` 并标记失败。任务失败保留现场供原任务续跑；同仓其他任务仍被台账拒绝。清单、显式 `--state`、`--report`、`--repo-ledger` 若位于目标仓库内也必须是已跟踪内容或加入 `.gitignore`，以免工作区在任务开始前就不干净。
 - **自动发现与预设生成（`--scan-repos`）**：自动扫描本地目录下的 git 仓库，探测技术栈与测试命令（`npm`/`pnpm`/`bun test`、`go test ./...`、`pytest`），内置 `audit`（只读审查）、`tests`（补齐单元测试）、`hygiene`（警告/异常修复）和 `engineering`（真实改码 + 测试验证 + 复核）四套双阶段维护预设，支持 `--exclude`、`--clean-only`、`--max-depth`、`--limit` 与 `--out` 导出清单。`audit` 默认使用 `workspace-write` 沙箱，以便真实子进程能执行只读命令并通过模型行为约束“不修改文件”；如坚持操作系统硬隔离可传 `--sandbox read-only`。
 - **工程任务（`engineering`）** 要求工作树干净，且有可运行的测试命令。先验基线，再让首轮只补有契约依据的回归测试。相同命令必须出现失败，第二轮根据实际失败输出修复源码，原测试内容必须保留，最终验收必须通过。报告记录三个退出码和变更路径。支持 Node、Go 和 Python，新增测试与已暂存变更也计入。直接对 GitHub 搜索结果运行需 `--allow-github-verify-cmd`。如项目全套测试基线异常，可在清单中指定能覆盖目标缺陷的独立测试命令，并另记全套测试的限制。
 
 - **跳过 Rust**：GitHub 搜索排除主语言为 Rust 的仓库。克隆后、本地扫描和执行已有清单时，工作目录有 `Cargo.toml` 就跳过，包括同时有 `package.json` 的混合项目。GitHub 选仓按合格仓库数计算 `--limit`，从剩余候选中顺序补位。
-- **同仓互斥、跨仓并行**：支持 `--concurrency 1..8`，不同 `cwd` 仓库可并行执行，同一 `cwd` 仓库自动加锁串行，避免互相改乱工作区。
+- **同仓串行、跨仓并行**：支持 `--concurrency 1..32`；同一仓库跨进程串行并在台账中只认首个任务，不同仓库可并行执行。原项目提交前后都检查 HEAD 与工作树，避免把并发进程或外部改动误并入提交。
 - **独立会话 + 可选双阶段复核与验收**：每个任务从全新 `codex exec` 启动；若用户在任务项里显式填写 `followUpPrompt`，第 1 轮成功后会按捕获的 `sessionId` 执行 `codex exec resume` 完成复核；若填写 `verifyCmd`（如 `npm test`），会在任务后自动验收。默认 `--effort low`，可用 `--effort none|high|...` 显式覆盖。
-- **本地 + 远程双质量门**：`--github-search` 和 `engineering` 任务默认开启会话校验（也可用 `--verify-session` / `--no-verify-session` 显式控制）。任务完成后先读取对应 Codex rollout，复用 `scripts/quality-slices.mjs` 的解析语义检查真实用户轮次、有意义轮次、助手回复、工具调用配对、最后一条 `task_complete` 收尾及非 fork/非子代理状态；双阶段任务要求 2 个有意义用户轮次、至少 1 次配对工具调用与 `15..100` 个助手消息。审查预设首轮追踪核心实现，复核时用调用方与测试断言检查反例。工程任务仅执行复现与修复两轮，消息数不足时如实记录失败。其他任务仅助手消息或工具调用不足时，同会话自动续审（默认最多 16 次），达到门槛即停止。每次自动续审都会追加一条用户角色消息。`--github-search` 和 `engineering` 默认启用 5 分钟单任务质量总预算（首轮、复核、续审、验收与远程门共享剩余时间，`--timeout-ms` 可另设单阶段上限）；其他手动 `--tasks --verify-session` 默认不套该总预算，只有显式传 `--github-quality-time-budget-ms` 才启用。本地通过后，Pirten 模型继续调用 `scripts/pirten-quality.mjs` 的远程接口：按最终 `task_complete` 时间与远程 `recorded_at` 唯一匹配，要求远程 `verdict=pass`；远程失败、缺失或歧义都会阻止任务标记 `done`，状态与报告同时记录本地和远程指标。登录态按 `PIRTEN_AUTH_TOKEN` / `--auth-token-file` / 本机浏览器 `free.pirten.com` 自动读取；令牌过期或鉴权失败后会重新读取，避免长任务永久锁死在旧令牌上。远程超时可用 `--remote-quality-timeout-ms` 控制（默认 60 秒），每次请求也受剩余预算约束。非 Pirten 模型没有 Pirten 远程记录，远程门显式记为 `SKIPPED (not applicable)`。
-- **子 Codex 环境清理**：启动 `codex`、`git` 与仓库 `verifyCmd` 子进程前剥离宿主 `CODEX_CI`、`CODEX_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_TOOL_CALL_ID`、`CODEX_INTERNAL_ORIGINATOR_OVERRIDE`、T3 Code 线程变量，以及 `PIRTEN_AUTH_TOKEN`、`PIRTEN_AUTH_TOKEN_FILE`、`GITHUB_TOKEN`、`GH_TOKEN`，避免凭据传给被审查仓库。终端执行器成功但存在失败的 shell 时允许通过；shell 全被拦截、仍在运行或失败且没有成功的 shell / `js` / `node_repl` / `ctx_execute` 调用时质量门判失败。shell 结果按真实退出码、blocked/running/Script failed 文案和对象化输出判定，正常命令输出里的 `Error:` 日志不会误判。
-- **空取证拦截**：只检查最后一段的收尾消息；明确报告“证据不足 / 未能读取源码 / 源码未被核验 / 工具环境限制 / 只读检查连续失败”时直接判失败，避免工具失败的空会话假阳性，同时不把中途的“无法确认 / 未读取”等正常审查用语算作失败。
-- **轮次门槛**：本地按 `15..100` 条非空助手消息检查，工具调用单独统计，`--github-min-assistants` 不能把下限降到 15 以下；`--github-max-assistants`、`--github-max-continuations` 与 `--github-quality-time-budget-ms` 可收紧上限或总预算。默认档位与状态/报告文件名按模型隔离，避免 DeepSeek 与 Pirten 共享断点状态。
+- **会话质量判定**　`--github-search` 和 `engineering` 任务默认开启校验，可用 `--verify-session` / `--no-verify-session` 显式控制。工程验收通过后，Pirten 模型以远程质量接口为准。本地检查发现问题时，报告保留 `WARN` 和原因，编排器直接查询远程结算。其他模型的远程栏显示 `SKIPPED (not applicable)`，由本地结果决定是否通过。
+- **远程结算**　`scripts/pirten-quality.mjs` 用最后一个用户段的最终 `task_complete` 匹配 `recorded_at` 前后 2 秒内的记录。只有唯一匹配且未撤回的 `verdict=pass` 才能通过。批次结束时还会反查状态文件中的 Pirten 会话，同一条记录落在多个会话的匹配窗口内时标记为 `ambiguous`；远程接口超时记为 `error`。这两种未决情况在报告中显示 `WARN` 并保留原因，不改写已完成会话的 `done` 状态、不写 `error`、不计入 `failed`，也不计入远程通过；启用 `--commit-changes` 时同时记为 `commitStatus=deferred`，不提交代码，后续用原清单、原状态、原台账、原 `--verify-session` 与原模型重跑并在远程明确通过后提交。缺少原质量门或更换模型的续跑会被跳过而不是提交。明确的 `fail`、缺记录 `missing`、鉴权失败等仍阻断并标记为失败。远程结算超时由 `--remote-quality-timeout-ms` 控制，默认 60 秒。登录态依次取自 `PIRTEN_AUTH_TOKEN`、`--auth-token-file` / `PIRTEN_AUTH_TOKEN_FILE`、本机浏览器的 `free.pirten.com` 登录态。令牌过期或鉴权失败后，下次检查会重新读取。
+- **本地检查与续审**　`scripts/quality-slices.mjs` 解析 Codex rollout，检查会话来源、用户轮次、助手回复轮次、工具配对和收尾。双阶段任务默认检查 2 个有意义的用户轮次、至少 1 次配对工具调用和 `15..100` 轮助手回复。审查预设首轮追踪核心实现，复核时用调用方与测试断言检查反例。工程任务只执行复现与修复两轮。只有按本地结果判定的非工程任务，才会在仅缺助手轮次或工具调用时自动续审，默认最多 16 次。每次续审追加一条用户角色消息。
+- **耗时统计**　`--github-search` 和 `engineering` 的单任务总预算默认为 8 分钟，首轮、复核、续审、验收与远程检查共享预算。其他手动 `--tasks --verify-session` 任务仅在显式传入 `--github-quality-time-budget-ms` 时启用总预算。`--timeout-ms` 限制单阶段耗时。报告仅对首次尝试通过、会话收尾时间有效且不晚于任务结束的任务标记 `5m target`，耗时 ≤ 300 秒为 `met`。
+- **子 Codex 环境清理**：启动 `codex`、`git` 与仓库 `verifyCmd` 子进程前剥离宿主 `CODEX_CI`、`CODEX_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_TOOL_CALL_ID`、`CODEX_INTERNAL_ORIGINATOR_OVERRIDE`、T3 Code 线程变量，以及 `PIRTEN_AUTH_TOKEN`、`PIRTEN_AUTH_TOKEN_FILE`、`GITHUB_TOKEN`、`GH_TOKEN`，避免凭据传给被审查仓库。终端执行器成功但存在失败的 shell 时允许通过；shell 全被拦截、仍在运行或失败且没有成功的 shell / `js` / `node_repl` / `ctx_execute` 调用时本地检查判失败。shell 结果按真实退出码、blocked/running/Script failed 文案和对象化输出判定，正常命令输出里的 `Error:` 日志不会误判。
+- **本地取证检查**：只检查最后一段的收尾消息；明确报告“证据不足 / 未能读取源码 / 源码未被核验 / 工具环境限制 / 只读检查连续失败”时本地检查判失败，避免工具失败的空会话假阳性，同时不把中途的“无法确认 / 未读取”等正常审查用语算作失败。
+- **轮次门槛**：Codex 的 `token_usage_record.response_id` 标记一次模型响应。同一响应的文本和多次工具调用合计一轮，只有工具调用的响应也计一轮。缺少响应标识时，仅统计非空助手消息。报告中的 `assistants` 是本地估算轮次，`textMessages` 是文本消息数，`remoteAssistants` 是远程计数。`--github-min-assistants` 不能把下限降到 15 以下；`--github-max-assistants`、`--github-max-continuations` 与 `--github-quality-time-budget-ms` 可收紧上限或总预算。默认档位与状态/报告目录按清单路径或发现预设、模型等来源标识隔离，避免 DeepSeek 与 Pirten 或不同清单共享断点状态；仓库台账仍在同一工作区基目录下共享去重。
 - **思考内容与质量口径**：[Pirten 公示](https://free.pirten.com/contribute?lang=zh)要求同一会话 15~100 轮真实编程对话、用户 ≥ 2 轮且包含工具调用。公示未说明对话轮次如何映射到本地消息数。思考内容列在录制范围内，公开合格条件未列为必需。脚本默认 `--effort low`。Pirten 远程通过以质量接口的 `verdict=pass` 为准。
-- **断点续跑与错误保护**：每步原子写入 `.task-runner-state.json` 并生成带 `codex resume <id>`、`commit`、模型、质量指标与 `git diff --stat` 的 `task-runner-report.md`；撞 `429`/限流全局指数退避重试，撞 `401`/`403` 立即停止后续任务。
+- **断点续跑与错误保护**：每步原子写入 `.task-runner-state.json` 并生成带 `codex resume <id>`、`commit`/`commitAfter`、自动提交状态、模型、质量指标与 `git diff --stat` 的 `task-runner-report.md`；撞 `429`/限流全局指数退避重试，撞 `401`/`403` 立即停止后续任务。工程任务超时后，用原清单、状态文件和同一 `--repo-ledger` 加 `--only <id> --retry-failed --apply` 续跑。已记录会话 ID 和成功基线时沿用原会话，已复现失败的测试会在续跑前核对文件摘要；`commitStatus=deferred` 或远端失败后的任务必须保留原 `--verify-session`、原模型和原任务身份重跑，缺质量门时直接跳过且不会提交。
 
 ## 当前取舍
 
@@ -318,7 +336,7 @@ npm run quality-repair
 npm pack --dry-run
 ```
 
-测试覆盖插件选项归一化、压缩模型经本机 Magpie 网关调用、显式压缩路径带工具时接管、Pirten 压缩配置拒绝、子代理压缩拒绝、外指网关回退、自引用防递归、模型摘要脱敏/检查点/回退、质量补全 Pirten 白名单、损坏状态保护、检查点折叠与旧检查点清理、重复 developer 与 `tool_search` 配对、预算压缩与旧归档丢弃、跨固定指令工具组保护、深层不透明引用清理、媒体占位、无效引用/压缩/推理错误恢复、本地压缩摘要与 Unicode 安全截断、字符串压缩提示识别、无 Node `Buffer` 解码、完整 Codex 载体轮换、状态持久化、100 次/100 轮/250K 重试、并发去重、SSE 首帧宽限、停止后续解析、零输出 EOF、读流异常、已输出后不重放，以及批量切片的注入过滤、工具配对、续写/子代理/fork 跳过、幂等与共享输出保护。
+测试覆盖插件选项归一化、压缩模型经本机 Magpie 网关调用、显式压缩路径带工具时接管、Pirten 压缩配置拒绝、子代理压缩拒绝、外指网关回退、自引用防递归、模型摘要脱敏/检查点/回退、质量补全 Pirten 白名单、损坏状态保护、检查点折叠与旧检查点清理、重复 developer 与 `tool_search` 配对、预算压缩与旧归档丢弃、跨固定指令工具组保护、深层不透明引用清理、媒体占位、无效引用/压缩/推理错误恢复、本地压缩摘要与 Unicode 安全截断、字符串压缩提示识别、无 Node `Buffer` 解码、完整 Codex 载体轮换、状态持久化、100 次/100 轮/250K 重试、并发去重、SSE 首帧宽限、停止后续解析、零输出 EOF、读流异常、已输出后不重放，以及批量切片的注入过滤、工具配对、续写/子代理/fork 跳过、幂等与共享输出保护。`task-runner` 另覆盖仓库身份归一化与相对本地 remote、跨轮台账去重、真实双进程仓库锁与失效锁接管、原项目自动提交与树校验、失败后原任务续跑、远端歧义/超时与失败重试质量门、默认产物隔离和工程任务提交。
 
 ## 许可
 

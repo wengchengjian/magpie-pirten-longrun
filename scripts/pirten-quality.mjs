@@ -74,7 +74,9 @@ function dedupeRecords(rows) {
   const map = new Map()
   for (const row of Array.isArray(rows) ? rows : []) {
     if (!object(row)) continue
-    map.set(qualityRecordKey(row), sanitizeRecord(row))
+    const key = qualityRecordKey(row)
+    if (map.get(key)?.retracted && !row.retracted) continue
+    map.set(key, sanitizeRecord(row))
   }
   return [...map.values()]
 }
@@ -290,6 +292,10 @@ export async function fetchPirtenQuality(opts = {}, request = runCurl) {
   }
 
   const resolvedAuth = opts.resolvedAuth || resolvePirtenAuthToken(opts)
+  const errorDetail = (value) => {
+    const text = String(value).trim()
+    return (resolvedAuth.token ? text.replaceAll(resolvedAuth.token, "[redacted]") : text).slice(0, 300)
+  }
   const env = opts.env || process.env
   let proxy = String(opts.proxy ?? "").trim()
   if (!proxy && !opts.proxyResolved) {
@@ -331,12 +337,12 @@ export async function fetchPirtenQuality(opts = {}, request = runCurl) {
     const failedNetwork = result?.status !== 0
     const failedHttp = httpStatus > 0 && (httpStatus < 200 || httpStatus >= 300)
     if (failedNetwork || failedHttp) {
-      const detail = String(
+      const detail = errorDetail(
         data?.error?.message
           || result?.stderr
           || result?.error?.message
           || `HTTP ${httpStatus || result?.status || "unknown"}`,
-      ).trim().slice(0, 300)
+      )
       if (httpStatus === 401 || httpStatus === 403 || data?.error?.code === "authentication_error") {
         throw new Error(
           `Pirten quality API authentication failed (HTTP ${httpStatus || "unknown"}): ${detail}; sign in again at https://free.pirten.com/quality`,
@@ -345,8 +351,15 @@ export async function fetchPirtenQuality(opts = {}, request = runCurl) {
       throw new Error(`quality API request failed: ${detail}`)
     }
     if (!data) throw new Error("quality API returned invalid JSON")
-    if (data?.error?.code === "authentication_error") {
-      throw new Error(`Pirten quality API authentication failed: ${data.error.message || "sign in again"}`)
+    if (object(data.error)) {
+      const { code, message } = data.error
+      if (code === "authentication_error") {
+        throw new Error(`Pirten quality API authentication failed: ${errorDetail(message || "sign in again")}`)
+      }
+      const detail = [code, message]
+        .filter((value) => typeof value === "number" || (typeof value === "string" && value.trim()))
+        .join(": ")
+      throw new Error(`quality API request failed: ${errorDetail(detail) || "unknown error"}`)
     }
     if (Array.isArray(data)) {
       recentRows.push(...data)
@@ -395,11 +408,15 @@ export async function fetchQuality(opts = {}, request = runCurl) {
   return (await fetchPirtenQuality(opts, request)).records
 }
 
+export function parseFinishedAtMs(finishedAt) {
+  return typeof finishedAt === "number" ? finishedAt : Date.parse(finishedAt || "")
+}
+
 export function matchRemoteQualityRecord(records, {
   finishedAt,
   toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
 } = {}) {
-  const finishedMs = typeof finishedAt === "number" ? finishedAt : Date.parse(finishedAt || "")
+  const finishedMs = parseFinishedAtMs(finishedAt)
   if (!Number.isFinite(finishedMs)) {
     return { status: "invalid", record: null, deltaMs: null, candidates: [] }
   }
@@ -465,6 +482,7 @@ export async function checkRemoteQuality({
   toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
   deadlineMs = null,
   fetchReport = null,
+  request = runCurl,
   sleepImpl = sleep,
   now = () => Date.now(),
   ...fetchOptions
@@ -487,37 +505,38 @@ export async function checkRemoteQuality({
       note: "non-Pirten model has no Pirten remote quality record",
     }
   }
-  if (!finishedAt) {
+  const finishedMs = parseFinishedAtMs(finishedAt)
+  if (!Number.isFinite(finishedMs)) {
     return {
       ok: false,
       applicable: true,
-      status: "error",
+      status: "invalid",
       sessionId: sessionId || null,
-      finishedAt: null,
+      finishedAt: finishedAt || null,
       verdict: null,
       record: null,
       matchDeltaMs: null,
       attempts: 0,
       durationMs: 0,
       checkedAt: new Date(startedAtMs).toISOString(),
-      reasons: ["session completion time unavailable for remote quality match"],
+      reasons: finishedAt
+        ? [`invalid session completion time: ${finishedAt}`]
+        : ["session completion time unavailable for remote quality match"],
     }
   }
 
-  const hardDeadline = Math.min(
-    startedAtMs + Math.max(0, Number(timeoutMs) || 0),
-    deadlineMs !== null && deadlineMs !== undefined && Number.isFinite(Number(deadlineMs))
-      ? Number(deadlineMs)
-      : Number.POSITIVE_INFINITY,
-  )
+  const waitMs = Math.max(0, Number(timeoutMs) || 0)
+  const taskDeadline = deadlineMs != null && Number.isFinite(Number(deadlineMs)) ? Number(deadlineMs) : Infinity
+  // A zero wait disables polling, while a single report may still require several pages.
+  const hardDeadline = Math.min(startedAtMs + (waitMs || 30_000), taskDeadline)
   let attempts = 0
   let lastError = ""
-  let lastSummary = null
   let lastMatch = null
   let resolvedAuth = fetchOptions.resolvedAuth || null
   let cachedProxy = null
   const loadReport = async () => {
     if (fetchReport) return await fetchReport()
+    if (fetchOptions.qualityFile) return await fetchPirtenQuality(fetchOptions, request)
     if (!resolvedAuth) resolvedAuth = resolvePirtenAuthToken(fetchOptions)
     if (cachedProxy === null) {
       cachedProxy = String(fetchOptions.proxy ?? "").trim()
@@ -535,20 +554,24 @@ export async function checkRemoteQuality({
         resolvedAuth,
         proxy: cachedProxy,
         proxyResolved: true,
-        requestTimeoutMs: Math.max(1, Math.min(30_000, hardDeadline - now())),
       },
-      (url, options = {}) => runCurl(url, {
-        ...options,
-        timeoutMs: Math.max(1, Math.min(Number(options.timeoutMs) || 30_000, hardDeadline - now())),
-      }),
+      (url, options) => {
+        const remaining = hardDeadline - now()
+        if (remaining <= 0) throw new Error("quality API request timed out")
+        return request(url, { ...options, timeoutMs: Math.min(options.timeoutMs, remaining) })
+      },
     )
   }
   const timeoutResult = () => {
+    const lastSummary = summarizeRecord(lastMatch?.record)
     let status = "missing"
     let reasons
     if (lastError) {
       status = "error"
       reasons = [lastError]
+    } else if (lastMatch?.status === "ambiguous") {
+      status = "ambiguous"
+      reasons = [`multiple remote quality records near session completion ${finishedAt}; cannot uniquely match`]
     } else if (lastMatch?.status === "matched") {
       status = lastSummary?.verdict || "pending"
       reasons = [`remote quality record is still ${status} for session completion ${finishedAt}`]
@@ -574,14 +597,18 @@ export async function checkRemoteQuality({
   }
 
   for (;;) {
+    if (now() >= hardDeadline) {
+      lastError = "quality API request timed out"
+      return timeoutResult()
+    }
     attempts++
     try {
       const report = await loadReport()
-      const match = matchRemoteQualityRecord(reportRecords(report), { finishedAt, toleranceMs })
+      if (now() > hardDeadline) throw new Error("quality API request timed out")
+      const match = matchRemoteQualityRecord(reportRecords(report), { finishedAt: finishedMs, toleranceMs })
       lastMatch = match
       if (match.status === "matched") {
         const summary = summarizeRecord(match.record)
-        lastSummary = summary
         if (summary.retracted) {
           return {
             ok: false,
@@ -632,36 +659,6 @@ export async function checkRemoteQuality({
             reasons,
           }
         }
-      } else if (match.status === "ambiguous") {
-        return {
-          ok: false,
-          applicable: true,
-          status: "ambiguous",
-          sessionId: sessionId || null,
-          finishedAt,
-          verdict: null,
-          record: null,
-          matchDeltaMs: null,
-          attempts,
-          durationMs: now() - startedAtMs,
-          checkedAt: new Date(now()).toISOString(),
-          reasons: [`multiple remote quality records near session completion ${finishedAt}; cannot uniquely match`],
-        }
-      } else if (match.status === "invalid") {
-        return {
-          ok: false,
-          applicable: true,
-          status: "invalid",
-          sessionId: sessionId || null,
-          finishedAt,
-          verdict: null,
-          record: null,
-          matchDeltaMs: null,
-          attempts,
-          durationMs: now() - startedAtMs,
-          checkedAt: new Date(now()).toISOString(),
-          reasons: [`invalid session completion time: ${finishedAt}`],
-        }
       }
       lastError = ""
     } catch (error) {
@@ -685,14 +682,13 @@ export async function checkRemoteQuality({
     }
 
     const currentMs = now()
-    if (currentMs >= hardDeadline) return timeoutResult()
+    if (!waitMs || currentMs >= hardDeadline) return timeoutResult()
     const configuredPollMs = Number(pollIntervalMs)
     const basePollMs = Number.isFinite(configuredPollMs) && configuredPollMs > 0
       ? Math.max(25, configuredPollMs)
       : DEFAULT_REMOTE_POLL_MS
     const delayMs = Math.min(15_000, basePollMs * (2 ** Math.min(4, attempts - 1)))
-    const waitMs = Math.max(1, Math.min(delayMs, hardDeadline - currentMs))
-    await sleepImpl(waitMs)
+    await sleepImpl(Math.max(1, Math.min(delayMs, hardDeadline - currentMs)))
     if (now() >= hardDeadline) return timeoutResult()
   }
 }
@@ -773,7 +769,7 @@ function locateSession(report, opts, codexHome) {
   const candidates = records.length > 1 ? [] : sessionCandidates(codexHome, records[0], opts)
   const result = { status: "missing", sessionId: null, records, candidates }
   if (!records.length) return result
-  if (records.length > 1 || candidates.length > 1) result.status = "ambiguous"
+  if (records.length > 1 || records[0].verdict === "pending" || candidates.length > 1) result.status = "ambiguous"
   else if (candidates.length === 1) {
     result.status = "matched"
     result.sessionId = candidates[0].sessionId
@@ -822,10 +818,9 @@ export function parseCliArgs(argv) {
     else if (arg === "--proxy") opts.proxy = next()
     else if (arg === "--session") opts.session = next()
     else if (arg === "--codex-home") opts.codexHome = resolve(next())
-    else if (arg === "--wait-ms") opts.waitMs = Number(next())
+    else if (arg === "--wait-ms") opts.waitMs = turnCount(next(), arg)
     else throw new Error(`Unknown option: ${arg}`)
   }
-  if (!Number.isInteger(opts.waitMs) || opts.waitMs < 0) throw new Error("--wait-ms must be a non-negative integer")
   if (opts.locate) {
     if (opts.session) throw new Error("--locate and --session cannot be combined")
     if (!opts.time) throw new Error("--locate requires --deadline, --recorded-at or --judged-at")
@@ -953,7 +948,8 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
       pollIntervalMs: Math.min(1_000, Math.max(100, opts.waitMs)),
     })
     if (opts.json) {
-      stdout(JSON.stringify({ ...result, local: { status: metrics.status, userTurns: metrics.userTurns, assistantTurns: metrics.assistantTurns, toolCalls: metrics.toolCalls } }, null, 2) + "\n")
+      const { status, userTurns, recoveredSegments, assistantTurns, toolCalls } = metrics
+      stdout(JSON.stringify({ ...result, local: { status, userTurns, recoveredSegments, assistantTurns, toolCalls } }, null, 2) + "\n")
     } else {
       const record = result.record
       stdout([
