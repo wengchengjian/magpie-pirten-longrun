@@ -332,7 +332,7 @@ test("长工具历史后追加固定指令和新任务，首次和 100 轮重试
     assert.equal(seen.length, 2)
     for (const [index, input] of seen.entries()) {
       assert.ok(countModelTurns(input) <= (index === 0 ? 16 : 5))
-      assert.ok(estimateTokens(input) <= 170_000)
+      assert.ok(estimateTokens(input) <= 200_000)
       assert.deepEqual(input.slice(-tail.length), tail)
       assert.match(JSON.stringify(input), /RULE keep/)
       assertToolPairs(input)
@@ -351,7 +351,7 @@ test("固定指令两侧分别不足 90 轮时，整体仍按轮数和预算折�
     const recent = conversation(48)
     await send(loader, [...heavyHistory(82), divider, ...recent])
     assert.ok(countModelTurns(sent) < 90)
-    assert.ok(estimateTokens(sent) <= 170_000)
+    assert.ok(estimateTokens(sent) <= 200_000)
     assert.deepEqual(sent.slice(-30), recent.slice(-30))
     assert.ok(sent.findIndex(item => item.content === divider.content) > 0)
     assert.ok(JSON.stringify(sent[0]).includes("RULE keep"))
@@ -376,7 +376,7 @@ test("固定指令插入调用和结果之间时，折叠与裁剪保留完整�
     assert.ok(start >= 0)
     assert.deepEqual(sent.slice(start, start + pair.length), pair)
     assert.ok(countModelTurns(sent) < 90)
-    assert.ok(estimateTokens(sent) <= 170_000)
+    assert.ok(estimateTokens(sent) <= 200_000)
     assertToolPairs(sent)
   })
 })
@@ -432,7 +432,7 @@ test("追加历史复用折叠或预算裁剪后的前缀，修改旧消息或�
       assert.ok(JSON.stringify(sent).includes("REVISED_TASK"))
       await send(loader, edited.concat(extra, conversation(100)))
       assert.ok(countModelTurns(sent) < 90)
-      assert.ok(estimateTokens(sent) <= 170_000)
+      assert.ok(estimateTokens(sent) <= 200_000)
       assertToolPairs(sent)
     }
   })
@@ -479,7 +479,7 @@ test("重建检查点后缩短较早的成功工具输出，追加时复用预�
     assert.equal(sameResult.output.includes("excerpted"), true)
     assert.equal(sameResult.call_id, "c_14")
     assert.ok(sameResult.output.startsWith("Process exited with code 0\nEDT-"))
-  })
+  }, { maxInputTokens: 170_000 })
 })
 
 test("等长编辑成功工具输出后缓存预览立即失效", async () => {
@@ -501,7 +501,7 @@ test("等长编辑成功工具输出后缓存预览立即失效", async () => {
     assert.equal(result.call_id, "c_14")
     assert.ok(result.output.includes("excerpted"))
     assert.ok(result.output.startsWith("Process exited with code 0\nEDT-"))
-  })
+  }, { maxInputTokens: 170_000 })
 })
 
 test("折叠后仅预览纯文本成功结果，保留失败诊断、元数据、最新一组并行调用和前置历史", async () => {

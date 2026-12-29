@@ -15,14 +15,34 @@ test("默认压缩为本地模式，质量补全仅使用 Pirten 模型", () => 
   assert.equal(DEFAULT_OPTIONS.compactionMode, "local")
   assert.equal(DEFAULT_OPTIONS.compactionModel, "openkodo/deepseek-v4.1-flash-1214")
   assert.equal(DEFAULT_OPTIONS.compactionEffort, "")
+  assert.equal(DEFAULT_OPTIONS.maxInputTokens, 200_000)
   assert.equal(DEFAULT_OPTIONS.qualityRepairModel, "pirten-longrun/gpt-6.3-astra")
   assert.equal(DEFAULT_OPTIONS.compactionPrompt, DEFAULT_OPTIONS.compactionPrompt.trim())
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_OPTIONS.qualityRepairPrompt.trim())
   assert.equal(DEFAULT_OPTIONS.qualityRepairPromptPrefix, DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX)
   assert.equal(DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX, "[quality-repair]")
+  assert.equal(DEFAULT_OPTIONS.silentFollowupMode, "off")
+  assert.equal(DEFAULT_OPTIONS.silentFollowupIdleMs, 45_000)
+  assert.equal(DEFAULT_OPTIONS.silentFollowupMinAssistants, 14)
   assert.ok(DEFAULT_QUALITY_REPAIR_PROMPTS.length >= 6)
   assert.equal(new Set(DEFAULT_QUALITY_REPAIR_PROMPTS).size, DEFAULT_QUALITY_REPAIR_PROMPTS.length)
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_QUALITY_REPAIR_PROMPTS[0])
+})
+
+test("静默补轮次选项校验与归一化", () => {
+  const sub = normalizeOptions({
+    silentFollowupMode: "subagent",
+    silentFollowupIdleMs: 30_000,
+    silentFollowupMinAssistants: 15,
+  })
+  assert.equal(sub.silentFollowupMode, "subagent")
+  assert.equal(sub.silentFollowupIdleMs, 30_000)
+  assert.equal(sub.silentFollowupMinAssistants, 15)
+  assert.equal(normalizeOptions({ silentFollowupMode: "all" }).silentFollowupMode, "all")
+  assert.throws(() => normalizeOptions({ silentFollowupMode: "auto" }), /silentFollowupMode/)
+  assert.throws(() => normalizeOptions({ silentFollowupIdleMs: 5 }), /silentFollowupIdleMs/)
+  assert.throws(() => normalizeOptions({ silentFollowupMinAssistants: 0 }), /silentFollowupMinAssistants/)
+  assert.throws(() => normalizeOptions({ silentFollowupMinAssistants: 99 }), /silentFollowupMinAssistants/)
 })
 
 test("质量补全指令池与 grep 前缀归一化校验", () => {

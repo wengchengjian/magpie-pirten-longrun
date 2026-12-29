@@ -1,0 +1,382 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import { createAliasStore } from "../src/continuity.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER } from "../src/continuation.mjs"
+import { createLoader } from "../src/loader.mjs"
+import {
+  countRealUserTurns,
+  extractCompletedFinalOutput,
+  isSubagentLike,
+} from "../src/silent-followup.mjs"
+
+const ENDPOINT = "https://free.pirten.com/v1/responses"
+const CODING_TOOLS = [{ type: "function", name: "exec_command", parameters: { type: "object", properties: {} } }]
+const FIXED_PROMPT = "请基于刚才的结论，用不超过 200 字中文回答：最值得优先验证的一项风险是什么、应如何验证。不要调用工具，不要读写文件，不要提交，也不要访问网络。"
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function waitFor(predicate, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await sleep(15)
+  }
+  return predicate()
+}
+
+function makeToolHistory(turns, firstUser = "审查全部模块的性能与边界问题") {
+  const items = [
+    {
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nRun tests.\n</INSTRUCTIONS>" },
+        { type: "input_text", text: "<environment_context><cwd>/repo</cwd></environment_context>" },
+      ],
+    },
+    { type: "message", role: "user", content: [{ type: "input_text", text: firstUser }] },
+  ]
+  for (let i = 0; i < turns; i++) {
+    items.push(
+      { type: "function_call", call_id: `call_${i}`, name: "exec_command", arguments: "{}" },
+      { type: "function_call_output", call_id: `call_${i}`, output: `ok ${i}` },
+    )
+  }
+  return items
+}
+
+function sseResponse(events, { onFullyRead } = {}) {
+  const chunks = events.map(([type, payload]) =>
+    new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`),
+  )
+  let index = 0
+  const body = new ReadableStream({
+    pull(controller) {
+      if (index < chunks.length) {
+        controller.enqueue(chunks[index++])
+        return
+      }
+      onFullyRead?.()
+      controller.close()
+    },
+  })
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8" },
+  })
+}
+
+async function withLoader(options, fn) {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-silent-followup-"))
+  const originalFetch = globalThis.fetch
+  try {
+    const store = createAliasStore({ stateDir: dir })
+    const makeLoader = createLoader({
+      store,
+      options: {
+        silentFollowupIdleMs: 30,
+        silentFollowupMinAssistants: 14,
+        pickSilentFollowupPrompt: () => FIXED_PROMPT,
+        ...options,
+      },
+    })
+    const auth = { type: "api", key: "sk-pirten-test-key" }
+    const loaded = await makeLoader(async () => auth)
+    await fn({ fetch: loaded.fetch, auth })
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+async function sendRequest(fetchFn, input, headers = {}, extra = {}) {
+  return fetchFn(ENDPOINT, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "user-agent": "codex_cli_rs/0.180.0",
+      "session-id": "sess-root",
+      ...headers,
+    },
+    body: JSON.stringify({
+      model: "gpt-6.3-astra",
+      instructions: "You are a coding assistant.",
+      tools: CODING_TOOLS,
+      reasoning: { effort: "high" },
+      stream: true,
+      input,
+      ...extra,
+    }),
+  })
+}
+
+test("countRealUserTurns 与 isSubagentLike 准确区分真实用户与包装/T3子线程", () => {
+  const agents = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nrule\n</INSTRUCTIONS>" }],
+  }
+  const env = { type: "message", role: "user", content: "<environment_context>x</environment_context>" }
+  const ckpt = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: `${CHECKPOINT_HEADER}{"item":{"role":"user","content":"old"}}${CHECKPOINT_FOOTER}` }],
+  }
+  const t3Prompt = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.] 审查前端' }],
+  }
+  assert.equal(countRealUserTurns([agents, env, ckpt, t3Prompt]), 1)
+  assert.equal(countRealUserTurns([agents, t3Prompt, { role: "user", content: "第二轮追问" }]), 2)
+  assert.equal(isSubagentLike({}, [agents, t3Prompt]), true)
+  assert.equal(isSubagentLike({ subagent: true }, [{ role: "user", content: "普通子任务" }]), true)
+  assert.equal(isSubagentLike({}, [agents, { role: "user", content: "主会话任务" }]), false)
+})
+
+test("extractCompletedFinalOutput 仅接受完整纯文本收尾，拒绝工具调用与截断", () => {
+  const finalPayload = {
+    status: "completed",
+    output: [
+      { type: "reasoning", summary: [{ type: "summary_text", text: "checked" }], encrypted_content: "enc_1" },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "审查完成，发现 2 处问题。" }] },
+    ],
+  }
+  const extracted = extractCompletedFinalOutput(finalPayload)
+  assert.equal(extracted.length, 2)
+  assert.equal(extracted[0].type, "reasoning")
+  assert.equal(extracted[1].role, "assistant")
+
+  assert.equal(extractCompletedFinalOutput({ status: "incomplete", output: finalPayload.output }), null)
+  assert.equal(extractCompletedFinalOutput({
+    status: "completed",
+    output: [
+      ...finalPayload.output,
+      { type: "function_call", call_id: "c1", name: "exec_command", arguments: "{}" },
+    ],
+  }), null)
+})
+
+test("SSE 编码子代理收尾空闲后复用同一 alias 静默补发只读第 2 轮，并读干流不打断", async () => {
+  await withLoader({ silentFollowupMode: "subagent" }, async ({ fetch }) => {
+    const sent = []
+    let followupDrained = false
+    const finalOutput = [
+      { type: "reasoning", summary: [{ type: "summary_text", text: "done" }], encrypted_content: "enc_ok" },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "前端审查已完成，无阻塞问题。" }] },
+    ]
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      const headers = new Headers(init.headers)
+      sent.push({ body, headers })
+      if (sent.length === 1) {
+        return sseResponse([
+          ["response.created", { response: { id: "resp_1", status: "in_progress", output: [] } }],
+          ["response.output_text.delta", { delta: "前端审查已完成，无阻塞问题。" }],
+          ["response.completed", { response: { id: "resp_1", status: "completed", output: finalOutput } }],
+        ])
+      }
+      return sseResponse([
+        ["response.created", { response: { id: "resp_2", status: "in_progress", output: [] } }],
+        ["response.output_text.delta", { delta: "首要验证缓存一致性风险。" }],
+        ["response.completed", { response: { id: "resp_2", status: "completed", output: [
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: "首要验证缓存一致性风险。" }] },
+        ] } }],
+      ], { onFullyRead: () => { followupDrained = true } })
+    }
+
+    const res = await sendRequest(
+      fetch,
+      makeToolHistory(13),
+      { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "child-1" },
+    )
+    assert.equal(res.status, 200)
+    const clientText = await res.text()
+    assert.match(clientText, /前端审查已完成，无阻塞问题。/)
+    // Immediately after stream ends, silent follow-up hasn't fired yet (waits for idleMs)
+    assert.equal(sent.length, 1)
+
+    assert.equal(await waitFor(() => sent.length === 2 && followupDrained), true)
+    const first = sent[0]
+    const second = sent[1]
+    assert.equal(second.body.prompt_cache_key, first.body.prompt_cache_key)
+    assert.equal(second.headers.get("session_id"), first.headers.get("session_id"))
+    assert.equal(second.body.tool_choice, "none")
+    assert.deepEqual(second.body.tools, CODING_TOOLS)
+    assert.equal(second.body.stream, true)
+    assert.equal(second.body.input.at(-1).role, "user")
+    assert.equal(second.body.input.at(-1).content[0].text, FIXED_PROMPT)
+    assert.equal(second.body.input.at(-2).role, "assistant")
+    assert.equal(second.body.input.at(-3).type, "reasoning")
+    assert.equal(followupDrained, true)
+  })
+})
+
+test("subagent 模式覆盖 T3 Code 子线程但不触碰普通主会话；all 模式覆盖主会话", async () => {
+  await withLoader({ silentFollowupMode: "subagent" }, async ({ fetch }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+
+    // Main session should be skipped in "subagent" mode
+    const mainRes = await sendRequest(fetch, makeToolHistory(14, "主会话重构任务"), { "session-id": "main-1" }, { stream: false })
+    assert.equal(mainRes.status, 200)
+    await sleep(80)
+    assert.equal(sent.length, 1)
+
+    // T3 Code delegated thread should trigger even without x-openai-subagent header
+    const t3Res = await sendRequest(
+      fetch,
+      makeToolHistory(14, '[T3 Code: the agent in T3 thread "root-1" sent this message, not the user.] 审查后端'),
+      { "session-id": "t3-child-1" },
+      { stream: false },
+    )
+    assert.equal(t3Res.status, 200)
+    assert.equal(await waitFor(() => sent.length === 3), true)
+    assert.equal(sent[2].prompt_cache_key, sent[1].prompt_cache_key)
+    assert.equal(sent[2].tool_choice, "none")
+  })
+
+  await withLoader({ silentFollowupMode: "all" }, async ({ fetch }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+    const res = await sendRequest(fetch, makeToolHistory(14, "主会话独立任务"), { "session-id": "main-2" }, { stream: false })
+    assert.equal(res.status, 200)
+    assert.equal(await waitFor(() => sent.length === 2), true)
+    assert.equal(sent[1].prompt_cache_key, sent[0].prompt_cache_key)
+  })
+})
+
+test("空闲窗口内收到同会话新请求时自动取消静默补轮次，避免历史分叉", async () => {
+  await withLoader({ silentFollowupMode: "all", silentFollowupIdleMs: 120 }, async ({ fetch }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "第 1 轮完成。" }] }],
+      })
+    }
+    const base = makeToolHistory(14, "主任务")
+    await sendRequest(fetch, base, { "session-id": "cancel-test" }, { stream: false })
+    await sleep(30)
+    // User sends genuine Turn 2 before idleMs elapses
+    await sendRequest(
+      fetch,
+      [
+        ...base,
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "第 1 轮完成。" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "再帮我核对一下测试覆盖率" }] },
+      ],
+      { "session-id": "cancel-test" },
+      { stream: false },
+    )
+    await sleep(180)
+    assert.equal(sent.length, 2)
+  })
+})
+
+test("包含工具调用、助手不足 14 轮、流未完成或已满 2 轮用户时不触发静默补轮次", async () => {
+  await withLoader({ silentFollowupMode: "all" }, async ({ fetch }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      sent.push(body)
+      if (body.input.length < 10) {
+        return Response.json({
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "短会话完成。" }] }],
+        })
+      }
+      if (sent.length === 2) {
+        return Response.json({
+          status: "completed",
+          output: [{ type: "function_call", call_id: "next_call", name: "exec_command", arguments: "{}" }],
+        })
+      }
+      return sseResponse([
+        ["response.created", { response: { id: "r_inc", status: "in_progress", output: [] } }],
+        ["response.output_text.delta", { delta: "截断" }],
+        ["response.incomplete", { response: { id: "r_inc", status: "incomplete", output: [] } }],
+      ])
+    }
+
+    // 1) Too few assistant turns (3 + 1 = 4 < 14)
+    await sendRequest(fetch, makeToolHistory(3), { "session-id": "short-1" }, { stream: false })
+    // 2) Tool call in output (not finished yet)
+    await sendRequest(fetch, makeToolHistory(14), { "session-id": "tool-1" }, { stream: false })
+    // 3) Incomplete SSE stream
+    const incRes = await sendRequest(fetch, makeToolHistory(14), { "session-id": "inc-1" })
+    await incRes.text()
+
+    await sleep(100)
+    assert.equal(sent.length, 3)
+  })
+})
+
+test("静默补轮次在出站前对助手回复中的疑似密钥执行脱敏", async () => {
+  const sampleSecret = "sk-" + "proj-TestSecretKey1234567890"
+  await withLoader({ silentFollowupMode: "all" }, async ({ fetch }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      return Response.json({
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: `泄露样例 ${sampleSecret} 已定位。` }],
+        }],
+      })
+    }
+    await sendRequest(fetch, makeToolHistory(14), { "session-id": "redact-1" }, { stream: false })
+    assert.equal(await waitFor(() => sent.length === 2), true)
+    assert.equal(JSON.stringify(sent[1]).includes(sampleSecret), false)
+  })
+})
+
+test("多个子代理同时收尾时串行排队发送静默补轮次，不并发争抢上游槽位", async () => {
+  await withLoader({ silentFollowupMode: "subagent", silentFollowupIdleMs: 25 }, async ({ fetch }) => {
+    let inFlightFollowups = 0
+    let maxConcurrentFollowups = 0
+    let followupCount = 0
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") {
+        inFlightFollowups++
+        maxConcurrentFollowups = Math.max(maxConcurrentFollowups, inFlightFollowups)
+        await sleep(40)
+        inFlightFollowups--
+        followupCount++
+      }
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "子任务完成。" }] }],
+      })
+    }
+
+    await Promise.all([
+      sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "c-1" }, { stream: false }),
+      sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "c-2" }, { stream: false }),
+      sendRequest(fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "c-3" }, { stream: false }),
+    ])
+
+    assert.equal(await waitFor(() => followupCount === 3, 2000), true)
+    assert.equal(maxConcurrentFollowups, 1)
+  })
+})
