@@ -2357,10 +2357,14 @@ test("loader 收到显式 /responses/compact 且带工具时由本地摘要接�
   }, { compactionMode: "local" })
 })
 
-test("loader 收到显式 /responses/compact 且带工具时 model 模式经网关摘要", async () => {
+test("loader 收到显式 /responses/compact 且带工具时可经预设模型或 Magpie 自动路由组摘要", async t => {
   const previousAddr = process.env.MAGPIE_ADDR
   process.env.MAGPIE_ADDR = "127.0.0.1:3425"
-  try {
+  t.after(() => {
+    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+    else process.env.MAGPIE_ADDR = previousAddr
+  })
+  for (const compactionModel of ["openkodo/deepseek-v4.1-flash-1214", "auto/deepseek-v4.1-flash"]) {
     await withPlugin(async ({ loader }) => {
       const seen = []
       globalThis.fetch = async (url, init) => {
@@ -2388,18 +2392,12 @@ test("loader 收到显式 /responses/compact 且带工具时 model 模式经网�
       assert.equal(response.status, 200)
       assert.equal(seen.length, 1)
       assert.equal(seen[0].url, "http://127.0.0.1:3425/v1/responses")
-      assert.equal(seen[0].body.model, "openkodo/deepseek-v4.1-flash-1214")
+      assert.equal(seen[0].body.model, compactionModel)
       assert.equal(seen[0].body.tools, undefined)
       assert.equal(seen[0].body.context_management, undefined)
       assert.match(JSON.stringify(seen[0].body.input), /TOOL_KEEP/)
       assert.match((await response.json()).output[0].content[0].text, /MODEL_COMPACT_SUMMARY/)
-    }, {
-      compactionMode: "model",
-      compactionModel: "openkodo/deepseek-v4.1-flash-1214",
-    })
-  } finally {
-    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
-    else process.env.MAGPIE_ADDR = previousAddr
+    }, { compactionMode: "model", compactionModel })
   }
 })
 
@@ -2502,13 +2500,17 @@ test("摘要模型网关只允许本机回环地址，外指时回退本地摘�
   }
 })
 
-test("网关回落到本插件时只返回本地摘要，不把压缩转给 Pirten", async () => {
+test("Magpie 路由组回落到本插件时只返回本地摘要，不把压缩转给 Pirten", async t => {
+  const previousAddr = process.env.MAGPIE_ADDR
+  process.env.MAGPIE_ADDR = "127.0.0.1:3499"
+  t.after(() => {
+    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+    else process.env.MAGPIE_ADDR = previousAddr
+  })
   await withPlugin(async ({ loader }) => {
     const seen = []
-    let calls = 0
     globalThis.fetch = async (url, init) => {
-      calls++
-      seen.push({ headers: new Headers(init.headers), body: parseBody(init) })
+      seen.push({ url: String(url), headers: new Headers(init.headers), body: parseBody(init) })
       return Response.json({
         status: "completed",
         output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ROOT_SUMMARY" }] }],
@@ -2519,34 +2521,28 @@ test("网关回落到本插件时只返回本地摘要，不把压缩转给 Pirt
       { role: "user", content: COMPACT_PROMPT },
     ], { "x-magpie-session": "summary-root" }, { tools: [] })
     assert.equal(root.status, 200)
-    assert.equal(calls, 1)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].url, "http://127.0.0.1:3499/v1/responses")
+    assert.equal(seen[0].body.model, "group/compact")
     const internalToken = seen[0].headers.get("x-pirten-longrun-summary")
     assert.match(internalToken, /^[0-9a-f-]{36}$/)
     assert.equal(seen[0].body.metadata.magpie_pirten_summary, internalToken)
-    calls = 0
 
-    const response = await loader.fetch(BASE + "/responses", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-magpie-session": "internal-summary",
-        "x-pirten-longrun-summary": internalToken,
-      },
-      body: JSON.stringify({
-        model: "gpt-6.2-sol",
-        stream: false,
-        instructions: "Work as a coding assistant.",
-        input: [
-          { role: "user", content: "USER_TASK internal summary" },
-          { role: "user", content: COMPACT_PROMPT },
-        ],
-        metadata: { magpie_pirten_summary: internalToken },
-      }),
-    })
-    assert.equal(response.status, 200)
-    assert.equal(calls, 0)
-    assert.match((await response.json()).output[0].content[0].text, /USER_TASK internal summary/)
-  }, { compactionMode: "model", compactionModel: "openkodo/deepseek-v4.1-flash-1214" })
+    // 路由组选择 LongRun 时，请求头和 metadata 任一标记都应阻止递归。
+    for (const { headers, metadata } of [
+      { headers: {}, metadata: seen[0].body.metadata },
+      { headers: { "x-pirten-longrun-summary": internalToken } },
+    ]) {
+      const response = await loader.fetch(BASE + "/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ ...seen[0].body, model: "gpt-6.2-sol", metadata }),
+      })
+      assert.equal(response.status, 200)
+      assert.equal(seen.length, 1)
+      assert.match((await response.json()).output[0].content[0].text, /USER_TASK root summary/)
+    }
+  }, { compactionMode: "model", compactionModel: "group/compact" })
 })
 
 test("普通指令和带工具的残留压缩标记均不触发压缩", async () => {
