@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.26 — 2026-12-31
+
+- 交接模型下拉框可自动读取本机 Magpie 路由组，支持刷新列表、选中后自动保存，也可手动粘贴完整 ID 或模型列表。
+- 修复同一秒内轮数和判定相同的不同会话被合并为一条远程记录的问题。时间窗内有多条候选时，严格模式继续暂缓提交。
+
 ## 0.1.25 — 2026-12-30
 
 - 为 `task-runner` 与 `quality-orchestrator` 新增双质量门模式 `--quality-mode strict|lenient`（默认 `strict`），任务清单 `defaults.qualityMode` / `tasks[].qualityMode` 与编排器配置 `qualityMode` 同样支持。

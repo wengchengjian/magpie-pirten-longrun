@@ -9,23 +9,23 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.25` |
+| 当前版本 | `0.1.26` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
-## 二、当前状态（2026-12-30）
+## 二、当前状态（2026-12-31）
 
 ```text
-分支        t3/quality-boost-no-remote-api
-版本        0.1.25
+分支        feat/compaction-routing-groups
+版本        0.1.26
 本机热修    尚未安装；待分支 PR 合并后发布。
-本批新增    双质量门 strict/lenient；75 轮可见历史折叠与交接、累计 75 次请求主动交接、第 80 次工具结果文字收尾；合并 main 的压缩摘要 alias 轮换与设置面板布局。
+本批新增    自动读取和刷新交接模型路由组，远程记录去重时区分会话号，沿用 PR #26 的质量门、时间预算和歧义处理。
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 14 个 |
-| `tests/` | 19 个 / 490 条（`node --test` 全过） |
+| `src/` 模块 | 15 个 |
+| `tests/` | 20 个文件 / 491 项，另有技能复查测试 6 项（`node --test` 共 497 项通过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 51 条 |
 
@@ -55,7 +55,7 @@
 
 ## 三、下一步
 
-- 按 `UPDATING.md` 经 PR 流程合并到 `main`；本项目通过 GitHub tag + Release 发布，不发布 npm，发布时补对应版本 tag 并复核维护检查。
+- 在 Magpie 的交接模型下拉框中核对路由组刷新、选中后自动保存和重新打开后的回显。按 `UPDATING.md` 经 PR 合并到 `main`。
 - 后续复查按同一会话的远程结算核对本地告警，分别统计首次五分钟达标率和超时后恢复次数。
 - 本机临时版切换到正式版时，核对 Magpie 加载目录和插件进程启动时间，复跑 `tests/plugin.test.mjs` 中的 75 次主动交接和第 80 次工具收尾用例。
 - `scripts/pirten-quality.mjs` 现在只读使用 `free.pirten.com` 的浏览器 `auth_token`；站点换域或登录态失效时只需重新登录浏览器，脚本不写回也不刷新令牌。

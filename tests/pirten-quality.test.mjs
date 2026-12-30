@@ -819,6 +819,23 @@ test("checkRemoteQuality 离线会话核对跳过登录、代理与网络，只�
   assert.equal(ambiguous.ok, false)
 })
 
+test("checkRemoteQuality 同秒同轮次的不同会话保留歧义，同一会话重复上报只计一次", async () => {
+  const finishedAt = "2026-12-30T11:39:27Z"
+  const first = { recorded_at: finishedAt, verdict: "pass", user_turns: 2, assistant_turns: 15, session_id: "a" }
+  const check = second => checkRemoteQuality({
+    sessionId: "a",
+    finishedAt,
+    timeoutMs: 0,
+    fetchReport: async () => ({ recent: [first], retractable: [second] }),
+  })
+  const distinct = await check({ ...first, session_id: "b" })
+  assert.equal(distinct.status, "ambiguous")
+  assert.equal(distinct.ok, false)
+  assert.equal(distinct.record, null)
+  assert.equal((await check({ ...first })).status, "pass")
+  assert.equal((await check({ ...first, retracted: true })).status, "retracted")
+})
+
 test("checkRemoteQuality 临时多条记录时等到唯一匹配，超时仍歧义则拒绝", async () => {
   const finishedAt = "2026-12-29T13:36:58Z"
   const pass = { recorded_at: finishedAt, verdict: "pass" }
