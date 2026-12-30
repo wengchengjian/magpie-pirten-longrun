@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url"
 
 import { DEFAULT_OPTIONS } from "../src/options.mjs"
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
+import { isSafetyPolicyBlock } from "../src/continuity.mjs"
 import { proxyEnvFor, resolveProxyEnv } from "../src/proxy.mjs"
 import { checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, parseFinishedAtMs, resolvePirtenAuthToken } from "./pirten-quality.mjs"
 import { inspectSessionRows, parseJsonLines, REGRESSION_OUTPUT, RESUME_FIX, scanSlices } from "./quality-slices.mjs"
@@ -626,6 +627,7 @@ export function parseSessionId(output) {
 export function classifyFailure(result) {
   if (result.timedOut) return "timeout"
   const combined = `${result.stdout || ""}\n${result.stderr || ""}`
+  if (isSafetyPolicyBlock(combined)) return "safety_policy"
   if (AUTH_ERROR_RE.test(combined)) return "auth_error"
   if (RATE_LIMIT_RE.test(combined)) return "rate_limit"
   return "error"
@@ -1937,14 +1939,10 @@ async function runTasksUnlocked({
       skipped,
       done: 0,
       failed: 0,
-      abortedAuth: false,
     }
   }
 
   const maxWorkers = Math.max(1, Math.min(MAX_CONCURRENCY, Math.floor(concurrency) || 1))
-  let cooldownUntil = 0
-  let rateLimitStreak = 0
-  let authAborted = false
   const settled = []
   let failed = 0
 
@@ -1985,26 +1983,7 @@ async function runTasksUnlocked({
     }, { lockPollMs, lockTimeoutMs, lockDir })
   }
 
-  const waitCooldownIfNeeded = async (deadlineMs = null) => {
-    const wait = cooldownUntil - Date.now()
-    if (wait > 0) {
-      if (deadlineMs !== null && Date.now() + wait >= deadlineMs) {
-        onLog(`[task-runner] rate-limit cooldown ${Math.ceil(wait / 1000)}s exceeds task time budget`)
-        return false
-      }
-      onLog(`[task-runner] rate-limit cooldown: waiting ${Math.ceil(wait / 1000)}s`)
-      await sleep(wait)
-    }
-    return deadlineMs === null || Date.now() < deadlineMs
-  }
-
   const runCodexWithBackoff = async (args, { cwd, timeoutMs, taskId, stage, deadlineMs = null }) => {
-    const authAbortResult = () => ({
-      status: 1,
-      stdout: "",
-      stderr: "Aborted due to upstream authentication error (401/403)",
-      aborted: true,
-    })
     const deadlineResult = () => ({
       status: null,
       stdout: "",
@@ -2013,10 +1992,7 @@ async function runTasksUnlocked({
     })
     let attempt = 0
     for (;;) {
-      if (authAborted) return authAbortResult()
       if (deadlineMs !== null && Date.now() >= deadlineMs) return deadlineResult()
-      if (!(await waitCooldownIfNeeded(deadlineMs))) return deadlineResult()
-      if (authAborted) return authAbortResult()
       attempt++
       const attemptTimeoutMs = deadlineMs === null
         ? timeoutMs
@@ -2024,18 +2000,19 @@ async function runTasksUnlocked({
       onLog(`[task-runner] ${taskId} (${stage}, attempt ${attempt}) -> ${cwd}`)
       const result = await execRunner(codexBin, args, { cwd, timeoutMs: attemptTimeoutMs })
       if (result.status === 0) {
-        rateLimitStreak = 0
         return result
       }
       const kind = classifyFailure(result)
       if (kind === "auth_error") {
-        authAborted = true
-        onLog(`[task-runner] ${taskId} hit auth error (401/403); halting remaining tasks`)
+        onLog(`[task-runner] ${taskId} hit auth error (401/403); failing this task only`)
+        return result
+      }
+      if (kind === "safety_policy") {
+        onLog(`[task-runner] ${taskId} hit safety policy block; keeping other tasks running`)
         return result
       }
       if (kind === "rate_limit" && attempt <= maxRetries) {
-        rateLimitStreak = Math.min(4, rateLimitStreak + 1)
-        const waitMs = Math.min(MAX_COOLDOWN_MS, cooldownMs * (2 ** (rateLimitStreak - 1)))
+        const waitMs = Math.min(MAX_COOLDOWN_MS, cooldownMs * (2 ** Math.min(4, attempt - 1)))
         if (deadlineMs !== null && Date.now() + waitMs >= deadlineMs) {
           onLog(`[task-runner] ${taskId} hit 429/rate-limit; backoff ${Math.ceil(waitMs / 1000)}s exceeds task time budget`)
           return {
@@ -2044,8 +2021,8 @@ async function runTasksUnlocked({
             timedOut: true,
           }
         }
-        cooldownUntil = Math.max(cooldownUntil, Date.now() + waitMs)
         onLog(`[task-runner] ${taskId} hit 429/rate-limit; backing off ${Math.ceil(waitMs / 1000)}s`)
+        await sleep(waitMs)
         continue
       }
       return result
@@ -2053,10 +2030,6 @@ async function runTasksUnlocked({
   }
 
   const executeOne = async (task, repoKey) => {
-    if (authAborted) {
-      skipped.push({ id: task.id, reason: "halted after upstream auth error" })
-      return
-    }
     const startMs = Date.now()
     const qualityContinuations = []
     const prev = state.tasks[task.id] || {}
@@ -2272,11 +2245,45 @@ async function runTasksUnlocked({
       }
 
       const useRemoteQuality = remoteQualityInspector && isPirtenModelRef(task.model)
-      const continuationLimit = task.requireDiff || useRemoteQuality ? 0 : Math.max(0, Math.floor(Number(maxQualityContinuations)) || 0)
+      const continuationLimit = Math.max(0, Math.floor(Number(maxQualityContinuations)) || 0)
+      const localContinuationLimit = useRemoteQuality ? 0 : continuationLimit
       let continuationCount = 0
       let quality = null
-      const inspectQuality = async () => {
-        if (!sessionInspector || quality?.ok) return
+      const continueSession = async (remainingAssistants, trigger) => {
+        const contTimeoutMs = stageTimeout()
+        const prompt = buildQualityContinuationPrompt(continuationCount, remainingAssistants)
+        const continuationArgs = buildCodexResumeArgs({
+          sessionId,
+          prompt,
+          model: task.model,
+          effort: task.effort,
+        })
+        const contStartedAt = Date.now()
+        onLog(`[task-runner] ${task.id} quality continuation ${continuationCount + 1} (${trigger})`)
+        const contResult = await runCodexWithBackoff(continuationArgs, {
+          cwd: task.cwd,
+          timeoutMs: contTimeoutMs,
+          taskId: task.id,
+          stage: `quality-continuation-${continuationCount + 1}`,
+          deadlineMs: qualityDeadlineMs,
+        })
+        continuationCount++
+        const entry = {
+          index: continuationCount,
+          prompt,
+          trigger,
+          durationMs: Date.now() - contStartedAt,
+          status: contResult.status,
+          timedOut: Boolean(contResult.timedOut),
+          attempt: record.attempts,
+        }
+        qualityContinuations.push(entry)
+        record.qualityContinuations = qualityContinuations
+        persist()
+        await checkTurn(contResult, `quality continuation ${continuationCount}`, contTimeoutMs)
+      }
+      const inspectQuality = async ({ force = false } = {}) => {
+        if (!sessionInspector || (quality?.ok && !force)) return
         for (;;) {
           onLog(`[task-runner] ${task.id} checking session quality: ${sessionId || "unknown"}`)
           quality = await sessionInspector(sessionId, task)
@@ -2292,63 +2299,40 @@ async function runTasksUnlocked({
           )
           const countOnly = qualityReasons.every((reason) => /assistant turns=\d+ < \d+|tool calls=\d+ < \d+/.test(reason))
           if ((!shortReason && !toolReason) || hardFailure || hasUserFailure || !sessionId || !countOnly) break
-          if (continuationCount >= continuationLimit) break
-          const contTimeoutMs = stageTimeout()
+          if (continuationCount >= localContinuationLimit) break
           const targetMatch = shortReason?.match(/assistant turns=\d+ < (\d+)/)
           const remainingAssistants = Math.max(1, (Number(targetMatch?.[1]) || 15) - (Number(quality?.assistantTurns) || 0))
-          const prompt = buildQualityContinuationPrompt(continuationCount, remainingAssistants)
-          const continuationArgs = buildCodexResumeArgs({
-            sessionId,
-            prompt,
-            model: task.model,
-            effort: task.effort,
-          })
-          const contStartedAt = Date.now()
-          onLog(`[task-runner] ${task.id} quality continuation ${continuationCount + 1}`)
-          const contResult = await runCodexWithBackoff(continuationArgs, {
-            cwd: task.cwd,
-            timeoutMs: contTimeoutMs,
-            taskId: task.id,
-            stage: `quality-continuation-${continuationCount + 1}`,
-            deadlineMs: qualityDeadlineMs,
-          })
-          continuationCount++
-          const entry = {
-            index: continuationCount,
-            prompt,
-            durationMs: Date.now() - contStartedAt,
-            status: contResult.status,
-            timedOut: Boolean(contResult.timedOut),
-            attempt: record.attempts,
+          await continueSession(remainingAssistants, shortReason ? "local_short_trajectory" : "local_tool_shortfall")
+        }
+      }
+
+      const runVerification = async () => {
+        if (task.requireDiff) {
+          const { entries, tests, sources } = engineeringChanges(task.cwd)
+          record.gitDiffStat = entries.join("\n")
+          if (!sources.length || tests.length + sources.length < task.requireDiffFiles) {
+            throw new Error("engineering requires a source fix alongside the regression test")
           }
-          qualityContinuations.push(entry)
-          record.qualityContinuations = qualityContinuations
-          persist()
-          await checkTurn(contResult, `quality continuation ${continuationCount}`, contTimeoutMs)
+          if (record.baselineExitCode !== 0 || record.regressionExitCode !== 1 || !tests.length ||
+              changeDigest(task.cwd, tests) !== record.regressionDigest) {
+            throw new Error("engineering requires the same failing regression test after the fix")
+          }
+          const beforeVerify = changeDigest(task.cwd, [...tests, ...sources])
+          await verify("verify", tests)
+          const after = engineeringChanges(task.cwd)
+          if (changeDigest(task.cwd, [...after.tests, ...after.sources]) !== beforeVerify) {
+            throw new Error("engineering verification changed the tested code or regression tests")
+          }
+        } else if (task.verifyCmd) {
+          await verify("verify")
         }
       }
 
-      if (task.requireDiff) {
-        const { entries, tests, sources } = engineeringChanges(task.cwd)
-        record.gitDiffStat = entries.join("\n")
-        if (!sources.length || tests.length + sources.length < task.requireDiffFiles) {
-          throw new Error("engineering requires a source fix alongside the regression test")
-        }
-        if (record.baselineExitCode !== 0 || record.regressionExitCode !== 1 || !tests.length ||
-            changeDigest(task.cwd, tests) !== record.regressionDigest) {
-          throw new Error("engineering requires the same failing regression test after the fix")
-        }
-        const beforeVerify = changeDigest(task.cwd, [...tests, ...sources])
-        await verify("verify", tests)
-        const after = engineeringChanges(task.cwd)
-        if (changeDigest(task.cwd, [...after.tests, ...after.sources]) !== beforeVerify) {
-          throw new Error("engineering verification changed the tested code or regression tests")
-        }
-      } else if (task.verifyCmd) {
-        await verify("verify")
-      }
-
-      if (autoCommit) {
+      await runVerification()
+      await inspectQuality()
+      if (continuationCount > 0) await runVerification()
+      const captureCommitSnapshot = () => {
+        if (!autoCommit) return
         const snapshot = snapshotCommitCandidate(task.cwd, gitBin)
         if (snapshot.unexpected.length) {
           throw new Error(`auto-commit refused unexpected files: ${snapshot.unexpected.join(", ")}`)
@@ -2356,26 +2340,44 @@ async function runTasksUnlocked({
         record.commitSnapshot = snapshot
         persist()
       }
-
-      await inspectQuality()
+      captureCommitSnapshot()
 
       if (sessionInspector && remoteQualityInspector) {
-        stageTimeout()
-        onLog(`[task-runner] ${task.id} checking remote Pirten quality: ${sessionId || "unknown"}`)
-        const remoteQuality = await remoteQualityInspector({
-          sessionId,
-          task,
-          quality,
-          record,
-          deadlineMs: qualityDeadlineMs,
-        })
-        record.remoteQuality = remoteQuality
-        persist()
-        if (!remoteQuality?.ok && !isRemoteQualityWarning(remoteQuality)) {
-          throw new Error(`remote quality check failed: ${(remoteQuality?.reasons || ["unknown remote quality failure"]).join("; ")}`)
-        }
-        if (!remoteQuality?.ok) {
-          onLog(`[task-runner] ${task.id} WARN remote quality: ${(remoteQuality?.reasons || [remoteQuality?.status || "unresolved"]).join("; ")}`)
+        for (;;) {
+          stageTimeout()
+          onLog(`[task-runner] ${task.id} checking remote Pirten quality: ${sessionId || "unknown"}`)
+          const remoteQuality = await remoteQualityInspector({
+            sessionId,
+            task,
+            quality,
+            record,
+            deadlineMs: qualityDeadlineMs,
+          })
+          record.remoteQuality = remoteQuality
+          persist()
+          const shortTrajectory = remoteQuality?.applicable && !remoteQuality.ok &&
+            remoteQuality.record?.reasonCode === "short_trajectory"
+          if (shortTrajectory && sessionId && continuationCount < continuationLimit) {
+            const recordedTurns = Number(remoteQuality.record?.assistantTurns)
+            const hintTarget = String(remoteQuality.record?.reasonHint || "").match(/至少需要\s*(\d+)\s*轮/)
+            const targetAssistants = Number(hintTarget?.[1]) || DEFAULT_GITHUB_MIN_ASSISTANTS
+            const remainingAssistants = Number.isFinite(recordedTurns)
+              ? Math.max(1, targetAssistants - recordedTurns)
+              : 1
+            onLog(`[task-runner] ${task.id} remote quality short_trajectory (${recordedTurns || "unknown"} turns); continuing in session`)
+            await continueSession(remainingAssistants, "remote_short_trajectory")
+            await inspectQuality({ force: true })
+            await runVerification()
+            captureCommitSnapshot()
+            continue
+          }
+          if (!remoteQuality?.ok && !isRemoteQualityWarning(remoteQuality)) {
+            throw new Error(`remote quality check failed: ${(remoteQuality?.reasons || ["unknown remote quality failure"]).join("; ")}`)
+          }
+          if (!remoteQuality?.ok) {
+            onLog(`[task-runner] ${task.id} WARN remote quality: ${(remoteQuality?.reasons || [remoteQuality?.status || "unresolved"]).join("; ")}`)
+          }
+          break
         }
       }
 
@@ -2540,7 +2542,6 @@ async function runTasksUnlocked({
     done,
     failed,
     skipped,
-    abortedAuth: authAborted,
     stateFile: stateFile || null,
     reportFile: reportFile || null,
   }
@@ -3014,10 +3015,10 @@ async function main() {
       console.log(`  - ${s.id} | skipped: ${s.reason}`)
     }
   } else {
-    console.log(`[task-runner] mode=apply total=${summary.total} done=${summary.done} failed=${summary.failed} skipped=${summary.skipped.length} abortedAuth=${summary.abortedAuth}`)
+    console.log(`[task-runner] mode=apply total=${summary.total} done=${summary.done} failed=${summary.failed} skipped=${summary.skipped.length}`)
     if (summary.reportFile) console.log(`[task-runner] report: ${summary.reportFile}`)
   }
-  if (summary.failed > 0 || summary.abortedAuth) process.exitCode = 1
+  if (summary.failed > 0) process.exitCode = 1
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

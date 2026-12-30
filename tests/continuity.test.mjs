@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import {
-  classifyErrorBody, classifyLimit, createAliasStore, identityKey, rewriteRequestForAlias,
+  classifyErrorBody, classifyLimit, createAliasStore, identityKey, isSafetyPolicyBlock, rewriteRequestForAlias,
 } from "../src/continuity.mjs"
 
 test("三类 Pirten 限制识别准确", () => {
@@ -29,6 +29,15 @@ test("上游敏感内容拦截可识别，普通 invalid_request 不误判", () 
   assert.equal(classifyErrorBody(JSON.stringify({
     error: { type: "invalid_request_error", message: headerBlocked },
   }), { status: 400 }), "sensitive_blocked")
+})
+
+test("单会话安全策略拒绝文案可识别，不按账号认证失败处理", () => {
+  assert.equal(isSafetyPolicyBlock("Magpie Pirten 长程 LongRun: 该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）"), true)
+  assert.equal(isSafetyPolicyBlock("OpenAI 判这条请求有安全风险，已退回。改一下提示词再发，或者新开会话；不影响你的其他会话。"), true)
+  assert.equal(isSafetyPolicyBlock("unauthorized"), false)
+  assert.equal(isSafetyPolicyBlock("invalid api key"), false)
+  assert.equal(isSafetyPolicyBlock("session rejected by access policy"), false)
+  assert.equal(isSafetyPolicyBlock("session blocked by billing policy"), false)
 })
 
 test("无效历史引用、上下文压缩和推理完整性错误可识别", () => {

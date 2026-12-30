@@ -171,7 +171,7 @@ export async function inspectStream(response, {
   const retryable = !scanner.started && scanner.ended
     ? scanner.limit ?? classifyLimit(scanner.errorText)
     : null
-  const errorText = retryable ? scanner.errorText : ""
+  const errorText = scanner.ended ? scanner.errorText : ""
   const truncated = finished && !scanner.started && !scanner.ended
   let index = 0
   const body = new ReadableStream({
@@ -223,7 +223,7 @@ function concatChunks(chunks) {
 }
 
 export async function probeNonStream(response, { maxBytes = 64 * 1024 } = {}) {
-  if (!response.body) return { limit: null, response }
+  if (!response.body) return { limit: null, response, errorText: "" }
   const reader = response.body.getReader()
   const chunks = []
   let size = 0
@@ -249,15 +249,16 @@ export async function probeNonStream(response, { maxBytes = 64 * 1024 } = {}) {
   }
   if (failure) throw failure
   const buffer = concatChunks(chunks)
+  const errorText = new TextDecoder().decode(buffer).slice(0, 1000)
   const kind = classifyErrorBody(buffer, { status: response.status })
   if (kind) {
     if (!done) await reader.cancel().catch(() => {})
     try { reader.releaseLock() } catch {}
-    return { limit: kind, response: null }
+    return { limit: kind, response: null, errorText }
   }
   if (done) {
     try { reader.releaseLock() } catch {}
-    return { limit: null, response: rebuild(response, buffer) }
+    return { limit: null, response: rebuild(response, buffer), errorText }
   }
   let index = 0
   const body = new ReadableStream({
@@ -285,5 +286,5 @@ export async function probeNonStream(response, { maxBytes = 64 * 1024 } = {}) {
       try { reader.releaseLock() } catch {}
     },
   })
-  return { limit: null, response: rebuild(response, body) }
+  return { limit: null, response: rebuild(response, body), errorText }
 }

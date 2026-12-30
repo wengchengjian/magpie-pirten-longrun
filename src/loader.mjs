@@ -14,7 +14,7 @@ import {
   identityKey, rewriteRequestForAlias, sessionHash,
 } from "./continuity.mjs"
 import { normalizeOptions, parseCompactionModel } from "./options.mjs"
-import { createSilentFollowupScheduler } from "./silent-followup.mjs"
+import { createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
@@ -526,7 +526,9 @@ export function createLoader({ store, options = {} } = {}) {
     pickPrompt: typeof options.pickSilentFollowupPrompt === "function"
       ? options.pickSilentFollowupPrompt
       : undefined,
-    async dispatch({ accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
+    async dispatch({ scope, accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
+      const releaseSilentRequest = silentFollowup.beginRequest(scope)
+      try {
       const latestAuth = await getAuth()
       if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) {
         return { ok: false, error: "no_credentials" }
@@ -555,23 +557,51 @@ export function createLoader({ store, options = {} } = {}) {
         silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, { networkError: true })
         return { ok: false, error: "network_error" }
       }
-      silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
-        status: res.status,
-        retryAfter: res.headers?.get?.("retry-after"),
-      })
+      let retryAfter = res.headers?.get?.("retry-after")
       if (!res.ok) {
-        if (res?.body) await res.body.cancel().catch(() => {})
+        let errorText = ""
+        try {
+          const inspected = await probeNonStream(res)
+          errorText = inspected.errorText ?? ""
+          if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
+        } catch {
+          if (res?.body) await res.body.cancel().catch(() => {})
+        }
+        silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
+          status: res.status,
+          retryAfter,
+          errorText,
+        })
         return { ok: false, status: res.status, error: "http_error" }
       }
-      if (res?.body) {
-        const reader = res.body.getReader()
+      const drain = async (body) => {
+        if (!body) return
+        const reader = body.getReader()
         try {
           while (!(await reader.read()).done) {}
         } finally {
           try { reader.releaseLock() } catch {}
         }
       }
+      const contentType = String(res.headers?.get?.("content-type") ?? "").toLowerCase()
+      if (contentType.includes("text/event-stream")) {
+        let completed = false
+        const observed = observeSseCompletion(res, {
+          onFinish: (payload) => { completed = Boolean(payload) },
+        })
+        await drain(observed.body)
+        if (!completed) return { ok: false, status: res.status, error: "stream_error" }
+      } else {
+        await drain(res.body)
+      }
+      silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
+        status: res.status,
+        retryAfter,
+      })
       return { ok: true, status: res.status }
+      } finally {
+        releaseSilentRequest()
+      }
     },
   })
 
@@ -887,10 +917,16 @@ export function createLoader({ store, options = {} } = {}) {
           return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
         }
         if (!inspected.limit) {
-          silentFollowup.recordUpstreamOutcome(activeAccountKey, {
-            status: response.status,
-            retryAfter: response.headers.get("retry-after"),
-          })
+          const deferredSseRecovery = response.ok
+            && contentType.includes("text/event-stream")
+            && Boolean(silentFollowup.accountState(activeAccountKey))
+          if (!deferredSseRecovery) {
+            silentFollowup.recordUpstreamOutcome(activeAccountKey, {
+              status: response.status,
+              retryAfter: response.headers.get("retry-after"),
+              errorText: inspected.errorText ?? "",
+            })
+          }
           if (response.ok) {
             const guardArgs = {
               scope,
@@ -899,6 +935,11 @@ export function createLoader({ store, options = {} } = {}) {
               input: rewritten.body.input,
               rawInput: original.input,
             }
+            const onComplete = deferredSseRecovery
+              ? (payload) => {
+                  if (payload) silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: response.status })
+                }
+              : undefined
             if (silentFollowup.shouldObserve(guardArgs)) {
               return silentFollowup.wrapResponse({
                 response: inspected.response,
@@ -911,7 +952,11 @@ export function createLoader({ store, options = {} } = {}) {
                 body: rewritten.body,
                 getAuth,
                 args: guardArgs,
+                onComplete,
               })
+            }
+            if (deferredSseRecovery) {
+              return observeSseCompletion(inspected.response, { onFinish: onComplete })
             }
           }
           return inspected.response

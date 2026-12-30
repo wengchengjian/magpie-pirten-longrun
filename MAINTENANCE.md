@@ -9,7 +9,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | npm 包名 | `magpie-pirten-longrun` |
-| 当前版本 | `0.1.13` |
+| 当前版本 | `0.1.14` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,16 +17,18 @@
 
 ```text
 分支        fix/issue-7-guardian-review（本地工作区含 v0.1.13 task-runner 原项目提交/锁/台账）
-版本        0.1.13
-本批新增    scripts/task-runner.mjs 原项目自动提交/跨进程仓库锁/跨轮台账去重 · scripts/pirten-quality.mjs 质量接口 · src/browser-local-storage.mjs 浏览器凭据只读解析 · src/proxy.mjs 共享代理 · src/silent-followup.mjs 质量守卫结构化日志
+版本        0.1.14
+本批新增    src/silent-followup.mjs · src/loader.mjs · src/stream.mjs · src/continuity.mjs 安全策略 403 分类与 busy 持续顺延 · 既有 task-runner 原项目提交/锁/台账改动保留
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 12 个 |
-| `tests/` | 13 个 / 358 条（`node --test` 全过） |
+| `tests/` | 13 个 / 370 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 42 条 |
+| AGENTS-REFERENCE.md 坑表 | 43 条 |
+
+本批（`0.1.14`）修复质量守卫单会话安全策略 `403` 被当作账号认证熔断、并误清空同账号待发队列的问题，同时把持续 busy 的固定退避取消改为指数退避持续顺延并设置 30 分钟等待上限；保留原有 `429` 冷却、认证 `401/403` 熔断、会话更新取消与账号恢复规则。新增 `tests/silent-followup.test.mjs` 六条回归用例及 `tests/continuity.test.mjs` 安全策略文案识别用例。
 
 本批（`0.1.13`）扩展 `scripts/task-runner.mjs`：新增 `--commit-changes` / `commitChanges` 原项目原地提交，强制 `verifyCmd`、干净工作区与 HEAD 基线，只在验证与适用远程质量通过后，仅允许源码与测试目录夹具/快照，用临时 Git 索引从验证快照重建树并比对摘要/树，再以 `commit-tree` + `update-ref` CAS 提交并记录 `commitBefore`/`commitAfter`/`commitStatus`，不自动 push；提交后索引同步失败仍保留实际 `commitAfter`。新增校验 git `origin` 的仓库身份（含相对本地 remote）、唯一候选票据跨进程锁（回收同机死 PID 与超时异机租约）、状态文件锁、持久 `--repo-ledger`（按工作区基目录共享，`baseDir` 在 git 工作区时移到 `~/.codex/task-runner/<hash>`）和同批/跨轮同仓去重，失败只允许同状态同任务续跑；状态/报告默认按清单路径或发现预设/模型隔离；远程歧义或超时在自动提交模式下记为 `deferred` 并保留现场，待核或远端失败重试必须保留 `--verify-session` 与原模型；GitHub 搜索和本地扫描会跳过台账已占用仓库。同步 `pirten-quality` 协调技能为原项目目录串行提交、跨轮唯一仓库与跨进程锁口径。
 

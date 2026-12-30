@@ -289,6 +289,10 @@ test("CLI 参数构建、session id 解析与失败分类", () => {
   assert.equal(classifyFailure({ timedOut: true }), "timeout")
   assert.equal(classifyFailure({ stderr: "last status: 429 Too Many Requests" }), "rate_limit")
   assert.equal(classifyFailure({ stderr: "401 Unauthorized" }), "auth_error")
+  assert.equal(
+    classifyFailure({ stderr: "ERROR: unexpected status 403 Forbidden: Magpie Pirten 长程 LongRun: 该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）" }),
+    "safety_policy",
+  )
   assert.equal(classifyFailure({ stderr: "syntax error" }), "error")
 
   const cli = parseCliArgs([
@@ -1537,13 +1541,15 @@ test("持有仓库锁的进程退出后，等待者能清理失效锁并接管",
   assert.equal(result.done, 1)
 })
 
-test("429 限流退避重试成功，401/403 鉴权错误立即熔断后续任务", async () => {
+test("429 退避只在当前任务内重试，401/403 与安全策略失败不影响其他任务", async () => {
   const dir = await mkdtemp(join(tmpdir(), "task-runner-err-"))
   const repoA = join(dir, "repo-a")
   const repoB = join(dir, "repo-b")
+  const repoC = join(dir, "repo-c")
   try {
     await mkdir(repoA, { recursive: true })
     await mkdir(repoB, { recursive: true })
+    await mkdir(repoC, { recursive: true })
 
     // 429 retry
     let attempts = 0
@@ -1565,47 +1571,79 @@ test("429 限流退避重试成功，401/403 鉴权错误立即熔断后续任�
     assert.equal(rlRes.done, 1)
     assert.equal(attempts, 2)
 
-    // 401 fast abort
-    const { tasks: authTasks } = parseManifest({
+    // 单任务 401 只失败自己，后续任务继续执行
+    const { tasks: isolatedTasks } = parseManifest({
       tasks: [
         { id: "auth-1", cwd: repoA, prompt: "first" },
         { id: "auth-2", cwd: repoB, prompt: "second" },
       ],
     })
-    let authCalls = 0
+    const isolatedCalls = []
     const authRes = await runTasks({
-      tasks: authTasks,
+      tasks: isolatedTasks,
       apply: true,
       concurrency: 1,
-      execRunner: async () => {
-        authCalls++
-        return { status: 1, stdout: "", stderr: "401 Unauthorized" }
+      execRunner: async (_bin, _args, { cwd }) => {
+        isolatedCalls.push(cwd)
+        if (cwd === repoA) return { status: 1, stdout: "", stderr: "401 Unauthorized" }
+        return { status: 0, stdout: "session id: 01a2c0d0-3333-7b50-bc49-7a5d9227f823\n", stderr: "" }
       },
       diffReader: () => "",
     })
-    assert.equal(authRes.abortedAuth, true)
-    assert.equal(authCalls, 1)
+    assert.equal(authRes.abortedAuth, undefined)
     assert.equal(authRes.failed, 1)
-    assert.ok(authRes.skipped.some((s) => s.id === "auth-2" && /auth error/i.test(s.reason)))
+    assert.equal(authRes.done, 1)
+    assert.deepEqual(isolatedCalls, [repoA, repoB])
 
-    // A 在 429 冷却期间遇到 B 触发的鉴权熔断，醒来后不能重试
+    // 单任务 429 冷却期间，另一任务仍正常执行
     const calls = []
     const concurrentRes = await runTasks({
-      tasks: authTasks,
+      tasks: parseManifest({
+        tasks: [
+          { id: "rl-a", cwd: repoA, prompt: "retry" },
+          { id: "rl-b", cwd: repoB, prompt: "second" },
+          { id: "rl-c", cwd: repoC, prompt: "third" },
+        ],
+      }).tasks,
       apply: true,
-      concurrency: 2,
+      concurrency: 3,
       cooldownMs: 25,
       maxRetries: 1,
       execRunner: async (_bin, _args, { cwd }) => {
         calls.push(cwd)
-        if (cwd === repoA) return { status: 1, stdout: "", stderr: "429 Too Many Requests" }
-        await new Promise((resolve) => setImmediate(resolve))
-        return { status: 1, stdout: "", stderr: "403 Forbidden" }
+        const count = calls.filter((item) => item === cwd).length
+        if (cwd === repoA && count === 1) return { status: 1, stdout: "", stderr: "429 Too Many Requests" }
+        if (cwd === repoB) return { status: 1, stdout: "", stderr: "403 Forbidden" }
+        return { status: 0, stdout: "session id: 01a2c0d0-3333-7b50-bc49-7a5d9227f823\n", stderr: "" }
       },
       diffReader: () => "",
     })
-    assert.equal(concurrentRes.abortedAuth, true)
-    assert.deepEqual(calls, [repoA, repoB])
+    assert.equal(concurrentRes.abortedAuth, undefined)
+    assert.equal(concurrentRes.done, 2)
+    assert.equal(concurrentRes.failed, 1)
+    assert.equal(calls.filter((item) => item === repoA).length, 2)
+    assert.equal(calls.filter((item) => item === repoC).length, 1)
+
+    // 安全策略 403 只失败当前任务，其他任务不受影响
+    const policyRes = await runTasks({
+      tasks: isolatedTasks,
+      apply: true,
+      concurrency: 1,
+      execRunner: async (_bin, _args, { cwd }) => {
+        if (cwd === repoA) {
+          return {
+            status: 1,
+            stdout: "",
+            stderr: "ERROR: unexpected status 403 Forbidden: Magpie Pirten 长程 LongRun: 该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）",
+          }
+        }
+        return { status: 0, stdout: "session id: 01a2c0d0-3333-7b50-bc49-7a5d9227f823\n", stderr: "" }
+      },
+      diffReader: () => "",
+    })
+    assert.equal(policyRes.failed, 1)
+    assert.equal(policyRes.done, 1)
+    assert.equal(policyRes.abortedAuth, undefined)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -2420,6 +2458,259 @@ test("质量续审提示包含独立检查目标且质量门可在 15 轮前自�
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("远程质量轮数不足时自动同会话续审、重跑验收并受续审上限约束", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-remote-continue-"))
+  const repo = join(dir, "repo")
+  const sessionId = "01a2c0d0-dddd-7b50-bc49-7a5d9227f823"
+  const model = "pirten-longrun/gpt-6.3-astra"
+  const finishedTimes = ["2026-12-30T03:00:00.000Z", "2026-12-30T03:01:00.000Z"]
+  const pendingShort = () => ({
+    ok: false,
+    applicable: true,
+    status: "pending",
+    verdict: "pending",
+    record: {
+      verdict: "pending",
+      assistantTurns: 14,
+      reasonCode: "short_trajectory",
+      reasonHint: "当前助手已完成 14 轮，至少需要 15 轮。",
+    },
+    reasons: ["remote quality record is still pending for session completion"],
+  })
+  try {
+    await mkdir(repo, { recursive: true })
+    const calls = []
+    let inspections = 0
+    let remoteCalls = 0
+    let shellCalls = 0
+    const shortState = join(dir, "remote-short-state.json")
+    const passed = await runTasks({
+      tasks: parseManifest({
+        tasks: [{ id: "remote-short", cwd: repo, prompt: "审查", verifyCmd: "npm test", model }],
+      }).tasks,
+      stateFile: shortState,
+      apply: true,
+      maxQualityContinuations: 2,
+      execRunner: async (_bin, args) => {
+        calls.push(args)
+        return { status: 0, stdout: `session id: ${sessionId}\n`, stderr: "" }
+      },
+      shellRunner: async () => {
+        shellCalls++
+        return { status: 0, stdout: "ok" }
+      },
+      sessionInspector: async (id) => {
+        assert.equal(id, sessionId)
+        inspections++
+        return {
+          ok: true,
+          userTurns: 2,
+          meaningfulUserTurns: 2,
+          assistantTurns: 14 + inspections,
+          toolCalls: 1,
+          status: "complete",
+          finishedAt: finishedTimes[Math.min(inspections - 1, 1)],
+          reasons: [],
+        }
+      },
+      remoteQualityInspector: async ({ sessionId: id, quality }) => {
+        assert.equal(id, sessionId)
+        const index = remoteCalls++
+        assert.equal(quality.finishedAt, finishedTimes[index])
+        if (index === 0) return pendingShort()
+        return {
+          ok: true,
+          applicable: true,
+          status: "pass",
+          verdict: "pass",
+          record: { verdict: "pass", assistantTurns: 15 },
+          reasons: [],
+        }
+      },
+      diffReader: () => "",
+    })
+    assert.equal(passed.done, 1)
+    assert.equal(passed.failed, 0)
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1][0], "exec")
+    assert.equal(calls[1][1], "resume")
+    assert.equal(calls[1][2], sessionId)
+    assert.match(calls[1].at(-1), /\[task-runner 续审 1\]/)
+    assert.match(calls[1].at(-1), /不要.*修改文件/)
+    assert.equal(shellCalls, 2)
+    assert.equal(inspections, 2)
+    assert.equal(remoteCalls, 2)
+    const saved = loadState(shortState).tasks["remote-short"]
+    assert.equal(saved.qualityContinuations.length, 1)
+    assert.equal(saved.quality.finishedAt, finishedTimes[1])
+    assert.equal(saved.remoteQuality.status, "pass")
+
+    let cappedExecCalls = 0
+    const cappedState = join(dir, "remote-capped-state.json")
+    const capped = await runTasks({
+      tasks: parseManifest({
+        tasks: [{ id: "remote-short", cwd: repo, prompt: "审查", model }],
+      }).tasks,
+      stateFile: cappedState,
+      apply: true,
+      maxQualityContinuations: 1,
+      execRunner: async () => {
+        cappedExecCalls++
+        return { status: 0, stdout: `session id: ${sessionId}\n`, stderr: "" }
+      },
+      sessionInspector: async () => ({
+        ok: true,
+        userTurns: 2,
+        meaningfulUserTurns: 2,
+        assistantTurns: 15,
+        toolCalls: 1,
+        status: "complete",
+        finishedAt: "2026-12-30T03:02:00.000Z",
+        reasons: [],
+      }),
+      remoteQualityInspector: async () => pendingShort(),
+      diffReader: () => "",
+    })
+    assert.equal(capped.failed, 1)
+    assert.equal(cappedExecCalls, 2)
+    const cappedRecord = loadState(cappedState).tasks["remote-short"]
+    assert.equal(cappedRecord.qualityContinuations.length, 1)
+    assert.match(cappedRecord.error, /remote quality check failed/)
+
+    const nonShortState = join(dir, "remote-nonshort-state.json")
+    let nonShortCalls = 0
+    const nonShort = await runTasks({
+      tasks: parseManifest({
+        tasks: [{ id: "remote-nonshort", cwd: repo, prompt: "审查", model }],
+      }).tasks,
+      stateFile: nonShortState,
+      apply: true,
+      maxQualityContinuations: 5,
+      execRunner: async () => {
+        nonShortCalls++
+        return { status: 0, stdout: `session id: ${sessionId}\n`, stderr: "" }
+      },
+      sessionInspector: async () => ({
+        ok: true,
+        userTurns: 2,
+        meaningfulUserTurns: 2,
+        assistantTurns: 15,
+        toolCalls: 1,
+        status: "complete",
+        finishedAt: "2026-12-30T03:03:00.000Z",
+        reasons: [],
+      }),
+      remoteQualityInspector: async () => ({
+        ok: false,
+        applicable: true,
+        status: "pending",
+        verdict: "pending",
+        record: { verdict: "pending", assistantTurns: 15, reasonCode: "few_user_turns" },
+        reasons: ["remote quality record is still pending for session completion"],
+      }),
+      diffReader: () => "",
+    })
+    assert.equal(nonShort.failed, 1)
+    assert.equal(nonShortCalls, 1)
+    assert.equal(loadState(nonShortState).tasks["remote-nonshort"].qualityContinuations.length, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("工程任务远程轮数不足时自动补审并在复验通过后提交", async (context) => {
+  const cwd = await mkdtemp(join(tmpdir(), "task-runner-engineering-continue-"))
+  context.after(() => rm(cwd, { recursive: true, force: true }))
+  const before = await initGitRepo(cwd)
+  const stateFile = join(cwd, ".git", "state.json")
+  const ledger = join(cwd, ".git", "repo-ledger.json")
+  const sessionId = "01a2c0d0-eeee-7b50-bc49-7a5d9227f823"
+  const finishedTimes = ["2026-12-30T04:00:00.000Z", "2026-12-30T04:01:00.000Z"]
+  const tasks = buildPresetTasks(
+    [{ name: "app", stack: "node", cwd, verifyCmd: "npm test", commit: before }],
+    { preset: "engineering", cliDefaults: { commitChanges: true } },
+  )
+  let shellCalls = 0
+  let inspections = 0
+  let remoteCalls = 0
+  const result = await runTasks({
+    tasks,
+    stateFile,
+    repoLedgerFile: ledger,
+    apply: true,
+    commitChanges: true,
+    maxQualityContinuations: 2,
+    execRunner: async (_bin, args) => {
+      if (args[1] !== "resume") {
+        await writeFile(join(cwd, "app.test.js"), "assert.equal(1, 1)\n")
+      } else if (args.at(-1).includes("[task-runner 续审")) {
+        assert.match(args.at(-1), /只读检查|只读工具|不要.*修改文件/)
+      } else {
+        await writeFile(join(cwd, "app.js"), "export const value = 1\n")
+      }
+      return { status: 0, stdout: `session id: ${sessionId}\n`, stderr: "" }
+    },
+    shellRunner: async () => {
+      shellCalls++
+      if (shellCalls === 1) return { status: 0, stdout: "baseline ok" }
+      if (shellCalls === 2) return { status: 1, stdout: "regression failed" }
+      return { status: 0, stdout: "all green" }
+    },
+    sessionInspector: async () => {
+      inspections++
+      return {
+        ok: true,
+        userTurns: 2,
+        meaningfulUserTurns: 2,
+        assistantTurns: 14 + inspections,
+        toolCalls: 1,
+        status: "complete",
+        finishedAt: finishedTimes[Math.min(inspections - 1, 1)],
+        reasons: [],
+      }
+    },
+    remoteQualityInspector: async ({ quality }) => {
+      const index = remoteCalls++
+      assert.equal(quality.finishedAt, finishedTimes[index])
+      if (index === 0) {
+        return {
+          ok: false,
+          applicable: true,
+          status: "pending",
+          verdict: "pending",
+          record: {
+            verdict: "pending",
+            assistantTurns: 14,
+            reasonCode: "short_trajectory",
+            reasonHint: "当前助手已完成 14 轮，至少需要 15 轮。",
+          },
+          reasons: ["remote quality record is still pending for session completion"],
+        }
+      }
+      return {
+        ok: true,
+        applicable: true,
+        status: "pass",
+        verdict: "pass",
+        record: { verdict: "pass", assistantTurns: 15 },
+        reasons: [],
+      }
+    },
+    diffReader: () => "",
+  })
+  assert.equal(result.done, 1, loadState(stateFile).tasks[tasks[0].id].error)
+  assert.equal(result.failed, 0)
+  assert.equal(shellCalls, 4)
+  assert.equal(inspections, 2)
+  assert.equal(remoteCalls, 2)
+  assert.notEqual(git(cwd, "rev-parse", "HEAD"), before)
+  assert.equal(git(cwd, "status", "--porcelain"), "")
+  const record = loadState(stateFile).tasks[tasks[0].id]
+  assert.equal(record.qualityContinuations.length, 1)
+  assert.equal(record.remoteQuality.status, "pass")
+  assert.equal(record.commitStatus, "committed")
 })
 
 test("Pirten 明确远程失败才阻断，匹配异常告警不覆盖已完成会话", async () => {

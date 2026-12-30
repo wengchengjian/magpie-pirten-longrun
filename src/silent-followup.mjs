@@ -1,10 +1,12 @@
 import { countModelTurns, isRealUserMessage } from "./continuation.mjs"
+import { isSafetyPolicyBlock } from "./continuity.mjs"
 
 const MAX_TRACKED_SCOPES = 1024
 const MAX_TRACKED_ACCOUNTS = 256
 const MAX_OBSERVED_SSE_BYTES = 256 * 1024
 const MAX_ASSISTANTS_BEFORE_FOLLOWUP = 98
-const MAX_BUSY_DEFERRALS = 6
+const MAX_BUSY_DELAY_MS = 60_000
+const MAX_BUSY_WAIT_MS = 30 * 60_000
 const MAX_COOLDOWN_DEFERRALS = 1
 const DEFAULT_COOLDOWN_MS = 60_000
 const DEFAULT_MAX_COOLDOWN_MS = 300_000
@@ -377,14 +379,16 @@ export function createSilentFollowupScheduler({
     return row
   }
 
-  const recordUpstreamOutcome = (accountKey, { status, retryAfter, networkError } = {}) => {
+  const recordUpstreamOutcome = (accountKey, { status, retryAfter, networkError, errorText } = {}) => {
     if (!accountKey) return
     const currentNow = now()
     const code = Number(status)
     if (!networkError && Number.isFinite(code) && code >= 200 && code < 300) {
+      if (String(errorText ?? "").trim()) return
       if (accountHealth.delete(accountKey)) emit("account_recovered", { accountKey, status: code })
       return
     }
+    if (code === 403 && isSafetyPolicyBlock(errorText)) return
     const health = getHealth(accountKey)
     const wasTripped = health.tripped
     if (code === 401 || code === 403) {
@@ -516,11 +520,15 @@ export function createSilentFollowupScheduler({
         return
       }
       if (activeRequests > 0 || activeStreams > 0) {
-        if (busyDeferrals < MAX_BUSY_DEFERRALS) {
-          scheduleSend(ctx, completedOutput, busyDeferrals + 1, cooldownDeferrals)
-        } else {
+        if (ctx.busyDeadlineMs === null) ctx.busyDeadlineMs = now() + MAX_BUSY_WAIT_MS
+        const remainingMs = ctx.busyDeadlineMs - now()
+        if (remainingMs <= 0) {
           emit("cancelled", decisionFields(ctx.decision, { reason: "busy" }))
+          return
         }
+        const baseDelay = Math.max(10, Math.min(idleMs, 5_000))
+        const delayMs = Math.min(MAX_BUSY_DELAY_MS, remainingMs, baseDelay * (2 ** Math.min(busyDeferrals, 16)))
+        scheduleSend(ctx, completedOutput, busyDeferrals + 1, cooldownDeferrals, delayMs)
         return
       }
       dispatchQueue = dispatchQueue
@@ -586,10 +594,16 @@ export function createSilentFollowupScheduler({
     timers.set(ctx.scope, { timer, accountKey: ctx.accountKey, decision: ctx.decision })
   }
 
-  const wrapResponse = ({ response, contentType, scope, accountKey, alias, url, headers, body, getAuth, args }) => {
+  const wrapResponse = ({
+    response, contentType, scope, accountKey, alias, url, headers, body, getAuth, args, onComplete,
+  }) => {
     const epoch = scopeEpoch.get(scope) ?? 0
-    const ctx = { scope, accountKey, epoch, alias, url, headers: new Headers(headers), body, getAuth, decision: null }
+    const ctx = {
+      scope, accountKey, epoch, alias, url, headers: new Headers(headers), body, getAuth, decision: null,
+      busyDeadlineMs: null,
+    }
     const onFinish = (payload) => {
+      try { onComplete?.(payload) } catch {}
       if (disposed || scopeEpoch.get(scope) !== epoch) return
       const output = extractCompletedFinalOutput(payload)
       if (!output) return

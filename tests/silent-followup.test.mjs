@@ -8,6 +8,7 @@ import { createAliasStore } from "../src/continuity.mjs"
 import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER } from "../src/continuation.mjs"
 import { createLoader } from "../src/loader.mjs"
 import {
+  createSilentFollowupScheduler,
   countRealUserTurns,
   extractCompletedFinalOutput,
   isSubagentLike,
@@ -600,6 +601,61 @@ test("多个子代理同时收尾时串行排队发送静默补轮次，不并�
   })
 })
 
+test("前一条静默补轮次仍在流式读取时，不会提前发出下一条补轮次", async () => {
+  await withLoader({ silentFollowupMode: "subagent", silentFollowupIdleMs: 25 }, async ({ fetch, guardEvents }) => {
+    let inFlightFollowups = 0
+    let maxConcurrentFollowups = 0
+    let completedFollowups = 0
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") {
+        inFlightFollowups++
+        maxConcurrentFollowups = Math.max(maxConcurrentFollowups, inFlightFollowups)
+        await sleep(45)
+        inFlightFollowups--
+        completedFollowups++
+        return sseResponse([
+          ["response.created", { response: { id: "resp_follow", status: "in_progress", output: [] } }],
+          ["response.completed", {
+            response: {
+              id: "resp_follow",
+              status: "completed",
+              output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "复核完成。" }] }],
+            },
+          }],
+        ])
+      }
+      return sseResponse([
+        ["response.created", { response: { id: "resp_main", status: "in_progress", output: [] } }],
+        ["response.completed", {
+          response: {
+            id: "resp_main",
+            status: "completed",
+            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "主任务完成。" }] }],
+          },
+        }],
+      ])
+    }
+
+    const first = await sendRequest(
+      fetch,
+      makeToolHistory(14),
+      { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "stream-1" },
+    )
+    await first.text()
+    const second = await sendRequest(
+      fetch,
+      makeToolHistory(14),
+      { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "stream-2" },
+    )
+    await second.text()
+
+    assert.equal(await waitFor(() => completedFollowups === 2, 2000), true)
+    assert.equal(maxConcurrentFollowups, 1)
+    assert.equal(guardEvents.some((event) => event.action === "deferred" && event.reason === "busy"), true)
+  })
+})
+
 test("parseRetryAfterMs 支持秒数、HTTP 日期与上限钳制", () => {
   assert.equal(parseRetryAfterMs("30"), 30_000)
   assert.equal(parseRetryAfterMs("9999"), 600_000)
@@ -753,4 +809,325 @@ test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间
     globalThis.fetch = originalFetch
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("持续 busy 超过旧退避上限后仍会顺延并在前台请求结束后补发", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_000_000 })
+  const guardEvents = []
+  const dispatched = []
+  const scheduler = createSilentFollowupScheduler({
+    mode: "all",
+    idleMs: 10,
+    minAssistants: 14,
+    prompts: [FIXED_PROMPT],
+    dispatch: async (request) => {
+      dispatched.push(request)
+      return { ok: true, status: 200 }
+    },
+    onEvent: (event) => guardEvents.push(event),
+  })
+  const releaseForeground = scheduler.beginRequest("busy-foreground")
+  const releaseCompletedResponse = scheduler.beginRequest("eligible-followup")
+  const input = makeToolHistory(14)
+  const completed = {
+    status: "completed",
+    output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+  }
+  scheduler.wrapResponse({
+    response: { clone: () => ({ json: async () => completed }) },
+    contentType: "application/json",
+    scope: "eligible-followup",
+    accountKey: "account-test",
+    alias: "alias-test",
+    url: ENDPOINT,
+    headers: {},
+    body: { input },
+    getAuth: async () => ({}),
+    args: { scope: "eligible-followup", accountKey: "account-test", source: {}, input, rawInput: input },
+  })
+  releaseCompletedResponse()
+  for (let attempt = 0; attempt < 10 && !guardEvents.some((event) => event.action === "scheduled"); attempt++) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.equal(guardEvents.some((event) => event.action === "scheduled"), true)
+
+  context.mock.timers.tick(10)
+  for (let index = 0; index < 15; index++) context.mock.timers.tick(60_000)
+  assert.equal(guardEvents.some((event) => event.action === "cancelled"), false)
+  assert.ok(guardEvents.filter((event) => event.action === "deferred" && event.reason === "busy").length >= 2)
+  assert.equal(guardEvents.some((event) => event.action === "deferred" && event.delayMs === 60_000), true)
+
+  releaseForeground()
+  context.mock.timers.tick(60_000)
+  await scheduler.flushQueue()
+  assert.equal(dispatched.length, 1)
+  assert.equal(guardEvents.at(-1).action, "sent")
+  scheduler.dispose()
+  context.mock.timers.reset()
+})
+
+test("busy 等待超过 30 分钟上限后取消，避免异常流让定时器永久悬挂", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_000_000 })
+  const guardEvents = []
+  const scheduler = createSilentFollowupScheduler({
+    mode: "all",
+    idleMs: 10,
+    minAssistants: 14,
+    prompts: [FIXED_PROMPT],
+    dispatch: async () => ({ ok: true, status: 200 }),
+    onEvent: (event) => guardEvents.push(event),
+  })
+  const releaseForeground = scheduler.beginRequest("busy-foreground")
+  const releaseCompletedResponse = scheduler.beginRequest("eligible-followup")
+  const input = makeToolHistory(14)
+  const completed = {
+    status: "completed",
+    output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+  }
+  scheduler.wrapResponse({
+    response: { clone: () => ({ json: async () => completed }) },
+    contentType: "application/json",
+    scope: "eligible-followup",
+    accountKey: "account-test",
+    alias: "alias-test",
+    url: ENDPOINT,
+    headers: {},
+    body: { input },
+    getAuth: async () => ({}),
+    args: { scope: "eligible-followup", accountKey: "account-test", source: {}, input, rawInput: input },
+  })
+  releaseCompletedResponse()
+  for (let attempt = 0; attempt < 10 && !guardEvents.some((event) => event.action === "scheduled"); attempt++) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  context.mock.timers.tick(10)
+  context.mock.timers.tick(30 * 60_000 + 60_000)
+  assert.equal(guardEvents.some((event) => event.action === "cancelled" && event.reason === "busy"), true)
+  releaseForeground()
+  scheduler.dispose()
+  context.mock.timers.reset()
+})
+
+test("403 单会话安全策略屏蔽不触发账号熔断，也不取消已调度的静默补发", async () => {
+  const policyBlock = "Magpie Pirten 长程 LongRun: 该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）"
+  await withLoader({ silentFollowupMode: "subagent", silentFollowupIdleMs: 70 }, async ({ fetch, guardEvents }) => {
+    let blockNext = false
+    let followups = 0
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (blockNext) {
+        blockNext = false
+        return Response.json({ error: { type: "invalid_request_error", message: policyBlock } }, { status: 403 })
+      }
+      if (body.tool_choice === "none") {
+        followups++
+        return Response.json({
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "复核完成。" }] }],
+        })
+      }
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+
+    await sendRequest(
+      fetch,
+      makeToolHistory(14),
+      { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "policy-1" },
+      { stream: false },
+    )
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "scheduled")), true)
+
+    blockNext = true
+    const rejected = await sendRequest(fetch, makeToolHistory(2), { "session-id": "policy-blocked" }, { stream: false })
+    assert.equal(rejected.status, 403)
+    assert.match(await rejected.text(), /安全策略屏蔽/)
+
+    assert.equal(await waitFor(() => followups === 1), true)
+    assert.equal(guardEvents.some((event) => event.action === "account_blocked"), false)
+    assert.equal(guardEvents.some((event) => event.action === "cancelled" && event.reason === "account_blocked"), false)
+    assert.equal(guardEvents.some((event) => event.action === "sent"), true)
+  })
+})
+
+test("认证类 403 仍触发账号熔断，安全策略 403 不改变账号健康状态", () => {
+  const guardEvents = []
+  const scheduler = createSilentFollowupScheduler({
+    mode: "all",
+    dispatch: async () => ({ ok: true, status: 200 }),
+    onEvent: (event) => guardEvents.push(event),
+  })
+  scheduler.recordUpstreamOutcome("policy-account", {
+    status: 403,
+    errorText: "该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）",
+  })
+  scheduler.recordUpstreamOutcome("auth-account", { status: 403, errorText: "Forbidden" })
+  assert.equal(guardEvents.filter((event) => event.action === "account_blocked").length, 1)
+  assert.equal(guardEvents.find((event) => event.action === "account_blocked").accountKey, "auth-account")
+  scheduler.dispose()
+})
+
+test("HTTP 200 流错误事件不会误报账号恢复或清掉既有冷却", () => {
+  const guardEvents = []
+  const scheduler = createSilentFollowupScheduler({
+    mode: "all",
+    dispatch: async () => ({ ok: true, status: 200 }),
+    onEvent: (event) => guardEvents.push(event),
+  })
+  scheduler.recordUpstreamOutcome("account-200-error", { status: 429 })
+  scheduler.recordUpstreamOutcome("account-200-error", {
+    status: 200,
+    errorText: "OpenAI 判这条请求有安全风险，已退回。",
+  })
+  assert.equal(guardEvents.filter((event) => event.action === "account_cooldown").length, 1)
+  assert.equal(guardEvents.some((event) => event.action === "account_recovered"), false)
+  assert.ok(scheduler.accountState("account-200-error").cooldownUntil > Date.now())
+  scheduler.dispose()
+})
+
+test("晚到的 HTTP 200 SSE 错误不会在宽限返回时清掉账号冷却", async () => {
+  await withLoader({ silentFollowupMode: "subagent", silentFollowupIdleMs: 30 }, async ({ fetch, guardEvents }) => {
+    const encoder = new TextEncoder()
+    let fetchCount = 0
+    globalThis.fetch = async () => {
+      if (fetchCount++ === 0) {
+        return Response.json({ error: { message: "rate limited" } }, {
+          status: 429,
+          headers: { "retry-after": "60" },
+        })
+      }
+      let timer
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            'event: response.created\ndata: {"type":"response.created","response":{"output":[]}}\n\n',
+          ))
+          timer = setTimeout(() => {
+            controller.enqueue(encoder.encode(
+              'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"message":"OpenAI 判这条请求有安全风险，已退回。"}}}\n\n',
+            ))
+            controller.close()
+          }, 200)
+        },
+        cancel() { clearTimeout(timer) },
+      })
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream; charset=utf-8" },
+      })
+    }
+
+    const limited = await sendRequest(fetch, makeToolHistory(2), { "session-id": "late-error-1" }, { stream: false })
+    assert.equal(limited.status, 429)
+    assert.equal(guardEvents.some((event) => event.action === "account_cooldown"), true)
+
+    const late = await sendRequest(fetch, makeToolHistory(2), { "session-id": "late-error-2" })
+    assert.equal(late.status, 200)
+    await late.text()
+    assert.equal(guardEvents.some((event) => event.action === "account_recovered"), false)
+  })
+})
+
+test("静默补发收到 HTTP 200 SSE 错误时记录失败且不误清账号冷却", async () => {
+  await withLoader({
+    silentFollowupMode: "subagent",
+    silentFollowupIdleMs: 60,
+    silentFollowupCooldownMs: 20,
+  }, async ({ fetch, guardEvents }) => {
+    const encoder = new TextEncoder()
+    let foregroundCalls = 0
+    let followupCalls = 0
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") {
+        followupCalls++
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(
+              'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"message":"OpenAI 判这条请求有安全风险，已退回。"}}}\n\n',
+            ))
+            controller.close()
+          },
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        })
+      }
+      foregroundCalls++
+      if (foregroundCalls === 2) {
+        return Response.json({ error: { message: "rate limited" } }, { status: 429 })
+      }
+      return sseResponse([
+        ["response.created", { response: { id: "resp_silent", status: "in_progress", output: [] } }],
+        ["response.completed", {
+          response: {
+            id: "resp_silent",
+            status: "completed",
+            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+          },
+        }],
+      ])
+    }
+
+    const eligible = await sendRequest(
+      fetch,
+      makeToolHistory(14),
+      { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "sse-error-1" },
+    )
+    await eligible.text()
+    assert.equal(guardEvents.some((event) => event.action === "scheduled"), true)
+
+    const limited = await sendRequest(fetch, makeToolHistory(2), { "session-id": "ssr-limited" }, { stream: false })
+    assert.equal(limited.status, 429)
+    assert.equal(guardEvents.some((event) => event.action === "account_cooldown"), true)
+
+    assert.equal(await waitFor(() => followupCalls === 1), true)
+    assert.equal(guardEvents.some((event) => event.action === "failed"), true)
+    assert.equal(guardEvents.some((event) => event.action === "sent"), false)
+    assert.equal(guardEvents.some((event) => event.action === "account_recovered"), false)
+  })
+})
+
+test("静默补发自身遇到安全策略 403 只记为失败，不触发账号熔断或阻塞后续补发", async () => {
+  const policyBlock = "OpenAI 判这条请求有安全风险，已退回。改一下提示词再发，或者新开会话；不影响你的其他会话。"
+  await withLoader({ silentFollowupMode: "subagent", silentFollowupIdleMs: 30 }, async ({ fetch, guardEvents }) => {
+    let blockNextFollowup = true
+    let sent = 0
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") {
+        if (blockNextFollowup) {
+          blockNextFollowup = false
+          return Response.json({ error: { type: "invalid_request_error", message: policyBlock } }, { status: 403 })
+        }
+        sent++
+      }
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+
+    await sendRequest(
+      fetch,
+      makeToolHistory(14),
+      { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "policy-dispatch-1" },
+      { stream: false },
+    )
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "failed")), true)
+    assert.equal(guardEvents.some((event) => event.action === "account_blocked"), false)
+    assert.equal(guardEvents.find((event) => event.action === "failed").status, 403)
+
+    await sendRequest(
+      fetch,
+      makeToolHistory(14),
+      { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "policy-dispatch-2" },
+      { stream: false },
+    )
+    assert.equal(await waitFor(() => sent === 1), true)
+    assert.equal(guardEvents.some((event) => event.action === "sent"), true)
+  })
 })

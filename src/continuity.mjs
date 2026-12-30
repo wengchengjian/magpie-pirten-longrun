@@ -13,6 +13,7 @@ export const VAULT_INVALID_RE = /invalid_vault_reference|历史上下文引用�
 export const COMPACTION_UNSUPPORTED_RE = /本站不支持上下文压缩|不支持上下文压缩|context\s+compaction.{0,32}(?:not\s+supported|unsupported)|compaction.{0,16}(?:not\s+supported|unsupported)/i
 export const REASONING_INCOMPLETE_RE = /incomplete reasoning settings|encrypted reasoning data needed|reasoning settings are unsupported/i
 export const SENSITIVE_BLOCKED_RE = /检测到请求包含疑似真实密钥|疑似真实密钥|疑似真实(?:凭据|私钥)|当前请求包含接口认证头代码|接口认证头代码|认证头代码|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|authentication header.{0,16}(?:blocked|rejected)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
+export const SAFETY_POLICY_BLOCK_RE = /(?:该会话|当前会话).{0,12}(?:安全策略|安全政策).{0,12}(?:屏蔽|拦截|拒绝)|(?:OpenAI\s*)?判这条请求有安全风险|安全风险.{0,16}(?:已)?退回|session_blocked_by_cyber_policy/i
 export const MAX_SESSIONS = 1024
 const STATE_TTL_MS = 24 * 60 * 60 * 1000
 const LOCK_STALE_MS = 30 * 1000
@@ -478,6 +479,10 @@ export function classifyLimit(message, code) {
   if (TURN_LIMIT_RE.test(text)) return "turn_100"
   if (CONTEXT_LIMIT_RE.test(text)) return "context_250k"
   return null
+}
+
+export function isSafetyPolicyBlock(message) {
+  return SAFETY_POLICY_BLOCK_RE.test(typeof message === "string" ? message : "")
 }
 
 function decode(buffer) {
