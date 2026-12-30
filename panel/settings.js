@@ -3,12 +3,20 @@ const fields = settings.elements
 const save = document.querySelector("button")
 const feedback = document.querySelector("output")
 const compressionStatus = document.querySelector("#compressionStatus")
-const compressionFields = [fields.compactionMode, fields.compactionModel, fields.customModel]
+const routingSettings = document.querySelector("#routingSettings")
+const routingChoices = document.querySelector("#routingChoices")
+const compressionFields = [fields.compactionMode, fields.compactionModel, fields.customModel, fields.routingModel]
+const modelReference = /^[^/\s]+(?:\/[^/\s]+)+$/
+const routingReference = /^(?:group\/[^/\s]+|auto\/[^/\s]+(?:\/[^/\s]+)*)$/
+const routingGroupOption = "routing-group"
+const unsafeRoutingLabel = /[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g
+const unsafeRoutingId = /[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff<>]/g
 const defaults = values()
 let initial
 let nextSaveAt = 0
 let saveTimer
 let saving = false
+let confirmedRoutingModel = ""
 
 function parseProfilesText(raw) {
   const text = String(raw || "").trim()
@@ -67,9 +75,11 @@ function sameValue(a, b) {
 }
 
 function values() {
+  const selected = fields.compactionModel.value
   const out = {
     compactionMode: fields.compactionMode.value,
-    compactionModel: fields.compactionModel.value || fields.customModel.value.trim(),
+    compactionModel: selected === routingGroupOption ? fields.routingModel.value.trim()
+      : selected || fields.customModel.value.trim(),
     silentFollowupMode: fields.silentFollowupMode.value,
     silentFollowupIdleMs: Math.round(fields.silentFollowupIdleMs.valueAsNumber * 1000),
     silentFollowupMinAssistants: fields.silentFollowupMinAssistants.valueAsNumber,
@@ -99,6 +109,9 @@ function update() {
   fields.compactionModel.disabled = fields.compactionMode.value === "local"
   fields.customModel.hidden = Boolean(fields.compactionModel.value)
   fields.customModel.disabled = fields.compactionModel.disabled || fields.customModel.hidden
+  routingSettings.hidden = fields.compactionModel.disabled || fields.compactionModel.value !== routingGroupOption
+  fields.routingModel.disabled = routingSettings.hidden
+  fields.routingChoice.disabled = fields.routingModel.disabled || routingChoices.hidden
   const guardOff = fields.silentFollowupMode.value === "off"
   fields.silentFollowupIdleMs.disabled = guardOff
   fields.silentFollowupMinAssistants.disabled = guardOff
@@ -114,42 +127,176 @@ function update() {
 
 function display(options) {
   fields.customModel.value = ""
+  fields.routingModel.value = ""
+  resetRoutingChoices()
   for (const key of Object.keys(defaults)) {
     const field = fields[key]
     if (!field) continue
-    const value = options[key] ?? defaults[key]
+    const rawValue = options[key] ?? defaults[key]
     if (key === "accountProfiles") {
-      field.value = formatProfilesText(value)
+      field.value = formatProfilesText(rawValue)
       continue
     }
     if (key === "strictAccountBinding") {
-      field.value = value === false ? "false" : "true"
+      field.value = rawValue === false ? "false" : "true"
       continue
     }
-    const text = String(value).trim()
-    field.value = text
-    if (key === "compactionModel" && !field.value) {
+    const value = String(rawValue).trim()
+    field.value = value
+    if (key === "compactionModel" && isSafeRoutingReference(value)) {
+      field.value = routingGroupOption
+      fields.routingModel.value = value
+    } else if (key === "compactionModel" && !field.value) {
       field.value = ""
-      fields.customModel.value = text
+      fields.customModel.value = value
     }
     if (key === "silentFollowupIdleMs") field.value = Number(value) / 1000
-    if (key === "qualityRepairModel" && !field.value) field.value = "pirten-longrun/" + text
+    if (key === "qualityRepairModel" && !field.value) field.value = "pirten-longrun/" + value
   }
+  confirmedRoutingModel = fields.routingModel.value
   initial = values()
   settings.disabled = false
   update()
 }
 
-settings.addEventListener("input", update)
+settings.addEventListener("input", event => {
+  if (event.target === fields.routingModel) editRoutingModel()
+  else update()
+})
 settings.addEventListener("change", event => {
+  if (event.target === fields.routingModel) return
+  if (event.target === fields.routingChoice) {
+    if (!fields.routingChoice.value) return
+    fields.routingModel.value = fields.routingChoice.value
+    confirmedRoutingModel = fields.routingChoice.value
+  }
   update()
-  if (compressionFields.includes(event.target)) scheduleCompression(event.target === fields.compactionMode)
+  if (compressionFields.includes(event.target) || event.target === fields.routingChoice) {
+    scheduleCompression(event.target === fields.compactionMode)
+  }
 })
 save.addEventListener("click", () => persist(false))
+
+function editRoutingModel() {
+  clearTimeout(saveTimer)
+  fields.routingChoice.value = ""
+  compressionStatus.textContent = "离开输入框后自动保存路由组。"
+  update()
+}
+
+fields.routingModel.addEventListener("blur", () => {
+  if (fields.routingModel.disabled) return
+  const ref = fields.routingModel.value.trim()
+  if (ref === confirmedRoutingModel && !Object.keys(changes(true)).length) return
+  confirmedRoutingModel = ref
+  scheduleCompression()
+})
+
+function resetRoutingChoices() {
+  fields.routingChoice.replaceChildren()
+  fields.routingChoice.value = ""
+  routingChoices.hidden = true
+}
+
+function routingChoiceLabel(name, id) {
+  const label = String(name ?? "").replace(unsafeRoutingLabel, "").trim().slice(0, 200)
+  return label && label !== id ? label + " (" + id + ")" : id
+}
+
+function isSafeRoutingReference(value) {
+  const ref = String(value ?? "").trim()
+  return routingReference.test(ref) && ref.replace(unsafeRoutingId, "") === ref
+}
+
+function routingToken(value) {
+  const token = String(value ?? "").trim()
+    .replace(/^[`"'([{<]+/, "")
+    .replace(/[`"')\]}>.,;]+$/, "")
+  return isSafeRoutingReference(token) ? token : ""
+}
+
+function addModelCatalog(catalog, groups) {
+  const entries = Array.isArray(catalog) ? catalog
+    : Array.isArray(catalog?.data) ? catalog.data
+      : []
+  for (const model of entries) {
+    const id = routingToken(model?.id)
+    if (!id) continue
+    const name = model?.display_name ?? model?.name
+    groups.set(id, routingChoiceLabel(name, id))
+  }
+}
+
+function routingIdInTextLine(line) {
+  const clean = line.replace(/\x1b\[[0-9;]*m/g, "").trim()
+  if (!clean) return ""
+  const withoutBullet = clean.replace(/^[-*]\s+/, "")
+  const first = withoutBullet.match(/^\S+/)?.[0]
+  const direct = routingToken(first)
+  if (direct) return direct
+  for (const column of withoutBullet.split(/\s{2,}|\t/)) {
+    const id = routingToken(column)
+    if (id) return id
+  }
+  return ""
+}
+
+function pastedRoutingGroups(text) {
+  const groups = new Map()
+  if (text.startsWith("{") || text.startsWith("[")) {
+    let catalog
+    try { catalog = JSON.parse(text) } catch { return groups }
+    if (catalog?.magpie === "routing-group" && catalog.version === 1) {
+      const id = catalog.group?.id
+      if (typeof id === "string" && /^[^/\s]+$/.test(id)) {
+        const ref = "group/" + id
+        if (isSafeRoutingReference(ref)) groups.set(ref, routingChoiceLabel(catalog.group?.name, ref))
+      }
+      return groups
+    }
+    addModelCatalog(catalog, groups)
+  } else {
+    // magpie models puts the ID in its first column. magpie groups puts it in
+    // its second column, before the member list; its notes have no column break.
+    for (const line of text.split(/\r?\n/)) {
+      const id = routingIdInTextLine(line)
+      if (id) groups.set(id, id)
+    }
+  }
+  return groups
+}
+
+fields.routingModel.addEventListener("paste", event => {
+  const raw = event.clipboardData?.getData("text/plain") ?? ""
+  const text = raw.replace(/\x1b\[[0-9;]*m/g, "").trim()
+  if (!text) return
+  if (isSafeRoutingReference(text)) {
+    event.preventDefault()
+    fields.routingModel.value = text
+    editRoutingModel()
+    return
+  }
+  if (!text.startsWith("{") && !text.startsWith("[") && !/\s/.test(text)) return
+  event.preventDefault()
+  fields.routingModel.value = confirmedRoutingModel
+  const groups = pastedRoutingGroups(text)
+  fields.routingChoice.replaceChildren(new Option("请选择路由组…", ""))
+  for (const [id, label] of groups) fields.routingChoice.add(new Option(label, id))
+  routingChoices.hidden = groups.size === 0
+  update()
+  compressionStatus.textContent = groups.size > 0
+    ? "请选择要用于模型压缩的路由组。"
+    : "粘贴的内容里没有可用的路由组 ID。"
+})
 
 function scheduleCompression(modeChanged = false) {
   clearTimeout(saveTimer)
   if (saving) return
+  if (!fields.routingModel.disabled && fields.routingModel.value.trim() !== confirmedRoutingModel) return
+  if (!fields.routingModel.disabled && !fields.routingModel.value.trim()) {
+    compressionStatus.textContent = "请填写或选择路由组 ID。"
+    return
+  }
   if (!fields.customModel.disabled && !fields.customModel.value.trim()) {
     compressionStatus.textContent = "请输入自定义模型，离开输入框后自动保存。"
     return
@@ -170,6 +317,7 @@ async function writeOptions(patch) {
 }
 
 async function persist(compressionOnly) {
+  if (compressionOnly && !fields.routingModel.disabled && fields.routingModel.value.trim() !== confirmedRoutingModel) return
   const status = compressionOnly ? compressionStatus : feedback
   for (const field of compressionOnly ? compressionFields : fields) {
     if (!field.reportValidity()) {
@@ -178,7 +326,15 @@ async function persist(compressionOnly) {
     }
   }
   const model = values().compactionModel
-  if (!fields.customModel.disabled && (!/^[^/\s]+(?:\/[^/\s]+)+$/.test(model)
+  const routingInputActive = !fields.routingModel.disabled
+  const routingModel = /^(?:group|auto)\//.test(model)
+  if ((routingInputActive || routingModel) && !isSafeRoutingReference(model)) {
+    status.textContent = "请填写完整的 Magpie 路由组 ID（group/… 或 auto/…）。"
+    const target = routingInputActive ? fields.routingModel : fields.customModel
+    if (!compressionOnly) target.focus()
+    return
+  }
+  if (!fields.customModel.disabled && (!modelReference.test(model)
     || /^(pirten|pirten-2|pirten-longrun)\//.test(model))) {
     status.textContent = "请填写非 Pirten 的压缩模型，格式为 供应商 ID/模型 ID。"
     fields.customModel.focus()
@@ -230,7 +386,9 @@ async function persist(compressionOnly) {
       display(saved)
       feedback.textContent = "已保存"
     }
-    if (patch.compactionMode) compressionStatus.textContent = "压缩设置已保存。"
+    if (patch.compactionMode && (fields.routingModel.disabled || fields.routingModel.value.trim() === confirmedRoutingModel)) {
+      compressionStatus.textContent = "压缩设置已保存。"
+    }
     if (Object.keys(changes(true)).length) scheduleCompression()
   } catch (error) {
     saving = false
