@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LongRun 设置</title>
   <script src="_magpie/bridge.js"></script>
+  <script src="routing-groups.js" defer></script>
   <script src="settings.js" defer></script>
   <style>
     body {
@@ -101,7 +102,9 @@
         <label id="routingChoices" hidden>从列表选择
           <select name="routingChoice" disabled></select>
         </label>
-        <p id="routingHint">填写完整 ID，或粘贴 <code>magpie groups</code> 的输出再选择。如果组内包含 Pirten provider，摘要也会发送给该成员。请只选择确认不含 Pirten 的组。</p>
+        <p id="routingCatalogStatus" role="status" aria-live="polite"></p>
+        <button type="button" id="routingRefresh" disabled>刷新路由组列表</button>
+        <p id="routingHint">也可以填写完整 ID，或粘贴 <code>magpie groups</code>、<code>magpie models</code> 的输出或模型列表 JSON。若组内包含 Pirten provider，摘要也会发送给该成员。请只选择确认不含 Pirten 的组。</p>
       </div>
       <p class="model-only">上下文会发送给所选模型或路由组成员。失败时改用本地摘要。</p>
     </section>
