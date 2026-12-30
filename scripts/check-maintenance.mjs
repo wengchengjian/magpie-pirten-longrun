@@ -98,7 +98,8 @@ if (changedSince.length > 0) {
 // ── ⑤ CHANGELOG 有没有当前版本这一节 ─────────────────────────────────
 
 const changelog = existsSync(join(ROOT, "CHANGELOG.md")) ? readFileSync(join(ROOT, "CHANGELOG.md"), "utf8") : ""
-ok(changelog.includes(version),
+const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+ok(new RegExp(`^##\\s+v?${escapedVersion}\\b`, "m").test(changelog),
    `CHANGELOG 有 ${version} 这一节`,
    "没有更新日志 ⇒ 用户不知道升上去改了什么，出问题也没法回滚到「哪个版本是好的」",
    `在 CHANGELOG.md 顶部加「## ${version} — <日期>」一节`)
@@ -150,7 +151,7 @@ if (changelog) {
 
   // 当前版本是 fail（这次发布就不完整），历史欠账是 warn（列出来，但不堵门）
   const nowMissing = noTag.includes(version)
-  warn(!nowMissing,
+  ok(!nowMissing,
        `当前版本 ${version} 在 CHANGELOG 与 tag 之间对得上`,
        `CHANGELOG 写了 ${version} 但 tag 列表里没有 —— 用户看 Release 是空的`,
        `git tag v${version} && git push origin v${version}`)

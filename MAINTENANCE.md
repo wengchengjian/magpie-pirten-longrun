@@ -9,24 +9,24 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release（不发布 npm） |
-| 当前版本 | `0.1.15` |
+| 当前版本 | `0.1.16` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-30）
 
 ```text
-分支        fix/template-placeholders-v0.1.15
-版本        0.1.15
-本批新增    src/continuation.mjs 客户端模板占位符中和 · src/continuity.mjs 占位符 400 识别与每日额度零点 resets_at · src/stream.mjs 429 响应补充 · task-runner 与编排工作流优雅停止
+分支        fix/issue-15-sensitive-session-v0.1.16
+版本        0.1.16
+本批新增    issue #15 会话级敏感拦截 400 识别与有上限轮换恢复 · 多账号严格绑定（strictAccountBinding / accountProfiles） · 全仓代码/脚本/文档审查与性能/功能缺陷修复（Zstd 真实帧解析、LevelDB 索引跳块与断尾恢复、大流 SSE 终结事件保护、Windows `.cmd` 去 DEP0190 改写、切片 DP 预计算与单遍解析、task-runner 结算耗时与删文件摘要修复、quality-repair 干跑防越锁写盘与锁重试、release/check/privacy-scan 与文档同步）
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 12 个 |
-| `tests/` | 13 个 / 381 条（`node --test` 全过） |
+| `src/` 模块 | 13 个 |
+| `tests/` | 14 个 / 404 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 46 条 |
+| AGENTS-REFERENCE.md 坑表 | 47 条 |
 
 本批（`0.1.15`）修复 Codex 提示词中的客户端模板变量 `{{plugin_id}}` / `{{connector_id}}` 被 Pirten 误判为脱敏占位符并返回 400 的问题：出站前中和非 Magpie 原生的双花括号模板变量，同时保留 Magpie 原生占位符，并识别该 400 文案为 `sensitive_blocked`。同时为 Pirten“今日免费额度已用完，北京时间零点恢复”的 429 错误补充下一次北京时间 00:00 的 `resets_at`，让 Magpie 按真实重置时间冷却并在零点解除提示；普通 429 原样透传。新增 `tests/continuation.test.mjs`、`tests/continuity.test.mjs` 与 `tests/plugin.test.mjs` 回归用例。`task-runner` 与 `pirten-quality` 编排工作流新增优雅停止：`stop.request` 传播到 `--stop-file`，停止后续派发、自动补位和下一轮，已启动任务走完复核、验收、质量门与适用自动提交，并写回 `stopped_gracefully` 与未启动任务审计。
 

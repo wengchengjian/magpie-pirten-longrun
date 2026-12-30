@@ -174,7 +174,7 @@ function readBlock(buffer, offset, size) {
   return decompressBlock(content, compression)
 }
 
-export function readTableEntries(buffer) {
+export function readTableEntries(buffer, { targetKeys = null } = {}) {
   if (buffer.length < 48 || !buffer.subarray(buffer.length - 8).equals(TABLE_MAGIC)) {
     throw new Error("invalid LevelDB table")
   }
@@ -184,21 +184,33 @@ export function readTableEntries(buffer) {
   const [indexOffset, afterIndexOffset] = readVarint(buffer, afterMetaSize)
   const [indexSize] = readVarint(buffer, afterIndexOffset)
   const indexEntries = parseBlockEntries(readBlock(buffer, indexOffset, indexSize))
+  let minTarget = null
+  let maxTarget = null
+  if (Array.isArray(targetKeys) && targetKeys.length > 0) {
+    const sorted = [...targetKeys].sort(Buffer.compare)
+    minTarget = sorted[0]
+    maxTarget = sorted[sorted.length - 1]
+  }
   const entries = []
   for (const indexEntry of indexEntries) {
+    const sepUserKey = indexEntry.key.length >= 8 ? indexEntry.key.subarray(0, indexEntry.key.length - 8) : null
+    if (minTarget && sepUserKey && Buffer.compare(sepUserKey, minTarget) < 0) continue
     const [blockOffset, afterBlockOffset] = readVarint(indexEntry.value, 0)
     const [blockSize] = readVarint(indexEntry.value, afterBlockOffset)
     const dataEntries = parseBlockEntries(readBlock(buffer, blockOffset, blockSize))
     for (const entry of dataEntries) {
       if (entry.key.length < 8) continue
+      const userKey = entry.key.subarray(0, entry.key.length - 8)
+      if (targetKeys && !targetKeys.some((target) => userKey.equals(target))) continue
       const tag = entry.key.readBigUInt64LE(entry.key.length - 8)
       entries.push({
-        key: entry.key.subarray(0, entry.key.length - 8),
+        key: userKey,
         value: entry.value,
         seq: Number(tag >> 8n),
         type: Number(tag & 0xffn),
       })
     }
+    if (maxTarget && sepUserKey && Buffer.compare(sepUserKey, maxTarget) > 0) break
   }
   return entries
 }
@@ -211,7 +223,14 @@ function parseWriteBatch(batch) {
   let position = 12
   for (let index = 0; index < count && position < batch.length; index++) {
     const tag = batch[position++]
-    const [keyLength, afterKeyLength] = readVarint(batch, position, 5)
+    if (position >= batch.length) break
+    let keyLength
+    let afterKeyLength
+    try {
+      ;[keyLength, afterKeyLength] = readVarint(batch, position, 5)
+    } catch {
+      break
+    }
     position = afterKeyLength
     if (position + keyLength > batch.length) break
     const key = batch.subarray(position, position + keyLength)
@@ -222,7 +241,13 @@ function parseWriteBatch(batch) {
     }
     if (tag !== 1) break
     if (position >= batch.length) break
-    const [valueLength, afterValueLength] = readVarint(batch, position, 5)
+    let valueLength
+    let afterValueLength
+    try {
+      ;[valueLength, afterValueLength] = readVarint(batch, position, 5)
+    } catch {
+      break
+    }
     position = afterValueLength
     if (position + valueLength > batch.length) break
     const value = batch.subarray(position, position + valueLength)
@@ -237,14 +262,15 @@ export function readLogEntries(buffer) {
   let position = 0
   let pending = []
   const emit = (batch) => {
-    entries.push(...parseWriteBatch(batch))
+    try {
+      entries.push(...parseWriteBatch(batch))
+    } catch {}
   }
   while (position < buffer.length) {
     const offsetInBlock = position % LOG_BLOCK_SIZE
     const remaining = LOG_BLOCK_SIZE - offsetInBlock
     if (remaining < 7) {
       position += remaining
-      pending = []
       continue
     }
     if (position + 7 > buffer.length) break
@@ -283,22 +309,27 @@ export function readLogEntries(buffer) {
 }
 
 function decodeLocalStorageValue(value) {
-  if (value.length >= 2 && value[0] === 0x01) return value.subarray(1).toString("utf8")
-  if (value.length >= 2 && value[0] === 0x00) return value.subarray(1).toString("utf16le")
+  if (value.length >= 1 && value[0] === 0x01) return value.subarray(1).toString("latin1")
+  if (value.length >= 1 && value[0] === 0x00) return value.subarray(1).toString("utf16le")
   return value.toString("utf8")
 }
 
 function parseJwtClaims(token) {
   const parts = String(token || "").split(".")
-  if (parts.length < 2) return { iat: 0, exp: 0 }
+  if (parts.length < 2) return { iat: 0, exp: 0, userId: "" }
   try {
     const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"))
+    const rawUserId = payload?.user_id ?? payload?.userId ?? payload?.uid ?? payload?.sub
+    const userId = rawUserId !== undefined && rawUserId !== null && String(rawUserId).trim()
+      ? String(rawUserId).trim()
+      : ""
     return {
       iat: Number(payload?.iat) || 0,
       exp: Number(payload?.exp) || 0,
+      userId,
     }
   } catch {
-    return { iat: 0, exp: 0 }
+    return { iat: 0, exp: 0, userId: "" }
   }
 }
 
@@ -354,7 +385,7 @@ function latestLocalStorageValue(leveldbDir, targets) {
     }
     let entries
     try {
-      entries = file.endsWith(".ldb") ? readTableEntries(buffer) : readLogEntries(buffer)
+      entries = file.endsWith(".ldb") ? readTableEntries(buffer, { targetKeys: targets }) : readLogEntries(buffer)
     } catch {
       continue
     }
@@ -368,13 +399,23 @@ function latestLocalStorageValue(leveldbDir, targets) {
   return latest
 }
 
-export function readBrowserAuthToken({
+function matchesBrowserProfile(browser, profile, filter) {
+  const target = String(filter || "").trim().toLowerCase()
+  if (!target) return true
+  const profileLower = String(profile || "").toLowerCase()
+  const qualified = `${String(browser || "").toLowerCase()}/${profileLower}`
+  const prefixed = `browser:${qualified}`
+  return target === profileLower || target === qualified || target === prefixed
+}
+
+export function readAllBrowserAuthTokens({
   origin = "https://free.pirten.com",
   key = "auth_token",
   roots = null,
   platform = process.platform,
   env = process.env,
   now = Date.now(),
+  browserProfile = "",
 } = {}) {
   const targets = [
     Buffer.from(`_${origin}\x00\x01${key}`, "utf8"),
@@ -386,12 +427,14 @@ export function readBrowserAuthToken({
     const version = readBrowserVersion(root)
     const userAgent = buildBrowserUserAgent({ browser, version, platform })
     for (const profile of profileRoots(root)) {
+      if (!matchesBrowserProfile(browser, profile, browserProfile)) continue
       const leveldbDir = join(root, profile, "Local Storage", "leveldb")
       const latest = latestLocalStorageValue(leveldbDir, targets)
       if (!latest || latest.type !== 1 || !latest.value?.length) continue
       const token = decodeLocalStorageValue(latest.value).trim()
       if (!token) continue
       const claims = parseJwtClaims(token)
+      const expired = Boolean(claims.exp && claims.exp * 1000 <= now)
       candidates.push({
         token,
         browser,
@@ -401,17 +444,32 @@ export function readBrowserAuthToken({
         source: `browser:${browser}/${profile}`,
         iat: claims.iat,
         exp: claims.exp,
+        userId: claims.userId || null,
+        expired,
         expiresAt: claims.exp ? new Date(claims.exp * 1000).toISOString() : null,
         file: latest.file,
         seq: latest.seq,
       })
     }
   }
-  if (!candidates.length) return null
-  const notExpired = candidates.filter((candidate) => !candidate.exp || candidate.exp * 1000 > now)
-  const pool = notExpired.length ? notExpired : candidates
-  pool.sort((left, right) => (right.iat - left.iat) || (right.seq - left.seq))
-  return pool[0]
+  if (!candidates.length) return []
+  candidates.sort((left, right) =>
+    Number(left.expired) - Number(right.expired)
+    || (right.iat - left.iat)
+    || (right.seq - left.seq),
+  )
+  const deduped = []
+  const seenTokens = new Set()
+  for (const candidate of candidates) {
+    if (seenTokens.has(candidate.token)) continue
+    seenTokens.add(candidate.token)
+    deduped.push(candidate)
+  }
+  return deduped
+}
+
+export function readBrowserAuthToken(options = {}) {
+  return readAllBrowserAuthTokens(options)[0] ?? null
 }
 
 export function detectBrowserUserAgent({

@@ -81,7 +81,7 @@ for (const rel of files) {
   const lines = src.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (line.length > 4000) continue;
+    if (!line) continue;
     for (const [name, re] of RULES) {
       re.lastIndex = 0;
       let m;
@@ -91,7 +91,7 @@ for (const rel of files) {
         if (name === "邮箱（非占位）" && (MAIL_OK.test(hit) || ALLOW.includes(hit))) continue;
         if (name === "内网 IP" && IP_OK.test(hit)) continue;
         if (name === "本机用户目录") {
-          const seg = (hit.split(/Users[\\/]{1,2}/)[1] ?? "").split(/[\\/]/)[0];
+          const seg = (hit.split(/Users[\\/]{1,4}/)[1] ?? "").split(/[\\/]/)[0];
           if (/^(?:<|\$|%|x|u|user|username|you|me|someone|placeholder)/i.test(seg)) continue;
         }
         if (name === "GitHub token" && /abcdefgh|123456|example/i.test(hit)) continue;

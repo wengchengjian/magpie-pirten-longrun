@@ -17,6 +17,8 @@ import {
   readWorkBuddyRollout,
   readZCodeDb,
   RESUMABLE_CLIENTS,
+  scanOtherAgentNormalized,
+  summarizeClaudeLikeRollout,
   SUPPORTED_CLIENTS,
 } from "../src/agent-sessions.mjs"
 import {
@@ -589,6 +591,89 @@ test("多 Agent 中 stop_reason=max_tokens 或 finish=length 的截断回复不�
     ]))
     const res = runSlices(["--claude-home", claudeHome], { stdout: () => {} })
     assert.equal(res.summary.slices, 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test("decompressZstdFrames 解析真实帧边界，载荷含 Zstd 魔数字节也不会截断", () => {
+  if (typeof zlib.zstdCompressSync !== "function") return
+  const payload = Buffer.concat([
+    Buffer.from("A"),
+    Buffer.from([0x28, 0xb5, 0x2f, 0xfd]),
+    Buffer.from("B"),
+    Buffer.from([0x28, 0xb5, 0x2f, 0xfd]),
+    Buffer.from("C\n"),
+  ])
+  // Level 0 / uncompressed-like or compressed frame containing magic bytes
+  const frame1 = zlib.zstdCompressSync(payload)
+  const frame2 = zlib.zstdCompressSync(Buffer.from("second-frame\n"))
+  // Also inject a skippable frame (magic 0x184D2A50, size 4, payload 4 bytes) between frames
+  const skippable = Buffer.alloc(12)
+  skippable.writeUInt32LE(0x184d2a50, 0)
+  skippable.writeUInt32LE(4, 4)
+  skippable.write("SKIP", 8, "ascii")
+  const combined = Buffer.concat([frame1, skippable, frame2])
+  assert.equal(decompressZstdFrames(combined), payload.toString("utf8") + "second-frame\n")
+  assert.equal(decompressZstdFrames(combined, { maxFrames: 1 }), payload.toString("utf8"))
+})
+
+test("summarizeClaudeLikeRollout 合并同 id 多行流式消息，且工具调用后崩溃不会伪造 task_complete", () => {
+  const { dir, cleanup } = makeTempDir("agent-stream-merge-")
+  const claudeHome = join(dir, "claude")
+  const proj = join(claudeHome, "projects", "c#-app")
+  mkdirSync(proj, { recursive: true })
+  const sid = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+  const file = join(proj, `${sid}.jsonl`)
+  try {
+    writeFileSync(file, jsonl([
+      { type: "user", timestamp: "2026-12-29T10:00:00.000Z", sessionId: sid, isSidechain: false, message: { role: "user", content: "检查流式合并" } },
+      { type: "assistant", timestamp: "2026-12-29T10:00:01.000Z", sessionId: sid, isSidechain: false, message: { id: "m1", role: "assistant", model: "pirten-longrun/gpt-6.3-astra", stop_reason: null, content: [{ type: "thinking", thinking: "先看文件" }] } },
+      { type: "assistant", timestamp: "2026-12-29T10:00:02.000Z", sessionId: sid, isSidechain: false, message: { id: "m1", role: "assistant", model: "pirten-longrun/gpt-6.3-astra", stop_reason: null, content: [{ type: "text", text: "第一段分析" }] } },
+      { type: "assistant", timestamp: "2026-12-29T10:00:03.000Z", sessionId: sid, isSidechain: false, message: { id: "m1", role: "assistant", model: "pirten-longrun/gpt-6.3-astra", stop_reason: "end_turn", content: [{ type: "text", text: "第二段结论" }] } },
+      { type: "user", timestamp: "2026-12-29T10:01:00.000Z", sessionId: sid, isSidechain: false, message: { role: "user", content: "执行一次工具然后模拟崩溃" } },
+      { type: "assistant", timestamp: "2026-12-29T10:01:01.000Z", sessionId: sid, isSidechain: false, message: { id: "m2", role: "assistant", model: "pirten-longrun/gpt-6.3-astra", stop_reason: "tool_use", content: [{ type: "text", text: "我先运行检查" }, { type: "tool_use", id: "call_1", name: "Bash", input: { command: "echo ok" } }] } },
+      { type: "user", timestamp: "2026-12-29T10:01:02.000Z", sessionId: sid, isSidechain: false, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "ok" }] } },
+    ]))
+    const summary = summarizeClaudeLikeRollout(file, "claude")
+    assert.equal(summary.assistantTurns, 2)
+    const firstAsst = summary.events.find((e) => e.role === "assistant")
+    assert.equal(firstAsst.text, "第一段分析\n第二段结论")
+    assert.equal(summary.taskCompletes[0].lastAgentLength, "第一段分析\n第二段结论".length)
+
+    // Path containing '#' is preserved cleanly in relativeFile and post-tool crash emits no false task_complete
+    const normalized = scanOtherAgentNormalized({ claude: claudeHome }, ["claude"])
+    assert.equal(normalized.length, 1)
+    assert.ok(normalized[0].relativeFile.includes("c#-app/"))
+    const completes = normalized[0].rows.filter((r) => r.type === "event_msg" && r.payload?.type === "task_complete")
+    assert.equal(completes.length, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test("DSH 中断轮次清空挂起工具调用，不影响后续正常轮次闭合", () => {
+  const { dir, cleanup } = makeTempDir("agent-dsh-abort-")
+  const dshDir = join(dir, "sessions", "dsh-sess-1")
+  mkdirSync(dshDir, { recursive: true })
+  const file = join(dshDir, "session.v4.jsonl")
+  try {
+    writeFileSync(file, jsonl([
+      { type: "session", id: "dsh-sess-1", createdAt: "2026-12-29T10:00:00.000Z", cwd: "/repo" },
+      { type: "turn/start", time: "2026-12-29T10:00:01.000Z" },
+      { type: "user/message", time: "2026-12-29T10:00:01.000Z", data: { source: { kind: "user" }, content: "中断前任务" } },
+      { type: "tool/call", time: "2026-12-29T10:00:02.000Z", data: { callId: "aborted_call", name: "shell", arguments: "{}" } },
+      { type: "turn/end", time: "2026-12-29T10:00:03.000Z", data: { reason: { kind: "aborted" } } },
+      { type: "turn/start", time: "2026-12-29T10:01:00.000Z" },
+      { type: "user/message", time: "2026-12-29T10:01:00.000Z", data: { source: { kind: "user" }, content: "重新执行的正常任务" } },
+      { type: "assistant/message", time: "2026-12-29T10:01:02.000Z", data: { message: { content: [{ type: "text", text: "已完成修复。" }] } } },
+      { type: "turn/end", time: "2026-12-29T10:01:03.000Z", data: { reason: { kind: "completed" } } },
+    ]))
+    const parsed = readDshRollout(file)
+    assert.equal(parsed.summary.unmatchedToolCalls, 1)
+    const completes = parsed.normalized.rows.filter((r) => r.type === "event_msg" && r.payload?.type === "task_complete")
+    assert.equal(completes.length, 1)
+    assert.equal(completes[0].payload.last_agent_message, "已完成修复。")
   } finally {
     cleanup()
   }

@@ -21,7 +21,7 @@
 - **账号与登录**：`authorize()` 立即返回且零出站；网络请求放 `loader`。`refresh` 返回合并结果并串行。按账号落盘，禁止模块级 per-account 状态。`accountId` 只放显示名，内部 ID 放 `uid`。凭据种类按 cached → metadata → shape 判断。
 - **请求与错误**：模型级错误返回 403 / 404，不要用 401；每个错误出口带 `status`、`code` 和有信息量的 `message`；上游请求显式带官方客户端 UA；不要读干响应流，原样交回 `Response`。
 - **选项与邀请**：选项 `placement: "top"`，使用点实时读 `magpie.option()`。邀请登录的 `prompts` 非空；按稳定 `uid` 存码，保留 `latest` / 指定 uid / `manual` 原值；`authorize()` 零出站。
-- **流与压缩**：流超时、重放、取消参考 `src/stream-reader.mjs`；非流折叠丢弃无名 tool_call，整轮只有它才报 `502`。
+- **流与压缩**：流超时、重放、取消参考 `src/stream.mjs`；非流折叠丢弃无名 tool_call，整轮只有它才报 `502`。
 - **构建与发布**：改代码必须 bump `version`（同版本重打包命中 bun 缓存）。分支是测试版通道，`main` 是稳定版通道，不直推 `main`；按 [UPDATING.md](./UPDATING.md) 发布。
 - **隐私与交付**：不要写 magpie 缓存；提交 / 推送前运行 `node scripts/privacy-scan.mjs`（0 处才通过）。已 push 过的凭证 / PII 必须轮换并重写历史。
 - 每条规则的症状、判据和例外见 [AGENTS-REFERENCE.md 第二节](./AGENTS-REFERENCE.md#二会静默出错的坑)；改代码前按需查对应条目。

@@ -7,6 +7,7 @@ import { join } from "node:path"
 import {
   browserRoots,
   buildBrowserUserAgent,
+  readAllBrowserAuthTokens,
   readBrowserAuthToken,
   readLogEntries,
   readTableEntries,
@@ -14,11 +15,14 @@ import {
 } from "../src/browser-local-storage.mjs"
 import {
   checkRemoteQuality,
+  correlateAccountsFromUsage,
   fetchPirtenQuality,
   fetchQuality,
   matchRemoteQualityRecord,
   parseCliArgs,
+  resolveAllPirtenAuthTokens,
   resolvePirtenAuthToken,
+  resolveProfileForKey,
   runCli,
 } from "../scripts/pirten-quality.mjs"
 import { inspectSessionRows } from "../scripts/quality-slices.mjs"
@@ -1001,5 +1005,243 @@ test("pirten-quality --session 读取最终 task_complete 并在坏令牌文件�
     ], { stdout: () => {} }), /task_complete/)
   } finally {
     await rm(home, { recursive: true, force: true })
+  }
+})
+
+test("LocalStorage 空串值不会误解为有效 token，截断尾批不丢弃前置记录，且支持 data.records", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-ls-edge-"))
+  try {
+    const leveldb = join(dir, "Chrome", "Default", "Local Storage", "leveldb")
+    await mkdir(leveldb, { recursive: true })
+    const key = Buffer.from("_https://free.pirten.com\x00\x01auth_token", "utf8")
+
+    // 1. Valid batch followed by a truncated trailing WriteBatch (13 bytes: seq+count+tag, missing varint)
+    const validBatch = Buffer.concat([
+      Buffer.alloc(8), // seq 0
+      Buffer.from([1, 0, 0, 0]), // count 1
+      Buffer.from([1]), // Put
+      Buffer.from(encodeVarint(key.length)),
+      key,
+      Buffer.from(encodeVarint(1)),
+      Buffer.from([0x01]), // empty Latin-1 string ""
+    ])
+    const truncatedBatch = Buffer.concat([
+      Buffer.from([2, 0, 0, 0, 0, 0, 0, 0]),
+      Buffer.from([1, 0, 0, 0]),
+      Buffer.from([1]), // tag with no keyLength varint
+    ])
+    const makeRecord = (type, payload) => {
+      const hdr = Buffer.alloc(7)
+      hdr.writeUInt16LE(payload.length, 4)
+      hdr[6] = type
+      return Buffer.concat([hdr, payload])
+    }
+    const logBuf = Buffer.concat([makeRecord(1, validBatch), makeRecord(1, truncatedBatch)])
+    const entries = readLogEntries(logBuf)
+    assert.equal(entries.length, 1)
+
+    await writeFile(join(leveldb, "000001.log"), logBuf)
+    const token = readBrowserAuthToken({
+      roots: [{ browser: "Chrome", root: join(dir, "Chrome") }],
+      platform: "win32",
+    })
+    assert.equal(token, null)
+
+    // 2. Fragmented WAL record crossing a padded 32KB block boundary (remaining < 7 bytes)
+    const padSize = 32768 - 4
+    const firstPayload = validBatch.subarray(0, 8)
+    const lastPayload = validBatch.subarray(8)
+    const firstRec = makeRecord(2, firstPayload) // FIRST
+    const padFillerLen = padSize - firstRec.length - 7
+    const padRec = makeRecord(3, Buffer.alloc(padFillerLen)) // MIDDLE filler? Better: put full dummy record first to land near 32764
+    // Build: dummy FULL record that leaves exactly 4 bytes before 32768 after a FIRST record
+    const dummyTarget = 32768 - 4 - firstRec.length - 7
+    const dummyRec = makeRecord(1, Buffer.alloc(dummyTarget))
+    const fragLog = Buffer.concat([
+      dummyRec,
+      firstRec,
+      Buffer.alloc(4), // 4-byte block trailer (< 7 bytes)
+      makeRecord(4, lastPayload), // LAST in next block
+    ])
+    assert.equal(readLogEntries(fragLog).length, 1)
+    assert.ok(padRec.length > 0)
+
+    // 3. fetchPirtenQuality accepts `records` field in HTTP response
+    const report = await fetchPirtenQuality(
+      { authToken: "tok_test", proxy: "http://127.0.0.1:8080" },
+      async () => ({
+        status: 0,
+        httpStatus: 200,
+        stdout: JSON.stringify({ records: [{ id: "r1", recorded_at: "2026-12-30T00:00:00Z", verdict: "pass" }] }),
+        stderr: "",
+        error: null,
+        timedOut: false,
+      }),
+    )
+    assert.equal(report.records.length, 1)
+    assert.equal(report.records[0].id, "r1")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("多浏览器 Profile 发现、--browser-profile 筛选与 --all-accounts 聚合质量核对", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-multi-profile-"))
+  try {
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    const makeJwt = (sub, iat) => [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ sub, iat, exp: nowSeconds + 3600 })).toString("base64url"),
+      "sig",
+    ].join(".")
+    const tokenA = makeJwt("user-a", nowSeconds - 10)
+    const tokenB = makeJwt("user-b", nowSeconds - 20)
+
+    const writeProfileToken = async (profile, token) => {
+      const leveldb = join(dir, "Chrome", profile, "Local Storage", "leveldb")
+      await mkdir(leveldb, { recursive: true })
+      const key = Buffer.from("_https://free.pirten.com\x00\x01auth_token", "utf8")
+      const val = Buffer.concat([Buffer.from([0x01]), Buffer.from(token, "utf8")])
+      const batch = Buffer.concat([
+        Buffer.alloc(8),
+        Buffer.from([1, 0, 0, 0]),
+        Buffer.from([1]),
+        Buffer.from(encodeVarint(key.length)),
+        key,
+        Buffer.from(encodeVarint(val.length)),
+        val,
+      ])
+      const hdr = Buffer.alloc(7)
+      hdr.writeUInt16LE(batch.length, 4)
+      hdr[6] = 1
+      await writeFile(join(leveldb, "000001.log"), Buffer.concat([hdr, batch]))
+    }
+
+    await writeFile(join(dir, "Chrome", "Last Version"), "159.0.0.0").catch(async () => {
+      await mkdir(join(dir, "Chrome"), { recursive: true })
+      await writeFile(join(dir, "Chrome", "Last Version"), "159.0.0.0")
+    })
+    await writeProfileToken("Default", tokenA)
+    await writeProfileToken("Profile 1", tokenB)
+
+    const roots = [{ browser: "Chrome", root: join(dir, "Chrome") }]
+    const allTokens = readAllBrowserAuthTokens({ roots, platform: "win32", now: nowSeconds * 1000 })
+    assert.equal(allTokens.length, 2)
+    assert.equal(allTokens[0].profile, "Default")
+    assert.equal(allTokens[1].profile, "Profile 1")
+
+    const onlyP1 = resolvePirtenAuthToken({
+      browserRoots: roots,
+      browserProfile: "Profile 1",
+      env: {},
+      now: nowSeconds * 1000,
+    })
+    assert.equal(onlyP1.token, tokenB)
+    assert.equal(onlyP1.source, "browser:Chrome/Profile 1")
+
+    const resolvedAll = resolveAllPirtenAuthTokens({
+      browserRoots: roots,
+      allAccounts: true,
+      env: {},
+      now: nowSeconds * 1000,
+    })
+    assert.equal(resolvedAll.length, 2)
+
+    const mockReq = async (_url, { token }) => {
+      if (token === tokenA) {
+        return {
+          status: 0,
+          httpStatus: 200,
+          stdout: JSON.stringify({
+            summary: { passed: 2, judged: 2, failed: 0, in_progress: 0, pass_rate_pct: 100 },
+            recent: [{ recorded_at: "2026-12-30T01:00:00Z", verdict: "pass", user_turns: 2, assistant_turns: 16 }],
+          }),
+          stderr: "",
+          error: null,
+          timedOut: false,
+        }
+      }
+      return {
+        status: 0,
+        httpStatus: 200,
+        stdout: JSON.stringify({
+          summary: { passed: 1, judged: 2, failed: 1, in_progress: 0, pass_rate_pct: 50 },
+          recent: [{ recorded_at: "2026-12-30T02:00:00Z", verdict: "pass", user_turns: 3, assistant_turns: 20 }],
+        }),
+        stderr: "",
+        error: null,
+        timedOut: false,
+      }
+    }
+
+    const combined = await fetchPirtenQuality({
+      browserRoots: roots,
+      allAccounts: true,
+      env: {},
+      proxy: "http://127.0.0.1:8080",
+      now: nowSeconds * 1000,
+    }, mockReq)
+    assert.equal(combined.accounts.length, 2)
+    assert.equal(combined.records.length, 2)
+    assert.equal(combined.summary.passed, 3)
+    assert.equal(combined.summary.judged, 4)
+    assert.equal(combined.summary.pass_rate_pct, 75)
+
+    // checkRemoteQuality across all accounts matches the session from Profile 1 and reports accountSource
+    const matchB = await checkRemoteQuality({
+      finishedAt: "2026-12-30T02:00:00.500Z",
+      model: "pirten-longrun/gpt-6.3-astra",
+      browserRoots: roots,
+      allAccounts: true,
+      env: {},
+      proxy: "http://127.0.0.1:8080",
+      timeoutMs: 0,
+      now: () => nowSeconds * 1000,
+      request: mockReq,
+    })
+    assert.equal(matchB.ok, true)
+    assert.equal(matchB.status, "pass")
+    assert.equal(matchB.record.accountSource, "browser:Chrome/Profile 1")
+
+    const parsedCli = parseCliArgs([
+      "--all-accounts",
+      "--browser-profile", "Profile 1",
+      "--key", "182b",
+      "--map-accounts",
+      "--days", "7",
+      "--auth-token-file", "a.txt",
+      "--auth-token-file", "b.txt",
+    ])
+    assert.equal(parsedCli.allAccounts, true)
+    assert.equal(parsedCli.browserProfile, "Profile 1")
+    assert.equal(parsedCli.key, "182b")
+    assert.equal(parsedCli.mapAccounts, true)
+    assert.equal(parsedCli.days, 7)
+    assert.equal(parsedCli.authTokenFiles.length, 2)
+
+    assert.equal(
+      resolveProfileForKey("API key …182B", { accountProfiles: { "182b": "Chrome/Profile 3" } }).profile,
+      "Chrome/Profile 3",
+    )
+    assert.throws(
+      () => resolveProfileForKey("9999", { accountProfiles: { "182b": "Chrome/Profile 3" } }),
+      /no mapped browser profile/,
+    )
+
+    const corr = correlateAccountsFromUsage({
+      accounts: [{ user: "API key …182b", active: true, on: true }, { user: "API key …9999", active: false, on: true }],
+      usageCsv: [
+        "time,duration_ms,status,provider,provider_account",
+        "2026-12-30T01:00:00Z,500,200,pirten-longrun,API key …182b",
+      ].join("\n"),
+      records: [
+        { recorded_at: "2026-12-30T01:00:00.800Z", account_source: "browser:Chrome/Profile 3" },
+      ],
+    })
+    assert.equal(corr.complete, false)
+    assert.deepEqual(corr.suggestedAccountProfiles, { "182b": "Chrome/Profile 3" })
+    assert.deepEqual(corr.unmappedKeys, ["9999"])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

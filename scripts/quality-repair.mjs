@@ -37,7 +37,7 @@ import {
   summarizeClaudeLikeRollout,
   SUPPORTED_CLIENTS,
 } from "../src/agent-sessions.mjs"
-import { fetchQuality } from "./pirten-quality.mjs"
+import { fetchQuality, resolveProfileForKey, resolveProfileForSession } from "./pirten-quality.mjs"
 import { assistantTurnRows, contentText, isMeaningfulUser, isRealUser, toolPairing } from "./quality-slices.mjs"
 
 export { isPirtenModelRef }
@@ -151,12 +151,26 @@ function resolveWindowsCmdShim(cmdPath) {
   return { bin: process.execPath, prefixArgs: [scriptPath], nodePath }
 }
 
+const WINDOWS_EXECUTABLE_CACHE = new Map()
+
+function quoteWindowsCmdArg(value) {
+  const text = String(value ?? "")
+  if (!text) return '""'
+  if (!/[\s"&|<>()^%!;,]/.test(text)) return text
+  return `"${text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`
+}
+
 function resolveExecutable(bin) {
-  if (process.platform !== "win32") return { bin, prefixArgs: [], shell: false, nodePath: "" }
+  if (process.platform !== "win32") return { bin, prefixArgs: [], cmdFallback: false, nodePath: "" }
   const raw = String(bin || "").trim()
-  if (!raw) return { bin: raw, prefixArgs: [], shell: false, nodePath: "" }
+  if (!raw) return { bin: raw, prefixArgs: [], cmdFallback: false, nodePath: "" }
+  const isBareCommand = !/[\\/]/.test(raw) && !/\.(?:exe|cmd|bat|com)$/i.test(raw)
+  const cacheKey = isBareCommand ? `${raw}\0${process.env.PATH || ""}` : ""
+  if (cacheKey && WINDOWS_EXECUTABLE_CACHE.has(cacheKey)) {
+    return WINDOWS_EXECUTABLE_CACHE.get(cacheKey)
+  }
   const candidates = []
-  if (/[\\/]/.test(raw) || /\.(?:exe|cmd|bat|com)$/i.test(raw)) {
+  if (!isBareCommand) {
     candidates.push(raw)
     if (!/\.[a-z0-9]+$/i.test(raw)) candidates.push(`${raw}.exe`, `${raw}.cmd`, `${raw}.bat`)
   } else {
@@ -165,15 +179,21 @@ function resolveExecutable(bin) {
       candidates.push(...found.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))
     }
   }
+  let resolved = { bin: raw, prefixArgs: [], cmdFallback: false, nodePath: "" }
   const exe = candidates.find((p) => /\.exe$/i.test(p) && existsSync(p))
-  if (exe) return { bin: exe, prefixArgs: [], shell: false, nodePath: "" }
-  const cmd = candidates.find((p) => /\.(?:cmd|bat)$/i.test(p) && existsSync(p))
-  if (cmd) {
-    const shim = resolveWindowsCmdShim(cmd)
-    if (shim) return { bin: shim.bin, prefixArgs: shim.prefixArgs, shell: false, nodePath: shim.nodePath }
-    return { bin: cmd, prefixArgs: [], shell: true, nodePath: "" }
+  if (exe) {
+    resolved = { bin: exe, prefixArgs: [], cmdFallback: false, nodePath: "" }
+  } else {
+    const cmd = candidates.find((p) => /\.(?:cmd|bat)$/i.test(p) && existsSync(p))
+    if (cmd) {
+      const shim = resolveWindowsCmdShim(cmd)
+      resolved = shim
+        ? { bin: shim.bin, prefixArgs: shim.prefixArgs, cmdFallback: false, nodePath: shim.nodePath }
+        : { bin: cmd, prefixArgs: [], cmdFallback: true, nodePath: "" }
+    }
   }
-  return { bin: raw, prefixArgs: [], shell: false, nodePath: "" }
+  if (cacheKey && resolved.bin !== raw) WINDOWS_EXECUTABLE_CACHE.set(cacheKey, resolved)
+  return resolved
 }
 
 function spawnCli(bin, args, options = {}) {
@@ -181,10 +201,18 @@ function spawnCli(bin, args, options = {}) {
   const env = resolved.nodePath
     ? { ...(options.env || process.env), NODE_PATH: resolved.nodePath }
     : options.env
+  if (resolved.cmdFallback) {
+    const comspec = process.env.ComSpec || "cmd.exe"
+    const cmdLine = [resolved.bin, ...resolved.prefixArgs, ...args].map(quoteWindowsCmdArg).join(" ")
+    return spawnSync(comspec, ["/d", "/s", "/c", `"${cmdLine}"`], {
+      ...options,
+      env,
+      windowsVerbatimArguments: true,
+    })
+  }
   return spawnSync(resolved.bin, [...resolved.prefixArgs, ...args], {
     ...options,
     env,
-    ...(resolved.shell ? { shell: true } : {}),
   })
 }
 
@@ -293,6 +321,10 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     proxy: env.HTTPS_PROXY || env.HTTP_PROXY || "",
     authToken: env.PIRTEN_AUTH_TOKEN || "",
     authTokenFile: env.PIRTEN_AUTH_TOKEN_FILE || "",
+    authTokenFiles: [],
+    browserProfile: env.PIRTEN_BROWSER_PROFILE || "",
+    accountKey: "",
+    allAccounts: false,
     sessionsDir: locations.codex,
     claudeHome: locations.claude,
     agentLocations: { ...locations },
@@ -349,7 +381,15 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
       case "--session": opts.session = next(); break
       case "--recorded-at": opts.recordedAt = next(); break
       case "--proxy": opts.proxy = next(); break
-      case "--auth-token-file": opts.authTokenFile = resolve(next()); break
+      case "--auth-token-file": {
+        const file = resolve(next())
+        opts.authTokenFiles.push(file)
+        opts.authTokenFile = opts.authTokenFiles[0]
+        break
+      }
+      case "--browser-profile": opts.browserProfile = next().trim(); break
+      case "--key": opts.accountKey = next().trim(); break
+      case "--all-accounts": opts.allAccounts = true; break
       case "--plugin-options-file": opts.pluginOptionsFile = resolve(next()); break
       case "--codex-home":
         opts.sessionsDir = resolve(next())
@@ -944,32 +984,41 @@ function acquireLock(path) {
     token: randomUUID(),
     started_at: new Date().toISOString(),
   }
-  try {
-    writeFileSync(lock, JSON.stringify(owner), { flag: "wx", mode: 0o600 })
-    return () => {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      writeFileSync(lock, JSON.stringify(owner), { flag: "wx", mode: 0o600 })
+      return () => {
+        try {
+          const current = JSON.parse(readFileSync(lock, "utf8"))
+          if (current?.token === owner.token) unlinkSync(lock)
+        } catch {}
+      }
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error
+      let text = ""
+      let mtimeMs = Date.now()
       try {
-        const current = JSON.parse(readFileSync(lock, "utf8"))
-        if (current?.token === owner.token) unlinkSync(lock)
-      } catch {}
-    }
-  } catch (error) {
-    if (error?.code === "EEXIST") {
-      const text = readFileSync(lock, "utf8").trim()
+        text = readFileSync(lock, "utf8").trim()
+        mtimeMs = lstatSync(lock).mtimeMs
+      } catch (readErr) {
+        if (readErr?.code === "ENOENT") continue
+        throw readErr
+      }
       let existing = null
       try { existing = JSON.parse(text) } catch {
         const pid = Number(text)
         if (Number.isInteger(pid) && pid > 0) existing = { pid }
       }
       const alive = existing?.pid ? processAlive(existing.pid) : false
-      const malformedOld = !existing && Date.now() - lstatSync(lock).mtimeMs > 24 * 60 * 60_000
+      const malformedOld = !existing && Date.now() - mtimeMs > 24 * 60 * 60_000
       if ((existing && !alive) || malformedOld) {
         try { unlinkSync(lock) } catch {}
-        return acquireLock(path)
+        continue
       }
       throw new Error(`state lock exists: ${lock} (pid=${existing?.pid ?? "unknown"}; another run is active)`)
     }
-    throw error
   }
+  throw new Error(`failed to acquire state lock after retries: ${lock}`)
 }
 
 function processAlive(pid) {
@@ -1253,7 +1302,8 @@ export function buildPrompt(opts, random) {
 
 function ensureUnarchived(match, opts) {
   if ((match.summary.client || "codex") !== "codex") return ""
-  if (!match.summary.file.includes(`${join("archived_sessions")}`)) return ""
+  const normalized = String(match.summary.file || "").replace(/\\/g, "/")
+  if (!normalized.includes("/archived_sessions/")) return ""
   const result = spawnCli(opts.codex, ["unarchive", match.summary.sessionId], {
     encoding: "utf8",
     timeout: 30_000,
@@ -1340,6 +1390,19 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   }
   const defaults = loadPluginOptionsForRun(argv, deps, env)
   const opts = parseArgs(argv, defaults, env)
+  if (opts.accountKey) {
+    opts.browserProfile = resolveProfileForKey(opts.accountKey, {
+      pluginOptionsFile: opts.pluginOptionsFile || "",
+      env,
+    }).profile
+  } else if (opts.session && !opts.browserProfile && !opts.allAccounts && !opts.authTokenFile
+    && !(opts.authTokenFiles && opts.authTokenFiles.length) && !opts.authToken) {
+    const sessionBound = resolveProfileForSession(opts.session, {
+      pluginOptionsFile: opts.pluginOptionsFile || "",
+      env,
+    })
+    if (sessionBound?.profile) opts.browserProfile = sessionBound.profile
+  }
   const statePath = statePathFor(opts)
   const scan = deps.scanRollouts || scanRollouts
   const loadQuality = deps.fetchQuality || fetchQuality
@@ -1418,8 +1481,10 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           const alreadyAdded = Number.isFinite(since) && (plan.summary?.events || [])
             .some((event) => event.role === "user" && event.time > since)
           if (alreadyAdded) {
-            state.records[key] = appendRepairEvent(plan.record, prior.session_id || plan.summary?.sessionId || "", "partial", "stale running state already has a new user turn; inspect before retry")
-            saveState(statePath, state)
+            if (opts.apply) {
+              state.records[key] = appendRepairEvent(plan.record, prior.session_id || plan.summary?.sessionId || "", "partial", "stale running state already has a new user turn; inspect before retry")
+              saveState(statePath, state)
+            }
             results.push({ key, status: "partial", reason: "stale running state already has a new user turn", sessionId: prior.session_id || plan.summary?.sessionId || "", ...auditFields(plan) })
             continue
           }
@@ -1531,6 +1596,8 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       applied: results.filter((item) => item.status === "applied").length,
       wouldApply: results.filter((item) => item.status === "would_apply").length,
       skipped: results.filter((item) => item.status === "skipped").length,
+      deferred: results.filter((item) => item.status === "deferred").length,
+      alreadyRemediated: results.filter((item) => item.status === "already_remediated").length,
       failed: results.filter((item) => item.status === "failed").length,
       partial: results.filter((item) => item.status === "partial").length,
       unmatched: results.filter((item) => item.status === "unmatched").length,
@@ -1539,7 +1606,11 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     }
     if (opts.json) stdout(JSON.stringify(summary, null, 2) + "\n")
     else {
-      const lines = [`[quality-repair] mode=${summary.mode} source=${summary.source} client=${summary.client} selected=${summary.selected} applied=${summary.applied} would_apply=${summary.wouldApply} skipped=${summary.skipped} failed=${summary.failed} partial=${summary.partial} unmatched=${summary.unmatched} ambiguous=${summary.ambiguous}`]
+      const extraCounts = [
+        summary.deferred ? ` deferred=${summary.deferred}` : "",
+        summary.alreadyRemediated ? ` already_remediated=${summary.alreadyRemediated}` : "",
+      ].join("")
+      const lines = [`[quality-repair] mode=${summary.mode} source=${summary.source} client=${summary.client} selected=${summary.selected} applied=${summary.applied} would_apply=${summary.wouldApply} skipped=${summary.skipped}${extraCounts} failed=${summary.failed} partial=${summary.partial} unmatched=${summary.unmatched} ambiguous=${summary.ambiguous}`]
       for (const item of results) {
         const meta = []
         if (item.client) meta.push(`client=${item.client}`)

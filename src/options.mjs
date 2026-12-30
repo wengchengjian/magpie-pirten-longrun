@@ -34,7 +34,84 @@ export const DEFAULT_OPTIONS = Object.freeze({
   silentFollowupMode: "off",
   silentFollowupIdleMs: 45_000,
   silentFollowupMinAssistants: 14,
+  strictAccountBinding: true,
+  accountProfiles: Object.freeze({}),
 })
+
+export function keyDisplayHint(apiKey) {
+  const raw = String(apiKey ?? "").trim()
+  if (!raw) return "unknown"
+  return raw.length >= 4 ? `…${raw.slice(-4)}` : `…${raw}`
+}
+
+export function normalizeAccountKeyId(value, field = "accountProfiles") {
+  let raw = String(value ?? "").trim()
+  raw = raw.replace(/^api\s*key\s*/i, "").replace(/^(?:\u2026|\.{2,})/, "").trim()
+  if (!raw) throw new Error(`${field} key must not be empty`)
+  if (/^sk-/i.test(raw)) {
+    throw new Error(`${field} must use the key suffix (e.g. last 4 chars) or SHA-256 prefix, never a full sk- API key`)
+  }
+  if (!/^[a-z0-9_-]{4,64}$/i.test(raw)) {
+    throw new Error(`${field} key "${value}" must be 4-64 alphanumeric characters (e.g. last 4 chars of API key)`)
+  }
+  return raw.toLowerCase()
+}
+
+export function normalizeBrowserProfileName(value, field = "accountProfiles") {
+  if (typeof value !== "string" || /[\r\n]/.test(value)) {
+    throw new Error(`${field} profile must be a single-line string`)
+  }
+  const cleaned = value.trim().replace(/^browser:/i, "").trim()
+  if (!cleaned) throw new Error(`${field} profile must not be empty`)
+  return cleaned
+}
+
+function canonicalProfileCompareKey(profile) {
+  return String(profile || "").trim().replace(/^browser:/i, "").trim().toLowerCase()
+}
+
+export function normalizeAccountProfiles(raw, field = "accountProfiles") {
+  if (raw === undefined) return {}
+  if (!object(raw)) {
+    throw new Error(`${field} must be an object mapping key suffixes (e.g. "182b") to browser profiles (e.g. "Chrome/Profile 3")`)
+  }
+  const out = {}
+  const usedProfiles = new Map()
+  for (const [rawKey, rawProfile] of Object.entries(raw)) {
+    const key = normalizeAccountKeyId(rawKey, field)
+    const profile = normalizeBrowserProfileName(rawProfile, `${field}.${rawKey}`)
+    const canonical = canonicalProfileCompareKey(profile)
+    const existingKey = usedProfiles.get(canonical)
+    if (existingKey && existingKey !== key) {
+      throw new Error(`${field} maps both "${existingKey}" and "${key}" to the same browser profile "${profile}"; each key must map 1-to-1 to a distinct profile`)
+    }
+    usedProfiles.set(canonical, key)
+    out[key] = profile
+  }
+  return out
+}
+
+export function matchAccountProfile(apiKey, keyHash, accountProfiles = {}) {
+  const rawKey = String(apiKey ?? "").trim().toLowerCase()
+  const hashLower = String(keyHash ?? "").trim().toLowerCase()
+  const matches = []
+  for (const [id, profile] of Object.entries(accountProfiles || {})) {
+    const norm = String(id || "").trim().toLowerCase()
+    if (!norm) continue
+    const suffixMatch = rawKey.length >= norm.length && rawKey.endsWith(norm)
+    const hashMatch = norm.length >= 12 && /^[a-f0-9]+$/.test(norm) && hashLower.startsWith(norm)
+    if (suffixMatch || hashMatch) {
+      matches.push({ id: norm, profile, score: hashMatch ? 1000 + norm.length : norm.length })
+    }
+  }
+  if (!matches.length) return null
+  const distinctProfiles = new Set(matches.map((item) => canonicalProfileCompareKey(item.profile)))
+  if (distinctProfiles.size > 1) {
+    return { conflict: true, matches }
+  }
+  matches.sort((a, b) => b.score - a.score)
+  return { conflict: false, id: matches[0].id, profile: matches[0].profile }
+}
 
 function object(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -172,6 +249,14 @@ export function normalizeOptions(raw = {}) {
   if (silentFollowupMode !== "off" && silentFollowupMode !== "subagent" && silentFollowupMode !== "all") {
     throw new Error('silentFollowupMode must be "off", "subagent", or "all"')
   }
+  if (source.redactSecrets !== undefined && typeof source.redactSecrets !== "boolean") {
+    throw new Error("redactSecrets must be a boolean")
+  }
+  if (source.strictAccountBinding !== undefined && typeof source.strictAccountBinding !== "boolean") {
+    throw new Error("strictAccountBinding must be a boolean")
+  }
+  const strictAccountBinding = source.strictAccountBinding ?? DEFAULT_OPTIONS.strictAccountBinding
+  const accountProfiles = normalizeAccountProfiles(source.accountProfiles, "accountProfiles")
   return {
     ...source,
     compactionMode,
@@ -216,5 +301,7 @@ export function normalizeOptions(raw = {}) {
       1,
       98,
     ),
+    strictAccountBinding,
+    accountProfiles,
   }
 }

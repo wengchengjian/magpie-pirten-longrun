@@ -349,7 +349,8 @@ if (entryFile && existsSync(join(ROOT, String(entryFile)))) {
 const chgPath = join(ROOT, "CHANGELOG.md")
 if (existsSync(chgPath) && pkg?.version) {
   const chg = readFileSync(chgPath, "utf8")
-  ok(chg.includes(pkg.version),
+  const escVer = String(pkg.version).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  ok(new RegExp(`^##\\s+v?${escVer}\\b`, "m").test(chg),
      `CHANGELOG 有 ${pkg.version} 这一段`,
      "发版时 Release 正文从它抽；没有就等于没写更新说明")
 }
@@ -359,8 +360,8 @@ if (existsSync(chgPath) && pkg?.version) {
 // 别人会 fork、会 PR。真 token 混进来一次就是一次泄露。
 
 const SUSPECT = [
-  [/eyJhbGciOiJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{20,}/, "看起来像真的 JWT"],
-  [/[Cc]:[\\/]Users[\\/][A-Za-z0-9._-]+/, "硬编码的本机用户路径"],
+  [/eyJhbGciOiJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{20,}/g, "看起来像真的 JWT"],
+  [/[Cc]:[\\/]Users[\\/][A-Za-z0-9._-]+/g, "硬编码的本机用户路径"],
 ]
 
 for (const target of ["index.mjs", "src", "README.md", "docs", "tests", "tools", "scripts"]) {
@@ -371,15 +372,18 @@ for (const target of ["index.mjs", "src", "README.md", "docs", "tests", "tools",
     if (!/\.(m?js|ts|json|md)$/.test(f)) continue
     const text = readFileSync(f, "utf8")
     for (const [re, why] of SUSPECT) {
-      const m = text.match(re)
-      if (!m) continue
-      const hit = m[0]
-      if (/fake|example|placeholder|占位|demo|deadbeef|test-jwt/i.test(hit)) continue
-      if (/Users[\\/]+(Administrator|test|user|you)\b/i.test(hit) && /your|example|占位/i.test(hit)) continue
-      const rel = f.replace(ROOT + "\\", "").replace(ROOT + "/", "")
-      warn(false, `${rel}: ${why}`,
-           `命中的是 ${hit.slice(0, 44)}`,
-           why.includes("路径") ? "换成 join(homedir(), ...)" : "换成占位符")
+      re.lastIndex = 0
+      let m
+      while ((m = re.exec(text)) !== null) {
+        const hit = m[0]
+        if (/fake|example|placeholder|占位|demo|deadbeef|test-jwt/i.test(hit)) continue
+        if (/Users[\\/]+(Administrator|test|user|you)\b/i.test(hit) && /your|example|占位/i.test(hit)) continue
+        const rel = f.replace(ROOT + "\\", "").replace(ROOT + "/", "")
+        warn(false, `${rel}: ${why}`,
+             `命中的是 ${hit.slice(0, 44)}`,
+             why.includes("路径") ? "换成 join(homedir(), ...)" : "换成占位符")
+        break
+      }
     }
   }
 }

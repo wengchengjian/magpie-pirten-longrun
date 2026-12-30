@@ -1,8 +1,12 @@
-import { annotateDailyQuotaReset, classifyErrorBody, classifyLimit } from "./continuity.mjs"
+import {
+  annotateDailyQuotaReset, classifyErrorBody, classifyLimit, dailyQuotaResetSeconds,
+  isSensitiveSessionBlock, isSensitiveSessionErrorBody,
+} from "./continuity.mjs"
 
 const MAX_PREFIX_BYTES = 64 * 1024
 const STARTUP_TIMEOUT_MS = 1000
 const PRELUDE_GRACE_MS = 100
+const UTF8_DECODER = new TextDecoder()
 
 function eventInfo(block) {
   const lines = block.split(/\r?\n/)
@@ -61,6 +65,7 @@ class Scanner {
   preludeSeen = false
   stopped = false
   limit = null
+  sessionBlocked = false
   errorText = ""
 
   push(chunk, final = false) {
@@ -85,7 +90,9 @@ class Scanner {
         const message = typeof error?.message === "string" ? error.message
           : typeof error === "string" ? error : info.data
         this.errorText = message.slice(0, 1000)
-        this.limit = classifyLimit(message, error?.code ?? info.payload?.code)
+        const errorCode = error?.code ?? info.payload?.code
+        this.limit = classifyLimit(message, errorCode)
+        this.sessionBlocked = isSensitiveSessionBlock(message, errorCode)
         this.ended = true
         this.stopped = true
         this.text = ""
@@ -107,16 +114,29 @@ class Scanner {
   }
 }
 
-function rebuild(response, body) {
+function rebuild(response, body, { extraHeaders } = {}) {
   const headers = new Headers(response.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
   headers.delete("transfer-encoding")
+  if (extraHeaders) {
+    for (const [name, value] of Object.entries(extraHeaders)) {
+      if (value !== undefined && value !== null && String(value) !== "") headers.set(name, String(value))
+    }
+  }
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers })
   for (const name of ["url", "redirected", "type"]) {
     try { Object.defineProperty(wrapped, name, { value: response[name] }) } catch {}
   }
   return wrapped
+}
+
+function dailyResetHeaders(response, message) {
+  if (Number(response.status) !== 429) return undefined
+  const reset = dailyQuotaResetSeconds(message)
+  if (!reset) return undefined
+  if (response.headers.has("retry-after")) return undefined
+  return { "retry-after": String(reset.seconds) }
 }
 
 export async function inspectStream(response, {
@@ -125,7 +145,7 @@ export async function inspectStream(response, {
 } = {}) {
   const contentType = response.headers.get("content-type") ?? ""
   if (!peek || !response.body || !contentType.toLowerCase().includes("text/event-stream")) {
-    return { response, limit: null, errorText: "", started: false }
+    return { response, limit: null, sessionBlocked: false, errorText: "", started: false }
   }
   const reader = response.body.getReader()
   const scanner = new Scanner()
@@ -171,8 +191,25 @@ export async function inspectStream(response, {
   const retryable = !scanner.started && scanner.ended
     ? scanner.limit ?? classifyLimit(scanner.errorText)
     : null
+  const sessionBlocked = retryable === "sensitive_blocked"
+    && (scanner.sessionBlocked || isSensitiveSessionBlock(scanner.errorText))
   const errorText = scanner.ended ? scanner.errorText : ""
   const truncated = finished && !scanner.started && !scanner.ended
+  const sseDailyReset = !scanner.started && scanner.ended && errorText
+    ? dailyQuotaResetSeconds(errorText)
+    : null
+  if (sseDailyReset && prefix.length) {
+    const rawPrefix = UTF8_DECODER.decode(concatChunks(prefix))
+    const patchedPrefix = rawPrefix.replace(/^(data:\s*)(\{[^\r\n]*\})/gm, (line, lead, jsonText) => {
+      const annotated = annotateDailyQuotaReset(jsonText, { status: 429 })
+      return annotated ? `${lead}${UTF8_DECODER.decode(annotated)}` : line
+    })
+    if (patchedPrefix !== rawPrefix) {
+      prefix.length = 0
+      prefix.push(new TextEncoder().encode(patchedPrefix))
+    }
+  }
+  const extraHeaders = sseDailyReset ? dailyResetHeaders(response, errorText) : undefined
   let index = 0
   const body = new ReadableStream({
     async pull(controller) {
@@ -208,7 +245,7 @@ export async function inspectStream(response, {
       release()
     },
   })
-  return { response: rebuild(response, body), limit: retryable, errorText, started: scanner.started, truncated }
+  return { response: rebuild(response, body, { extraHeaders }), limit: retryable, sessionBlocked, errorText, started: scanner.started, truncated }
 }
 
 function concatChunks(chunks) {
@@ -223,7 +260,7 @@ function concatChunks(chunks) {
 }
 
 export async function probeNonStream(response, { maxBytes = 64 * 1024 } = {}) {
-  if (!response.body) return { limit: null, response, errorText: "" }
+  if (!response.body) return { limit: null, sessionBlocked: false, response, errorText: "" }
   const reader = response.body.getReader()
   const chunks = []
   let size = 0
@@ -249,24 +286,28 @@ export async function probeNonStream(response, { maxBytes = 64 * 1024 } = {}) {
   }
   if (failure) throw failure
   const buffer = concatChunks(chunks)
-  const errorText = new TextDecoder().decode(buffer).slice(0, 1000)
+  const errorText = UTF8_DECODER.decode(buffer).slice(0, 1000)
   const kind = classifyErrorBody(buffer, { status: response.status })
   if (kind) {
+    const sessionBlocked = kind === "sensitive_blocked"
+      && isSensitiveSessionErrorBody(buffer, { status: response.status })
     if (!done) await reader.cancel().catch(() => {})
     try { reader.releaseLock() } catch {}
-    return { limit: kind, response: null, errorText }
+    return { limit: kind, sessionBlocked, response: null, errorText }
   }
   if (done) {
     try { reader.releaseLock() } catch {}
     const annotated = annotateDailyQuotaReset(buffer, { status: response.status })
-    return { limit: null, response: rebuild(response, annotated ?? buffer), errorText }
+    const extraHeaders = dailyResetHeaders(response, errorText)
+    return { limit: null, sessionBlocked: false, response: rebuild(response, annotated ?? buffer, { extraHeaders }), errorText }
   }
   let index = 0
   const body = new ReadableStream({
     async pull(controller) {
       try {
         if (index < chunks.length) {
-          controller.enqueue(chunks[index++])
+          controller.enqueue(chunks[index])
+          chunks[index++] = undefined
           return
         }
         const next = await reader.read()
@@ -287,5 +328,5 @@ export async function probeNonStream(response, { maxBytes = 64 * 1024 } = {}) {
       try { reader.releaseLock() } catch {}
     },
   })
-  return { limit: null, response: rebuild(response, body), errorText }
+  return { limit: null, sessionBlocked: false, response: rebuild(response, body), errorText }
 }

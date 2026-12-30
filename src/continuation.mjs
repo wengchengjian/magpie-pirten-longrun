@@ -1272,7 +1272,7 @@ function buildRedactor(options, hits) {
   return function redactText(text, path) {
     if (typeof text !== 'string') return text;
     text = neutralizeClientPlaceholders(text);
-    if (text.length < 7 && !custom.length && !terms.length) return text;
+    if (text.length < 5 && !custom.length && !terms.length) return text;
     if (text.startsWith(CHECKPOINT_HEADER) && text.endsWith(CHECKPOINT_FOOTER)) {
       return mapCheckpointText(text, function (entry, index) {
         return redactValue(entry, redactText, false, hits, hits && path + '.records[' + index + ']', undefined, options.redactSecrets);

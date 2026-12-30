@@ -6,7 +6,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import {
-  annotateDailyQuotaReset, classifyErrorBody, classifyLimit, createAliasStore, dailyQuotaResetAt, identityKey, isSafetyPolicyBlock, rewriteRequestForAlias,
+  annotateDailyQuotaReset, classifyErrorBody, classifyLimit, createAliasStore, dailyQuotaResetAt, identityKey,
+  isSafetyPolicyBlock, isSensitiveSessionBlock, isSensitiveSessionErrorBody, rewriteRequestForAlias,
 } from "../src/continuity.mjs"
 
 test("三类 Pirten 限制识别准确", () => {
@@ -42,16 +43,50 @@ test("每日额度 429 指向下一次北京时间零点，且不误伤普通限
   }), null)
 })
 
-test("上游敏感内容拦截可识别，普通 invalid_request 不误判", () => {
+test("上游敏感内容拦截可识别，区分请求级与会话级冻结，普通 invalid_request 不误判", () => {
   assert.equal(classifyErrorBody(JSON.stringify({ error: { code: "sensitive_blocked" } }), { status: 400 }), "sensitive_blocked")
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({ error: { code: "sensitive_blocked" } }), { status: 400 }), false)
+  assert.equal(classifyErrorBody(JSON.stringify({ error: { code: "sensitive_session_blocked", message: "blocked" } }), { status: 400 }), "sensitive_blocked")
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({ error: { code: "sensitive_session_blocked", message: "blocked" } }), { status: 400 }), true)
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({ error: { code: "sensitive_blocked", message: "本会话已停止" } }), { status: 400 }), true)
   assert.equal(classifyLimit("", "sensitive_config_missing"), null)
   const blocked = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
   const headerBlocked = "Magpie Pirten 长程 LongRun: 当前请求包含接口认证头代码（如 Authorization: Bearer ...），为避免隐私与合规校验冲突，平台不转发含认证头代码的请求；请避开该文件/代码片段或新开会话继续（本次不扣额度、不影响通过率）"
   const placeholderBlocked = "Magpie Pirten 长程 LongRun: 检测到 Magpie 等客户端脱敏代理用占位符替换真实内容，本会话已停止。请关闭脱敏代理后新开会话，切勿提交真实密钥或私密信息。"
+  const sessionBlocked = "Magpie Pirten 长程 LongRun: 本会话已检测到疑似密钥或登录凭据，后续请求已自动中止；请清理后新开会话继续（账号未受影响）"
+  const nearSessionBlocked1 = "当前会话检测到疑似密钥或凭据，后续请求已中止；请清理后新开会话继续"
+  const nearSessionBlocked2 = "该会话已因疑似私钥/登录凭据停止，请清理后新开会话"
+  const nearRequestBlocked = "检测到疑似密钥或登录凭据，已拦截未转发，请移除后重试"
   assert.equal(classifyLimit(blocked), "sensitive_blocked")
   assert.equal(classifyLimit(headerBlocked), "sensitive_blocked")
   assert.equal(classifyLimit(placeholderBlocked), "sensitive_blocked")
-  assert.equal(classifyLimit("invalid field"), null)
+  assert.equal(classifyLimit(sessionBlocked), "sensitive_blocked")
+  assert.equal(classifyLimit(nearSessionBlocked1), "sensitive_blocked")
+  assert.equal(classifyLimit(nearSessionBlocked2), "sensitive_blocked")
+  assert.equal(classifyLimit(nearRequestBlocked), "sensitive_blocked")
+
+  assert.equal(isSensitiveSessionBlock(blocked), false)
+  assert.equal(isSensitiveSessionBlock(headerBlocked), false)
+  assert.equal(isSensitiveSessionBlock(nearRequestBlocked), false)
+  assert.equal(isSensitiveSessionBlock(placeholderBlocked), true)
+  assert.equal(isSensitiveSessionBlock(sessionBlocked), true)
+  assert.equal(isSensitiveSessionBlock(nearSessionBlocked1), true)
+  assert.equal(isSensitiveSessionBlock(nearSessionBlocked2), true)
+
+  for (const benign of [
+    "invalid field",
+    "invalid_request_error: missing required parameter",
+    "登录凭据已过期，请重新登录",
+    "API 密钥无效，请检查后重试",
+    "参数名不能包含疑似密钥",
+    "该会话已被安全策略屏蔽，后续请求已中止",
+  ]) {
+    assert.equal(classifyLimit(benign), null, benign)
+    assert.equal(isSensitiveSessionBlock(benign), false, benign)
+  }
+  assert.equal(classifyLimit("本会话累计调用已达 100 次上限，后续请求请新开会话继续"), "call_100")
+  assert.equal(isSensitiveSessionBlock("本会话累计调用已达 100 次上限，后续请求请新开会话继续"), false)
+
   assert.equal(classifyErrorBody(JSON.stringify({
     error: { type: "invalid_request_error", message: blocked },
   }), { status: 400 }), "sensitive_blocked")
@@ -61,6 +96,29 @@ test("上游敏感内容拦截可识别，普通 invalid_request 不误判", () 
   assert.equal(classifyErrorBody(JSON.stringify({
     error: { type: "invalid_request_error", message: placeholderBlocked },
   }), { status: 400 }), "sensitive_blocked")
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: sessionBlocked },
+  }), { status: 400 }), "sensitive_blocked")
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: sessionBlocked },
+  }), { status: 400 }), true)
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: blocked },
+  }), { status: 400 }), false)
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: "invalid field" },
+    echoed_prompt: sessionBlocked,
+  }), { status: 400 }), null)
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: "invalid field" },
+    echoed_prompt: sessionBlocked,
+  }), { status: 400 }), false)
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: sessionBlocked },
+  }), { status: 500 }), null)
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: sessionBlocked },
+  }), { status: 500 }), false)
 })
 
 test("单会话安全策略拒绝文案可识别，不按账号认证失败处理", () => {

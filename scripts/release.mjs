@@ -70,11 +70,18 @@ if (!version) bad("package.json 里没有 version")
 /** 这个版本是否已经在 npm 上（本地发过、重跑 workflow 时很常见）。 */
 function npmHasVersion(name, v) {
   try {
-    const out = execFileSync("npm", ["view", `${name}@${v}`, "version"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 20_000,
-    }).trim()
+    const out = (process.platform === "win32"
+      ? execFileSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm", "view", `${name}@${v}`, "version"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+          timeout: 20_000,
+        })
+      : execFileSync("npm", ["view", `${name}@${v}`, "version"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+          timeout: 20_000,
+        })
+    ).trim()
     return out === v
   } catch {
     return false
@@ -145,8 +152,8 @@ if (branch) {
   if (branch !== defaultBranch) bad(`当前分支是 ${branch}，默认分支是 ${defaultBranch} —— 先提 PR 并合并到默认分支`)
 }
 if (branch) {
-  const dirty = shOk("git diff --quiet") && shOk("git diff --cached --quiet")
-  if (!dirty) bad("工作区有未提交的改动 —— 发布的内容必须和提交一致")
+  const clean = shOk("git diff --quiet") && shOk("git diff --cached --quiet") && sh("git status --porcelain") === ""
+  if (!clean) bad("工作区有未提交或未跟踪的改动 —— 发布的内容必须和提交一致")
 }
 
 /** owner/repo —— 支持 ssh 与 https 两种 remote */
@@ -320,7 +327,9 @@ function existingRelease() {
     return null
   }
 }
-if (token) {
+if (!tagged) {
+  console.log(C.red("  tag 推送失败，跳过 Release 与 npm 发布"))
+} else if (token) {
   // ⚠ 这里**故意不用 node 的 fetch**。实测（Windows + 本机证书库）node 的 https 栈打
   //   api.github.com 会报 `fetch failed` / `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`，
   //   而系统 curl 走 schannel 正常。发布这一步失败会留下「tag 有了、Release 没有」的
@@ -395,15 +404,20 @@ if (token) {
 }
 
 let published = null
-if (ALSO_NPM) {
-  const script = pkg.scripts?.["publish:npm"] ? "npm run publish:npm" : "npm publish"
-  console.log(C.dim(`\n  ${script}（npm 登记有 1~2 分钟延迟，别在这窗口里重试）\n`))
-  try {
-    execSync(script, { cwd: ROOT, stdio: "inherit" })
+if (ALSO_NPM && tagged) {
+  if (npmAlready) {
+    console.log(`  npm … ${C.green("ok")}（${npmName}@${version} 已存在，跳过）`)
     published = true
-  } catch {
-    published = false
-    console.log(C.red("  npm 发布失败"))
+  } else {
+    const script = pkg.scripts?.["publish:npm"] ? "npm run publish:npm" : "npm publish"
+    console.log(C.dim(`\n  ${script}（npm 登记有 1~2 分钟延迟，别在这窗口里重试）\n`))
+    try {
+      execSync(script, { cwd: ROOT, stdio: "inherit" })
+      published = true
+    } catch {
+      published = false
+      console.log(C.red("  npm 发布失败"))
+    }
   }
 }
 

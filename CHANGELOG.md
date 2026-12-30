@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.1.16 — 2026-12-30
+
+- 修复 Pirten 新会话级敏感拦截 400（“本会话已检测到疑似密钥或登录凭据，后续请求已自动中止；请清理后新开会话继续（账号未受影响）”）未被 `sensitive_blocked` 识别的问题（#15）：在结构化错误字段上区分请求级与会话级敏感拦截并透传流式/非流式 `sessionBlocked` 信号；遇到会话级冻结时先执行强脱敏并省略历史工具输出，仅在正文有变化、原会话为复用会话或此前已脱敏时轮换新上游会话重试最多 1 次，避免新建空会话盲换与无限轮换，仍失败时输出会话级诊断与可执行建议。
+- 新增多账号严格绑定（`strictAccountBinding` 与 `accountProfiles`）及设置面板配置：同一会话及其子代理/Fork 父子链路与多字段会话 ID 锁定在发起账号，网关层 `400` 拒绝跨 key 路由、重试与静默补轮次；多 key 场景强制每把 key 1 对 1 映射到独立且未过期的浏览器 Profile（按 JWT `user_id` 防撞号），并支持免手填自动时间线对齐缓存（`src/account-binding.mjs` / `account-bindings.json`），全新 0 历史记录 key 仍拒绝猜测并提示配置；`pirten-quality` / `task-runner` / `quality-repair` 自动合并 `account-bindings.json` 并按 `sessions.json` 反查会话所属的唯一 Chrome Profile。
+- 强化 Pirten 每日免费额度 429 的北京时间零点重置（`resets_at` 与无头时的 `Retry-After` 兜底）：同时覆盖 JSON 对象、字符串 `error`（规范化兼容 Magpie Go 解码）、纯文本与 SSE 流式 429，并新增全链路离线跨 key 与零点重置冒烟测试套件（`tests/cross-key-simulation.test.mjs`）。
+- 全仓代码、脚本与文档审查及稳定性修复：完善 Zstd 真实帧解析、LevelDB 索引跳块与断尾恢复、大流 SSE 终结事件保护、Windows `.cmd` 去 `DEP0190` 改写、切片 DP 预计算与单遍解析、`task-runner` 结算耗时与删文件摘要修复、`quality-repair` 干跑防越锁写盘与锁重试，以及 `release`/`check`/`privacy-scan` 与文档同步。
+
 ## 0.1.15 — 2026-12-30
 
 - 修复 Codex 提示词中的客户端模板变量（`{{plugin_id}}` / `{{connector_id}}`）被 Pirten 误判为“Magpie 等客户端脱敏代理用占位符替换真实内容”并返回 400 的问题：出站前将非 Magpie 原生的 `{{...}}` 模板变量改写为 `<...>`，保留 Magpie 原生占位符；同时把该 400 文案识别为 `sensitive_blocked` 进入原有恢复流程。

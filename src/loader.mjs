@@ -11,9 +11,13 @@ import {
 } from "./continuation.mjs"
 import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
 import {
-  identityKey, rewriteRequestForAlias, sessionHash,
+  bindingIdentities, identityKey, rewriteRequestForAlias, sessionHash,
 } from "./continuity.mjs"
-import { normalizeOptions, parseCompactionModel } from "./options.mjs"
+import {
+  createBindingCache, discoverAccountBindings, mergeEffectiveProfiles,
+} from "./account-binding.mjs"
+import { keyDisplayHint, matchAccountProfile, normalizeOptions, parseCompactionModel } from "./options.mjs"
+import { readBrowserAuthToken } from "./browser-local-storage.mjs"
 import { createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
@@ -23,6 +27,7 @@ const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
 const MAX_COMPACTION_RETRIES = 1
 const MAX_REASONING_RETRIES = 1
+const MAX_SENSITIVE_SESSION_RETRIES = 1
 const ZERO_USAGE = Object.freeze({ input_tokens: 0, output_tokens: 0, total_tokens: 0 })
 const INTERNAL_SUMMARY_METADATA = "magpie_pirten_summary"
 const INTERNAL_SUMMARY_HEADER = "x-pirten-longrun-summary"
@@ -219,13 +224,23 @@ function boundaryResponse(kind) {
   return errorResponse(BOUNDARY_MESSAGES[kind], 400, "invalid_request")
 }
 
-function sensitiveResponse(original, options) {
+function sensitiveResponse(original, options, { sessionBlocked = false, rotated = false } = {}) {
   const hits = []
   redactResponsesBody(original, options, hits)
-  debug("sensitive_blocked: %s", hits.join(", ") || "no local match")
+  debug("sensitive_blocked(%s): %s", sessionBlocked ? "session" : "request", hits.join(", ") || "no local match")
   const detail = hits.length
     ? "本地脱敏命中（字段、规则、字符数）：" + hits.join("，") + "。请核查对应片段，命中规则无法确认是否为真实凭据。"
     : "本地规则未命中，可能是上游误判。请检查最近的工具输出和认证代码。"
+  if (sessionBlocked) {
+    const retryNote = rotated ? "已执行强脱敏并轮换上游会话重试 1 次，仍被拦截。" : ""
+    return errorResponse(
+      "Pirten 已中止当前上游会话（sensitive_blocked，会话级敏感拦截，账号未受影响）。"
+        + retryNote + detail
+        + "请清理相关内容后新开会话，或在 Magpie 切换模型继续。redactSecrets=false 仅关闭本地内置文本规则，上游仍会检查。",
+      400,
+      "invalid_request",
+    )
+  }
   return errorResponse("Pirten 拦截了请求（sensitive_blocked）。" + detail
     + "可在 Magpie 切换模型继续。redactSecrets=false 仅关闭本地内置文本规则，上游仍会检查。", 400, "invalid_request")
 }
@@ -445,6 +460,26 @@ function magpieGatewayUrl() {
   return new URL("/v1/responses", `${target.origin}/`).toString()
 }
 
+function webAccountIdentity(candidate) {
+  if (!candidate) return ""
+  const direct = candidate.userId ?? candidate.user_id ?? candidate.uid
+  if (direct !== undefined && direct !== null && String(direct).trim()) {
+    return `uid:${String(direct).trim()}`
+  }
+  const token = String(candidate.token || "").trim()
+  const parts = token.split(".")
+  if (parts.length >= 2) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"))
+      const claim = payload?.user_id ?? payload?.userId ?? payload?.uid ?? payload?.sub
+      if (claim !== undefined && claim !== null && String(claim).trim()) {
+        return `uid:${String(claim).trim()}`
+      }
+    } catch {}
+  }
+  return token ? `token:${token}` : ""
+}
+
 function isInternalSummaryRequest(headers, body, token) {
   if (!token) return false
   if (headers.get(INTERNAL_SUMMARY_HEADER) === token) return true
@@ -517,6 +552,152 @@ export function createLoader({ store, options = {} } = {}) {
   const prefixes = new Map()
   const compacted = new Map()
   const recovered = new Map()
+  const loadedAccounts = new Map()
+  const profileAuthCache = new Map()
+  const webAccountOwners = new Map()
+  const PROFILE_CHECK_TTL_MS = 60_000
+  const AUTO_DISCOVER_COOLDOWN_MS = Number(options.autoDiscoverCooldownMs) > 0
+    ? Number(options.autoDiscoverCooldownMs)
+    : 60_000
+  const bindingCache = createBindingCache({ stateDir: store.dir, persist: Boolean(store.file) })
+  const autoDiscoverAccountProfiles = options.autoDiscoverAccountProfiles === false
+    || options.autoDiscoverAccountProfiles === null
+    ? null
+    : typeof options.autoDiscoverAccountProfiles === "function"
+      ? options.autoDiscoverAccountProfiles
+      : (params) => discoverAccountBindings(params)
+  let inFlightDiscovery = null
+  const failedDiscoveryByKey = new Map()
+  const verifyBrowserProfileAuth = typeof options.verifyBrowserProfileAuth === "function"
+    ? options.verifyBrowserProfileAuth
+    : (profile) => readBrowserAuthToken({ browserProfile: profile })
+
+  const effectiveAccountProfiles = () => mergeEffectiveProfiles(
+    bindingCache.getProfiles(),
+    pluginOptions.accountProfiles,
+  )
+
+  const registerObservedAccount = (apiKey) => {
+    const accountKey = sessionHash(String(apiKey))
+    const hint = keyDisplayHint(apiKey)
+    loadedAccounts.set(accountKey, hint)
+    store.registerAccount?.(accountKey, hint)
+    return { accountKey, hint }
+  }
+
+  const knownAccountCount = () => {
+    const ids = new Set(loadedAccounts.keys())
+    for (const row of store.knownAccounts?.() || []) ids.add(row.accountKey)
+    return ids.size
+  }
+
+  const requireProfileMapping = () => {
+    if (!pluginOptions.strictAccountBinding) return false
+    return knownAccountCount() >= 2
+      || Object.keys(pluginOptions.accountProfiles || {}).length > 0
+      || Object.keys(bindingCache.getProfiles()).length > 0
+  }
+
+  const tryAutoDiscoverProfile = async (apiKey, accountKey, hint, suffix) => {
+    if (!autoDiscoverAccountProfiles) return
+    const nowMs = Date.now()
+    const failedAt = failedDiscoveryByKey.get(accountKey) || 0
+    if (nowMs - failedAt < AUTO_DISCOVER_COOLDOWN_MS) return
+    if (!inFlightDiscovery) {
+      inFlightDiscovery = Promise.resolve()
+        .then(() => autoDiscoverAccountProfiles({
+          apiKey,
+          accountKey,
+          keyHint: hint,
+          targetKeySuffix: suffix,
+        }))
+        .then((result) => {
+          if (result && isObject(result.profiles) && Object.keys(result.profiles).length > 0) {
+            bindingCache.merge(result.profiles, result.metaByKey || {})
+          }
+          return result
+        })
+        .catch(() => null)
+        .finally(() => { inFlightDiscovery = null })
+    }
+    await inFlightDiscovery
+    const afterMatch = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
+    if (!afterMatch) {
+      failedDiscoveryByKey.set(accountKey, Date.now())
+    } else {
+      failedDiscoveryByKey.delete(accountKey)
+    }
+  }
+
+  const checkProfileMapping = async (apiKey, accountKey, hint) => {
+    if (!requireProfileMapping()) return null
+    const suffix = String(apiKey ?? "").trim().slice(-4).toLowerCase() || "xxxx"
+    let matched = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
+    if (!matched) {
+      await tryAutoDiscoverProfile(apiKey, accountKey, hint, suffix)
+      matched = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
+    }
+    if (!matched) {
+      return errorResponse(
+        `LongRun 多账号严格绑定已拦截：检测到多个 Pirten API key，但账号 ${hint} 尚未映射浏览器 Profile（自动对齐未能唯一确认该账号），已拒绝路由。` +
+        `请在 Magpie 插件设置面板或 plugins.json 的 accountProfiles 中配置 1 对 1 映射（例如 {"${suffix}": "Chrome/Profile 2"}），` +
+        `并在对应浏览器 Profile 登录 https://free.pirten.com/quality。可运行 npm run pirten-quality -- --map-accounts 查看建议映射。`,
+        400,
+        "invalid_request",
+      )
+    }
+    if (matched.conflict) {
+      return errorResponse(
+        `LongRun 多账号严格绑定已拦截：账号 ${hint} 命中了多个冲突的 accountProfiles 映射，已拒绝路由。请修正 accountProfiles，确保每把 key 唯一对应一个浏览器 Profile。`,
+        400,
+        "invalid_request",
+      )
+    }
+    const profileKey = matched.profile.toLowerCase()
+    const nowMs = Date.now()
+    let cached = profileAuthCache.get(profileKey)
+    if (!cached || nowMs - cached.checkedAt >= PROFILE_CHECK_TTL_MS) {
+      let candidate = null
+      try {
+        candidate = verifyBrowserProfileAuth(matched.profile)
+      } catch {
+        candidate = null
+      }
+      cached = { checkedAt: nowMs, candidate }
+      profileAuthCache.set(profileKey, cached)
+    }
+    const candidate = cached.candidate
+    if (!candidate || !nonempty(candidate.token)) {
+      return errorResponse(
+        `LongRun 多账号严格绑定已拦截：账号 ${hint} 映射的浏览器 Profile「${matched.profile}」中未找到 https://free.pirten.com 登录态，已拒绝路由。` +
+        `请在对应 Chrome/Edge Profile 打开 https://free.pirten.com/quality 登录，或更正 accountProfiles 配置。`,
+        400,
+        "invalid_request",
+      )
+    }
+    const expired = Boolean(candidate.expired || (candidate.exp && candidate.exp * 1000 <= nowMs))
+    if (expired) {
+      return errorResponse(
+        `LongRun 多账号严格绑定已拦截：账号 ${hint} 映射的浏览器 Profile「${matched.profile}」登录态已过期（${candidate.expiresAt || "expired"}），已拒绝路由。` +
+        `请在对应浏览器 Profile 重新登录 https://free.pirten.com/quality。`,
+        400,
+        "invalid_request",
+      )
+    }
+    const webIdentity = webAccountIdentity(candidate)
+    const webTokenHash = sessionHash(webIdentity || String(candidate.token))
+    const existingWebOwner = webAccountOwners.get(webTokenHash)
+    if (existingWebOwner && existingWebOwner.accountKey !== accountKey) {
+      return errorResponse(
+        `LongRun 多账号严格绑定已拦截：账号 ${hint} 与账号 ${existingWebOwner.hint} 映射到了同一个 Pirten 网页登录态（Profile「${matched.profile}」），已拒绝路由。` +
+        `请为每把 key 在独立浏览器 Profile 中分别登录对应的 Pirten 账号。`,
+        400,
+        "invalid_request",
+      )
+    }
+    webAccountOwners.set(webTokenHash, { accountKey, hint, profile: matched.profile })
+    return null
+  }
   const writeQualityGuardLog = typeof options.qualityGuardLog === "function"
     ? options.qualityGuardLog
     : (event) => {
@@ -565,6 +746,9 @@ export function createLoader({ store, options = {} } = {}) {
         return { ok: false, error: "no_credentials" }
       }
       const latestAccountKey = sessionHash(String(latestAuth.key))
+      if (accountKey && latestAccountKey !== accountKey) {
+        return { ok: false, error: "account_changed" }
+      }
       const redacted = redactResponsesBody(body, redactOptions).body
       const rewritten = rewriteRequestForAlias({
         headers,
@@ -585,7 +769,7 @@ export function createLoader({ store, options = {} } = {}) {
           signal,
         })
       } catch {
-        silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, { networkError: true })
+        silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, { networkError: true })
         return { ok: false, error: "network_error" }
       }
       let retryAfter = res.headers?.get?.("retry-after")
@@ -598,7 +782,7 @@ export function createLoader({ store, options = {} } = {}) {
         } catch {
           if (res?.body) await res.body.cancel().catch(() => {})
         }
-        silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
+        silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, {
           status: res.status,
           retryAfter,
           errorText,
@@ -625,7 +809,7 @@ export function createLoader({ store, options = {} } = {}) {
       } else {
         await drain(res.body)
       }
-      silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
+      silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, {
         status: res.status,
         retryAfter,
       })
@@ -740,6 +924,15 @@ export function createLoader({ store, options = {} } = {}) {
     }
   }
 
+  function sensitiveOmitCut(input) {
+    if (!Array.isArray(input)) return 0
+    // Keep the latest tool group in a long single-user task, or all results after a new request.
+    const latest = input.findLastIndex(isRealUserMessage)
+    const cut = latest > 0 && input.slice(0, latest).some(item => !isSessionInstruction(item))
+      ? latest : safeFoldCut(input, 1)
+    return cut || 0
+  }
+
   function retrySensitive(original, recovery, previous) {
     if (!recovery.sensitiveRecovery) {
       recovery.sensitiveRecovery = true
@@ -748,14 +941,20 @@ export function createLoader({ store, options = {} } = {}) {
     }
     const input = original.input
     if (!Array.isArray(input) || recovery.omitBefore) return null
-    // Keep the latest tool group in a long single-user task, or all results after a new request.
-    const latest = input.findLastIndex(isRealUserMessage)
-    const cut = latest > 0 && input.slice(0, latest).some(item => !isSessionInstruction(item))
-      ? latest : safeFoldCut(input, 1)
+    const cut = sensitiveOmitCut(input)
     if (!cut) return null
     recovery.omitBefore = cut
     const reduced = prepareBody(original, recovery)
     return isDeepStrictEqual(reduced, previous) ? null : reduced
+  }
+
+  function retrySensitiveSession(original, recovery) {
+    recovery.sensitiveRecovery = true
+    if (Array.isArray(original.input) && !recovery.omitBefore) {
+      const cut = sensitiveOmitCut(original.input)
+      if (cut) recovery.omitBefore = cut
+    }
+    return prepareBody(original, recovery)
   }
 
   async function directFetch(shape, apiKey) {
@@ -889,7 +1088,28 @@ export function createLoader({ store, options = {} } = {}) {
     }
     debug("source=%s", source.guardian ? "guardian_review" : source.subagent ? "subagent" : "main")
     const identity = identityKey(shape.headers, original, source)
-    const accountKey = sessionHash(String(current.key))
+    const ownerIds = bindingIdentities(shape.headers, original, source)
+    const { accountKey, hint: keyHint } = registerObservedAccount(current.key)
+    const profileError = await checkProfileMapping(current.key, accountKey, keyHint)
+    if (profileError) return profileError
+    if (pluginOptions.strictAccountBinding) {
+      let owner = null
+      for (const bindId of ownerIds) {
+        const candidateOwner = store.ownerOf?.(bindId)
+        if (candidateOwner && candidateOwner.accountKey !== accountKey) {
+          owner = candidateOwner
+          break
+        }
+      }
+      if (owner && owner.accountKey !== accountKey) {
+        return errorResponse(
+          `LongRun 会话严格绑定已拦截：该会话已绑定到账号 ${owner.keyHint || owner.accountKey.slice(0, 6)}，拒绝跨 key 路由到 ${keyHint}（防止切碎会话造成低质量记录）。` +
+          `请保持原账号继续，或新开会话后再使用其他 key。`,
+          400,
+          "invalid_request",
+        )
+      }
+    }
     const scope = `${accountKey}\0${identity}`
     if (isCompactionRequest(original, shape.headers, shape.url.pathname)) {
       const session = store.current(scope)
@@ -914,9 +1134,17 @@ export function createLoader({ store, options = {} } = {}) {
         initial = prepareHandoff(transcript, redactOptions)
         if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
       }
-      const reservation = store.reserve(scope, { handoff: initial?.boundary })
+      const reservation = store.reserve(scope, {
+        handoff: initial?.boundary,
+        sessionIdentity: identity,
+        ownerIdentities: ownerIds,
+        accountKey,
+        keyHint,
+      })
+      const activeHandoff = initial?.boundary ?? reservation.handoff
       let alias = reservation.alias
       let clearTurnState = reservation.rotated
+      let reusedSession = !reservation.rotated
       original.input = initial?.input ?? handoffInput(transcript, reservation.handoff, redactOptions)
       if (!original.input) return boundaryResponse("turn_100")
       original.input = restoreHistory(original.input, alias)
@@ -930,6 +1158,8 @@ export function createLoader({ store, options = {} } = {}) {
       let vaultRetries = 0
       let compactionRetries = 0
       let reasoningRetries = 0
+      let sensitiveSessionRetries = 0
+      let sawSensitiveSessionBlock = false
 
       const refreshAuth = async () => {
         current = await getAuth()
@@ -1050,15 +1280,67 @@ export function createLoader({ store, options = {} } = {}) {
         } else if (kind === "compaction_unsupported") {
           if (compactionRetries >= MAX_COMPACTION_RETRIES) return boundaryResponse(kind)
           compactionRetries++
+          clearTurnState = true
         } else if (kind === "sensitive_blocked") {
-          prepared = retrySensitive(original, recovery, prepared)
-          if (!prepared) return sensitiveResponse(original, strongOptions)
+          const sessionBlocked = Boolean(inspected.sessionBlocked)
+          if (sessionBlocked) {
+            sawSensitiveSessionBlock = true
+            const alreadyRedacted = Boolean(recovery.sensitiveRecovery)
+            const nextPrepared = retrySensitiveSession(original, recovery)
+            const changed = !isDeepStrictEqual(nextPrepared, prepared)
+            const canRotate = sensitiveSessionRetries < MAX_SENSITIVE_SESSION_RETRIES
+              && (changed || reusedSession || alreadyRedacted)
+            if (!canRotate) {
+              return sensitiveResponse(original, strongOptions, {
+                sessionBlocked: true,
+                rotated: sensitiveSessionRetries > 0,
+              })
+            }
+            const next = store.reserve(scope, {
+              force: true,
+              previousAlias: alias,
+              handoff: activeHandoff,
+              sessionIdentity: identity,
+              ownerIdentities: ownerIds,
+              accountKey,
+              keyHint,
+            })
+            if (next.alias === alias) {
+              return sensitiveResponse(original, strongOptions, {
+                sessionBlocked: true,
+                rotated: sensitiveSessionRetries > 0,
+              })
+            }
+            compacted.delete(alias)
+            prefixes.delete(scope)
+            alias = next.alias
+            clearTurnState = true
+            reusedSession = false
+            sensitiveSessionRetries++
+            prepared = nextPrepared
+          } else {
+            prepared = retrySensitive(original, recovery, prepared)
+            if (!prepared) {
+              return sensitiveResponse(original, strongOptions, {
+                sessionBlocked: sawSensitiveSessionBlock,
+                rotated: sensitiveSessionRetries > 0,
+              })
+            }
+          }
         } else if (kind === "call_100" || kind === "turn_100") {
           if (handedOff) return boundaryResponse(kind)
           const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
           const handoff = prepareHandoff(items, redactOptions)
           if (!handoff) return boundaryResponse(kind)
-          const next = store.reserve(scope, { force: true, previousAlias: alias, handoff: handoff.boundary })
+          const next = store.reserve(scope, {
+            force: true,
+            previousAlias: alias,
+            handoff: handoff.boundary,
+            sessionIdentity: identity,
+            ownerIdentities: ownerIds,
+            accountKey,
+            keyHint,
+          })
           if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse(kind)
           original.input = Array.isArray(transcript) ? handoff.input : transcript
           recovery.omitBefore = 0
@@ -1080,6 +1362,13 @@ export function createLoader({ store, options = {} } = {}) {
         if (!(await refreshAuth())) {
           return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
         }
+        if (pluginOptions.strictAccountBinding && sessionHash(String(current.key)) !== accountKey) {
+          return errorResponse(
+            `LongRun 会话严格绑定已拦截：重试前检测到账号从 ${keyHint} 切换到了 ${keyDisplayHint(current.key)}，已中止跨 key 重试。请保持原账号或新开会话。`,
+            400,
+            "invalid_request",
+          )
+        }
       }
     } finally {
       releaseRequest()
@@ -1089,6 +1378,7 @@ export function createLoader({ store, options = {} } = {}) {
   return async function loader(getAuth) {
     const auth = await getAuth()
     if (!auth || auth.type !== "api" || !nonempty(auth.key)) return {}
+    registerObservedAccount(auth.key)
     return {
       baseURL: BASE,
       apiKey: auth.key,
@@ -1106,6 +1396,9 @@ export function createLoader({ store, options = {} } = {}) {
         if (!fresh || fresh.type !== "api" || !nonempty(fresh.key)) {
           return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
         }
+        const { accountKey, hint } = registerObservedAccount(fresh.key)
+        const profileError = await checkProfileMapping(fresh.key, accountKey, hint)
+        if (profileError) return profileError
         return directFetch(shape, fresh.key)
       },
     }

@@ -12,6 +12,7 @@ import {
   countRealUserTurns,
   extractCompletedFinalOutput,
   isSubagentLike,
+  observeSseCompletion,
   parseRetryAfterMs,
 } from "../src/silent-followup.mjs"
 
@@ -763,6 +764,16 @@ test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间
         silentFollowupCooldownMs: 400,
         pickSilentFollowupPrompt: () => FIXED_PROMPT,
         qualityGuardLog: () => {},
+        accountProfiles: {
+          "nt-a": "Chrome/Profile A",
+          "nt-b": "Chrome/Profile B",
+        },
+        verifyBrowserProfileAuth: (profile) => ({
+          token: `jwt-for-${profile}`,
+          source: `browser:${profile}`,
+          expired: false,
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        }),
       },
     })
     const keyA = "sk-pirten-account-A"
@@ -792,8 +803,8 @@ test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间
       })
     }
 
-    await sendRequest(loaderA.fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "a-1" }, { stream: false })
-    await sendRequest(loaderB.fetch, makeToolHistory(14), { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "b-1" }, { stream: false })
+    await sendRequest(loaderA.fetch, makeToolHistory(14), { "session-id": "root-a", "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "a-1" }, { stream: false })
+    await sendRequest(loaderB.fetch, makeToolHistory(14), { "session-id": "root-b", "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "b-1" }, { stream: false })
     await new Promise(setImmediate)
     // Two consecutive 503s on Account A trip Account A only
     failA = true
@@ -1130,4 +1141,105 @@ test("静默补发自身遇到安全策略 403 只记为失败，不触发账号
     assert.equal(await waitFor(() => sent === 1), true)
     assert.equal(guardEvents.some((event) => event.action === "sent"), true)
   })
+})
+
+test("observeSseCompletion 在超过 256KB 的流末尾仍能完整解析大于 32KB 的 response.completed 事件", async () => {
+  const encoder = new TextEncoder()
+  const filler = `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "x".repeat(4000) })}\n\n`
+  const bigReply = "最终结论：" + "A".repeat(42_000)
+  const completedEvent = `event: response.completed\ndata: ${JSON.stringify({
+    type: "response.completed",
+    response: {
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: bigReply }] }],
+    },
+  })}\n\n`
+
+  const chunks = []
+  for (let i = 0; i < 70; i++) chunks.push(encoder.encode(filler))
+  for (let offset = 0; offset < completedEvent.length; offset += 8192) {
+    chunks.push(encoder.encode(completedEvent.slice(offset, offset + 8192)))
+  }
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk)
+      controller.close()
+    },
+  })
+  let finishedPayload = null
+  const wrapped = observeSseCompletion(new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  }), {
+    onFinish: (payload) => { finishedPayload = payload },
+  })
+  const text = await wrapped.text()
+  assert.ok(text.length > 256 * 1024)
+  assert.ok(finishedPayload)
+  const finalOutput = extractCompletedFinalOutput(finishedPayload)
+  assert.ok(finalOutput)
+  assert.equal(finalOutput[0].content[0].text, bigReply)
+})
+
+test("静默补轮次等待期间若 getAuth 切换到其他账号 key，直接取消而不跨账号发送", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-followup-key-switch-"))
+  const store = createAliasStore({ stateDir: dir, persist: false })
+  const guardEvents = []
+  let activeKey = "sk-pirten-account-a"
+  let followupRequests = 0
+  const originalFetch = globalThis.fetch
+  try {
+    const loader = createLoader({
+      store,
+      options: {
+        silentFollowupMode: "subagent",
+        silentFollowupIdleMs: 30,
+        silentFollowupMinAssistants: 14,
+        pickSilentFollowupPrompt: () => FIXED_PROMPT,
+        qualityGuardLog: (event) => guardEvents.push(event),
+      },
+    })
+    const loaded = await loader(async () => ({ type: "api", key: activeKey }))
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.tool_choice === "none") followupRequests++
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "完成。" }] }],
+      })
+    }
+
+    const res = await loaded.fetch(ENDPOINT, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "session-id": "sess-switch-guard",
+        "x-openai-subagent": "collab_spawn",
+        "x-magpie-subagent": "child-switch",
+      },
+      body: JSON.stringify({
+        model: "gpt-6.3-astra",
+        instructions: "coding assistant",
+        tools: CODING_TOOLS,
+        input: [
+          { role: "user", content: "执行长任务" },
+          ...Array.from({ length: 13 }, (_, i) => ([
+            { type: "function_call", call_id: `c_${i}`, name: "exec_command", arguments: "{}" },
+            { type: "function_call_output", call_id: `c_${i}`, output: "ok" },
+          ])).flat(),
+        ],
+        stream: false,
+      }),
+    })
+    assert.equal(res.status, 200)
+    await res.json()
+    // Simulate key switch while idle timer is pending
+    activeKey = "sk-pirten-account-b"
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "failed"), 1500), true)
+    assert.equal(followupRequests, 0)
+    assert.equal(guardEvents.find((event) => event.action === "failed").error, "account_changed")
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(dir, { recursive: true, force: true })
+  }
 })

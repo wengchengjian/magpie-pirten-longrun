@@ -12,7 +12,8 @@ export const CONTEXT_LIMIT_RE = /(?:当前会话)?上下文(?:已)?(?:接近|达
 export const VAULT_INVALID_RE = /invalid_vault_reference|历史上下文引用无效/i
 export const COMPACTION_UNSUPPORTED_RE = /本站不支持上下文压缩|不支持上下文压缩|context\s+compaction.{0,32}(?:not\s+supported|unsupported)|compaction.{0,16}(?:not\s+supported|unsupported)/i
 export const REASONING_INCOMPLETE_RE = /incomplete reasoning settings|encrypted reasoning data needed|reasoning settings are unsupported/i
-export const SENSITIVE_BLOCKED_RE = /检测到请求包含疑似真实密钥|疑似真实密钥|疑似真实(?:凭据|私钥)|当前请求包含接口认证头代码|接口认证头代码|认证头代码|检测到.{0,60}脱敏代理.{0,60}占位符|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|authentication header.{0,16}(?:blocked|rejected)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
+export const SENSITIVE_BLOCKED_RE = /检测到(?:请求包含)?疑似(?:真实)?(?:密钥|私钥|凭据|登录凭据)|(?:本|当前|该)会话(?:已)?(?:检测到|因).{0,24}疑似(?:真实)?(?:密钥|私钥|凭据|登录凭据)|疑似(?:真实)?(?:密钥|私钥|凭据|登录凭据).{0,28}(?:已拦截|未转发|后续请求已(?:自动)?(?:中止|停止|拦截|拒绝)|(?:本|当前|该)会话已(?:停止|中止|冻结|终止))|疑似真实(?:密钥|凭据|私钥)|当前请求包含接口认证头代码|接口认证头代码|认证头代码|检测到.{0,60}脱敏代理.{0,60}占位符|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|authentication header.{0,16}(?:blocked|rejected)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
+export const SENSITIVE_SESSION_BLOCKED_RE = /(?:(?:本|当前|该)会话(?:已)?(?:检测到|因).{0,24}疑似(?:真实)?(?:密钥|私钥|凭据|登录凭据)|(?:本|当前|该)会话已(?:停止|中止|冻结|终止)|后续请求已(?:自动)?(?:中止|停止|拦截|拒绝)|session.{0,24}(?:frozen|stopped|terminated|aborted|suspended))/i
 export const SAFETY_POLICY_BLOCK_RE = /(?:该会话|当前会话).{0,12}(?:安全策略|安全政策).{0,12}(?:屏蔽|拦截|拒绝)|(?:OpenAI\s*)?判这条请求有安全风险|安全风险.{0,16}(?:已)?退回|session_blocked_by_cyber_policy/i
 export const MAX_SESSIONS = 1024
 const STATE_TTL_MS = 24 * 60 * 60 * 1000
@@ -37,6 +38,9 @@ const WINDOW_ID_KEYS = ["window_id", "x-codex-window-id"]
 const DERIVED_ID_KEYS = [
   "parent_thread_id", "x-codex-parent-thread-id", "parent_session_id",
   "parent_turn_id", "root_turn_id", "turn_id", "forked_from_thread_id", "context_window_id",
+]
+const PARENT_LINK_KEYS = [
+  "parent_thread_id", "x-codex-parent-thread-id", "parent_session_id", "forked_from_thread_id",
 ]
 const TURN_STATE_KEYS = ["x-codex-turn-state"]
 const TURN_METADATA_KEYS = ["x-codex-turn-metadata"]
@@ -239,6 +243,40 @@ export function identityKey(headers, body, { subagent, threadId } = {}) {
   return `${root}\0subagent\0${threadId || inputIdentity(body)}`
 }
 
+function collectParentLinkIds(meta, target) {
+  if (!isObject(meta)) return
+  for (const key of PARENT_LINK_KEYS) {
+    if (nonempty(meta[key])) target.add(meta[key].trim())
+  }
+  for (const key of TURN_METADATA_KEYS) {
+    const nested = parseJsonObject(meta[key])
+    if (nested) collectParentLinkIds(nested.value, target)
+  }
+}
+
+export function bindingIdentities(headers, body, source = {}) {
+  const ids = new Set()
+  const add = (value) => {
+    if (nonempty(value)) ids.add(value.trim())
+  }
+  const primary = identityKey(headers, body, source)
+  add(primary)
+  const root = rootIdentity(headers, body)
+  add(root)
+  add(headers.get("x-magpie-session"))
+  for (const id of collectOriginalIds(headers, body)) add(id)
+  for (const name of PARENT_SESSION_HEADERS) add(headers.get(name))
+  for (const name of TURN_METADATA_KEYS) {
+    const headerMeta = parseJsonObject(headers.get(name))
+    if (headerMeta) collectParentLinkIds(headerMeta.value, ids)
+  }
+  const clientMeta = parseJsonObject(body?.client_metadata)
+  if (clientMeta) collectParentLinkIds(clientMeta.value, ids)
+  if (isObject(body?.metadata)) collectParentLinkIds(body.metadata, ids)
+  if (isObject(body)) collectParentLinkIds(body, ids)
+  return [...ids]
+}
+
 export function sessionHash(identity) {
   return createHash("sha256").update(identity).digest("hex")
 }
@@ -296,6 +334,24 @@ function validateState(value) {
         || !/^[a-f0-9]{64}$/.test(row.handoff.hash)
         || (row.handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(row.handoff.summaryHash))))) {
       throw new Error("Pirten long-run session state is invalid")
+    }
+  }
+  if (value.owners !== undefined) {
+    if (!isObject(value.owners)) throw new Error("Pirten long-run owner state is invalid")
+    for (const [key, row] of Object.entries(value.owners)) {
+      if (!/^[a-f0-9]{64}$/.test(key) || !isObject(row) || !/^[a-f0-9]{64}$/.test(row.accountKey)
+        || (row.keyHint !== undefined && (typeof row.keyHint !== "string" || row.keyHint.length > 16))) {
+        throw new Error("Pirten long-run owner binding state is invalid")
+      }
+    }
+  }
+  if (value.accounts !== undefined) {
+    if (!isObject(value.accounts)) throw new Error("Pirten long-run accounts state is invalid")
+    for (const [key, row] of Object.entries(value.accounts)) {
+      if (!/^[a-f0-9]{64}$/.test(key) || !isObject(row)
+        || (row.keyHint !== undefined && (typeof row.keyHint !== "string" || row.keyHint.length > 16))) {
+        throw new Error("Pirten long-run account state is invalid")
+      }
     }
   }
   return value
@@ -422,6 +478,26 @@ export function createAliasStore({
       keys.sort((a, b) => (state.sessions[a].lastSeen || 0) - (state.sessions[b].lastSeen || 0))
       for (const key of keys.slice(0, keys.length - maxSessions)) delete state.sessions[key]
     }
+    if (isObject(state.owners)) {
+      for (const [key, row] of Object.entries(state.owners)) {
+        if (row.lastSeen && row.lastSeen < cutoff) delete state.owners[key]
+      }
+      const ownerKeys = Object.keys(state.owners)
+      if (ownerKeys.length > maxSessions) {
+        ownerKeys.sort((a, b) => (state.owners[a].lastSeen || 0) - (state.owners[b].lastSeen || 0))
+        for (const key of ownerKeys.slice(0, ownerKeys.length - maxSessions)) delete state.owners[key]
+      }
+    }
+    if (isObject(state.accounts)) {
+      for (const [key, row] of Object.entries(state.accounts)) {
+        if (row.lastSeen && row.lastSeen < cutoff) delete state.accounts[key]
+      }
+      const accountKeys = Object.keys(state.accounts)
+      if (accountKeys.length > 64) {
+        accountKeys.sort((a, b) => (state.accounts[a].lastSeen || 0) - (state.accounts[b].lastSeen || 0))
+        for (const key of accountKeys.slice(0, accountKeys.length - 64)) delete state.accounts[key]
+      }
+    }
   }
 
   const save = () => {
@@ -439,25 +515,85 @@ export function createAliasStore({
     current(identity) {
       return state.sessions[sessionHash(identity)]
     },
+    ownerOf(identity) {
+      if (!nonempty(identity) || !isObject(state.owners)) return null
+      const key = sessionHash(identity)
+      const row = state.owners[key]
+      if (!row) return null
+      if (row.lastSeen && row.lastSeen < now() - STATE_TTL_MS) {
+        delete state.owners[key]
+        return null
+      }
+      return { ...row }
+    },
+    registerAccount(accountKey, keyHint = "") {
+      if (!/^[a-f0-9]{64}$/.test(String(accountKey || ""))) return
+      const safeHint = typeof keyHint === "string" ? keyHint.slice(0, 16) : ""
+      const prev = isObject(state.accounts) ? state.accounts[accountKey] : null
+      const accounts = { ...(isObject(state.accounts) ? state.accounts : {}) }
+      accounts[accountKey] = { keyHint: safeHint || prev?.keyHint || "", lastSeen: now() }
+      state = { ...state, version: 1, accounts }
+      prune()
+    },
+    knownAccounts() {
+      if (!isObject(state.accounts)) return []
+      const cutoff = now() - STATE_TTL_MS
+      return Object.entries(state.accounts)
+        .filter(([, row]) => !row.lastSeen || row.lastSeen >= cutoff)
+        .map(([accountKey, row]) => ({ accountKey, keyHint: row.keyHint || "", lastSeen: row.lastSeen || 0 }))
+    },
     rememberSummary(identity, alias, summaryHash) {
       const row = state.sessions[sessionHash(identity)]
       if (row?.alias !== alias || !row.handoff) return
       row.handoff = { ...row.handoff, summaryHash }
       save()
     },
-    reserve(identity, { force = false, previousAlias = null, handoff } = {}) {
+    reserve(identity, {
+      force = false,
+      previousAlias = null,
+      handoff,
+      sessionIdentity = "",
+      ownerIdentities = null,
+      accountKey = "",
+      keyHint = "",
+    } = {}) {
       if (!nonempty(identity)) throw new Error("cannot reserve an empty Pirten session identity")
       const key = sessionHash(identity)
       const old = state.sessions[key]
       // Concurrent failures for one alias share the first replacement.
       const generated = !old || (force && (!previousAlias || old.alias === previousAlias))
+      const timestamp = now()
       const row = generated
-        ? { alias: randomUUID(), count: 1, lastSeen: now(), handoff }
-        : { ...old, count: old.count + 1, lastSeen: now() }
+        ? { alias: randomUUID(), count: 1, lastSeen: timestamp, handoff }
+        : { ...old, count: old.count + 1, lastSeen: timestamp }
       const sessions = { ...state.sessions }
       delete sessions[key]
       sessions[key] = row
-      state = { version: 1, sessions }
+      const nextState = { ...state, version: 1, sessions }
+      const bindIds = []
+      if (nonempty(sessionIdentity)) bindIds.push(sessionIdentity)
+      if (Array.isArray(ownerIdentities)) {
+        for (const item of ownerIdentities) {
+          if (nonempty(item)) bindIds.push(item)
+        }
+      }
+      if (bindIds.length && /^[a-f0-9]{64}$/.test(String(accountKey || ""))) {
+        const owners = { ...(isObject(state.owners) ? state.owners : {}) }
+        const safeHint = typeof keyHint === "string" ? keyHint.slice(0, 16) : ""
+        for (const bindId of new Set(bindIds)) {
+          const ownerHash = sessionHash(bindId)
+          const existingOwner = owners[ownerHash]
+          if (!existingOwner || existingOwner.accountKey === accountKey) {
+            owners[ownerHash] = {
+              accountKey,
+              keyHint: safeHint,
+              lastSeen: timestamp,
+            }
+          }
+        }
+        nextState.owners = owners
+      }
+      state = nextState
       prune()
       save()
       if (generated) rotations++
@@ -478,11 +614,20 @@ export function classifyLimit(message, code) {
   if (REASONING_INCOMPLETE_RE.test(text) || /(incomplete|invalid|unsupported).{0,16}reasoning/i.test(codeText)) {
     return "reasoning_incomplete"
   }
-  if (codeText === "sensitive_blocked" || SENSITIVE_BLOCKED_RE.test(text)) return "sensitive_blocked"
+  if (codeText === "sensitive_blocked" || codeText === "sensitive_session_blocked" || SENSITIVE_BLOCKED_RE.test(text)) {
+    return "sensitive_blocked"
+  }
   if (CALL_LIMIT_RE.test(text)) return "call_100"
   if (TURN_LIMIT_RE.test(text)) return "turn_100"
   if (CONTEXT_LIMIT_RE.test(text)) return "context_250k"
   return null
+}
+
+export function isSensitiveSessionBlock(message, code) {
+  if (classifyLimit(message, code) !== "sensitive_blocked") return false
+  const text = typeof message === "string" ? message : ""
+  const codeText = typeof code === "string" ? code : ""
+  return codeText === "sensitive_session_blocked" || SENSITIVE_SESSION_BLOCKED_RE.test(text)
 }
 
 export function isSafetyPolicyBlock(message) {
@@ -495,31 +640,48 @@ function decode(buffer) {
   return String(buffer ?? "")
 }
 
-export function classifyErrorBody(buffer, { status } = {}) {
+function extractErrorCandidates(buffer, { status } = {}) {
   const text = decode(buffer)
-  if (status !== undefined && !LIMIT_ERROR_STATUSES.has(Number(status))) return null
+  if (status !== undefined && !LIMIT_ERROR_STATUSES.has(Number(status))) return []
   try {
     const parsed = JSON.parse(text)
-    if (!isObject(parsed)) return null
+    if (!isObject(parsed)) return []
     const candidates = []
     const collect = (value, depth) => {
       if (!isObject(value) || depth > 2) return
-      if (typeof value.code === "string") candidates.push({ code: value.code })
-      if (typeof value.message === "string") candidates.push({ message: value.message })
+      const hasCode = typeof value.code === "string"
+      const hasMessage = typeof value.message === "string"
+      if (hasCode || hasMessage) {
+        candidates.push({
+          code: hasCode ? value.code : undefined,
+          message: hasMessage ? value.message : undefined,
+        })
+      }
       if (isObject(value.error)) collect(value.error, depth + 1)
     }
     collect(parsed, 0)
-    for (const candidate of candidates) {
-      const kind = classifyLimit(candidate.message, candidate.code)
-      if (kind) return kind
-    }
-    return null
+    return candidates
   } catch {
-    return null
+    return []
   }
 }
 
-// Magpie reads quota reset times from resets_at; Pirten only states Beijing midnight in prose.
+export function classifyErrorBody(buffer, { status } = {}) {
+  for (const candidate of extractErrorCandidates(buffer, { status })) {
+    const kind = classifyLimit(candidate.message, candidate.code)
+    if (kind) return kind
+  }
+  return null
+}
+
+export function isSensitiveSessionErrorBody(buffer, { status } = {}) {
+  for (const candidate of extractErrorCandidates(buffer, { status })) {
+    if (isSensitiveSessionBlock(candidate.message, candidate.code)) return true
+  }
+  return false
+}
+
+// Magpie reads quota reset times from resets_at / Retry-After; Pirten only states Beijing midnight in prose.
 export function dailyQuotaResetAt(message, nowMs = Date.now()) {
   if (typeof message !== "string" || !DAILY_QUOTA_USED_RE.test(message) || !BEIJING_MIDNIGHT_RESET_RE.test(message)) {
     return null
@@ -530,8 +692,31 @@ export function dailyQuotaResetAt(message, nowMs = Date.now()) {
   return Math.floor(nextMidnight / 1000)
 }
 
+function extractDailyQuotaMessage(payload) {
+  if (!isObject(payload)) return ""
+  const candidates = [
+    payload.error?.message,
+    typeof payload.error === "string" ? payload.error : "",
+    payload.response?.error?.message,
+    payload.message,
+    payload.detail,
+    payload.msg,
+  ]
+  for (const item of candidates) {
+    if (typeof item === "string" && item.trim()) return item
+  }
+  return ""
+}
+
+function hasFutureResetField(obj, nowSeconds) {
+  if (!isObject(obj)) return false
+  if (Number.isFinite(obj.resets_at) && obj.resets_at > nowSeconds) return true
+  if (Number.isFinite(obj.resets_in_seconds) && obj.resets_in_seconds > 0) return true
+  return false
+}
+
 export function annotateDailyQuotaReset(buffer, { status, nowMs = Date.now() } = {}) {
-  if (Number(status) !== 429) return null
+  if (status !== undefined && Number(status) !== 429) return null
   let payload
   try {
     payload = JSON.parse(decode(buffer))
@@ -539,15 +724,31 @@ export function annotateDailyQuotaReset(buffer, { status, nowMs = Date.now() } =
     return null
   }
   if (!isObject(payload)) return null
-  const target = isObject(payload.error) ? payload.error : payload
-  const message = typeof target.message === "string"
-    ? target.message
-    : typeof payload.error === "string" ? payload.error : typeof payload.message === "string" ? payload.message : ""
+  const message = extractDailyQuotaMessage(payload)
   const resetAt = dailyQuotaResetAt(message, nowMs)
   if (!resetAt) return null
   const nowSeconds = Number(nowMs) / 1000
-  if (Number.isFinite(target.resets_at) && target.resets_at > nowSeconds) return null
-  if (Number.isFinite(target.resets_in_seconds) && target.resets_in_seconds > 0) return null
-  target.resets_at = resetAt
+  if (hasFutureResetField(payload.error, nowSeconds) || hasFutureResetField(payload, nowSeconds)
+    || hasFutureResetField(payload.response?.error, nowSeconds)) {
+    return null
+  }
+  // Magpie's Go gateway unmarshals {"error": {"resets_at": int64}}. If payload.error is a string,
+  // convert it into an object so json.Unmarshal never fails on Error struct decoding.
+  if (isObject(payload.error)) {
+    payload.error.resets_at = resetAt
+  } else if (typeof payload.error === "string") {
+    payload.error = { message: payload.error, resets_at: resetAt }
+  } else if (isObject(payload.response?.error)) {
+    payload.response.error.resets_at = resetAt
+  } else {
+    payload.resets_at = resetAt
+  }
   return new TextEncoder().encode(JSON.stringify(payload))
+}
+
+export function dailyQuotaResetSeconds(message, nowMs = Date.now()) {
+  const resetAt = dailyQuotaResetAt(message, nowMs)
+  if (!resetAt) return null
+  const seconds = Math.ceil(resetAt - Number(nowMs) / 1000)
+  return seconds > 0 ? { resetAt, seconds } : null
 }

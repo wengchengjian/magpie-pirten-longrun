@@ -11,7 +11,8 @@
     fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
     .row { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); }
     label { display: grid; gap: 4px; min-width: 0; }
-    input, select { min-width: 0; width: 100%; box-sizing: border-box; }
+    input, select, textarea { min-width: 0; width: 100%; box-sizing: border-box; }
+    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; resize: vertical; }
     :disabled { opacity: .65; }
     p { margin: 5px 0 12px; color: var(--magpie-muted); font-size: 12px; }
     footer { display: flex; gap: 10px; align-items: center; }
@@ -88,6 +89,18 @@
       </label>
     </div>
     <p>这两项用于单独运行的 quality-repair 脚本。保存后 Magpie 会重新加载插件。</p>
+    <div class="row">
+      <label>多账号严格绑定
+        <select name="strictAccountBinding">
+          <option value="true">开启（推荐：禁止跨 key 传播，多 key 必须绑定 Profile）</option>
+          <option value="false">关闭</option>
+        </select>
+      </label>
+    </div>
+    <label>账号 key ↔ 浏览器 Profile 严格映射（每行一条：<code>末4位=Chrome/Profile N</code>）
+      <textarea name="accountProfiles" rows="4" spellcheck="false" placeholder="d124=Chrome/Default&#10;dfee=Chrome/Profile 2&#10;182b=Chrome/Profile 3&#10;3552=Chrome/Profile 4"></textarea>
+    </label>
+    <p>配置多个 Pirten API key 时，每把 key 必须 1 对 1 映射到已登录 <code>free.pirten.com</code> 的独立浏览器 Profile，否则绝不路由；只填末 4 位（切勿填写完整 sk- 密钥）。可运行 <code>npm run pirten-quality -- --map-accounts</code> 自动生成映射。</p>
   </fieldset>
   <footer>
     <button type="button" disabled>保存 LongRun 设置</button>
