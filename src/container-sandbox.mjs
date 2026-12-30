@@ -429,10 +429,14 @@ export function detectContainerRuntime({
         if (Array.isArray(parsed)) machines = parsed
       } catch {}
     }
-    const runningMachine = machines.find((m) => m?.Running)
+    const runningMachines = machines.filter((m) => m?.Running)
+    const matchesProvider = (m) => !requestedProvider ||
+      !m?.VMType ||
+      String(m.VMType).toLowerCase() === requestedProvider
+    const runningMachine = runningMachines.find(matchesProvider)
     const ready = platform === "linux"
       ? info.ok
-      : Boolean(runningMachine || (info.ok && /^true$/i.test(info.stdout)))
+      : Boolean(runningMachine || (!requestedProvider && info.ok && /^true$/i.test(info.stdout)))
     if (!ready) {
       return {
         installed: true,
@@ -520,7 +524,7 @@ export function buildInstallPlan(status, {
     : (status.engine || (status.podman?.installed ? "podman" : "docker"))
   const chosenProvider = provider !== "auto"
     ? provider
-    : (status.hypervRunning ? "hyperv" : "wsl")
+    : (status.podman?.provider || (status.hypervRunning && status.wslDisabled ? "hyperv" : "wsl"))
   const memMb = Number.isSafeInteger(vmMemoryMb) && vmMemoryMb >= 512 ? vmMemoryMb : recommendedVmMemoryMb()
   const steps = []
 

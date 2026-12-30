@@ -137,11 +137,8 @@ export async function runSetup(argv = process.argv.slice(2), {
   env = process.env,
   detect = detectContainerRuntime,
   confirm = promptConsent,
-  execStep = (step, stepEnv) => spawnSync(step.command, step.args, {
-    env: stepEnv,
-    stdio: "inherit",
-    windowsHide: false,
-  }),
+  spawn = spawnSync,
+  execStep = null,
 } = {}) {
   const opts = parseCliArgs(argv)
   if (opts.help) {
@@ -176,13 +173,19 @@ export async function runSetup(argv = process.argv.slice(2), {
     return { exitCode: 0, status, plan }
   }
 
-  stdout(formatPlan(status, plan))
+  if (!opts.json) stdout(formatPlan(status, plan))
 
   let granted = opts.authorized
   if (!granted) {
-    granted = await confirm("是否同意并授权执行以上安装与镜像构建步骤？[y/N]: ")
+    granted = opts.json
+      ? await confirm("是否同意并授权执行以上安装与镜像构建步骤？[y/N]: ", { stdout: process.stderr })
+      : await confirm("是否同意并授权执行以上安装与镜像构建步骤？[y/N]: ")
   }
   if (!granted) {
+    if (opts.json) {
+      stdout(JSON.stringify({ ok: false, aborted: true, status, plan }, null, 2) + "\n")
+      return { exitCode: 2, status, plan, aborted: true }
+    }
     stderr(
       "[setup-sandbox] 未获得用户同意/授权，已中止安装（零系统改动）。" +
       "请在交互终端确认 y，或在征得用户同意后追加 --authorized 重新运行。\n",
@@ -192,8 +195,13 @@ export async function runSetup(argv = process.argv.slice(2), {
 
   const completed = []
   const hostProxyEnv = proxyEnvFor(env)
+  const runStep = execStep || ((step, stepEnv) => spawn(step.command, step.args, {
+    env: stepEnv,
+    stdio: opts.json ? ["inherit", 2, 2] : "inherit",
+    windowsHide: false,
+  }))
   for (const step of plan.steps) {
-    stdout(`\n[setup-sandbox] 正在执行: ${step.title}\n`)
+    if (!opts.json) stdout(`\n[setup-sandbox] 正在执行: ${step.title}\n`)
     // Hyper-V Resize-VHD fails with 0xC03A001A if the VHDX directory inherits Windows NTFS compression.
     if (process.platform === "win32" && step.id === "podman_machine_init" && step.env?.CONTAINERS_MACHINE_PROVIDER === "hyperv") {
       const hypervDir = join(env.USERPROFILE || homedir(), ".local", "share", "containers", "podman", "machine", "hyperv")
@@ -204,7 +212,7 @@ export async function runSetup(argv = process.argv.slice(2), {
       } catch {}
     }
     const stepEnv = { ...hostProxyEnv, ...(step.env || {}) }
-    const res = execStep(step, stepEnv)
+    const res = runStep(step, stepEnv)
     if (res.error || res.status !== 0) {
       const msg = res.error ? String(res.error.message || res.error) : `exit code ${res.status}`
       stderr(`[setup-sandbox] 步骤失败 (${step.id}): ${msg}\n`)
@@ -221,6 +229,9 @@ export async function runSetup(argv = process.argv.slice(2), {
           "[setup-sandbox] 提示：该步骤需要 Windows 管理员权限（例如 Hyper-V 创建虚拟机）。" +
           "请以管理员身份打开 PowerShell，并在确认授权后重新运行上述命令。\n",
         )
+      }
+      if (opts.json) {
+        stdout(JSON.stringify({ ok: false, aborted: false, failedStep: step.id, completed, status, plan }, null, 2) + "\n")
       }
       return { exitCode: 1, status, plan, failedStep: step.id, completed }
     }

@@ -158,7 +158,7 @@ if (branch) {
 
 /** owner/repo —— 支持 ssh 与 https 两种 remote */
 function parseRepo(url) {
-  const m = String(url).match(/github\.com[:/]([^/]+)\/([^/.]+?)(?:\.git)?$/)
+  const m = String(url).match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/)
   return m ? { owner: m[1], repo: m[2] } : null
 }
 const gh = remote ? parseRepo(remote) : null

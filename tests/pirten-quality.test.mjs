@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -18,6 +18,7 @@ import {
   correlateAccountsFromUsage,
   fetchPirtenQuality,
   fetchQuality,
+  loadAccountProfilesOption,
   matchRemoteQualityRecord,
   parseCliArgs,
   resolveAllPirtenAuthTokens,
@@ -229,6 +230,67 @@ test("浏览器 LevelDB 解析器可读取压缩表、日志与最新 auth_token
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("loadAccountProfilesOption 解析 magpie data 的 files 行并读取 accountProfiles", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-profile-lookup-"))
+  const dataDir = join(dir, "data")
+  const binDir = join(dir, "bin")
+  const stateDir = join(dir, "empty-state")
+  try {
+    await mkdir(dataDir, { recursive: true })
+    await mkdir(binDir, { recursive: true })
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(dataDir, "plugins.json"), JSON.stringify({
+      plugins: [{
+        spec: "magpie-pirten-longrun",
+        options: { accountProfiles: { "182b": "Chrome/Profile 3" } },
+      }],
+    }), "utf8")
+    if (process.platform === "win32") {
+      await writeFile(join(binDir, "magpie.cmd"), `@echo off\r\necho files: ${dataDir}\r\n`, "utf8")
+    } else {
+      const shim = join(binDir, "magpie")
+      await writeFile(shim, `#!/bin/sh\nprintf 'files: %s\\n' '${dataDir.replace(/'/g, "'\\''")}'\n`, "utf8")
+      await chmod(shim, 0o755)
+    }
+    const env = {
+      ...process.env,
+      MAGPIE_BIN: process.platform === "win32" ? "magpie" : join(binDir, "magpie"),
+    }
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === "path") delete env[key]
+    }
+    env.PATH = `${binDir}${process.platform === "win32" ? ";" : ":"}${process.env.PATH || process.env.Path || ""}`
+    assert.deepEqual(
+      loadAccountProfilesOption({ stateDir, env }),
+      { "182b": "Chrome/Profile 3" },
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("correlateAccountsFromUsage 在 accounts 为空时保留 usage 中全部 key", () => {
+  const correlation = correlateAccountsFromUsage({
+    accounts: [],
+    usageCsv: [
+      "time,duration_ms,status,provider,provider_account",
+      "2026-12-30T01:00:00Z,500,200,pirten-longrun,API key …182b",
+      "2026-12-30T01:00:10Z,500,200,pirten-longrun,API key …9999",
+    ].join("\n"),
+    records: [
+      { recorded_at: "2026-12-30T01:00:00.800Z", account_source: "browser:Chrome/Profile 3" },
+      { recorded_at: "2026-12-30T01:00:10.800Z", account_source: "browser:Chrome/Profile 4" },
+    ],
+  })
+  assert.deepEqual(correlation.mappings.map((item) => item.key).sort(), ["182b", "9999"])
+  assert.deepEqual(correlation.suggestedAccountProfiles, {
+    "182b": "Chrome/Profile 3",
+    "9999": "Chrome/Profile 4",
+  })
+  assert.equal(correlation.complete, true)
+  assert.deepEqual(correlation.unmappedKeys, [])
 })
 
 test("Snappy 解压与浏览器 UA 推断正确", () => {

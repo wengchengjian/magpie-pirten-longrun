@@ -45,16 +45,22 @@ const RULES = [
 const MAIL_OK = /@(?:users\.noreply\.github\.com|example\.(?:com|org)|localhost)$|^git@github\.com$|^(?:user|someone|test|you|name|me|foo|bar|a|b|1|2|x|y|abc|demo)@/i;
 const IP_OK = /^(?:127\.|0\.0\.0\.0|10\.0\.0\.1|192\.0\.2\.)/;
 
-const TEXT = /\.(md|mjs|js|cjs|ts|tsx|json|jsonc|yml|yaml|ps1|sh|txt|html|css|toml)$/i;
+const BINARY = /\.(?:png|jpe?g|gif|webp|ico|bmp|pdf|zip|gz|tgz|bz2|xz|7z|rar|woff2?|ttf|otf|eot|mp3|mp4|mov|avi|wav|flac|exe|dll|so|dylib|bin|class|jar|wasm|pyc|o|a)$/i;
 const SKIP_DIR = /(^|\/)(node_modules|\.git|dist|build)\//;
+
+function maskHit(hit) {
+  const text = String(hit);
+  if (text.length <= 8) return "*".repeat(text.length);
+  return `${text.slice(0, 4)}…${text.slice(-4)}`;
+}
 
 const files = (() => {
   try {
     if (staged) {
-      return execFileSync("git", ["-C", root, "diff", "--cached", "--name-only", "--diff-filter=ACMR"], { encoding: "utf8" })
+      return execFileSync("git", ["-C", root, "diff", "--cached", "--name-only", "--diff-filter=ACMR"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
         .split("\n").filter(Boolean);
     }
-    return execFileSync("git", ["-C", root, "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8" })
+    return execFileSync("git", ["-C", root, "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
       .split("\n").filter(Boolean);
   } catch {
     // 不是 git 仓库：退化成遍历
@@ -74,10 +80,14 @@ const files = (() => {
 
 let hits = 0;
 for (const rel of files) {
-  if (!TEXT.test(rel) || SKIP_DIR.test(rel)) continue;
+  if (SKIP_DIR.test(rel) || BINARY.test(rel)) continue;
   const full = path.join(root, rel);
   let src;
-  try { src = fs.readFileSync(full, "utf8"); } catch { continue; }
+  try {
+    const buf = fs.readFileSync(full);
+    if (buf.includes(0)) continue;
+    src = buf.toString("utf8");
+  } catch { continue; }
   const lines = src.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -95,7 +105,7 @@ for (const rel of files) {
           if (/^(?:<|\$|%|x|u|user|username|you|me|someone|placeholder)/i.test(seg)) continue;
         }
         if (name === "GitHub token" && /abcdefgh|123456|example/i.test(hit)) continue;
-        console.log(`${rel}:${i + 1}  [${name}]  ${hit.length > 48 ? hit.slice(0, 44) + "…" : hit}`);
+        console.log(`${rel}:${i + 1}  [${name}]  ${maskHit(hit)}`);
         hits++;
       }
     }

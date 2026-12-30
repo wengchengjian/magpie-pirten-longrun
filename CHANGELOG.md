@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.1.20 — 2026-12-30
+
+- 修复质量守卫静默补轮次重复哈希派生会话 ID，导致 header 与 body 的 `parent_thread_id` / `turn_id` / `root_turn_id` 不一致；补轮次现复用首轮已改写请求。
+- 修复质量守卫按折叠后的输入统计助手轮数，99 轮长会话折叠后被误判为可补发并可能撞上 100 轮上限；现按折叠前历史评估阈值。
+- 修复 `subagent` 模式下未包装的主会话 SSE 前台流未计入 busy，导致静默补轮次并发；现统一跟踪所有进行中的 SSE 响应。
+- 修复每日额度 429 注入的北京时间零点 `Retry-After` 未回写内部账号冷却状态，并清理字符串形式 `metadata` / `client_metadata` 中过期的 `request_kind: "compaction"` 标记。
+- 修复 `task-runner` 在 `--tasks` 清单模式下误继承默认 `audit` 只读判定（`tests` / `hygiene` 被错误挂载为只读），并统一 `--sandbox` 参数规范化；`--limit 0` 现按文档表示不限。
+- 修复 `setup-sandbox --json` 混入人类可读文本导致 stdout 非合法 JSON；修复 Podman 自动 provider 选择忽略实际运行 VM 类型、`privacy-scan` 打印完整 token 且漏扫 Dockerfile / 无后缀文件、`release.mjs` 不接受带点仓库名。
+- 修复 `pirten-quality` 解析 `magpie data` 失败导致 `accountProfiles` 自动发现失效、多账号 usage 回退只保留首个 key；修复 `quality-repair --scan-local` 混合模型会话按总助手轮数误选 Pirten 风险。
+- 修复 Antigravity / Gemini 重复或过早记录 `task_complete` 导致会话匹配歧义或完成时间错误，以及 Claude 系把注入的技能消息计入用户事件。
+- `pirten-quality` 技能明确授权规则：首次读取本机浏览器凭证并调用质量接口前直接向用户请求授权；当前为完全访问模式时免询问，直接读取浏览器凭证并调用接口。
+
 ## 0.1.19 — 2026-12-30
 
 - 修复 `x-codex-turn-metadata` 经会话别名改写或压缩标记清理后包含中文、emoji 等非 ASCII 字符，导致 Node `Headers` 抛出 `invalid header value` 并让宿主返回 `502 Bad Gateway` 的问题。请求头改用纯 ASCII JSON 序列化，将 UTF-16 非 ASCII 码元编码为 `\uXXXX`，emoji 代理对保持正确。正文 metadata 仍使用普通 JSON。新增中文字段与 emoji 的单元测试和 loader 端到端回归。

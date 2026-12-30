@@ -9,24 +9,26 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release（不发布 npm） |
-| 当前版本 | `0.1.16` |
+| 当前版本 | `0.1.20` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-30）
 
 ```text
-分支        fix/windows-host-isolation-sandbox-v0.1.18
-版本        0.1.18
-本批新增    修复 Windows --isolation host 隔离 CODEX_HOME 下 Codex 0.180 exec_command 被 policy / split writable root sets 拦截的问题（只读自动配 [windows] sandbox = "unelevated"，可写避开 Windows unelevated 限制，容器与 POSIX 保持严格 workspace-write）
+分支        fix/code-review-v0.1.20
+版本        0.1.20
+本批新增    全项目严格审查与缺陷修复：质量守卫静默补轮次派生 ID / 折叠轮数 / SSE busy / Retry-After 回写 / 字符串 metadata 清理，Antigravity / Gemini / Claude 会话解析，task-runner 隔离只读判定与 --limit 0，setup-sandbox JSON、Podman provider、privacy-scan、release、pirten-quality 账户映射与技能授权规则
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 14 个 |
-| `tests/` | 15 个 / 413 条（`node --test` 全过） |
+| `tests/` | 18 个 / 435 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 47 条 |
+
+本批（`0.1.20`）修复质量守卫静默补轮次复用已改写请求并保持派生 ID 一致，按折叠前输入判断 99 轮上限，统一跟踪未包装 SSE 前台流以维持 busy 串行，回写每日额度 429 注入的北京时间零点 `Retry-After`，并清理字符串 metadata 中的过期 compaction 标记；修复 Antigravity/Gemini 完成事件重复或时间错误、Claude 注入消息计入用户事件；修复 `task-runner` 的 `--tasks` 只读误判、`--sandbox` 规范化、`--limit 0`、Podman provider 选择、`setup-sandbox --json`、`privacy-scan` 掩码与扫描范围、`release.mjs` 带点仓库名、`pirten-quality` 的 `magpie data` 解析与多账号回退、`quality-repair` 混合模型轮数过滤；`pirten-quality` 技能明确授权规则：首次读取本机浏览器凭证并调用质量接口前直接向用户请求授权，完全访问模式免询问直接读取凭证并调用接口。
 
 本批（`0.1.15`）修复 Codex 提示词中的客户端模板变量 `{{plugin_id}}` / `{{connector_id}}` 被 Pirten 误判为脱敏占位符并返回 400 的问题：出站前中和非 Magpie 原生的双花括号模板变量，同时保留 Magpie 原生占位符，并识别该 400 文案为 `sensitive_blocked`。同时为 Pirten“今日免费额度已用完，北京时间零点恢复”的 429 错误补充下一次北京时间 00:00 的 `resets_at`，让 Magpie 按真实重置时间冷却并在零点解除提示；普通 429 原样透传。新增 `tests/continuation.test.mjs`、`tests/continuity.test.mjs` 与 `tests/plugin.test.mjs` 回归用例。`task-runner` 与 `pirten-quality` 编排工作流新增优雅停止：`stop.request` 传播到 `--stop-file`，停止后续派发、自动补位和下一轮，已启动任务走完复核、验收、质量门与适用自动提交，并写回 `stopped_gracefully` 与未启动任务审计。
 

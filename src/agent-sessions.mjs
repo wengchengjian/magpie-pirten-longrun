@@ -389,7 +389,7 @@ export function summarizeClaudeLikeRollout(file, client = "claude") {
       if (real || meaningful) {
         pendingUser = { real, meaningful, countedForPirten: false }
       }
-      if (!isCountableUser(text)) continue
+      if (!real) continue
       events.push({ role: "user", text, time: toMs(ts) })
       continue
     }
@@ -2142,7 +2142,7 @@ export function readAntigravityRollout(file) {
       if (meaningful) meaningfulUserTurns++
       if (real || meaningful) pendingUser = { real, meaningful, countedForPirten: false }
       if (isCountableUser(text)) events.push({ role: "user", text, time: toMs(ts) })
-      if (turnOpen && pendingCalls.length === 0 && lastAsstText) closeTurn(ts)
+      if (turnOpen && pendingCalls.length === 0 && lastAsstText) closeTurn(lastAssistantAt || ts)
       codexRows.push({
         timestamp: ts,
         type: "response_item",
@@ -2223,7 +2223,9 @@ export function readAntigravityRollout(file) {
 
   if (turnOpen && pendingCalls.length === 0 && lastAsstText) {
     const ms = toMs(lastAssistantAt || lastActivityAt)
-    if (ms > 0) taskCompletes.push({ time: ms, lastAgentLength: lastAsstText.length })
+    if (ms > 0 && !taskCompletes.some((item) => item.time === ms && item.lastAgentLength === lastAsstText.length)) {
+      taskCompletes.push({ time: ms, lastAgentLength: lastAsstText.length })
+    }
     closeTurn(lastAssistantAt || lastActivityAt)
   }
 
@@ -2352,7 +2354,7 @@ export function readGeminiSession(file) {
       if (meaningful) meaningfulUserTurns++
       if (real || meaningful) pendingUser = { real, meaningful, countedForPirten: false }
       if (isCountableUser(text)) events.push({ role: "user", text, time: toMs(ts) })
-      if (turnOpen && lastAsstText) closeTurn(ts)
+      if (turnOpen && lastAsstText) closeTurn(lastAssistantAt || ts)
       codexRows.push({
         timestamp: ts,
         type: "response_item",
@@ -2420,8 +2422,10 @@ export function readGeminiSession(file) {
           type: "response_item",
           payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] },
         })
-        const ms = toMs(ts)
-        if (ms > 0) taskCompletes.push({ time: ms, lastAgentLength: text.length })
+        if (calls.length === 0) {
+          const ms = toMs(ts)
+          if (ms > 0) taskCompletes.push({ time: ms, lastAgentLength: text.length })
+        }
       }
     }
   }
