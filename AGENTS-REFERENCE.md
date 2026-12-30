@@ -106,6 +106,7 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 51 | **工具循环等不到用户续问而触及 100 次上限，或强制收尾打断任务** | 第 70 次单用户预警只记日志，保留客户端工具设置。压缩、累计 75 次请求或 75 轮模型输出后，旧段满足 2+15 才主动交接新提问。工具回传按旧段累计请求数判断，满足 2+15 用 75 次，否则用 90 次。确认工具配对完整后携带摘要和最后一组工具，已输出的流禁止重放。压缩和重启按指纹恢复，复核完成标记跟随上游别名。判据为 `node --test --test-name-pattern "压缩重启后按旧段|累计 75 次|工具回传|连续执行 205|并行工具触限|Shell 和补丁|工具搜索交接|已输出失败不重放|非 SSE 已输出|交接后按新别名|extractCompletedFinalOutput" tests/plugin.test.mjs tests/stream.test.mjs tests/silent-followup.test.mjs` 通过 | `src/loader.mjs` · `src/continuity.mjs` · `src/silent-followup.mjs` · README「轮次交接与 100 次累计调用」 |
 | 52 | | **编排器显示已派发，子进程只预览，或同账号槽位互相覆盖状态** | 每个槽位独立启动 `task-runner --apply --concurrency 1`，清单、状态、日志与隔离目录按槽位分开。检查 `node --test tests/quality-orchestrator.test.mjs`，确认解析后的 `apply` 为真、每个进程只接一个任务，慢任务结束前已有下一轮任务启动。 | `scripts/quality-orchestrator.mjs` · `tests/quality-orchestrator.test.mjs` |
 | 53 | | **并发收尾时误用其他槽位或账号的结算，导致误提交、续审、换库或虚增通过率** | 工程验收前把收尾时间按账号登记到共享台账，同账号记录在 ±2 秒窗口内重叠时保留待核。账号错配统一暂停，恢复时用原会话复检。批量复核逐条使用 `quality.codexHome`。运行 `node --test tests/quality-orchestrator.test.mjs tests/task-runner.test.mjs`，检查慢验收、混合暂停、错配复检和同名会话用例。 | `scripts/task-runner.mjs` · `skills/pirten-quality/scripts/recheck.mjs` |
+| 54 | **重放历史时本地交接失配被误报成上游 100 轮限制** | 工具指纹按稳定内容校验。失配时只有历史完整且越过原交接点的真实续问可以用摘要另起一段。用 `node --test --test-name-pattern "工具交接" tests/plugin.test.mjs` 检查等价重放、失配拒绝及重启续问。 | `src/loader.mjs` · `tests/plugin.test.mjs` |
 
 
 ---

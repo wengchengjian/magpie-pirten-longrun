@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { MagpiePirtenLongRunPlugin } from "../index.mjs"
 import { estimateTokens } from "../src/budget.mjs"
 import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns } from "../src/continuation.mjs"
+import { sessionHash } from "../src/continuity.mjs"
 import { countRealUserTurns } from "../src/silent-followup.mjs"
 
 const BASE = "https://free.pirten.com/v1"
@@ -1095,6 +1096,93 @@ test("并行工具触限时只重试一次，交接包含原任务和完整结�
       assert.equal(sent.length, 3)
     })
   }
+})
+
+test("工具交接重放忽略字段顺序、临时引用和空推理，仍校验工具结果", async () => {
+  const key = "tool-replay-account"
+  await withPlugin(async ({ loader, dir }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    const [task, call, result] = heavyHistory(1, 8)
+    const initial = [
+      task,
+      { type: "reasoning", summary: [], encrypted_content: "opaque" },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "" }] },
+      call,
+      result,
+    ]
+    assert.equal((await send(loader, initial)).status, 200)
+    const state = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    const [session] = Object.values(state.sessions)
+    assert.equal(session.handoff.index, initial.length - 1)
+    assert.equal(session.handoff.hash, sessionHash(JSON.stringify(initial)))
+    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    loader = await plugin.auth.loader(async () => ({ type: "api", key }))
+    const replay = [
+      { content: task.content, role: "user", id: "new-message-id" },
+      { ...call, internal_chat_message_metadata_passthrough: { turn_id: "replayed" } },
+      result,
+    ]
+    const more = heavyHistory(2, 8).slice(3, -1)
+    assert.equal((await send(loader, [...replay, ...more])).status, 200)
+    assert.equal(sent[2].prompt_cache_key, sent[1].prompt_cache_key)
+    assert.deepEqual(sent[2].input, [...sent[1].input, ...more])
+    replay[2] = { ...result, output: "changed" }
+    const rejected = await send(loader, [...replay, ...more])
+    assert.equal(rejected.status, 400)
+    assert.match((await rejected.json()).error.message, /交接/)
+    assert.equal(sent.length, 3)
+  }, {}, key)
+})
+
+test("工具交接位置失配后只在真实续问处重新摘要，重试和重启复用新段", async () => {
+  const key = "replay-test-account"
+  await withPlugin(async ({ loader, dir }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    const history = heavyHistory(2, 8).slice(0, -1)
+    assert.equal((await send(loader, history)).status, 200)
+    const reply = { role: "assistant", content: "phase complete" }
+    assert.equal((await send(loader, [...history, reply, { role: "user", content: "review" }])).status, 200)
+    const changed = [history[0], ...conversation(1), ...history.slice(1), reply]
+    const question = { role: "user", content: "next request" }
+    const rules = { role: "developer", content: "Keep project constraints" }
+    const empty = { type: "reasoning", summary: [] }
+    for (const input of [
+      [question],
+      [...conversation(1), question],
+      [...conversation(3), question],
+      [...history.slice(0, 3), empty, empty, rules, question],
+      [{ role: "user", content: "unrelated task" }, ...changed.slice(1), question],
+      [...changed, { role: "user", content: "<environment_context>updated" }],
+      [...changed, { type: "compaction_summary", summary: "" }, question],
+      [...changed, { type: "compaction_summary", summary: "unverified" }, question],
+    ]) {
+      assert.equal((await send(loader, input)).status, 400)
+    }
+    assert.equal(sent.length, 3)
+    const resumed = [...changed, question, rules]
+    const response = await send(loader, resumed, { "x-codex-turn-state": "stale" })
+    assert.equal(response.status, 200, await response.text())
+    const first = sent[3]
+    assert.notEqual(first.prompt_cache_key, sent[2].prompt_cache_key)
+    assert.deepEqual(first.input.map(item => item.role), ["user", "developer"])
+    assert.match(first.input[0].content, /RULE keep.*phase complete.*next request/s)
+    assert.equal((await send(loader, resumed)).status, 200)
+    assert.equal(sent[4].prompt_cache_key, first.prompt_cache_key)
+    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    const restarted = await plugin.auth.loader(async () => ({ type: "api", key }))
+    const more = heavyHistory(3, 8).slice(5, -1)
+    assert.equal((await send(restarted, [...resumed, ...more])).status, 200)
+    assert.equal(sent[5].prompt_cache_key, first.prompt_cache_key)
+    assert.deepEqual(sent[5].input, [...first.input, ...more])
+  }, {}, key)
 })
 
 test("压缩后的工具回传遇到 SSE 首帧上限可交接一次，再次压缩后仍复用新会话", async () => {

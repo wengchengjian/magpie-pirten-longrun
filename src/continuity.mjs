@@ -346,6 +346,10 @@ function validateState(value) {
       || (row.lastRequestHash !== undefined && !/^[a-f0-9]{64}$/.test(row.lastRequestHash))
       || (row.handoff !== undefined && (!Number.isSafeInteger(row.handoff?.index) || row.handoff.index < 0
         || !/^[a-f0-9]{64}$/.test(row.handoff.hash)
+        || (row.handoff.replay !== undefined && (!Number.isSafeInteger(row.handoff.replay?.index)
+          || row.handoff.replay.index < 0 || row.handoff.replay.index > row.handoff.index
+          || !/^[a-f0-9]{64}$/.test(row.handoff.replay.taskHash)
+          || !/^[a-f0-9]{64}$/.test(row.handoff.replay.hash)))
         || (row.handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(row.handoff.summaryHash))))
       || (row.pendingHandoff !== undefined && !/^[a-f0-9]{64}$/.test(row.pendingHandoff))
       || (row.compactTurns !== undefined && (!row.pendingHandoff
