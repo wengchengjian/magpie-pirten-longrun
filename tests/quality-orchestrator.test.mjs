@@ -573,27 +573,32 @@ test("远端结算账号来源与分配账号不一致时 fail-closed 暂停，�
     config: { tasksPerRound: 1, maxRounds: 1, retryBaseMs: 1_000 },
   })
   let calls = 0
+  let mismatch = true
+  const invocations = []
   const deps = {
     now: () => NOW,
     probeAccount: readyProbe,
     spawnTaskRunner: async (invocation) => {
       calls++
+      invocations.push(invocation)
       return writeRunnerState(invocation, {
-        "task-a": (task, inv) => doneRecord(task, inv, {
-          remoteQuality: {
-            ok: true,
-            applicable: true,
-            status: "pass",
-            verdict: "pass",
-            record: {
-              recordedAt: FINISHED_AT,
-              judgedAt: FINISHED_AT,
-              verdict: "pass",
-              accountSource: "browser:Chrome/Profile 2",
-            },
-            reasons: [],
-          },
-        }),
+        "task-a": (task, inv) => doneRecord(task, inv, mismatch
+          ? {
+              remoteQuality: {
+                ok: true,
+                applicable: true,
+                status: "pass",
+                verdict: "pass",
+                record: {
+                  recordedAt: FINISHED_AT,
+                  judgedAt: FINISHED_AT,
+                  verdict: "pass",
+                  accountSource: "browser:Chrome/Profile 2",
+                },
+                reasons: [],
+              },
+            }
+          : {}),
       })
     },
   }
@@ -616,10 +621,20 @@ test("远端结算账号来源与分配账号不一致时 fail-closed 暂停，�
   const repeated = await runCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
   assert.equal(repeated.state.status, "paused")
   assert.equal(calls, 1)
-  const resumed = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
-  assert.equal(resumed.state.status, "paused")
-  assert.equal(resumed.state.gates.failure.kind, "account_mismatch")
-  assert.equal(calls, 1)
+  const stillMismatch = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(stillMismatch.state.status, "paused")
+  assert.equal(stillMismatch.state.gates.failure.kind, "account_mismatch")
+  assert.equal(calls, 2)
+  assert.equal(invocations[1].retryUnresolved, true)
+  assert.ok(invocations[1].args.includes("--retry-unresolved"))
+  mismatch = false
+  const fixed = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(fixed.state.status, "completed")
+  assert.equal(fixed.state.rounds.length, 1)
+  assert.equal(fixed.state.summary.roundsCompleted, 1)
+  assert.equal(fixed.state.summary.tasksDone, 1)
+  assert.equal(fixed.state.activeRound, null)
+  assert.equal(calls, 3)
 })
 
 test("supervisor 在 worker 异常退出后重启，并在终态停止", async () => {
@@ -644,6 +659,63 @@ test("supervisor 在 worker 异常退出后重启，并在终态停止", async (
   assert.equal(spawns, 3)
   assert.equal(result.status, "completed")
   assert.equal(result.restarts, 2)
+})
+
+test("supervisor 遇到异主机新鲜锁判定 lock_lost 不重启，心跳过期后才允许重启", async (context) => {
+  const dir = await mkdtemp(join(tmpdir(), "quality-orchestrator-supervisor-lock-"))
+  context.after(() => rm(dir, { recursive: true, force: true }))
+  const lockPath = join(dir, "orchestrator.lock")
+  await writeJson(lockPath, {
+    pid: 424242,
+    host: "OTHER-HOST",
+    token: "remote-owner",
+    startedAt: new Date(NOW).toISOString(),
+    heartbeatAt: new Date(NOW).toISOString(),
+  })
+  let spawns = 0
+  const fresh = await superviseCampaign({
+    campaignDir: dir,
+    childArgs: ["daemon", "--campaign", dir],
+    env: {},
+    deps: {
+      now: () => NOW,
+      spawnWorker: async () => {
+        spawns++
+        return { exitCode: 1, signal: null }
+      },
+      readState: async () => ({ status: "waiting_gate" }),
+      isStopRequested: () => false,
+      maxRestarts: 2,
+    },
+  })
+  assert.equal(fresh.status, "lock_lost")
+  assert.equal(spawns, 1)
+
+  await writeJson(lockPath, {
+    pid: 424242,
+    host: "OTHER-HOST",
+    token: "remote-stale",
+    startedAt: new Date(NOW - 120_000).toISOString(),
+    heartbeatAt: new Date(NOW - 120_000).toISOString(),
+  })
+  spawns = 0
+  const recovered = await superviseCampaign({
+    campaignDir: dir,
+    childArgs: ["daemon", "--campaign", dir],
+    env: {},
+    deps: {
+      now: () => NOW,
+      spawnWorker: async () => {
+        spawns++
+        return { exitCode: 0, signal: null }
+      },
+      readState: async () => ({ status: "completed" }),
+      isStopRequested: () => false,
+      maxRestarts: 2,
+    },
+  })
+  assert.equal(recovered.status, "completed")
+  assert.equal(spawns, 1)
 })
 
 test("task-runner 支持 retry-unresolved 与 expected-account-source 参数和账号错配拒绝", async () => {
@@ -845,6 +917,95 @@ test("task-runner retry-unresolved 只复检原会话，不重新执行任务", 
     assert.equal(executions, 0)
     assert.equal(remoteChecks, 1)
     assert.equal(result.done, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("task-runner retry-unresolved 可复检因 account_mismatch 失败的已完成会话", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-retry-account-mismatch-"))
+  try {
+    const repo = join(dir, "repo")
+    await mkdir(repo, { recursive: true })
+    const stateFile = join(dir, "state.json")
+    await writeJson(stateFile, {
+      version: 1,
+      tasks: {
+        "task-a": {
+          id: "task-a",
+          cwd: repo,
+          model: "pirten-longrun/gpt-6.3-astra",
+          status: "failed",
+          attempts: 1,
+          sessionId: "01a2c0d0-1111-7b50-bc49-7a5d9227f823",
+          stage: "followup_done",
+          quality: { ok: true, status: "complete", finishedAt: FINISHED_AT, reasons: [] },
+          remoteQuality: {
+            ok: false,
+            applicable: true,
+            status: "account_mismatch",
+            verdict: null,
+            record: null,
+            reasons: ["remote quality record account browser:Chrome/Profile 2 does not match expected browser:Chrome/Profile 1"],
+          },
+          error: "remote quality check failed: account mismatch",
+        },
+      },
+    })
+    let remoteChecks = 0
+    let executions = 0
+    const tasks = [{
+      id: "task-a",
+      cwd: repo,
+      prompt: "work",
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "low",
+      sandbox: null,
+      timeoutMs: 60_000,
+      verifyCmd: null,
+      followUpPrompt: "review",
+      repoUrl: null,
+      commit: null,
+      requireDiff: false,
+      commitChanges: false,
+    }]
+    const result = await runTasks({
+      tasks,
+      stateFile,
+      apply: true,
+      retryUnresolved: true,
+      sessionInspector: async () => ({
+        ok: true,
+        status: "complete",
+        sessionId: "01a2c0d0-1111-7b50-bc49-7a5d9227f823",
+        userTurns: 2,
+        meaningfulUserTurns: 2,
+        assistantTurns: 15,
+        toolCalls: 1,
+        finishedAt: FINISHED_AT,
+        reasons: [],
+      }),
+      remoteQualityInspector: async () => {
+        remoteChecks++
+        return {
+          ok: true,
+          applicable: true,
+          status: "pass",
+          verdict: "pass",
+          record: { verdict: "pass", accountSource: "browser:Chrome/Profile 1" },
+          reasons: [],
+        }
+      },
+      execRunner: async () => {
+        executions++
+        throw new Error("task must not execute again")
+      },
+      shellRunner: async () => ({ status: 0, stdout: "", stderr: "" }),
+    })
+    assert.equal(executions, 0)
+    assert.equal(remoteChecks, 1)
+    assert.equal(result.done, 1)
+    assert.equal(result.failed, 0)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

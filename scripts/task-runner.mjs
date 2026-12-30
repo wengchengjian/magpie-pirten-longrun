@@ -1787,7 +1787,12 @@ function isRemoteQualityWarning(remoteQuality) {
 }
 
 function isUnresolvedDoneTask(prev) {
-  if (!prev || prev.status !== "done" || !prev.sessionId || !prev.stage) return false
+  if (!prev || !prev.sessionId || !prev.stage) return false
+  if (prev.status === "failed") {
+    return prev.remoteQuality?.status === "account_mismatch"
+      || /account.*(?:mismatch|does not match expected)/i.test(String(prev.error || ""))
+  }
+  if (prev.status !== "done") return false
   if (prev.commitStatus === "deferred") return true
   const remote = prev.remoteQuality
   if (remote?.applicable === false || remote?.status === "skipped") return false
@@ -2088,7 +2093,7 @@ async function runTasksUnlocked({
       skipped.push({ id: task.id, reason: "already done" })
       continue
     }
-    if (prev?.status === "failed" && !retryFailed) {
+    if (prev?.status === "failed" && !retryFailed && !unresolvedRetry) {
       skipped.push({ id: task.id, reason: "previously failed (pass --retry-failed to re-run)" })
       continue
     }

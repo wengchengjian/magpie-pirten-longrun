@@ -2393,6 +2393,22 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
       const entry = round.accounts[slot.accountId]
       const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
       if (isAccountMismatch(record, entry.expectedAccountSource)) {
+        if (slot.retry?.kind === "unresolved" && slot.retry.cause === "account_mismatch_resume") {
+          if (account.gate) {
+            slot.status = "retry_wait"
+            slot.retry.nextAt = account.gate.retryAt
+            continue
+          }
+          if (parseRetryAt(slot.retry.nextAt, 0) > nowMs) {
+            slot.status = "retry_wait"
+            continue
+          }
+          slot.status = "running"
+          slot.retry = null
+          addBatch(batches, account.id, slot.currentTaskId, { retryUnresolved: true })
+          changed = true
+          continue
+        }
         const existingGate = account.gate?.kind === "account_mismatch" ? account.gate : null
         const attempts = (existingGate?.attempts || 0) + 1
         const message = `remote quality record account ${remoteAccountSource(record) || "unknown"} does not match expected ${entry.expectedAccountSource}`
@@ -2835,6 +2851,8 @@ function resetPausedStateForResume(state, nowMs) {
   }
   const round = state.activeRound
   if (round) {
+    const pausedKind = round.failurePauseKind
+      || (String(round.status || "").startsWith("paused_") ? String(round.status).slice("paused_".length) : "")
     round.failurePause = false
     round.failurePauseKind = ""
     round.failurePauseReason = ""
@@ -2848,7 +2866,13 @@ function resetPausedStateForResume(state, nowMs) {
     for (const slot of round.slots || []) {
       if (!slot.retry) continue
       slot.retry.nextAt = nowIso
-      if (slot.retry.kind === "unresolved") slot.retries.unresolved = 0
+      if (slot.retry.kind === "unresolved") {
+        slot.retries.unresolved = 0
+        if (pausedKind === "account_mismatch") {
+          slot.status = "retry_wait"
+          slot.retry = { kind: "unresolved", cause: "account_mismatch_resume", nextAt: nowIso }
+        }
+      }
       if (slot.retry.kind === "worker") slot.retries.worker = 0
       if (slot.retry.kind === "failed") slot.retries.account = 0
     }
@@ -3184,9 +3208,17 @@ export async function superviseCampaign({
     }
     let lockHolder = null
     try { lockHolder = readJsonIfExists(join(absoluteCampaign, LOCK_FILE)) } catch {}
-    if (exit?.exitCode !== 0 && lockHolder && lockHolder.host === hostname()
-        && Number.isSafeInteger(Number(lockHolder.pid)) && Number(lockHolder.pid) !== process.pid
-        && isProcessAlive(Number(lockHolder.pid))) {
+    let lockHeldByOther = false
+    if (lockHolder) {
+      const holderPid = Number(lockHolder.pid)
+      if (lockHolder.host === hostname()) {
+        lockHeldByOther = Number.isSafeInteger(holderPid) && holderPid !== process.pid && isProcessAlive(holderPid)
+      } else {
+        const beat = Date.parse(lockHolder.heartbeatAt || lockHolder.startedAt || "")
+        lockHeldByOther = Number.isFinite(beat) && now() - beat <= DEFAULT_LOCK_STALE_MS
+      }
+    }
+    if (exit?.exitCode !== 0 && lockHeldByOther) {
       return { status: "lock_lost", restarts, spawns, exitCode: exit.exitCode }
     }
     if (maxRestarts > 0 && restarts >= maxRestarts) {
