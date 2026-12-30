@@ -5,6 +5,9 @@ const feedback = document.querySelector("output")
 const compressionStatus = document.querySelector("#compressionStatus")
 const routingSettings = document.querySelector("#routingSettings")
 const routingChoices = document.querySelector("#routingChoices")
+const repairSummary = document.querySelector("#repairSummary")
+const bindingSummary = document.querySelector("#bindingSummary")
+const bindingSettings = document.querySelector("#bindingSettings")
 const compressionFields = [fields.compactionMode, fields.compactionModel, fields.customModel, fields.routingModel]
 const modelReference = /^[^/\s]+(?:\/[^/\s]+)+$/
 const routingReference = /^(?:group\/[^/\s]+|auto\/[^/\s]+(?:\/[^/\s]+)*)$/
@@ -118,11 +121,14 @@ function update() {
   const sol = fields.qualityRepairModel.value.endsWith("/gpt-6.2-sol")
   fields.qualityRepairEffort.querySelector('[value="persistent"]').disabled = sol
   if (sol && fields.qualityRepairEffort.value === "persistent") fields.qualityRepairEffort.value = "low"
+  const model = fields.qualityRepairModel.selectedOptions[0]
+  repairSummary.textContent = model ? model.text + " · " + fields.qualityRepairEffort.value : "请选择模型"
   if (fields.accountProfiles && fields.strictAccountBinding) {
     fields.accountProfiles.disabled = false
+    bindingSummary.textContent = fields.strictAccountBinding.value === "true" ? "严格绑定已开启" : "严格绑定已关闭"
   }
   save.disabled = saving || Object.keys(changes()).length === 0
-  feedback.textContent = save.disabled ? "" : "有未保存的改动，请点击左侧按钮。"
+  feedback.textContent = save.disabled ? "" : "有未保存的改动"
 }
 
 function display(options) {
@@ -302,7 +308,7 @@ function scheduleCompression(modeChanged = false) {
     return
   }
   if (!Object.keys(changes(true)).length) {
-    compressionStatus.textContent = "交接设置自动保存。"
+    compressionStatus.textContent = "自动保存"
     return
   }
   compressionStatus.textContent = "正在保存交接设置…"
@@ -345,6 +351,7 @@ async function persist(compressionOnly) {
       parseProfilesText(fields.accountProfiles.value)
     } catch (error) {
       status.textContent = error.message
+      bindingSettings.open = true
       fields.accountProfiles.focus?.()
       return
     }
