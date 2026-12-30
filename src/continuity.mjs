@@ -474,7 +474,7 @@ export function classifyLimit(message, code) {
   if (REASONING_INCOMPLETE_RE.test(text) || /(incomplete|invalid|unsupported).{0,16}reasoning/i.test(codeText)) {
     return "reasoning_incomplete"
   }
-  if (SENSITIVE_BLOCKED_RE.test(text)) return "sensitive_blocked"
+  if (codeText === "sensitive_blocked" || SENSITIVE_BLOCKED_RE.test(text)) return "sensitive_blocked"
   if (CALL_LIMIT_RE.test(text)) return "call_100"
   if (TURN_LIMIT_RE.test(text)) return "turn_100"
   if (CONTEXT_LIMIT_RE.test(text)) return "context_250k"

@@ -448,6 +448,25 @@ test("本地压缩摘要保留旧检查点中的助手结论与工具证据", ()
   assert.equal(summary.split("USER_GOAL").length, 2)
 })
 
+test("脱敏保留工具参数和结构化输出中的认证字段声明，诊断仅统计命中片段", () => {
+  const schema = {
+    type: "object", required: ["Authorization"],
+    properties: { Authorization: { type: "string" } },
+  }
+  const line = "Authorization: " + "example-value"
+  const body = {
+    tools: [{ type: "function", name: "inspect", parameters: schema }],
+    text: { format: { type: "json_schema", name: "result", schema } },
+    input: [{ type: "function_call_output", call_id: "test", output: "before\n" + line + "\nafter" }],
+  }
+  const hits = []
+  const result = redactResponsesBody(body, {}, hits).body
+  assert.deepEqual(result.tools, body.tools)
+  assert.deepEqual(result.text, body.text)
+  assert.equal(result.input[0].output.includes("example-value"), false)
+  assert.deepEqual(hits, ["input[0].output HEADER(" + line.length + ")"])
+})
+
 test("本地摘要和普通出站请求都遮盖短敏感词与工具参数中的短凭据", () => {
   const options = { redactTerms: ["sample"], redactPatterns: ["abc[0-9]"] }
   const input = [

@@ -16,7 +16,7 @@
 ## 二、当前状态（2026-12-30）
 
 ```text
-分支        fix/issue-7-guardian-review（本地工作区含 v0.1.13 task-runner 原项目提交/锁/台账）
+分支        feat/quality-workflows-v0.1.14（已合并 origin/main 0.1.8）
 版本        0.1.14
 本批新增    src/silent-followup.mjs · src/loader.mjs · src/stream.mjs · src/continuity.mjs 安全策略 403 分类与 busy 持续顺延 · 既有 task-runner 原项目提交/锁/台账改动保留
 ```
@@ -24,7 +24,7 @@
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 12 个 |
-| `tests/` | 13 个 / 370 条（`node --test` 全过） |
+| `tests/` | 13 个 / 375 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 43 条 |
 
@@ -34,9 +34,9 @@
 
 本批（`0.1.7`）扩展 `scripts/task-runner.mjs`：新增 `--github-search` 预置关键词/话题搜索、stars/更新时间/语言/大小过滤、`mirror_url` 过滤、固定每页 100 条的分页与按关键词轮转、隔离浅克隆与 commit 记录、`--github-workdir` 复用（校验 `origin` 与干净工作树，否则跳过）、系统代理自动发现（环境变量优先、Windows 系统代理兜底并缓存 60 秒）、本地 + 远程双质量门（本地复用 `scripts/quality-slices.mjs` 的 rollout 解析语义，按真实退出码及 blocked/running/Script failed 文案区分 shell 状态，同一用户段取最后一条 `task_complete`，仅看收尾消息判断空取证；Pirten 模型以远程结算为准，本地异常记为 `WARN`，由 `scripts/pirten-quality.mjs` 读取远程质量接口并按 `task_complete` ±2000ms 唯一匹配 `verdict=pass`）、`--verify-session` / `--min-session-tool-calls` / `--codex-home` / `--github-max-continuations` / `--github-quality-time-budget-ms` / `--remote-quality-timeout-ms` / `--auth-token-file`，以及超时进程退出修复；`--github-search` 默认禁用远程 `verifyCmd`，需显式 `--allow-github-verify-cmd` 才自动运行。自动会话默认 `low`，`--github-search` 和 `engineering` 默认 8 分钟单任务质量总预算，其他手动 `--tasks --verify-session` 仅显式传参才启用该预算；本地检查默认 `15..100` 轮助手回复，Codex 按响应标识合并文本与工具调用，仅按本地结果判定的非工程任务会因轮次或工具调用不足而自动续审。`scripts/pirten-quality.mjs` 支持只读浏览器 `auth_token` 发现、完整浏览器 UA、系统代理、异步有界 curl、轮询指数退避、重复游标报错和鉴权失败重新读取；`git`/`codex`/`verifyCmd` 子进程剥离 `PIRTEN_AUTH_TOKEN`、`PIRTEN_AUTH_TOKEN_FILE`、`GITHUB_TOKEN`、`GH_TOKEN`，GitHub `Authorization` 走 curl stdin。`auto/deepseek-v4.1-flash` 在 `vercel/serve-handler` 实测 127.6 秒通过，`users=2 / meaningful=2 / assistants=19 / tools=19`；Pirten Astra 实测 `ohmyzsh` / `ponytail` / `testify` 三条远程记录均 `pass`，完成时间匹配误差 174 / 261 / 419ms。
 
-已验证（0.1.13 工作区）：
+已验证（0.1.14 工作区，已合并 `origin/main` 0.1.8）：
 
-- `node --test tests/*.test.mjs`：358 通过 / 0 失败（含仓库身份归一化与相对本地 remote、跨批台账去重、真实双进程锁、失效锁接管、共享状态锁、原项目自动提交与树校验、无变更/未初始化仓库/CAS 冲突提交边界、验证失败续跑、验证后改动拦截、远端歧义/失败重试质量门、默认产物路径隔离，以及质量守卫日志、双质量门、GitHub 克隆、代理与浏览器凭据测试）；
+- `npm test`：375 通过 / 0 失败（含仓库身份归一化与相对本地 remote、跨批台账去重、真实双进程锁、失效锁接管、共享状态锁、原项目自动提交与树校验、无变更/未初始化仓库/CAS 冲突提交边界、验证失败续跑、验证后改动拦截、远端歧义/失败重试质量门、默认产物路径隔离，以及质量守卫日志、双质量门、GitHub 克隆、代理与浏览器凭据测试）；
 - `node --test tests/task-runner.test.mjs`：64 通过 / 0 失败；
 - 并发 8 个 Pirten Astra 工程会话，基线、回归、修复后退出码均为 `0 / 1 / 0`。首次五分钟内通过 5 个，其余 3 个在原会话超时续跑后通过。复查时 8 个会话均唯一匹配到独立的远程 `pass`，本地判断一致，助手轮数相差 0～1 轮。
 - `node scripts/pirten-quality.mjs`：通过本机 Chrome `auth_token` 实读 3 条记录（3/3 pass）；`--session 01a2c1f3-89db-7543-80ff-c0a0ef393c72` 匹配 `pass`，误差 174ms；
@@ -48,8 +48,7 @@
 
 ## 三、下一步
 
-- 变更尚未提交或发布；`check-maintenance` 仍提示当前版本 `0.1.13` 缺少本地/远端 tag，需按发布流程创建功能分支 PR 后在发布阶段打 tag。`check-docs` 仍有仓库既有模板版本与缺失链接告警，不属于本批改动。
-- 用户复核后提交并按 `UPDATING.md` 走 PR；发布前补 `v0.1.13` tag，再复核维护检查。
+- 待提交并按 `UPDATING.md` 经 PR 流程合并到 `main`；尚未创建 tag 或发布 npm，发布前补 `v0.1.14` tag 并复核维护检查。
 - 后续复查按同一会话的远程结算核对本地告警，分别统计首次五分钟达标率和超时后恢复次数。
 - 本机 Magpie 已同步 `0.1.10` 并在 `app.log` 验证 `quality_guard` 落盘；后续可用 `magpie log -n 100 | Select-String '"event":"quality_guard"'` 复查。
 - `scripts/pirten-quality.mjs` 现在只读使用 `free.pirten.com` 的浏览器 `auth_token`；站点换域或登录态失效时只需重新登录浏览器，脚本不写回也不刷新令牌。

@@ -31,12 +31,17 @@
 - 单会话查询、批量验收和切片校验统一识别完成的原请求重试。切片保留中断前后的事件，合并重复提问的有效轮次，并记录恢复次数。
 - 批量验收同时检查远程记录和本地会话的唯一性。多个会话命中一条记录时标记为 `ambiguous`，超时返回的结算不计为通过。反查待判定卡片只列候选。
 - 修复指定续审会话与多个其他会话的完成时间冲突时选错对象的问题。统一收尾时间无效时的状态，并将内建搜索计入分段工具数和独立响应轮数。
+## 0.1.8 — 2026-12-29
+
+- 修复 Codex Guardian 自动审批携带额外来源标记时在本地被误拦截的问题，保留普通后台任务的拦截规则（#10）。
+- 改进认证头脱敏。遇到敏感内容拦截时，按需在同一会话加强脱敏并省略较早的工具输出，保留工具配对。仍失败时提示本地命中的字段、规则和长度（#9）。
 
 ## 0.1.7 — 2026-12-29
 
 - 修复 #2 中触限换会话后重发旧历史的问题。100 次调用或 100 轮触限时，只在真实用户请求处通过任务摘要交接，工具执行中提示新开会话。250K 重试沿用原会话。
 - 预算裁剪与轮数折叠优先保留最近两次真实问答及最近 15 轮，客户端压缩后按账号、会话和摘要指纹恢复配对的对话与工具记录。
 - 修复压缩后会话被 Pirten 记为 `covered / unverified_history` 的问题：识别 Codex 摘要前保留的旧用户消息，首次接入或客户端回传摘要时只保留会话指令、当前摘要与当前请求；对无法确认交接点的请求停止转发或提示在新会话中续接。`scripts/pirten-quality.mjs` 新增 `--locate`，可按状态、冷静期截止、录制/结算时间及用户/助手轮数反查本地会话，并支持离线质量快照；中文状态 `不计入` 映射为 `covered`。
+- 支持 Codex Guardian 自动审批请求，使用独立会话并保留结构化输出约束（#7）。
 
 - 新增 `scripts/pirten-quality.mjs`：封装 `https://free.pirten.com/contribute/quality` 分页读取、通过率/最近记录输出与 `--session <uuid>` 远程质量核对；移除返回数据中的 `retract_token` / `advisory_token`。支持 `PIRTEN_AUTH_TOKEN`、`--auth-token-file` / `PIRTEN_AUTH_TOKEN_FILE`，以及只读解析本机 Chrome / Edge / Brave / Chromium LevelDB（含 Snappy 回拷、多块表、墓碑与分片日志）中 `free.pirten.com` 的 `auth_token`；自动按浏览器 `Last Version` 生成匹配 UA（无浏览器时回退 Chrome 159），并复用系统代理解析。远程请求改为异步 curl 且有界超时，轮询指数退避，分页游标重复显式报错，坏令牌文件快速失败。
 - `task-runner` 对 Pirten 模型以远程质量接口为准。本地检查失败记为 `WARN` 并保留原因，直接核对远程结算。以最后一个用户段的最终 `task_complete` 与远程 `recorded_at` ±2 秒唯一匹配，要求远程 `verdict=pass`；远程失败、缺失、pending、ambiguous 或登录态错误都会阻止任务标记 `done`。状态文件与 Markdown 报告新增 `remoteQuality` / `Remote quality` / `Remote Quality` 列；新增 `--remote-quality-timeout-ms`（默认 60 秒，每次请求受剩余预算约束）与 `--auth-token-file`。非 Pirten 模型按本地结果判定，远程栏记录 `SKIPPED (not applicable)`。
