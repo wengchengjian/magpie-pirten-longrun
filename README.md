@@ -156,7 +156,11 @@ magpie plugin add magpie-pirten-longrun
 
 ## 插件参数
 
-在 **供应商 → Magpie Pirten 长程 LongRun → 编辑** 中，向下滚动到 **LongRun · 上下文压缩与质量守卫**。选择「模型压缩」后，从「压缩模型」下拉框选择本机已启用的预设，或选「自定义模型…」填写非 Pirten 的 `供应商 ID/模型 ID`。预设列表固定。压缩选项自动保存，看到「压缩设置已保存」后即可关闭编辑页。
+在 **供应商 → Magpie Pirten 长程 LongRun → 编辑 → LongRun · 上下文压缩与质量守卫** 中选择「模型压缩」。在「压缩模型」中可以选预设、选「自定义模型…」填写非 Pirten 的 `供应商 ID/模型 ID`，或选 **「Magpie 路由组…」**。
+
+使用路由组时，把 Magpie 路由页上显示的完整 ID（如 `group/summary` 或 `auto/deepseek-v4.1-flash`）填入「路由组 ID」，离开输入框即可自动保存。也可以在终端执行 `magpie groups`，复制输出并粘贴到同一个输入框，再从列表选择。Windows PowerShell 可直接运行 `magpie groups | Set-Clipboard`。面板也能读取粘贴的 `magpie models` 输出、网关 `GET /v1/models` 返回的 JSON 和路由组「复制为文本」的内容。
+
+Magpie 的供应商面板接口目前只允许读取供应商和用量等信息。候选列表来自本次粘贴，刷新列表时重新粘贴即可。面板只把选中的完整 ID 保存到 `compactionModel`，看到「压缩设置已保存」后即可关闭。压缩时 Magpie 按组内最新的规则选择成员，摘要上下文会发送给该成员。路由组成员由 Magpie 决定，面板无法确认成员是否包含 Pirten provider；如果包含，摘要也会发送给该成员，因此请只选择确认不含 Pirten 的组。
 
 质量守卫的改动请点击面板内的「保存 LongRun 设置」。空闲追问沿用原会话模型，「质量补全模型」和思考强度供单独运行的 `quality-repair` 脚本使用。
 
@@ -170,7 +174,7 @@ magpie plugin options magpie-pirten-longrun off
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `compactionMode` | `"local"` | `"local"` 使用原本地摘要，不对外发送会话内容；`"model"` 用配置模型生成摘要 |
-| `compactionModel` | `"openkodo/deepseek-v4.1-flash-1214"` | 非 Pirten 的任意 Magpie `<provider>/<model>`（OpenKodo、Capy、路由组等）；仅 `model` 模式生效 |
+| `compactionModel` | `"openkodo/deepseek-v4.1-flash-1214"` | 直接模型必须是非 Pirten 的 `<provider>/<model>`；也支持自建路由组 `group/<id>` 或自动路由组 `auto/<model>`，仅 `model` 模式生效 |
 | `compactionEffort` | `""` | 可选的摘要模型推理档位；空字符串时不发送 `reasoning` |
 | `compactionPrompt` | Codex 标准压缩提示 | 摘要请求末尾的用户提示，可替换为自定义交接要求 |
 | `maxInputTokens` | `200000` | 普通请求与摘要请求共用的出站输入预算（正整数） |
@@ -198,7 +202,7 @@ magpie log --path
 
 `action` 记录 `skipped`、`scheduled`、`cancelled`、`deferred`、`sent`、`failed` 以及账号的 `account_cooldown`、`account_blocked`、`account_recovered`。每条事件带模式、来源（`main` / `subagent`）、用户与助手轮次、最低门槛、耗时和 HTTP 状态；低于门槛的跳过记录 `below_min`，也可区分 `above_max`、`multi_user` 和 `empty_prompt`。`session` 与 `account` 只写 SHA-256 摘要前 12 位，不记录原始会话 ID、API 密钥、提示词或对话内容；`silentFollowupMode: "off"` 时不产生日志。
 
-`compactionModel` 可以是任意非 Pirten 的 Magpie `<provider>/<model>`，直接配置 `pirten-longrun`、`pirten` 或 `pirten-2` 会在加载时报错。摘要请求通过本机回环 `MAGPIE_ADDR` 指向的 Magpie 网关调用，回环请求的本地网关密钥由 Magpie 插件宿主自动补齐。若被路由组或 fallback 再次送回本插件，内部标记会让它直接返回本地摘要，不再触发一次压缩，也不会把摘要请求发给 Pirten。
+`compactionModel` 可以是任意非 Pirten 的 Magpie `<provider>/<model>`，直接配置 `pirten-longrun`、`pirten` 或 `pirten-2` 会在加载时报错。也可以使用 `group/<id>` 或 `auto/<model>`；路由组成员由 Magpie 决定，插件无法确认组内是否包含 Pirten provider，使用前应确认成员范围。摘要请求通过本机回环 `MAGPIE_ADDR` 指向的 Magpie 网关调用，回环请求的本地网关密钥由 Magpie 插件宿主自动补齐。若被路由组或 fallback 再次送回本插件，请求头和 metadata 中的内部标记会让它直接返回本地摘要，不再触发一次压缩。
 
 `qualityRepairModel` 与压缩模型是两个独立参数，只允许 Pirten 自有 provider（`pirten-longrun`、`pirten`、`pirten-2`）和插件已知模型（`gpt-6.3-astra`、`gpt-6.2-sol`）。`openkodo/*`、`capy/*` 或其他未知模型用于质量补全时会在插件加载或脚本解析参数时直接报错；用于压缩则允许。
 

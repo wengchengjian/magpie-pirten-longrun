@@ -8,8 +8,8 @@
 | 项 | 值 |
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
-| 发布渠道 | GitHub tag + Release（不发布 npm） |
-| 当前版本 | `0.1.21` |
+| 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
+| 当前版本 | `0.1.22` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,18 +17,18 @@
 
 ```text
 分支        main
-版本        0.1.21
-本批新增    多轮无人值守编排器、持久状态与门禁恢复、进程守护、优雅停止、远端待核复检、多账号隔离与 fail-closed 校验、空闲仓库与临时副本清理；补充 task-runner 待核重试与账号来源/会话 owner 校验
+版本        0.1.22
+本批新增    多轮无人值守编排器、持久状态与门禁恢复、进程守护、paused 活动轮与 resume、远端待核复检、多账号独立网关 Key 隔离与 fail-closed 校验、锁丢失中止与回收目录所有权、空闲仓库与临时副本清理；补充 task-runner 待核重试与账号来源/会话 owner 校验
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 14 个 |
-| `tests/` | 19 个 / 458 条（`node --test` 全过） |
+| `tests/` | 19 个 / 464 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 49 条 |
 
-本批（`0.1.21`）新增 `scripts/quality-orchestrator.mjs`：campaign / 轮次 / 槽位 / 账号分片 / inFlight PID / 门禁 / 重试 / 替换状态持久化，`run` / `daemon` / `supervise` / `status` / `stop` / `cleanup` 完整状态机；支持自动补位与跨轮续跑、账号/容器/远端门禁自动等待与明确 paused、优雅停止和实例锁；多账号按 1 对 1 Profile、独立 CODEX_HOME/状态/清单/日志、单 Profile 参数、会话 owner 与远端 accountSource 校验隔离，错配即暂停；`browserCreds` 默认关闭、容器安装需显式授权。每轮结束与手动 `cleanup` 回收托管 `repos/` 中空闲克隆（默认保留活动/排队/失败/持锁与最近仓库）及过期 `.tmp`，并回收 task-runner 空锁目录。
+本批（`0.1.22`）新增 `scripts/quality-orchestrator.mjs`：campaign / 轮次 / 槽位 / 账号分片 / inFlight PID / 门禁 / 重试 / 替换状态持久化，`run` / `daemon` / `supervise` / `status` / `stop` / `resume` / `cleanup` 完整状态机；支持自动补位与跨轮续跑、账号/容器/远端门禁自动等待与明确 paused、优雅停止和实例锁。paused 保留当前活动轮且不计入完成轮数，`resume` 清除门禁后继续同一轮；锁被替换时中止运行且不删除新锁，回收目录使用唯一所有权标记隔离。多账号按 1 对 1 Profile、独立 CODEX_HOME/状态/清单/日志、单 Profile 参数、会话 owner 与远端 accountSource 校验隔离；多账号必须每账号独立 `gatewayKeyFile` 并在 Magpie 侧限定到对应 provider 账号，缺失/重复或 `isolation: off` 启动前拒绝；`browserCreds` 默认关闭、容器安装需显式授权。每轮结束与手动 `cleanup` 回收托管 `repos/` 中空闲克隆（默认保留活动/排队/失败/持锁、暂停/停止轮、retry_wait 与未结算槽位、替换链与最近仓库）及过期 `.tmp`，并回收 task-runner 空锁目录。
 
 本批（`0.1.20`）修复质量守卫静默补轮次复用已改写请求并保持派生 ID 一致，按折叠前输入判断 99 轮上限，统一跟踪未包装 SSE 前台流以维持 busy 串行，回写每日额度 429 注入的北京时间零点 `Retry-After`，并清理字符串 metadata 中的过期 compaction 标记；修复 Antigravity/Gemini 完成事件重复或时间错误、Claude 注入消息计入用户事件；修复 `task-runner` 的 `--tasks` 只读误判、`--sandbox` 规范化、`--limit 0`、Podman provider 选择、`setup-sandbox --json`、`privacy-scan` 掩码与扫描范围、`release.mjs` 带点仓库名、`pirten-quality` 的 `magpie data` 解析与多账号回退、`quality-repair` 混合模型轮数过滤；`pirten-quality` 技能明确授权规则：首次读取本机浏览器凭证并调用质量接口前直接向用户请求授权，完全访问模式免询问直接读取凭证并调用接口。
 

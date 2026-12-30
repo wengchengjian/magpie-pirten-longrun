@@ -1,12 +1,17 @@
 # 更新记录
 
+## 0.1.22 — 2026-12-30
+
+- 新增独立多轮无人值守编排器 `scripts/quality-orchestrator.mjs`（`npm run quality-orchestrator`）：支持 `run` / `daemon` / `supervise` / `status` / `stop` / `resume` / `cleanup`，持久化 campaign、轮次、槽位、账号分片、在途 PID、门禁、重试与清理状态；自动完成多轮续跑、失败替换、远端待核复检、worker 崩溃恢复与异常退出守护。
+- 多账号隔离按账号独立使用 `CODEX_HOME`、状态/清单/报告/日志与浏览器 Profile；启动前强制 `accountProfiles` 1 对 1，剥离宿主全局 Pirten 凭据环境变量，任务只传单账号 Profile，并按远端质量记录 `accountSource` 校验预期账号；会话 owner 缺失、读取失败或与预期 Profile 不一致时 fail-closed 暂停。多账号必须为每个账号提供独立 `gatewayKeyFile`，并在 Magpie 侧限定到对应 provider 账号；缺失、重复或 `isolation: "off"` 在启动前拒绝，隔离 `auth.json` 只写入该账号自己的网关 key。
+- 门禁与恢复状态持久化：`browserCreds` 默认关闭，只有显式 `browserCreds: true` / `--browser-creds` 才读取本机浏览器登录态；Windows 默认 `isolation: "container"`，容器隔离未就绪时记录 `sandbox_install_required`，仅在显式 `autoInstallSandbox` / `--auto-install-sandbox` 授权时安装；账号登录过期、429、远端待核、账号错配与失败阈值均落盘，环境恢复后自动续跑；账号错配、远端待核达到重试上限、worker 崩溃达到上限与失败阈值进入明确 `paused`，保留当前活动轮且不计入完成轮数，`resume` 清除门禁后继续同一轮并重新校验。`stop.request` / `PIRTEN_QUALITY_STOP_FILE` / `SIGINT` / `SIGTERM` 走优雅停止，等待在途任务完成并保留累计轮次统计与 `startedTaskIds` / `notStartedTaskIds`。
+- 实例锁枚举报错与回收安全：心跳或运行前校验发现锁被替换/删除时触发中止信号、停止在途 worker 并以 `CAMPAIGN_LOCK_LOST` 失败退出，不删除新持有者的锁；回收目录使用唯一所有权标记隔离，旧回收者恢复后不能覆盖新锁。
+- 新增托管仓库与临时副本回收：只清理 `repos/` 下由 GitHub 任务台账登记、超过空闲期或超出 `maxRepos` 的成功克隆，默认保留活动/排队/失败/持锁仓库；`paused_*` / `stopped_gracefully` 轮、`retry_wait`/未结算槽位、替换链及台账 `unresolved` / `running` / `deferred` / `paused*` 状态始终保留；清理过期的状态/索引临时文件，并回收 task-runner 空锁目录。支持每轮结束自动执行及手动 `cleanup`。
+- `task-runner` 新增 `--retry-unresolved`（仅在原会话复检待核远端质量，不重跑任务）、`--expected-account-source`（账号来源错配拒绝）与 `--gateway-api-key-file`（隔离 CODEX_HOME 使用账号专属网关 key）；待核重试遵守退避，停止统计保留累计汇总，状态产物补齐 `libraryIds` / `activeLibraryIds` / `libraries` / `remoteCounts` / `concurrencySource` 等编排字段。
+
 ## 0.1.21 — 2026-12-30
 
-- 新增独立多轮无人值守编排器 `scripts/quality-orchestrator.mjs`（`npm run quality-orchestrator`）：支持 `run` / `daemon` / `supervise` / `status` / `stop` / `cleanup`，持久化 campaign、轮次、槽位、账号分片、在途 PID、门禁、重试与清理状态；自动完成多轮续跑、失败替换、远端待核复检、worker 崩溃恢复与异常退出守护。
-- 多账号隔离按账号独立使用 `CODEX_HOME`、状态/清单/报告/日志与浏览器 Profile；启动前强制 `accountProfiles` 1 对 1，剥离宿主全局 Pirten 凭据环境变量，任务只传单账号 Profile，并按远端质量记录 `accountSource` 校验预期账号；错配时 fail-closed 进入人工门禁。Magpie 当前没有按任务固定 API key 的客户端接口，编排器不伪造该能力。
-- 门禁与恢复状态持久化：`browserCreds` 默认关闭，只有显式 `browserCreds: true` / `--browser-creds` 才读取本机浏览器登录态；Windows 默认 `isolation: "container"`，容器隔离未就绪时记录 `sandbox_install_required`，仅在显式 `autoInstallSandbox` / `--auto-install-sandbox` 授权时安装；账号登录过期、429、远端待核、账号错配与失败阈值均落盘，环境恢复后自动续跑；账号错配、远端待核达到重试上限、worker 崩溃达到上限与失败阈值进入明确 `paused`，不伪装成普通等待。`stop.request` / `PIRTEN_QUALITY_STOP_FILE` / `SIGINT` / `SIGTERM` 走优雅停止，等待在途任务完成并保留累计轮次统计与 `startedTaskIds` / `notStartedTaskIds`。
-- 新增托管仓库与临时副本回收：只清理 `repos/` 下由 GitHub 任务台账登记、超过空闲期或超出 `maxRepos` 的成功克隆，默认保留活动/排队/失败/持锁仓库；清理过期的状态/索引临时文件，并回收 task-runner 空锁目录。支持每轮结束自动执行及手动 `cleanup`。
-- `task-runner` 新增 `--retry-unresolved`（仅在原会话复检待核远端质量，不重跑任务）与 `--expected-account-source`（账号来源错配拒绝）；待核重试遵守退避，停止统计保留累计汇总，状态产物补齐 `libraryIds` / `activeLibraryIds` / `libraries` / `remoteCounts` / `concurrencySource` 等编排字段。
+- 供应商面板的「模型压缩」新增「Magpie 路由组…」。可直接填写 `group/…` 或 `auto/…`，也可粘贴 Magpie 的路由组列表、模型目录或分享文本后选择；支持 CLI 表格、单空格列表及常见 JSON 数组/对象，并拒绝含不可见控制、双向或标签形态字符的路由 ID。「自定义模型…」入口同样按路由组规则校验，避免绕过过滤。面板只保存选中的完整 ID，重新打开时会识别已有的路由组配置，并在完整保存后清理上次粘贴的候选列表。
 
 ## 0.1.20 — 2026-12-30
 

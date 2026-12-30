@@ -13,6 +13,7 @@
     label { display: grid; gap: 4px; min-width: 0; }
     input, select, textarea { min-width: 0; width: 100%; box-sizing: border-box; }
     textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; resize: vertical; }
+    [hidden] { display: none; }
     :disabled { opacity: .65; }
     p { margin: 5px 0 12px; color: var(--magpie-muted); font-size: 12px; }
     footer { display: flex; gap: 10px; align-items: center; }
@@ -44,12 +45,24 @@
           <option value="opencode-zen-free/hy4-flash-free">Zen Free · Hy4 Flash</option>
           <option value="opencode-zen-free/muse-ember-1.1-free">Zen Free · Muse Ember 1.1</option>
           <option value="deveco/DeepSeek-V4.1-Flash-1017">DevEco · DeepSeek V4.1 Flash 1017</option>
+          <option value="routing-group">Magpie 路由组…</option>
           <option value="">自定义模型…</option>
         </select>
       </label>
     </div>
     <input name="customModel" aria-label="自定义压缩模型" placeholder="供应商 ID/模型 ID" spellcheck="false" hidden disabled required>
-    <p><strong id="compressionStatus" role="status">压缩设置自动保存。</strong> 模型压缩会将上下文发给所选模型，调用失败时使用本地压缩。</p>
+    <div id="routingSettings" hidden>
+      <div class="row">
+        <label>路由组 ID
+          <input name="routingModel" aria-describedby="routingHint" placeholder="group/summary 或 auto/model" spellcheck="false" disabled>
+        </label>
+        <label id="routingChoices" hidden>从列表选择
+          <select name="routingChoice" disabled></select>
+        </label>
+      </div>
+      <p id="routingHint">填写 Magpie 路由页显示的完整 ID，或在 ID 框内粘贴 <code>magpie groups</code> 的输出再选择。成员由 Magpie 路由组决定；如果组内包含 Pirten provider，摘要也会发送给该成员，请只选择确认不含 Pirten 的组。</p>
+    </div>
+    <p><strong id="compressionStatus" role="status">压缩设置自动保存。</strong> 模型压缩会将上下文发给所选模型或路由组成员，调用失败时使用本地压缩。</p>
     <div class="row">
       <label>质量守卫 · 空闲追问
         <select name="silentFollowupMode">
