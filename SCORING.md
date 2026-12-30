@@ -29,7 +29,7 @@ node scripts/score.mjs ../my-plugin
 **改名字很容易，改 `PROVIDER` 和 `BASE` 才是真的开始做插件。**
 
 > ⚠ `.example` 域名**不会被误判**（虚构/示例供应商本来就该用它）：判据是「和模板默认值不同」，
-> 不是「含 example」。`src/` 里的常量也认 —— 按 AGENTS 第五节把 `index.mjs` 只做装配是允许的。
+> 不是「含 example」。`src/` 里的常量也认 —— 按 AGENTS-REFERENCE.md 第五节把 `index.mjs` 只做装配是允许的。
 
 ---
 

@@ -103,6 +103,7 @@ test("非 SSE 上限错误返回可重试类型，普通错误保留状态与正
   assert.equal(result.limit, null)
   assert.equal(result.response.status, 400)
   assert.equal(result.response.headers.get("x-request-id"), "kept")
+  assert.match(result.errorText, /invalid arguments/)
   assert.deepEqual(await result.response.json(), { error: { code: "bad_request", message: "invalid arguments" } })
 })
 

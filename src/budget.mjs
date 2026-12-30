@@ -116,6 +116,31 @@ function successfulToolText(item) {
   return text
 }
 
+function previewToolOutput(item) {
+  if (!isObject(item)) return null
+  const text = successfulToolText(item)
+  if (!text) return null
+  const excerpt = truncate(text, 1500, 1000, "older tool output excerpted for context budget")
+  return {
+    text,
+    excerpt,
+    output: Array.isArray(item.output) ? [{ type: "input_text", text: excerpt }] : excerpt,
+  }
+}
+
+// Deterministic per record so appending history preserves the compression prompt prefix.
+export function compactModelToolOutputs(input) {
+  if (!Array.isArray(input)) return input
+  let changed = false
+  const output = input.map((item) => {
+    const preview = previewToolOutput(item)
+    if (!preview || preview.excerpt === preview.text) return item
+    changed = true
+    return { ...item, output: preview.output }
+  })
+  return changed ? output : input
+}
+
 function crossInstructionRanges(input) {
   const ranges = []
   let groupStart = -1
@@ -160,10 +185,9 @@ export function planToolPreviews(input, original, protectedRanges = []) {
     const item = input[index]
     if (item.type !== "function_call_output" && item.type !== "custom_tool_call_output"
       && item.type !== "local_shell_call_output") continue
-    const text = successfulToolText(item)
-    if (!text || estimateTokens(text) < 4000) continue
-    const excerpt = truncate(text, 1500, 1000, "older tool output excerpted for context budget")
-    const output = Array.isArray(item.output) ? [{ type: "input_text", text: excerpt }] : excerpt
+    const preview = previewToolOutput(item)
+    if (!preview || estimateTokens(preview.text) < 4000) continue
+    const output = preview.output
     const saved = estimateTokens([item.output]) - estimateTokens([output])
     if (saved <= 0) continue
     previews.push({ index, output })

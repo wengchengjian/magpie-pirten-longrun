@@ -42,7 +42,7 @@
 | 类型 | 改哪份文件 | 要跑什么 |
 |---|---|---|
 | 发现官方文档某条规则「没写后果」 | [OFFICIAL-SOURCES.md](./OFFICIAL-SOURCES.md) 第二节 + 对应正文 | `node scripts/check.mjs` |
-| 踩到一个「不报错但行为不对」的坑 | [AGENTS.md](./AGENTS.md) 第二节（症状 → 判据 → 出处） | 给出复现命令 |
+| 踩到一个「不报错但行为不对」的坑 | [AGENTS-REFERENCE.md](./AGENTS-REFERENCE.md) 第二节（症状 → 判据 → 出处） | 给出复现命令 |
 | 发现某个字段的写法会丢数据 | [HOOKS.md](./HOOKS.md) 对应章节 | 附 `curl /v1/magpie/quotas` 或 `trace` 的实测输出 |
 | 发现评分卡的某项可以自动算 | [scripts/score.mjs](./scripts/score.mjs) + [SCORING.md](./SCORING.md) | `node scripts/score.mjs` 自测 |
 | 发现说明书写错了 / 过时了 | 直接改，并在 [CHANGELOG.md](./CHANGELOG.md) 记一条 | 全套四件：check / test / score / pack |

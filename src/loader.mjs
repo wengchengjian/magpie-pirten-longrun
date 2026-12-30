@@ -9,12 +9,12 @@ import {
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
-import { enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
+import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
 import {
   identityKey, rewriteRequestForAlias, sessionHash,
 } from "./continuity.mjs"
 import { normalizeOptions, parseCompactionModel } from "./options.mjs"
-import { createSilentFollowupScheduler } from "./silent-followup.mjs"
+import { createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
@@ -36,6 +36,7 @@ const SENSITIVE_RETRY_PATTERN = {
 const BUDGET_TTL_MS = 2 * 60 * 60 * 1000
 const BUDGET_MAX_ENTRIES = 512
 const MAX_ARCHIVED_PREFIXES = 16
+const LOCAL_ANCHORS_MAX = 12_000
 const RESPONSES_PATH = `${new URL(BASE).pathname.replace(/\/+$/, "")}/responses`
 const BASE_URL = new URL(BASE)
 const HOP_HEADERS = new Set([
@@ -51,6 +52,7 @@ const BOUNDARY_MESSAGES = {
   vault_invalid: "Pirten rejected the historical context references after local cleanup; start a new session to continue.",
   compaction_unsupported: "Pirten rejected the compaction handoff after local conversion; start a new session to continue.",
   reasoning_incomplete: "Pirten rejected the reasoning settings after local cleanup; retry with reasoning enabled or start a new session.",
+  sensitive_blocked: "Pirten rejected the request as sensitive or containing auth-header code after local redaction; remove those snippets and retry or start a new session.",
 }
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -289,6 +291,27 @@ function isSessionInstruction(item) {
   return item?.role === "system" || item?.role === "developer" || item?.type === "additional_tools" || isAgentsInstruction(item)
 }
 
+// Codex may retain earlier user prompts before its summary. Never skip an assistant or tool item.
+function compactionPrefix(input) {
+  let retainedPrompts = false
+  for (const [index, item] of input.entries()) {
+    if (isSessionInstruction(item)) continue
+    if (item?.role !== "user") break
+    const summary = compactedSummary(item)
+    if (summary) return { index, summary, retainedPrompts }
+    retainedPrompts = true
+  }
+  return null
+}
+
+function matchingCompaction(input, summaryHash) {
+  if (!summaryHash) return null
+  const prefix = compactionPrefix(input)
+  if (!prefix || sessionHash(prefix.summary) !== summaryHash) return null
+  if (!prefix.retainedPrompts) return input
+  return [...input.slice(0, prefix.index).filter(isSessionInstruction), ...input.slice(prefix.index)]
+}
+
 // Bind the new session to both the summary and the actual request, even for repeated "continue" prompts.
 function prepareHandoff(input, options, previous) {
   // Client instructions may be reinserted between turns, so count only conversation items.
@@ -314,8 +337,7 @@ function handoffInput(input, boundary, options) {
   if (!boundary || !Array.isArray(input)) return input
   const handoff = prepareHandoff(input, options, boundary)
   if (handoff?.boundary.hash === boundary.hash) return handoff.input
-  const summary = compactedSummary(input.find(item => !isSessionInstruction(item)))
-  return summary && sessionHash(summary) === boundary.summaryHash ? input : null
+  return matchingCompaction(input, boundary.summaryHash)
 }
 
 function compactionHistoryInput(input, prompt) {
@@ -365,6 +387,7 @@ function modelCompactionBody(original, {
   input = sanitizeCheckpoints(input)
   input = stripVaultReferences(input)
   input = stripMediaBlocks(input)
+  input = compactModelToolOutputs(input)
   if (input.length) input = [buildCheckpoint(input, { sourceId: "compaction" })]
   const instructions = typeof cleaned.instructions === "string" ? cleaned.instructions : ""
   const overheadTokens = estimateTokens([instructions, modelPrompt])
@@ -400,6 +423,11 @@ function responseSummary(payload) {
     }
   }
   return parts.join("\n").trim()
+}
+
+function hybridCompactionSummary(generated, input, options) {
+  const anchors = buildCompactionSummary(input, options, LOCAL_ANCHORS_MAX)
+  return `${anchors}\n\n## Model handoff summary\n\n${generated}`
 }
 
 function magpieGatewayUrl() {
@@ -489,6 +517,29 @@ export function createLoader({ store, options = {} } = {}) {
   const prefixes = new Map()
   const compacted = new Map()
   const recovered = new Map()
+  const writeQualityGuardLog = typeof options.qualityGuardLog === "function"
+    ? options.qualityGuardLog
+    : (event) => {
+        try {
+          console.error(JSON.stringify({
+            level: event.action === "failed" || event.action === "account_blocked" ? "warn" : "info",
+            at: new Date().toISOString(),
+            plugin: "pirten-longrun",
+            event: "quality_guard",
+            ...event,
+          }))
+        } catch {}
+      }
+  const emitQualityGuardEvent = (event) => {
+    if (!isObject(event)) return
+    const { scope, accountKey, ...fields } = event
+    const record = { ...fields }
+    if (scope) record.session = sessionHash(String(scope)).slice(0, 12)
+    if (accountKey) record.account = String(accountKey).slice(0, 12)
+    try {
+      writeQualityGuardLog(record)
+    } catch {}
+  }
 
   const silentFollowup = createSilentFollowupScheduler({
     mode: pluginOptions.silentFollowupMode,
@@ -496,6 +547,7 @@ export function createLoader({ store, options = {} } = {}) {
     minAssistants: pluginOptions.silentFollowupMinAssistants,
     prompts: pluginOptions.qualityRepairPrompts,
     timeoutMs: pluginOptions.qualityRepairTimeoutMs,
+    onEvent: emitQualityGuardEvent,
     cooldownMs: Number(options.silentFollowupCooldownMs) > 0
       ? Number(options.silentFollowupCooldownMs)
       : undefined,
@@ -505,9 +557,13 @@ export function createLoader({ store, options = {} } = {}) {
     pickPrompt: typeof options.pickSilentFollowupPrompt === "function"
       ? options.pickSilentFollowupPrompt
       : undefined,
-    async dispatch({ accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
+    async dispatch({ scope, accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
+      const releaseSilentRequest = silentFollowup.beginRequest(scope)
+      try {
       const latestAuth = await getAuth()
-      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) return
+      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) {
+        return { ok: false, error: "no_credentials" }
+      }
       const latestAccountKey = sessionHash(String(latestAuth.key))
       const redacted = redactResponsesBody(body, redactOptions).body
       const rewritten = rewriteRequestForAlias({
@@ -530,23 +586,52 @@ export function createLoader({ store, options = {} } = {}) {
         })
       } catch {
         silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, { networkError: true })
-        return
+        return { ok: false, error: "network_error" }
       }
-      silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
-        status: res.status,
-        retryAfter: res.headers?.get?.("retry-after"),
-      })
+      let retryAfter = res.headers?.get?.("retry-after")
       if (!res.ok) {
-        if (res?.body) await res.body.cancel().catch(() => {})
-        return
+        let errorText = ""
+        try {
+          const inspected = await probeNonStream(res)
+          errorText = inspected.errorText ?? ""
+          if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
+        } catch {
+          if (res?.body) await res.body.cancel().catch(() => {})
+        }
+        silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
+          status: res.status,
+          retryAfter,
+          errorText,
+        })
+        return { ok: false, status: res.status, error: "http_error" }
       }
-      if (res?.body) {
-        const reader = res.body.getReader()
+      const drain = async (body) => {
+        if (!body) return
+        const reader = body.getReader()
         try {
           while (!(await reader.read()).done) {}
         } finally {
           try { reader.releaseLock() } catch {}
         }
+      }
+      const contentType = String(res.headers?.get?.("content-type") ?? "").toLowerCase()
+      if (contentType.includes("text/event-stream")) {
+        let completed = false
+        const observed = observeSseCompletion(res, {
+          onFinish: (payload) => { completed = Boolean(payload) },
+        })
+        await drain(observed.body)
+        if (!completed) return { ok: false, status: res.status, error: "stream_error" }
+      } else {
+        await drain(res.body)
+      }
+      silentFollowup.recordUpstreamOutcome(accountKey || latestAccountKey, {
+        status: res.status,
+        retryAfter,
+      })
+      return { ok: true, status: res.status }
+      } finally {
+        releaseSilentRequest()
       }
     },
   })
@@ -691,17 +776,17 @@ export function createLoader({ store, options = {} } = {}) {
   function restoreHistory(input, alias) {
     const saved = compacted.get(alias)
     if (!saved || !Array.isArray(input) || saved.until < Date.now()) return input
-    const index = input.findIndex(item => !isSessionInstruction(item))
-    const summary = compactedSummary(input[index])
-    if (!summary || sessionHash(summary) !== saved.summaryHash) return input
-    const suffix = input.slice(index + 1)
+    const matched = matchingCompaction(input, saved.summaryHash)
+    if (!matched) return input
+    const index = matched.findIndex(item => !isSessionInstruction(item))
+    const suffix = matched.slice(index + 1)
     // A partial compaction can already contain the last few complete calls or replies.
     const overlap = saved.items.findIndex((item, start) => {
       if (item.role === "user" && start === saved.items.length - 1) return false
       return isDeepStrictEqual(item, suffix[0]) && isDeepStrictEqual(saved.items.slice(start), suffix.slice(0, saved.items.length - start))
     })
     const missing = overlap < 0 ? saved.items : saved.items.slice(0, overlap)
-    const restored = [...input.slice(0, index + 1), ...missing, ...suffix]
+    const restored = [...matched.slice(0, index + 1), ...missing, ...suffix]
     return completeToolPairs(restored) ? restored : input
   }
 
@@ -788,7 +873,7 @@ export function createLoader({ store, options = {} } = {}) {
   async function fetchResponses(shape, getAuth) {
     let current = await getAuth()
     if (!current || current.type !== "api" || !nonempty(current.key)) {
-      return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
+      return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
     }
     const text = bodyText(shape.body)
     let original = metadataObject(text)
@@ -810,7 +895,9 @@ export function createLoader({ store, options = {} } = {}) {
       const session = store.current(scope)
       original.input = recoverPrefix(original.input, session?.alias).input
       const generated = compaction.mode === "model" && await modelSummary(original, shape)
-      const summary = generated || buildCompactionSummary(original.input, redactOptions)
+      const summary = generated
+        ? hybridCompactionSummary(generated, original.input, redactOptions)
+        : buildCompactionSummary(original.input, redactOptions)
       rememberHistory(original, scope, session, summary)
       return compactionSummaryResponse(original, summary, { source: generated ? "model" : "local" })
     }
@@ -822,10 +909,15 @@ export function createLoader({ store, options = {} } = {}) {
     const transcript = original.input
     const releaseRequest = silentFollowup.beginRequest(scope)
     try {
-      const reservation = store.reserve(scope)
+      let initial
+      if (Array.isArray(transcript) && !store.current(scope) && compactionPrefix(transcript)) {
+        initial = prepareHandoff(transcript, redactOptions)
+        if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
+      }
+      const reservation = store.reserve(scope, { handoff: initial?.boundary })
       let alias = reservation.alias
       let clearTurnState = reservation.rotated
-      original.input = handoffInput(transcript, reservation.handoff, redactOptions)
+      original.input = initial?.input ?? handoffInput(transcript, reservation.handoff, redactOptions)
       if (!original.input) return boundaryResponse("turn_100")
       original.input = restoreHistory(original.input, alias)
       const rawInput = original.input
@@ -893,33 +985,54 @@ export function createLoader({ store, options = {} } = {}) {
         if (!inspected.limit) {
           if (response.ok && recovery.sensitiveRecovery && !handedOff && Array.isArray(rawInput)) {
             recovered.set(alias, {
-              length: rawInput.length, hash: sessionHash(JSON.stringify(rawInput)),
-              omitBefore: recovery.omitBefore ?? restored.omitBefore, until: Date.now() + BUDGET_TTL_MS,
+              length: rawInput.length,
+              hash: sessionHash(JSON.stringify(rawInput)),
+              omitBefore: recovery.omitBefore ?? restored.omitBefore,
+              until: Date.now() + BUDGET_TTL_MS,
             })
             if (recovered.size > MAX_ARCHIVED_PREFIXES) recovered.delete(recovered.keys().next().value)
           }
-          silentFollowup.recordUpstreamOutcome(activeAccountKey, {
-            status: response.status,
-            retryAfter: response.headers.get("retry-after"),
-          })
-          if (response.ok && silentFollowup.isEligible({
-            scope,
-            accountKey: activeAccountKey,
-            source,
-            input: rewritten.body.input,
-            rawInput: original.input,
-          })) {
-            return silentFollowup.wrapResponse({
-              response: inspected.response,
-              contentType,
+          const deferredSseRecovery = response.ok
+            && contentType.includes("text/event-stream")
+            && Boolean(silentFollowup.accountState(activeAccountKey))
+          if (!deferredSseRecovery) {
+            silentFollowup.recordUpstreamOutcome(activeAccountKey, {
+              status: response.status,
+              retryAfter: response.headers.get("retry-after"),
+              errorText: inspected.errorText ?? "",
+            })
+          }
+          if (response.ok) {
+            const guardArgs = {
               scope,
               accountKey: activeAccountKey,
-              alias,
-              url: shape.url,
-              headers: shape.headers,
-              body: rewritten.body,
-              getAuth,
-            })
+              source,
+              input: rewritten.body.input,
+              rawInput: original.input,
+            }
+            const onComplete = deferredSseRecovery
+              ? (payload) => {
+                  if (payload) silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: response.status })
+                }
+              : undefined
+            if (silentFollowup.shouldObserve(guardArgs)) {
+              return silentFollowup.wrapResponse({
+                response: inspected.response,
+                contentType,
+                scope,
+                accountKey: activeAccountKey,
+                alias,
+                url: shape.url,
+                headers: shape.headers,
+                body: rewritten.body,
+                getAuth,
+                args: guardArgs,
+                onComplete,
+              })
+            }
+            if (deferredSseRecovery) {
+              return observeSseCompletion(inspected.response, { onFinish: onComplete })
+            }
           }
           return inspected.response
         }
@@ -965,7 +1078,7 @@ export function createLoader({ store, options = {} } = {}) {
         }
         if (kind !== "compaction_unsupported" && kind !== "sensitive_blocked") prepared = prepareBody(original, recovery)
         if (!(await refreshAuth())) {
-          return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
+          return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
         }
       }
     } finally {
@@ -991,7 +1104,7 @@ export function createLoader({ store, options = {} } = {}) {
         }
         const fresh = await getAuth()
         if (!fresh || fresh.type !== "api" || !nonempty(fresh.key)) {
-          return errorResponse("Pirten API key is missing; sign in again.", 401, "sign_in_required", { signIn: "expired" })
+          return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
         }
         return directFetch(shape, fresh.key)
       },

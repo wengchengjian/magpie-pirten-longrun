@@ -1,10 +1,12 @@
 import { countModelTurns, isRealUserMessage } from "./continuation.mjs"
+import { isSafetyPolicyBlock } from "./continuity.mjs"
 
 const MAX_TRACKED_SCOPES = 1024
 const MAX_TRACKED_ACCOUNTS = 256
 const MAX_OBSERVED_SSE_BYTES = 256 * 1024
 const MAX_ASSISTANTS_BEFORE_FOLLOWUP = 98
-const MAX_BUSY_DEFERRALS = 6
+const MAX_BUSY_DELAY_MS = 60_000
+const MAX_BUSY_WAIT_MS = 30 * 60_000
 const MAX_COOLDOWN_DEFERRALS = 1
 const DEFAULT_COOLDOWN_MS = 60_000
 const DEFAULT_MAX_COOLDOWN_MS = 300_000
@@ -290,6 +292,7 @@ export function createSilentFollowupScheduler({
   now = Date.now,
   dispatch,
   pickPrompt = defaultPickPrompt,
+  onEvent = null,
 } = {}) {
   const completedScopes = new Set()
   const scopeEpoch = new Map()
@@ -300,6 +303,13 @@ export function createSilentFollowupScheduler({
   let activeStreams = 0
   let dispatchQueue = Promise.resolve()
   let disposed = false
+
+  const emit = (action, fields = {}) => {
+    if (mode === "off" || typeof onEvent !== "function") return
+    try {
+      onEvent({ action, ...fields })
+    } catch {}
+  }
 
   const pruneSet = (set, limit = MAX_TRACKED_SCOPES) => {
     while (set.size > limit) {
@@ -315,20 +325,45 @@ export function createSilentFollowupScheduler({
     }
   }
 
-  const clearTimer = (scope) => {
-    const entry = timers.get(scope)
-    if (entry !== undefined) {
-      clearTimeout(entry.timer)
-      timers.delete(scope)
+  const decisionFields = (decision, extra = {}) => {
+    const fields = {
+      scope: decision.scope,
+      accountKey: decision.accountKey,
+      mode: decision.mode,
+      source: decision.source,
+      userTurns: decision.userTurns,
+      assistantTurns: decision.assistantTurns,
+      minAssistants: decision.minAssistants,
     }
+    if (decision.reason && decision.reason !== "eligible") fields.reason = decision.reason
+    return { ...fields, ...extra }
   }
 
-  const clearAccountTimers = (accountKey) => {
+  const takeTimer = (scope) => {
+    const entry = timers.get(scope)
+    if (entry === undefined) return null
+    clearTimeout(entry.timer)
+    timers.delete(scope)
+    return entry
+  }
+
+  const clearTimer = (scope) => {
+    takeTimer(scope)
+  }
+
+  const cancelTimer = (scope, reason) => {
+    const entry = takeTimer(scope)
+    if (!entry?.decision) return
+    emit("cancelled", decisionFields(entry.decision, { reason }))
+  }
+
+  const clearAccountTimers = (accountKey, reason) => {
     if (!accountKey) return
     for (const [scope, entry] of timers) {
       if (entry.accountKey === accountKey) {
         clearTimeout(entry.timer)
         timers.delete(scope)
+        if (reason && entry.decision) emit("cancelled", decisionFields(entry.decision, { reason }))
       }
     }
   }
@@ -344,19 +379,23 @@ export function createSilentFollowupScheduler({
     return row
   }
 
-  const recordUpstreamOutcome = (accountKey, { status, retryAfter, networkError } = {}) => {
+  const recordUpstreamOutcome = (accountKey, { status, retryAfter, networkError, errorText } = {}) => {
     if (!accountKey) return
     const currentNow = now()
     const code = Number(status)
     if (!networkError && Number.isFinite(code) && code >= 200 && code < 300) {
-      accountHealth.delete(accountKey)
+      if (String(errorText ?? "").trim()) return
+      if (accountHealth.delete(accountKey)) emit("account_recovered", { accountKey, status: code })
       return
     }
+    if (code === 403 && isSafetyPolicyBlock(errorText)) return
     const health = getHealth(accountKey)
+    const wasTripped = health.tripped
     if (code === 401 || code === 403) {
       health.tripped = true
       health.cooldownUntil = Math.max(health.cooldownUntil, currentNow + maxCooldownMs)
-      clearAccountTimers(accountKey)
+      if (!wasTripped) emit("account_blocked", { accountKey, reason: "auth", status: code })
+      clearAccountTimers(accountKey, "account_blocked")
       return
     }
     if (code === 429) {
@@ -366,18 +405,18 @@ export function createSilentFollowupScheduler({
       const retryMs = parseRetryAfterMs(retryAfter, currentNow)
       const waitMs = Math.min(MAX_RETRY_AFTER_MS, Math.max(base, retryMs))
       health.cooldownUntil = Math.max(health.cooldownUntil, currentNow + waitMs)
-      if (health.rateLimitStreak >= 2) {
-        clearAccountTimers(accountKey)
-      }
+      emit("account_cooldown", { accountKey, reason: "rate_limit", status: code, waitMs })
+      if (health.rateLimitStreak >= 2) clearAccountTimers(accountKey, "account_cooldown")
       return
     }
     if (networkError || (Number.isFinite(code) && code >= 500)) {
       health.serverErrorStreak = Math.min(4, health.serverErrorStreak + 1)
       health.cooldownUntil = Math.max(health.cooldownUntil, currentNow + cooldownMs)
-      if (health.serverErrorStreak >= 2) {
-        health.tripped = true
-        clearAccountTimers(accountKey)
+      if (health.serverErrorStreak >= 2) health.tripped = true
+      if (health.tripped && !wasTripped) {
+        emit("account_blocked", { accountKey, reason: "server_error", ...(Number.isFinite(code) ? { status: code } : {}) })
       }
+      if (health.tripped) clearAccountTimers(accountKey, "account_blocked")
     }
   }
 
@@ -398,7 +437,7 @@ export function createSilentFollowupScheduler({
   }
 
   const beginRequest = (scope) => {
-    clearTimer(scope)
+    cancelTimer(scope, "new_request")
     scopeEpoch.set(scope, (scopeEpoch.get(scope) ?? 0) + 1)
     pruneMap(scopeEpoch)
     activeRequests++
@@ -414,22 +453,37 @@ export function createSilentFollowupScheduler({
     }
   }
 
-  const isEligible = ({ scope, accountKey, source, input, rawInput }) => {
-    if (disposed || mode === "off" || typeof dispatch !== "function") return false
-    if (source?.guardian) return false
-    if (completedScopes.has(scope)) return false
+  const evaluate = ({ scope, accountKey, source, input, rawInput }) => {
+    const raw = rawInput ?? input
+    const userTurns = countRealUserTurns(raw)
+    const assistantTurns = countModelTurns(input) + 1
+    const sourceKind = source?.guardian ? "guardian" : isSubagentLike(source, raw) ? "subagent" : "main"
+    const decision = { scope, accountKey, mode, source: sourceKind, userTurns, assistantTurns, minAssistants }
+    if (disposed || mode === "off" || typeof dispatch !== "function") return { eligible: false, reason: "inactive", ...decision }
+    if (source?.guardian) return { eligible: false, reason: "guardian", ...decision }
+    if (completedScopes.has(scope)) return { eligible: false, reason: "completed", ...decision }
     const blocked = accountBlockedReason(accountKey)
-    if (blocked?.tripped) return false
-    if (mode === "subagent" && !isSubagentLike(source, rawInput ?? input)) return false
-    const realUsers = countRealUserTurns(rawInput ?? input)
-    if (realUsers >= 2) {
+    if (blocked?.tripped) return { eligible: false, reason: "account_blocked", ...decision }
+    if (mode === "subagent" && sourceKind !== "subagent") return { eligible: false, reason: "mode_excluded", ...decision }
+    if (userTurns >= 2) {
       markDone(scope)
+      return { eligible: false, reason: "multi_user", ...decision }
+    }
+    if (userTurns !== 1) return { eligible: false, reason: "no_user", ...decision }
+    if (assistantTurns < minAssistants) return { eligible: false, reason: "below_min", ...decision }
+    if (assistantTurns > MAX_ASSISTANTS_BEFORE_FOLLOWUP) return { eligible: false, reason: "above_max", ...decision }
+    return { eligible: true, reason: "eligible", ...decision }
+  }
+
+  const isEligible = (args) => evaluate(args).eligible
+
+  const shouldObserve = (args) => {
+    const decision = evaluate(args)
+    if (decision.reason === "multi_user") {
+      emit("skipped", decisionFields(decision))
       return false
     }
-    if (realUsers !== 1) return false
-    const projectedAssistants = countModelTurns(input) + 1
-    if (projectedAssistants < minAssistants || projectedAssistants > MAX_ASSISTANTS_BEFORE_FOLLOWUP) return false
-    return true
+    return decision.eligible || decision.reason === "below_min" || decision.reason === "above_max"
   }
 
   const scheduleSend = (ctx, completedOutput, busyDeferrals = 0, cooldownDeferrals = 0, customDelayMs = null) => {
@@ -443,6 +497,13 @@ export function createSilentFollowupScheduler({
       : busyDeferrals === 0
         ? idleMs
         : Math.min(idleMs, 5_000)
+    if (busyDeferrals === 0 && cooldownDeferrals === 0 && customDelayMs === null) {
+      emit("scheduled", decisionFields(ctx.decision, { idleMs }))
+    } else if (busyDeferrals > 0) {
+      emit("deferred", decisionFields(ctx.decision, { reason: "busy", attempt: busyDeferrals + 1, delayMs: delay }))
+    } else if (cooldownDeferrals > 0) {
+      emit("deferred", decisionFields(ctx.decision, { reason: "cooldown", attempt: cooldownDeferrals + 1, delayMs: delay }))
+    }
     const timer = setTimeout(() => {
       timers.delete(ctx.scope)
       if (disposed || completedScopes.has(ctx.scope)) return
@@ -453,52 +514,107 @@ export function createSilentFollowupScheduler({
       if (blocked && blocked.waitMs > 0) {
         if (cooldownDeferrals < MAX_COOLDOWN_DEFERRALS) {
           scheduleSend(ctx, completedOutput, busyDeferrals, cooldownDeferrals + 1, blocked.waitMs)
+        } else {
+          emit("cancelled", decisionFields(ctx.decision, { reason: "cooldown" }))
         }
         return
       }
       if (activeRequests > 0 || activeStreams > 0) {
-        if (busyDeferrals < MAX_BUSY_DEFERRALS) {
-          scheduleSend(ctx, completedOutput, busyDeferrals + 1, cooldownDeferrals)
+        if (ctx.busyDeadlineMs === null) ctx.busyDeadlineMs = now() + MAX_BUSY_WAIT_MS
+        const remainingMs = ctx.busyDeadlineMs - now()
+        if (remainingMs <= 0) {
+          emit("cancelled", decisionFields(ctx.decision, { reason: "busy" }))
+          return
         }
+        const baseDelay = Math.max(10, Math.min(idleMs, 5_000))
+        const delayMs = Math.min(MAX_BUSY_DELAY_MS, remainingMs, baseDelay * (2 ** Math.min(busyDeferrals, 16)))
+        scheduleSend(ctx, completedOutput, busyDeferrals + 1, cooldownDeferrals, delayMs)
         return
       }
       dispatchQueue = dispatchQueue
         .catch(() => {})
         .then(async () => {
-          if (disposed || completedScopes.has(ctx.scope)) return
-          if (scopeEpoch.get(ctx.scope) !== ctx.epoch) return
-          if ((inFlightByScope.get(ctx.scope) ?? 0) > 0) return
+          let stopReason = null
+          if (disposed) stopReason = "disposed"
+          else if (completedScopes.has(ctx.scope)) stopReason = "completed"
+          else if (scopeEpoch.get(ctx.scope) !== ctx.epoch) stopReason = "new_request"
+          else if ((inFlightByScope.get(ctx.scope) ?? 0) > 0) stopReason = "in_flight"
+          if (stopReason) {
+            emit("cancelled", decisionFields(ctx.decision, { reason: stopReason }))
+            return
+          }
           // Re-check health right before sending so a 429/401/5xx from an earlier queued item halts the rest.
           const queuedBlocked = accountBlockedReason(ctx.accountKey)
-          if (queuedBlocked) return
+          if (queuedBlocked) {
+            emit("cancelled", decisionFields(ctx.decision, {
+              reason: queuedBlocked.tripped ? "account_blocked" : "account_cooldown",
+            }))
+            return
+          }
           const promptText = String(pickPrompt(prompts) ?? "").trim()
-          if (!promptText) return
+          if (!promptText) {
+            emit("skipped", decisionFields(ctx.decision, { reason: "empty_prompt" }))
+            return
+          }
           markDone(ctx.scope)
           const followupBody = buildFollowupBody(ctx.body, completedOutput, promptText)
-          await dispatch({
-            scope: ctx.scope,
-            accountKey: ctx.accountKey,
-            alias: ctx.alias,
-            url: ctx.url,
-            headers: ctx.headers,
-            body: followupBody,
-            getAuth: ctx.getAuth,
-            timeoutMs,
-          })
+          const startedAt = now()
+          let outcome
+          try {
+            outcome = await dispatch({
+              scope: ctx.scope,
+              accountKey: ctx.accountKey,
+              alias: ctx.alias,
+              url: ctx.url,
+              headers: ctx.headers,
+              body: followupBody,
+              getAuth: ctx.getAuth,
+              timeoutMs,
+            })
+          } catch {
+            emit("failed", decisionFields(ctx.decision, {
+              ok: false,
+              error: "dispatch_error",
+              elapsedMs: Math.max(0, now() - startedAt),
+            }))
+            return
+          }
+          const status = Number(outcome?.status)
+          const ok = outcome?.ok !== false
+          emit(ok ? "sent" : "failed", decisionFields(ctx.decision, {
+            ok,
+            elapsedMs: Math.max(0, now() - startedAt),
+            ...(Number.isFinite(status) ? { status } : {}),
+            ...(!ok && outcome?.error ? { error: String(outcome.error) } : {}),
+          }))
         })
         .catch(() => {})
     }, delay)
     timer.unref?.()
-    timers.set(ctx.scope, { timer, accountKey: ctx.accountKey })
+    timers.set(ctx.scope, { timer, accountKey: ctx.accountKey, decision: ctx.decision })
   }
 
-  const wrapResponse = ({ response, contentType, scope, accountKey, alias, url, headers, body, getAuth }) => {
+  const wrapResponse = ({
+    response, contentType, scope, accountKey, alias, url, headers, body, getAuth, args, onComplete,
+  }) => {
     const epoch = scopeEpoch.get(scope) ?? 0
-    const ctx = { scope, accountKey, epoch, alias, url, headers: new Headers(headers), body, getAuth }
+    const ctx = {
+      scope, accountKey, epoch, alias, url, headers: new Headers(headers), body, getAuth, decision: null,
+      busyDeadlineMs: null,
+    }
     const onFinish = (payload) => {
+      try { onComplete?.(payload) } catch {}
       if (disposed || scopeEpoch.get(scope) !== epoch) return
       const output = extractCompletedFinalOutput(payload)
       if (!output) return
+      const decision = evaluate(args)
+      if (!decision.eligible) {
+        if (decision.reason === "below_min" || decision.reason === "above_max" || decision.reason === "account_blocked" || decision.reason === "multi_user") {
+          emit("skipped", decisionFields(decision))
+        }
+        return
+      }
+      ctx.decision = decision
       scheduleSend(ctx, output, 0, 0)
     }
     if (contentType.includes("text/event-stream")) {
@@ -521,6 +637,7 @@ export function createSilentFollowupScheduler({
     beginRequest,
     recordUpstreamOutcome,
     isEligible,
+    shouldObserve,
     wrapResponse,
     accountState: (accountKey) => {
       const health = accountHealth.get(accountKey)

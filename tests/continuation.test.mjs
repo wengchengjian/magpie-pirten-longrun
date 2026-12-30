@@ -512,6 +512,29 @@ test("本地摘要连续压缩保留首条任务和最近要求，含标题总�
   assert.ok(repeated.length <= 80000)
 })
 
+test("受限本地摘要保留首条任务、最新要求与中间失败行并保持有界", () => {
+  const summary = buildCompactionSummary([
+    message("user", "FIRST_ANCHOR " + "constraint ".repeat(3000)),
+    message("assistant", "MIDDLE_DECISION keep the parser"),
+    {
+      type: "function_call_output",
+      call_id: "failed_parser",
+      output: "Exit code: 1\n" + "trace ".repeat(1500)
+        + "\nFAILED parser.test.mjs: P17_TIMEOUT_IN_MIDDLE\n" + "detail ".repeat(2000),
+    },
+    message("user", "LATEST_ANCHOR " + "request ".repeat(3000)),
+    message("assistant", "LAST_REPLY " + "conclusion ".repeat(2500)),
+  ], undefined, 12000)
+  for (const marker of [
+    "FIRST_ANCHOR",
+    "MIDDLE_DECISION keep the parser",
+    "P17_TIMEOUT_IN_MIDDLE",
+    "LATEST_ANCHOR",
+    "LAST_REPLY",
+  ]) assert.ok(summary.includes(marker), marker)
+  assert.ok(summary.length <= 12000)
+})
+
 test("本地摘要保留原生助手决策及工具证据，排除媒体和敏感文本", () => {
   const summary = buildCompactionSummary([
     message("user", "TASK"),
@@ -527,6 +550,7 @@ test("本地摘要保留原生助手决策及工具证据，排除媒体和敏�
   for (const marker of ["DECISION_ONE", "run_checks", "START_CHECKS", "END_CHECKS", "FAILED suite", "CURRENT_STATUS"]) {
     assert.ok(summary.includes(marker), marker)
   }
+  assert.equal(summary.split("FAILED suite").length, 2)
   assert.doesNotMatch(summary, /NOT_FOR_SUMMARY|opaque_ref/)
   assert.ok(summary.length <= 80000)
 })

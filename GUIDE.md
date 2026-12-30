@@ -302,12 +302,12 @@ C 层五项要**逐条在代码里找到判据**，不是「我觉得对」。�
 
 | 症状 | 先看 |
 |---|---|
-| 插件装上了，模型列表空的 | [AGENTS 坑 5](./AGENTS.md) |
-| 某个模型报错，整个账号被停 | [AGENTS 坑 6](./AGENTS.md) |
-| 额度条永远 100% / 路由页「剩余额度未知」 | [AGENTS 坑 1、22、24](./AGENTS.md) |
-| 登录莫名失效 | [AGENTS 坑 7](./AGENTS.md) |
-| 改了代码重装没变化 | [AGENTS 坑 10](./AGENTS.md) |
-| 插件选项没出现在顶部 / 拨了没反应 | [AGENTS 坑 39](./AGENTS.md) |
-| 邀请码填了不生效 / 邀请挂错人 | [AGENTS 坑 40](./AGENTS.md) |
-| 市场搜不到 | [AGENTS 坑 15](./AGENTS.md) |
+| 插件装上了，模型列表空的 | [AGENTS 坑 5](./AGENTS-REFERENCE.md) |
+| 某个模型报错，整个账号被停 | [AGENTS 坑 6](./AGENTS-REFERENCE.md) |
+| 额度条永远 100% / 路由页「剩余额度未知」 | [AGENTS 坑 1、22、24](./AGENTS-REFERENCE.md) |
+| 登录莫名失效 | [AGENTS 坑 7](./AGENTS-REFERENCE.md) |
+| 改了代码重装没变化 | [AGENTS 坑 10](./AGENTS-REFERENCE.md) |
+| 插件选项没出现在顶部 / 拨了没反应 | [AGENTS 坑 39](./AGENTS-REFERENCE.md) |
+| 邀请码填了不生效 / 邀请挂错人 | [AGENTS 坑 40](./AGENTS-REFERENCE.md) |
+| 市场搜不到 | [AGENTS 坑 15](./AGENTS-REFERENCE.md) |
 | 以上都没有 | [HOOKS.md](./HOOKS.md) 按钩子查 · 官方 [`#faq`](https://usemagpie.ai/docs/zh/plugins#faq) |

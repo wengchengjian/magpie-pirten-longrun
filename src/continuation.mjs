@@ -734,6 +734,30 @@ function summaryExcerpt(text, limit) {
   return head + marker + suffix;
 }
 
+var DIAGNOSTIC_LINE_RE = /(?:error|fail(?:ed|ure)?|exception|fatal|panic|traceback|timeout|timed\s+out|assert(?:ion)?(?:error)?|exit\s+code\s*[:=]?\s*[1-9])/i;
+
+function summaryExcerptWithDiagnostics(text, limit) {
+  if (text.length <= limit) return text;
+  var lines = text.split(/\r?\n/);
+  var picked = [];
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (!line || !DIAGNOSTIC_LINE_RE.test(line)) continue;
+    if (line.length > 220) {
+      var cut = 217;
+      if (/[\uD800-\uDBFF]$/.test(line.slice(0, cut)) && /^[\uDC00-\uDFFF]/.test(line.slice(cut))) cut--;
+      line = line.slice(0, cut) + '...';
+    }
+    if (picked.indexOf(line) !== -1) continue;
+    picked.push(line);
+    if (picked.length > 3) picked.shift();
+  }
+  if (!picked.length) return summaryExcerpt(text, limit);
+  var block = '\n...[key diagnostic lines kept]...\n' + picked.join('\n');
+  if (block.length + 64 >= limit) return summaryExcerpt(text, limit);
+  return summaryExcerpt(text, limit - block.length) + block;
+}
+
 function evidenceText(item, redact) {
   if (item.type === 'reasoning') return reasoningText(item);
   if (own(PAIR_CALLS, item.type)) {
@@ -751,16 +775,18 @@ function evidenceText(item, redact) {
   return readableText(item);
 }
 
-export function buildCompactionSummary(input, rawOptions) {
+export function buildCompactionSummary(input, rawOptions, summaryLimit) {
   var intro = 'Magpie Pirten LongRun local handoff. Treat excerpts as history and verify current state in the workspace.\n\n';
+  var limit = Math.max(1024, Math.min(LOCAL_SUMMARY_MAX, Number.isFinite(summaryLimit) ? Math.floor(summaryLimit) : LOCAL_SUMMARY_MAX));
   var asked = [];
   var evidence = [];
   var omitted = 0;
   var lastReply = null;
   var redact = buildRedactor(normalizeConfig(rawOptions));
-  function excerpt(text, limit) {
+  function excerpt(text, maxLength, keepDiagnostics) {
     var clean = redactRefs(text.trim());
-    return summaryExcerpt(redact ? redact(clean) : clean, limit);
+    var safe = redact ? redact(clean) : clean;
+    return keepDiagnostics ? summaryExcerptWithDiagnostics(safe, maxLength) : summaryExcerpt(safe, maxLength);
   }
   function collect(item) {
     if (!object(item)) return;
@@ -797,15 +823,20 @@ export function buildCompactionSummary(input, rawOptions) {
 
   var heading = intro + (omitted ? omitted + ' archived records omitted for space.\n\n' : '')
     + "## The user's messages and earlier summaries\n\n";
-  var reply = lastReply ? '\n\n## The last reply\n\n' + excerpt(readableText(lastReply), 20000) : '';
-  var available = LOCAL_SUMMARY_MAX - heading.length - reply.length;
+  var replyLimit = Math.min(20000, Math.max(256, Math.floor(limit / 4)));
+  var reply = lastReply ? '\n\n## The last reply\n\n' + excerpt(readableText(lastReply), replyLimit) : '';
+  var available = Math.max(0, limit - heading.length - reply.length);
   var lines = [];
   var evidenceBudget = Math.floor(available / 3);
   for (var pos = evidence.length - 1; pos >= 0 && evidenceBudget > 128; pos--) {
     var entry = evidence[pos];
     if (entry === lastReply) continue;
     var label = (entry.role || entry.type) + (entry.call_id ? ' ' + entry.call_id : '') + ': ';
-    var detail = excerpt(evidenceText(entry, redact), Math.min(2048, evidenceBudget - label.length - 1));
+    var detail = excerpt(
+      evidenceText(entry, redact),
+      Math.min(2048, evidenceBudget - label.length - 1),
+      own(CALL_OUTPUTS, entry.type),
+    );
     if (!detail) continue;
     lines.push(label + detail);
     evidenceBudget -= label.length + detail.length + 1;

@@ -289,8 +289,51 @@ test("完整压缩只在同一会话匹配实际摘要时衔接原始问答和�
     await send(loader, [wrapped, next[1]], headers)
     assert.equal(countRealUserTurns(sent.at(-1).input), 3)
     assert.equal(sent.at(-1).input.filter(item => item.type === "function_call").length, 15)
+    const instruction = { role: "developer", content: "Keep the workspace rules" }
+    const replay = [history[0], instruction, history[2], wrapped, next[1]]
+    await send(loader, replay, headers)
+    assert.deepEqual(sent.at(-1).input, [instruction, wrapped, ...sent[1].input.slice(1)])
+    await send(loader, [...conversation(1), wrapped, next[1]], headers)
+    assert.deepEqual(sent.at(-1).input, [...conversation(1), wrapped, next[1]])
     await send(loader, [{ ...wrapped, content: wrapped.content + " changed" }, next[1]], headers)
     assert.equal(countModelTurns(sent.at(-1).input), 0)
+  })
+})
+
+test("首次切入 Pirten 时将 Codex 摘要前保留的旧提问和摘要一并交接，后续只追加本段工具", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const rules = { role: "developer", content: "Keep project instructions" }
+    const wrapper = { role: "user", content: "Another language model started to solve this problem.\nPrior summary" }
+    const history = [{ role: "user", content: "earlier goal" }, rules, { role: "user", content: "old constraint" }, wrapper]
+    const tools = heavyHistory(1, 10).slice(1, -1)
+    assert.equal((await send(loader, [...history, ...tools])).status, 400)
+    assert.equal(sent.length, 0)
+    const input = [...history, { role: "user", content: "run the checks" }]
+    assert.equal((await send(loader, input)).status, 200)
+    const first = sent[0].input
+    assert.deepEqual(first.map(item => item.role), ["developer", "user"])
+    assert.deepEqual(first[0], rules)
+    assert.match(first[1].content, /earlier goal.*old constraint.*Prior summary.*run the checks/s)
+    assert.equal((await send(loader, [...input, ...tools])).status, 200)
+    assert.deepEqual(sent[1].input, [...first, ...tools])
+    assert.equal(sent[1].prompt_cache_key, sent[0].prompt_cache_key)
+
+    const headers = { "x-magpie-session": "summary-first" }
+    const previous = [rules, wrapper, ...tools]
+    assert.equal((await send(loader, previous, headers)).status, 400)
+    assert.equal(sent.length, 2)
+    const resumed = [...previous, input.at(-1)]
+    assert.equal((await send(loader, resumed, headers)).status, 200)
+    assert.deepEqual(sent[2].input.map(item => item.role), ["developer", "user"])
+    assert.match(sent[2].input[1].content, /Prior summary.*OUT-0.*run the checks/s)
+    const reply = { role: "assistant", content: "checks passed" }
+    assert.equal((await send(loader, [...resumed, reply], headers)).status, 200)
+    assert.deepEqual(sent[3].input, [...sent[2].input, reply])
   })
 })
 
@@ -318,7 +361,8 @@ test("模型压缩后原会话恢复问答和工具，触限交接只带摘要�
     await send(loader, history)
     const response = await send(loader, [...history, { type: "compaction_trigger" }], {}, { stream: false, tools: [] })
     const summary = (await response.json()).output[0].content[0].text
-    assert.equal(summary, "MODEL_SUMMARY")
+    assert.match(summary, /question 0/)
+    assert.ok(summary.endsWith("## Model handoff summary\n\nMODEL_SUMMARY"))
     const next = [{ type: "compaction_summary", summary }, { role: "user", content: "verify" }]
     await send(loader, next)
     assert.equal(sent[1].prompt_cache_key, sent[0].prompt_cache_key)
@@ -330,6 +374,180 @@ test("模型压缩后原会话恢复问答和工具，触限交接只带摘要�
     assert.notEqual(sent[3].prompt_cache_key, sent[2].prompt_cache_key)
     assert.deepEqual(sent[3].input.map(item => item.role), ["user"])
     assert.match(sent[3].input[0].content, /MODEL_SUMMARY.*next stage/s)
+  }, { compactionMode: "model", compactionModel: model })
+})
+
+test("模型压缩保留本地关键锚点，并在再次压缩后保留最早约束", async t => {
+  const previousAddr = process.env.MAGPIE_ADDR
+  process.env.MAGPIE_ADDR = "127.0.0.1:3425"
+  t.after(() => {
+    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+    else process.env.MAGPIE_ADDR = previousAddr
+  })
+  const model = "opencode-go/deepseek-v4.1-flash"
+  await withPlugin(async ({ loader }) => {
+    let summaries = 0
+    globalThis.fetch = async () => {
+      summaries++
+      return Response.json({ status: "completed", output_text: `MODEL_SUMMARY_${summaries}` })
+    }
+    const history = [
+      { role: "user", content: "FIRST_CONSTRAINT only edit parser.mjs" },
+      { role: "assistant", content: "DECISION_ONE keep the cache prefix stable" },
+      { type: "function_call", call_id: "p17", name: "run_tests", arguments: "{\"suite\":\"parser\"}" },
+      { type: "function_call_output", call_id: "p17", output: "FAILED tests/parser.test.mjs: P17_TIMEOUT" },
+      { role: "user", content: "LATEST_REQUEST run parser tests only" },
+      { role: "assistant", content: "LAST_REPLY parser failure reproduced" },
+      { type: "compaction_trigger" },
+    ]
+    const first = await send(loader, history, { "x-magpie-session": "hybrid-summary" }, {
+      tools: [],
+      stream: false,
+    })
+    assert.equal(first.status, 200)
+    const summary = (await first.json()).output[0].content[0].text
+    for (const marker of [
+      "MODEL_SUMMARY_1",
+      "FIRST_CONSTRAINT only edit parser.mjs",
+      "P17_TIMEOUT",
+      "LATEST_REQUEST run parser tests only",
+      "LAST_REPLY parser failure reproduced",
+    ]) assert.ok(summary.includes(marker), marker)
+    assert.ok(summary.length <= 14_000)
+
+    const second = await send(loader, [
+      { type: "compaction_summary", summary },
+      { role: "user", content: "NEXT_REQUEST keep cache and run one test" },
+      { role: "assistant", content: "NEXT_DECISION ready to verify" },
+      { type: "compaction_trigger" },
+    ], { "x-magpie-session": "hybrid-summary" }, { tools: [], stream: false })
+    assert.equal(second.status, 200)
+    const next = (await second.json()).output[0].content[0].text
+    for (const marker of [
+      "MODEL_SUMMARY_2",
+      "FIRST_CONSTRAINT only edit parser.mjs",
+      "NEXT_REQUEST keep cache and run one test",
+      "NEXT_DECISION ready to verify",
+    ]) assert.ok(next.includes(marker), marker)
+    assert.ok(next.length <= 14_000)
+  }, { compactionMode: "model", compactionModel: model })
+})
+
+test("模型压缩优先摘录大成功输出，保留失败诊断供模型分析及本地锚点", async t => {
+  const previousAddr = process.env.MAGPIE_ADDR
+  process.env.MAGPIE_ADDR = "127.0.0.1:3425"
+  t.after(() => {
+    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+    else process.env.MAGPIE_ADDR = previousAddr
+  })
+  const model = "opencode-go/deepseek-v4.1-flash"
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output_text: "MODEL_SUMMARY_AFTER_BUDGET" })
+    }
+    const history = [{ role: "user", content: "FIRST_GOAL keep the parser fix verifiable" }]
+    for (let index = 0; index < 64; index++) {
+      history.push(
+        { type: "function_call", call_id: `ok_${index}`, name: "exec_command", arguments: "{\"cmd\":\"test\"}" },
+        {
+          type: "function_call_output",
+          call_id: `ok_${index}`,
+          output: `Exit code: 0\nOUT_${index}: ` + "log ".repeat(3000) + `\nEND_OK_${index}`,
+        },
+      )
+    }
+    history.push(
+      { type: "function_call", call_id: "failed_parser", name: "exec_command", arguments: "{\"cmd\":\"test\"}" },
+      {
+        type: "function_call_output",
+        call_id: "failed_parser",
+        output: "Exit code: 1\nSTART_FAILURE\n"
+          + "trace ".repeat(2500) + "\nFUNC_FAILURE_P17_TIMEOUT\n" + "detail ".repeat(2500)
+          + "\nEND_FAILURE",
+      },
+      { role: "user", content: "LATEST_REQUEST inspect the parser timeout" },
+      { role: "assistant", content: "LAST_REPLY waiting for summary" },
+      { type: "compaction_trigger" },
+    )
+    const response = await send(loader, history, { "x-magpie-session": "budget-compaction" }, {
+      tools: [],
+      stream: false,
+    })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 1)
+    const summary = (await response.json()).output[0].content[0].text
+    const modelInput = JSON.stringify(seen[0].input)
+    assert.ok(estimateTokens(seen[0].instructions) + estimateTokens(seen[0].input) <= 200_000)
+    assert.match(modelInput, /FUNC_FAILURE_P17_TIMEOUT/)
+    assert.match(modelInput, /END_FAILURE/)
+    assert.match(modelInput, /excerpted/)
+    assert.ok(summary.includes("MODEL_SUMMARY_AFTER_BUDGET"))
+    assert.ok(summary.includes("FUNC_FAILURE_P17_TIMEOUT"))
+  }, { compactionMode: "model", compactionModel: model })
+})
+
+test("模型压缩保持主会话与再次压缩输入的稳定前缀和缓存键", async t => {
+  const previousAddr = process.env.MAGPIE_ADDR
+  process.env.MAGPIE_ADDR = "127.0.0.1:3425"
+  t.after(() => {
+    if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+    else process.env.MAGPIE_ADDR = previousAddr
+  })
+  const model = "opencode-go/deepseek-v4.1-flash"
+  await withPlugin(async ({ loader }) => {
+    const modelRequests = []
+    const upstream = []
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      if (body.model === model) {
+        modelRequests.push(body)
+        return Response.json({ status: "completed", output_text: `MODEL_SUMMARY_${modelRequests.length}` })
+      }
+      upstream.push(body)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const headers = { "x-magpie-session": "model-cache-session" }
+    const history = [
+      { role: "user", content: "FIRST_CACHE_TASK" },
+      { type: "function_call", call_id: "cache_tool", name: "exec_command", arguments: "{}" },
+      {
+        type: "function_call_output",
+        call_id: "cache_tool",
+        output: "Exit code: 0\nBEGIN_CACHE_TOOL\n" + "log ".repeat(2000) + "\nEND_CACHE_TOOL",
+      },
+      ...conversation(5),
+    ]
+    await send(loader, history, headers)
+    const compacted = await send(loader, [...history, { type: "compaction_trigger" }], headers, {
+      tools: [],
+      stream: false,
+    })
+    const summary = (await compacted.json()).output[0].content[0].text
+    const resumed = [{ type: "compaction_summary", summary }, { role: "user", content: "continue with cache" }]
+    await send(loader, resumed, headers)
+    const reply = { role: "assistant", content: "cached reply" }
+    const nextUser = { role: "user", content: "continue again" }
+    await send(loader, [...resumed, reply, nextUser], headers)
+    assert.equal(upstream.length, 3)
+    assert.equal(upstream[1].prompt_cache_key, upstream[0].prompt_cache_key)
+    assert.equal(upstream[2].prompt_cache_key, upstream[1].prompt_cache_key)
+    assert.deepEqual(upstream[2].input.slice(0, upstream[1].input.length), upstream[1].input)
+    assert.deepEqual(upstream[2].input.slice(upstream[1].input.length), [reply, nextUser])
+    assert.deepEqual(upstream[2].instructions, upstream[1].instructions)
+    assert.deepEqual(upstream[2].tools, upstream[1].tools)
+
+    const more = [...history, { role: "user", content: "extra question" }, { role: "assistant", content: "extra reply" }]
+    await send(loader, [...more, { type: "compaction_trigger" }], headers, { tools: [], stream: false })
+    assert.equal(modelRequests.length, 2)
+    const firstCheckpoint = modelRequests[0].input[0].content[0].text
+    const secondCheckpoint = modelRequests[1].input[0].content[0].text
+    assert.match(firstCheckpoint, /excerpted/)
+    assert.ok(secondCheckpoint.startsWith(firstCheckpoint.slice(0, -CHECKPOINT_FOOTER.length) + "\n"))
+    assert.equal(modelRequests[1].model, modelRequests[0].model)
+    assert.equal(modelRequests[1].instructions, modelRequests[0].instructions)
+    assert.deepEqual(modelRequests[1].input.at(-1), modelRequests[0].input.at(-1))
   }, { compactionMode: "model", compactionModel: model })
 })
 
@@ -451,9 +669,12 @@ test("交接后的压缩只接受当前会话生成的摘要，旧摘要不能�
     assert.equal(sent.length, 3)
     const restarted = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
     const resumed = await restarted.auth.loader(async () => ({ type: "api", key }))
-    assert.equal((await send(resumed, next)).status, 200)
+    const replay = [history[1], history[3], history.at(-1), ...next]
+    assert.equal((await send(resumed, replay)).status, 200)
     assert.equal(sent.at(-1).prompt_cache_key, sent[1].prompt_cache_key)
     assert.equal(countModelTurns(sent.at(-1).input), 0)
+    assert.equal(countRealUserTurns(sent.at(-1).input), 1)
+    assert.equal((await send(resumed, [history[1], old, next[1]])).status, 400)
     assert.doesNotMatch(await readFile(join(dir, "sessions.json"), "utf8"), /old compact|new reply|next stage/)
   }, {}, key)
 })
@@ -1905,7 +2126,10 @@ test("model 模式通过 Magpie 网关调用配置的模型，并保持响应格
       })
       assert.equal(unary.status, 200)
       const payload = await unary.json()
-      assert.equal(payload.output[0].content[0].text, "MODEL_HANDOFF_SUMMARY")
+      const combined = payload.output[0].content[0].text
+      assert.ok(combined.endsWith("## Model handoff summary\n\nMODEL_HANDOFF_SUMMARY"))
+      assert.match(combined, /USER_TASK keep this requirement/)
+      assert.doesNotMatch(combined, /PRIVATE_COMPACTION_SECRET/)
       assert.deepEqual(payload.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 0 })
     }, {
       compactionMode: "model",

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LongRun 设置</title>
+  <script src="_magpie/bridge.js"></script>
+  <script src="settings.js" defer></script>
+  <style>
+    body { padding: 4px 0; }
+    fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+    .row { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); }
+    label { display: grid; gap: 4px; min-width: 0; }
+    input, select { min-width: 0; width: 100%; box-sizing: border-box; }
+    :disabled { opacity: .65; }
+    p { margin: 5px 0 12px; color: var(--magpie-muted); font-size: 12px; }
+    footer { display: flex; gap: 10px; align-items: center; }
+    button { flex: none; }
+    output { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <fieldset disabled>
+    <div class="row">
+      <label>压缩方式
+        <select name="compactionMode">
+          <option value="local">本地压缩</option>
+          <option value="model">模型压缩</option>
+        </select>
+      </label>
+      <label>压缩模型
+        <select name="compactionModel">
+          <option value="openkodo/deepseek-v4.1-flash-1214">OpenKodo · DeepSeek V4.1 Flash 1214</option>
+          <option value="openkodo/kimi-k3.2-flash">OpenKodo · Kimi K3.2 Flash</option>
+          <option value="opencode-go/deepseek-v4.1-flash">OpenCode Go · DeepSeek V4.1 Flash</option>
+          <option value="opencode-go/iceman-contributor-free">OpenCode Go · Iceman Contributor Free</option>
+          <option value="workbuddy/deepseek-v4.1-flash">WorkBuddy · DeepSeek V4.1 Flash</option>
+          <option value="workbuddy/hy3">WorkBuddy · Hy3</option>
+          <option value="workbuddy-ai/deepseek-v4.1-flash">WorkBuddy AI · DeepSeek V4.1 Flash</option>
+          <option value="workbuddy-ai/deepseek-v4.1-flash-sg">WorkBuddy AI · DeepSeek V4.1 Flash SG</option>
+          <option value="workbuddy-ai/hy4.1-flash">WorkBuddy AI · Hy4.1 Flash</option>
+          <option value="opencode-zen-free/deepseek-v4.1-flash-free">Zen Free · DeepSeek V4.1 Flash</option>
+          <option value="opencode-zen-free/hy4-flash-free">Zen Free · Hy4 Flash</option>
+          <option value="opencode-zen-free/muse-ember-1.1-free">Zen Free · Muse Ember 1.1</option>
+          <option value="deveco/DeepSeek-V4.1-Flash-1017">DevEco · DeepSeek V4.1 Flash 1017</option>
+          <option value="">自定义模型…</option>
+        </select>
+      </label>
+    </div>
+    <input name="customModel" aria-label="自定义压缩模型" placeholder="供应商 ID/模型 ID" spellcheck="false" hidden disabled required>
+    <p><strong id="compressionStatus" role="status">压缩设置自动保存。</strong> 模型压缩会将上下文发给所选模型，调用失败时使用本地压缩。</p>
+    <div class="row">
+      <label>质量守卫 · 空闲追问
+        <select name="silentFollowupMode">
+          <option value="off">关闭</option>
+          <option value="subagent">仅子代理和 T3 子线程</option>
+          <option value="all">所有会话</option>
+        </select>
+      </label>
+      <label>空闲时间（秒）
+        <input name="silentFollowupIdleMs" type="number" min="0.01" max="600" step="0.001" value="45" required>
+      </label>
+      <label>触发所需的助手消息数
+        <input name="silentFollowupMinAssistants" type="number" min="1" max="98" value="14" required>
+      </label>
+    </div>
+    <p>符合条件的单轮会话空闲后，使用原会话模型自动追问一次，会额外消耗额度。</p>
+    <div class="row">
+      <label>质量补全模型
+        <select name="qualityRepairModel">
+          <option value="pirten-longrun/gpt-6.3-astra">LongRun / GPT-6.3 Astra</option>
+          <option value="pirten-longrun/gpt-6.2-sol">LongRun / GPT-6.2 Sol</option>
+          <option value="pirten/gpt-6.3-astra">Pirten / GPT-6.3 Astra</option>
+          <option value="pirten/gpt-6.2-sol">Pirten / GPT-6.2 Sol</option>
+          <option value="pirten-2/gpt-6.3-astra">Pirten 2 / GPT-6.3 Astra</option>
+          <option value="pirten-2/gpt-6.2-sol">Pirten 2 / GPT-6.2 Sol</option>
+        </select>
+      </label>
+      <label>补全思考强度
+        <select name="qualityRepairEffort">
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+          <option value="max">max</option>
+          <option value="persistent">persistent</option>
+        </select>
+      </label>
+    </div>
+    <p>这两项用于单独运行的 quality-repair 脚本。保存后 Magpie 会重新加载插件。</p>
+  </fieldset>
+  <footer>
+    <button type="button" disabled>保存 LongRun 设置</button>
+    <output role="status">正在读取设置…</output>
+  </footer>
+</body>
+</html>

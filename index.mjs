@@ -28,8 +28,8 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
       methods: [
         {
           type: "api",
-          label: "Pirten API key",
-          placeholder: "sk-…",
+          label: "Pirten API 密钥",
+          placeholder: "粘贴 sk-…",
         },
       ],
       loader,

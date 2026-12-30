@@ -37,12 +37,18 @@ import {
   summarizeClaudeLikeRollout,
   SUPPORTED_CLIENTS,
 } from "../src/agent-sessions.mjs"
-import { contentText as sliceContentText, isMeaningfulUser, isRealUser, toolPairing } from "./quality-slices.mjs"
+import { fetchQuality } from "./pirten-quality.mjs"
+import { assistantTurnRows, contentText, isMeaningfulUser, isRealUser, toolPairing } from "./quality-slices.mjs"
 
 export { isPirtenModelRef }
+export { fetchQuality }
 
 const PACKAGE_NAME = "magpie-pirten-longrun"
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+
+function hasCargoManifest(cwd) {
+  return Boolean(cwd) && existsSync(join(cwd, "Cargo.toml"))
+}
 const DEFAULT_QUALITY_API = "https://free.pirten.com/contribute/quality?lang=en"
 const DEFAULT_PROVIDER = parsePirtenModel(DEFAULT_OPTIONS.qualityRepairModel).providerId
 const DEFAULT_MAX_INPUT_TOKENS = 900_000
@@ -50,13 +56,6 @@ const DEFAULT_MATCH_TOLERANCE_MS = 3 * 60 * 1000
 const DEFAULT_COMPLETION_TOLERANCE_MS = 1_000
 const DEFAULT_SCAN_MIN_ASSISTANTS = 15
 const MAX_APPLY_PER_RUN = 10
-const SKIP_USER_PREFIXES = [
-  "# AGENTS.md",
-  "<environment_context>",
-  "<app-context>",
-  "<turn_aborted>",
-  "Delegated task finished",
-]
 const STATE_VERSION = 1
 const PLUGIN_OPTION_KEYS = new Set(Object.keys(DEFAULT_OPTIONS))
 
@@ -468,7 +467,9 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
 
 function positiveInt(value, name) {
   const n = Number(value)
-  if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`)
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`${name} must be a positive integer`)
+  }
   return n
 }
 
@@ -535,7 +536,7 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --json                  输出机器可读结果
   -h, --help              显示帮助
 
-Pirten 登录态：设置 PIRTEN_AUTH_TOKEN，或用 --auth-token-file 指定令牌文件。
+Pirten 登录态：优先 PIRTEN_AUTH_TOKEN 或 --auth-token-file；未提供时读取本机浏览器里 free.pirten.com 的 auth_token。
 模型优先级：CLI > QUALITY_REPAIR_* 环境变量 > Magpie 插件 Options > 内置默认值；只接受 Pirten 自有模型。`)
 }
 
@@ -557,13 +558,16 @@ export function dedupeQualityRecords(rows) {
   const map = new Map()
   for (const row of rows || []) {
     if (!row || typeof row !== "object") continue
-    map.set(qualityRecordKey(row), row)
+    const key = qualityRecordKey(row)
+    if (row.retracted !== true && map.get(key)?.retracted === true) continue
+    map.set(key, row)
   }
   return [...map.values()]
 }
 
 export function selectRepairRecords(records, { recordedAt = "" } = {}) {
   return dedupeQualityRecords(records).filter((record) => {
+    if (record.retracted === true) return false
     if (record.reason_code !== "few_user_turns") return false
     if (record.verdict !== "fail") return false
     if (recordedAt && record.recorded_at !== recordedAt) return false
@@ -591,25 +595,6 @@ function parseJsonLines(file) {
   return out
 }
 
-function textOfContent(content) {
-  if (typeof content === "string") return content.trim()
-  if (!Array.isArray(content)) return ""
-  return content
-    .map((part) => {
-      if (typeof part === "string") return part
-      if (part && typeof part === "object" && typeof part.text === "string") return part.text
-      return ""
-    })
-    .filter(Boolean)
-    .join("\n")
-    .trim()
-}
-
-function isCountableUser(text) {
-  if (!text) return false
-  return !SKIP_USER_PREFIXES.some((prefix) => text.startsWith(prefix))
-}
-
 export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
   if (!summary) return false
   if (summary.threadSource && summary.threadSource !== "user") return false
@@ -623,6 +608,7 @@ export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
 
 export function summarizeRollout(file) {
   const rows = parseJsonLines(file)
+  const turns = assistantTurnRows(rows)
   const fileSessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
   let sessionId = ""
   let metaSessionId = ""
@@ -709,29 +695,25 @@ export function summarizeRollout(file) {
       }
       continue
     }
-    if (row.type !== "response_item" || payload.type !== "message") continue
-    const role = payload.role
-    if (role !== "user" && role !== "assistant") continue
-    const text = textOfContent(payload.content)
-    if (!text) continue
+    if (row.type !== "response_item") continue
+    const role = turns.has(row) ? "assistant" : payload.role
+    const text = contentText(payload.content)
     if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
     if (role === "user") {
-      const normalized = sliceContentText(payload.content)
-      const real = isRealUser(normalized)
-      const meaningful = isMeaningfulUser(normalized)
-      if (real) realUserTurns++
+      if (payload.type !== "message" || !isRealUser(text)) continue
+      const meaningful = isMeaningfulUser(text)
+      realUserTurns++
       if (meaningful) meaningfulUserTurns++
-      if (real || meaningful) {
-        pendingUser = { real, meaningful, countedForPirten: false }
-        flushPendingUser(currentModel)
-      }
-      if (!isCountableUser(text)) continue
-    } else if (role === "assistant") {
+      pendingUser = { real: true, meaningful, countedForPirten: false }
+      flushPendingUser(currentModel)
+    } else if (turns.has(row)) {
       assistantTurns++
       if (isPirtenModelRef(currentModel)) {
         pirtenAssistantTurns++
         flushPendingUser(currentModel)
       }
+    } else {
+      continue
     }
     const time = ts ? Date.parse(ts) : Number.NaN
     events.push({ role, text, time: Number.isFinite(time) ? time : 0 })
@@ -774,6 +756,7 @@ export function summarizeRollout(file) {
     lastActivityAt,
     lastInputTokens,
     unmatchedToolCalls: pairing.unmatchedToolCalls,
+    orphanToolOutputs: pairing.orphanToolOutputs,
     taskOpen,
     blocked,
   }
@@ -792,6 +775,10 @@ function walkJsonl(dir) {
     else if (entry.isFile() && entry.name.endsWith(".jsonl")) out.push(full)
   }
   return out
+}
+
+function fileNameSessionId(file) {
+  return basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
 }
 
 export function scanRollouts(codexHome, {
@@ -813,7 +800,8 @@ export function scanRollouts(codexHome, {
   if (selectedClients.includes("codex") && locations.codex) {
     const roots = [join(locations.codex, "sessions"), join(locations.codex, "archived_sessions")]
     const files = [...new Set(roots.flatMap(walkJsonl))]
-    for (const file of files) {
+    const matchingFiles = sessionId ? files.filter((file) => fileNameSessionId(file) === sessionId) : files
+    for (const file of matchingFiles) {
       const summary = summarizeRollout(file)
       if (summary.sessionId && (!sessionId || summary.sessionId === sessionId)) {
         results.push(summary)
@@ -910,14 +898,6 @@ function hasLaterCompletedUser(summary, recordedMs) {
   return completions.some((completion) => (
     summary.events.some((event) => event.role === "user" && event.time > recordedMs && event.time < completion)
   ))
-}
-
-function readJson(path, fallback) {
-  try {
-    return JSON.parse(readFileSync(path, "utf8"))
-  } catch {
-    return fallback
-  }
 }
 
 function writeJsonAtomic(path, value) {
@@ -1059,83 +1039,6 @@ export function estimateInputTokens(file) {
   }
 }
 
-function runCurl(url, { token = "", proxy = "" } = {}) {
-  const marker = "\n__QUALITY_REPAIR_HTTP__"
-  const args = ["-sS", "--max-time", "30", "--config", "-", "-w", `${marker}%{http_code}`, "-H", "Accept: application/json", "-H", "User-Agent: Mozilla/5.0"]
-  args.push("-H", "Origin: https://free.pirten.com", "-H", "Referer: https://free.pirten.com/quality?lang=en")
-  if (proxy) args.push("--proxy", proxy)
-  args.push(url)
-  const safeToken = String(token || "").replace(/[\r\n]/g, "").replace(/\\/g, "\\\\").replace(/"/g, '\\"')
-  const input = safeToken ? `header = "Authorization: Bearer ${safeToken}"\n` : ""
-  const result = spawnSync("curl", args, {
-    encoding: "utf8",
-    input,
-    timeout: 35_000,
-    maxBuffer: 32 * 1024 * 1024,
-  })
-  const raw = result.stdout || ""
-  const markerAt = raw.lastIndexOf(marker)
-  const body = markerAt >= 0 ? raw.slice(0, markerAt) : raw
-  const httpStatus = markerAt >= 0 ? Number(raw.slice(markerAt + marker.length).trim()) || 0 : 0
-  return { status: result.status, httpStatus, stdout: body, stderr: result.stderr || "", error: result.error }
-}
-
-export function fetchQuality(opts, request = runCurl) {
-  if (opts.qualityFile) {
-    const data = readJson(opts.qualityFile, null)
-    if (!data) throw new Error(`cannot read quality JSON: ${opts.qualityFile}`)
-    if (Array.isArray(data)) return data
-    return [
-      ...(data.recent || data.items || data.data || []),
-      ...(data.retractable || []),
-    ]
-  }
-  let token = String(opts.authToken || "").trim()
-  if (!token && opts.authTokenFile) {
-    token = readFileSync(opts.authTokenFile, "utf8").trim()
-  }
-  if (!token) {
-    throw new Error("no Pirten login token found; set PIRTEN_AUTH_TOKEN or --auth-token-file")
-  }
-  let last = null
-  const rows = []
-  let cursor = ""
-  let complete = false
-  for (let page = 0; page < 50; page++) {
-    const url = new URL(opts.qualityApi)
-    if (cursor) url.searchParams.set("cursor", cursor)
-    const result = request(url.toString(), { token, proxy: opts.proxy })
-    last = result
-    if (result.status !== 0 || result.httpStatus < 200 || result.httpStatus >= 300 || !result.stdout) break
-    let data
-    try {
-      data = JSON.parse(result.stdout)
-    } catch {
-      throw new Error("quality API returned invalid JSON")
-    }
-    if (data?.error?.code === "authentication_error") {
-      throw new Error("quality API authentication failed: session expired; sign in again")
-    }
-    rows.push(...(Array.isArray(data) ? data : (data.recent || data.items || data.data || [])))
-    cursor = typeof data?.next_cursor === "string" ? data.next_cursor : ""
-    if (!cursor) {
-      complete = true
-      break
-    }
-  }
-  if (complete) return rows
-  if (last?.httpStatus >= 200 && last.httpStatus < 300) {
-    throw new Error("quality API pagination exceeded 50 pages")
-  }
-  const detail = String(last?.error?.message || last?.stderr || `HTTP ${last?.httpStatus || last?.status || "unknown"}`)
-    .trim()
-    .slice(0, 200)
-  if (last?.httpStatus === 401 || last?.httpStatus === 403) {
-    throw new Error(`quality API authentication failed: ${detail}; sign in again`)
-  }
-  throw new Error(`quality API request failed: ${detail}`)
-}
-
 function appendRepairEvent(record, sessionId, outcome, detail = "") {
   return {
     recorded_at: record.recorded_at,
@@ -1150,37 +1053,35 @@ function appendRepairEvent(record, sessionId, outcome, detail = "") {
   }
 }
 
+function hasCompletionAt(summary, recordedMs) {
+  return (summary.taskCompletes || []).some(({ time }) => Math.abs(time - recordedMs) <= DEFAULT_COMPLETION_TOLERANCE_MS)
+}
+
 export function planRepairs(records, rollouts, opts) {
   const selected = selectRepairRecords(records, { recordedAt: opts.recordedAt })
   if (opts.session) {
     const summary = rollouts.find((item) => item.sessionId === opts.session)
     if (!summary) return [{ record: selected[0] || {}, status: "unmatched", candidates: [], summary: null }]
     if (selected.length > 1) {
-      const recordedMs = Date.parse(opts.recordedAt || "")
-      const completionMatches = Number.isFinite(recordedMs)
-        ? selected.filter((record) => (summary.taskCompletes || []).some((completion) => Math.abs(completion.time - recordedMs) <= DEFAULT_COMPLETION_TOLERANCE_MS))
-        : []
-      if (completionMatches.length !== 1) {
-        throw new Error(`--session matches ${selected.length} quality records; pass --recorded-at <ISO>`)
-      }
-      const record = completionMatches[0]
-      const snapshot = snapshotAt(summary, Date.parse(record.recorded_at))
-      return [{
-        record,
-        status: hasLaterCompletedUser(summary, Date.parse(record.recorded_at)) ? "already_remediated" : "matched",
-        summary,
-        snapshot,
-        matchType: "explicit_session",
-        deltaMs: 0,
-        candidates: [{ summary }],
-      }]
+      throw new Error(`--session matches ${selected.length} quality records; pass --recorded-at <ISO>`)
     }
     if (selected.length === 0) throw new Error("no pending few_user_turns record found for --session")
     const record = selected[0]
-    const snapshot = snapshotAt(summary, Date.parse(record.recorded_at))
+    const recordedMs = Date.parse(record.recorded_at)
+    if (!hasCompletionAt(summary, recordedMs)) {
+      const matchesRetracted = dedupeQualityRecords(records).some((row) => (
+        row.retracted === true && row.reason_code === "few_user_turns" && row.verdict === "fail"
+        && hasCompletionAt(summary, Date.parse(row.recorded_at))
+      ))
+      const matchesOther = rollouts.some((item) => isAutoMatchCandidate(item) && hasCompletionAt(item, recordedMs))
+      if (matchesRetracted || matchesOther) {
+        return [{ record, status: "unmatched", candidates: [], summary: null }]
+      }
+    }
+    const snapshot = snapshotAt(summary, recordedMs)
     return [{
       record,
-      status: hasLaterCompletedUser(summary, Date.parse(record.recorded_at)) ? "already_remediated" : "matched",
+      status: hasLaterCompletedUser(summary, recordedMs) ? "already_remediated" : "matched",
       summary,
       snapshot,
       matchType: "explicit_session",
@@ -1302,6 +1203,7 @@ function preflight(match, opts) {
   const summary = match.summary
   if (!summary) return "no matching rollout"
   const client = summary.client || "codex"
+  if (hasCargoManifest(summary.cwd)) return "Rust project (Cargo.toml)"
   if (!RESUMABLE_CLIENTS.has(client)) {
     return `client "${client}" is read-only (no headless Pirten resume CLI; use quality-slices.mjs to export/slice)`
   }
@@ -1313,6 +1215,9 @@ function preflight(match, opts) {
   if (summary.taskOpen) return "session still has an active task"
   if (summary.unmatchedToolCalls > 0) {
     return `session has ${summary.unmatchedToolCalls} unmatched tool call(s) (Missing tool result risk)`
+  }
+  if (summary.orphanToolOutputs > 0) {
+    return `session has ${summary.orphanToolOutputs} orphan tool output(s)`
   }
   if (summary.blocked) return "session is blocked by cyber policy"
   if (!existsSync(summary.file)) return "rollout file missing"
@@ -1425,7 +1330,7 @@ function verifyNewUserTurn(before, match, opts) {
   return { added: afterUsers > beforeUsers, after }
 }
 
-export function run(argv = process.argv.slice(2), io = {}, deps = {}) {
+export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const stdout = io.stdout || ((text) => process.stdout.write(text))
   const env = deps.env || process.env
   const helpRequested = argv.includes("-h") || argv.includes("--help")
@@ -1449,20 +1354,38 @@ export function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   }
   try {
     const state = loadState(statePath)
-    const rollouts = scan(opts.sessionsDir, {
-      claudeHome: opts.claudeHome,
-      client: opts.client,
-      clients: opts.clients,
-      agentLocations: opts.agentLocations,
-    })
+    const rollouts = () => {
+      if (opts.session && opts.clients.length > 1) {
+        for (const client of opts.clients) {
+          const found = scan(opts.sessionsDir, {
+            claudeHome: opts.claudeHome,
+            client,
+            clients: [client],
+            agentLocations: opts.agentLocations,
+            sessionId: opts.session,
+          })
+          if (found.length) return found
+        }
+        return []
+      }
+      return scan(opts.sessionsDir, {
+        claudeHome: opts.claudeHome,
+        client: opts.client,
+        clients: opts.clients,
+        agentLocations: opts.agentLocations,
+        sessionId: opts.session,
+      })
+    }
     let plans
     if (opts.direct) {
-      plans = planDirectRepair(rollouts, opts)
+      plans = planDirectRepair(rollouts(), opts)
     } else if (opts.scanLocal) {
-      plans = planLocalScans(rollouts, opts, deps.now ? deps.now() : Date.now())
+      plans = planLocalScans(rollouts(), opts, deps.now ? deps.now() : Date.now())
     } else {
-      const records = loadQuality(opts)
-      plans = planRepairs(records, rollouts, opts)
+      const records = await loadQuality(opts)
+      plans = selectRepairRecords(records, { recordedAt: opts.recordedAt }).length || opts.session
+        ? planRepairs(records, rollouts(), opts)
+        : []
     }
     const results = []
     let applied = 0
@@ -1651,7 +1574,7 @@ export function run(argv = process.argv.slice(2), io = {}, deps = {}) {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 if (isMain) {
   try {
-    const result = run()
+    const result = await run()
     process.exitCode = result.exitCode
   } catch (error) {
     console.error(`[quality-repair] ${error?.message || error}`)

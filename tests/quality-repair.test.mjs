@@ -42,6 +42,7 @@ async function fixture() {
   const rows = [
     { timestamp: "2026-12-28T08:48:21.670Z", type: "session_meta", payload: { session_id: "01a2bbd6-1da6-7d73-b79a-e13b64a12ae5", timestamp: "2026-12-28T08:48:21.670Z", cwd: "fixture-project" } },
     { timestamp: "2026-12-28T08:48:22.357Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "[T3 Code: the agent sent this message, not the user.]\nAct as the review sub-agent" }] } },
+    { timestamp: "2026-12-28T08:48:23.000Z", type: "response_item", payload: { type: "message", role: "user", content: "检查并发处理" } },
     { timestamp: "2026-12-28T08:48:30.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "first" }] } },
     { timestamp: "2026-12-28T09:00:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "second" }] } },
     { timestamp: "2026-12-28T09:13:54.597Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } },
@@ -61,6 +62,46 @@ test("质量记录按复合键去重，只筛选 fail + few_user_turns", () => {
   assert.equal(selectRepairRecords(rows).length, 1)
   assert.equal(selectRepairRecords(rows, { recordedAt: "2026-12-28T09:13:55Z" }).length, 1)
   assert.equal(qualityRecordKey(rows[0]), "2026-12-28T09:13:55Z|2026-12-28T11:12:06Z|few_user_turns|1|22")
+
+  const active = { ...rows[0], recorded_at: "2026-12-28T09:30:00Z", retracted: false }
+  const updated = [...rows, { ...rows[0], retracted: true }, active]
+  assert.deepEqual(selectRepairRecords(updated), [active])
+  assert.deepEqual(selectRepairRecords(updated, { recordedAt: rows[0].recorded_at }), [])
+  assert.deepEqual(selectRepairRecords(updated, { recordedAt: active.recorded_at }), [active])
+})
+
+test("续审撤回优先：同键副本无论先后都只选中独立失败记录", () => {
+  const failure = { recorded_at: "2026-12-28T09:13:55Z", judged_at: "2026-12-28T11:12:06Z", reason_code: "few_user_turns", verdict: "fail", user_turns: 1, assistant_turns: 22 }
+  const retracted = { ...failure, retracted: true }
+  const independent = { ...failure, recorded_at: "2026-12-28T09:30:00Z" }
+
+  assert.deepEqual(selectRepairRecords([failure, retracted, independent]), [independent])
+  assert.deepEqual(selectRepairRecords([retracted, failure, independent]), [independent])
+})
+
+test("preflight 跳过工作目录含 Cargo.toml 的 Rust 会话", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quality-repair-rust-"))
+  const sessions = join(dir, "sessions", "2026", "12", "29")
+  const rustDir = join(dir, "rust-project")
+  const sid = "aaaaaaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
+  await mkdir(sessions, { recursive: true })
+  await mkdir(rustDir, { recursive: true })
+  try {
+    await writeFile(join(rustDir, "Cargo.toml"), "[package]\\nname = \\\"fixture\\\"\\n")
+    await writeFile(join(sessions, "session-" + sid + ".jsonl"), jsonl([
+      { timestamp: "2026-12-29T05:00:00.000Z", type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: rustDir } },
+      { timestamp: "2026-12-29T05:00:01.000Z", type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: "2026-12-29T05:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "检查 Rust 项目" }] } },
+      ...Array.from({ length: 16 }, (_, i) => ({ timestamp: "2026-12-29T05:01:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "reply " + i }] } })),
+      { timestamp: "2026-12-29T05:02:00.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } },
+    ]))
+    const result = await run(["--scan-local", "--session", sid, "--codex-home", dir], { stdout: () => {} }, { loadPluginOptions: () => ({}), env: {} })
+    assert.equal(result.summary.selected, 1)
+    assert.equal(result.summary.wouldApply, 0)
+    assert.match(result.summary.results[0].reason, /Rust project/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test("按历史快照匹配 rollout，补录后的新用户轮次不污染历史计数", async () => {
@@ -79,6 +120,27 @@ test("按历史快照匹配 rollout，补录后的新用户轮次不污染历史
     const after = summarizeRollout(file)
     assert.equal(after.events.filter((event) => event.role === "user").length, 2)
     assert.equal(matchRecordToRollouts(record, [after]).status, "already_remediated")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("本地扫描和历史快照按响应计数并过滤系统注入", async () => {
+  const { dir, file, rows } = await fixture()
+  try {
+    const timestamp = "2026-12-28T08:48:28Z"
+    rows.splice(3, 0,
+      { timestamp, type: "response_item", payload: { type: "function_call", call_id: "c" } },
+      { timestamp, type: "token_usage_record", payload: { response_id: "r" } },
+      { timestamp, type: "response_item", payload: { type: "function_call_output", call_id: "c", output: "ok" } },
+    )
+    await writeFile(file, jsonl(rows))
+    const summary = summarizeRollout(file)
+    assert.equal(summary.firstUser, "检查并发处理")
+    assert.equal(summary.assistantTurns, 3)
+    assert.equal(planLocalScans([summary], { minAssistants: 3 }).length, 1)
+    const match = matchRecordToRollouts({ recorded_at: "2026-12-28T09:13:55Z", user_turns: 1 }, [summary])
+    assert.equal(match.snapshot.assistantTurns, 3)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -156,6 +218,37 @@ test("--session 可在自动匹配失败时手动指定唯一待补记录", () =
   assert.equal(plans[0].summary.sessionId, summary.sessionId)
 })
 
+test("指定会话错配：A 已撤回，唯一有效记录的完成时间指向 B", () => {
+  const active = { recorded_at: "2026-12-28T09:21:33Z", user_turns: 1, assistant_turns: 1, reason_code: "few_user_turns", verdict: "fail" }
+  const retracted = { ...active, recorded_at: "2026-12-28T09:13:55Z", retracted: true }
+  const records = [retracted, active]
+  const rollouts = records.map((record, index) => {
+    const time = Date.parse(record.recorded_at) - 300
+    return {
+      sessionId: index === 0 ? "A" : "B",
+      events: [{ role: "user", time: time - 1000 }, { role: "assistant", time }],
+      taskCompletes: [{ time }],
+    }
+  })
+
+  const [correct] = planRepairs(records, rollouts, { session: "B" })
+  assert.equal(correct.status, "matched")
+  assert.equal(correct.summary.sessionId, "B")
+  assert.deepEqual(correct.record, active)
+
+  const [wrong] = planRepairs(records, rollouts, { session: "A" })
+  assert.equal(wrong.status, "unmatched")
+  assert.equal(wrong.summary, null)
+  assert.equal(planRepairs([active], rollouts, { session: "A" })[0].status, "unmatched")
+  const alsoMatches = { ...rollouts[1], sessionId: "C" }
+  const [conflict] = planRepairs([active], [...rollouts, alsoMatches], { session: "A" })
+  assert.equal(conflict.status, "unmatched")
+  assert.equal(conflict.summary, null)
+  assert.equal(planRepairs(records, [rollouts[0]], { session: "A" })[0].status, "unmatched")
+  const sameTime = [active, { ...active, assistant_turns: 2 }]
+  assert.throws(() => planRepairs(sameTime, rollouts, { session: "B", recordedAt: active.recorded_at }), /2 quality records/)
+})
+
 test("续跑参数只接受 Pirten 自有模型，并保持非交互和低推理", () => {
   const args = buildResumeArgs({
     provider: "pirten-longrun", model: "gpt-6.2-sol", effort: "low",
@@ -174,6 +267,22 @@ test("续跑参数只接受 Pirten 自有模型，并保持非交互和低推理
     ["pirten-longrun", "unknown-model"],
   ]) {
     assert.throws(() => resolveModel({ provider, model }), /Pirten/)
+  }
+})
+
+test("续审参数只接受十进制安全正整数，保留条数上限和小数小时", () => {
+  const opts = parseArgs(["--limit", String(Number.MAX_SAFE_INTEGER), "--since-hours", "0.5"], undefined, {})
+  assert.equal(opts.limit, 10)
+  assert.equal(opts.sinceHours, 0.5)
+
+  const flags = [
+    "--limit", "--min-users", "--max-users", "--min-assistants", "--max-assistants",
+    "--timeout-ms", "--match-tolerance-ms", "--max-input-tokens",
+  ]
+  for (const flag of flags) {
+    for (const value of ["9007199254740992", "1e2", "0x10", "10.0", "+10", " 10 ", "0", "-1", "1.5"]) {
+      assert.throws(() => parseArgs([flag, value], undefined, {}), new RegExp(flag), `${flag} ${value}`)
+    }
   }
 })
 
@@ -258,9 +367,9 @@ test("从 Magpie plugins.json 或选项 JSON 中提取本插件配置", () => {
   }), { qualityRepairEffort: "medium" })
 })
 
-test("--help 不解析环境中的无效模型配置", () => {
+test("--help 不解析环境中的无效模型配置", async () => {
   let output = ""
-  const result = run(["--help"], { stdout: (text) => { output += text } }, {
+  const result = await run(["--help"], { stdout: (text) => { output += text } }, {
     env: { QUALITY_REPAIR_MODEL: "openkodo/deepseek-v4.1-flash-1214" },
   })
   assert.equal(result.exitCode, 0)
@@ -279,13 +388,84 @@ test("状态文件损坏时拒绝读取，避免覆盖原状态", async () => {
   }
 })
 
-test("质量接口网络失败不误报登录失效", () => {
-  assert.throws(() => fetchQuality({ authToken: "token", qualityApi: "https://example.test/quality" }, () => ({
+test("质量接口网络失败不误报登录失效", async () => {
+  await assert.rejects(fetchQuality({ authToken: "token", qualityApi: "https://example.test/quality" }, () => ({
     status: 7,
     httpStatus: 0,
     stdout: "",
     stderr: "proxy connection refused",
   })), /quality API request failed: proxy connection refused/)
+})
+
+test("质量接口无可修复记录时不扫描本地会话", async () => {
+  let scans = 0
+  const record = { recorded_at: "2026-12-28T09:13:55Z", judged_at: "2026-12-28T11:12:06Z", user_turns: 1, assistant_turns: 22, reason_code: "few_user_turns", verdict: "pending" }
+  const result = await run(["--limit", "10"], { stdout: () => {} }, {
+    scanRollouts: () => {
+      scans++
+      return []
+    },
+    fetchQuality: () => [record],
+    loadPluginOptions: () => ({}),
+    env: {},
+  })
+  assert.equal(result.exitCode, 0)
+  assert.equal(result.summary.selected, 0)
+  assert.equal(scans, 0)
+})
+
+test("指定 Codex 会话按文件名过滤，跳过无关 rollout", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quality-repair-session-"))
+  const sessions = join(dir, "sessions", "2026", "12", "29")
+  await mkdir(sessions, { recursive: true })
+  const sid = "01a2c3ba-78b8-7f62-9918-f0d6d9457953"
+  try {
+    await writeFile(join(sessions, "unrelated.jsonl"), "{broken")
+    await writeFile(join(sessions, `rollout-${sid}.jsonl`), jsonl([
+      { timestamp: "2026-12-29T05:35:07.000Z", type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture" } },
+      { timestamp: "2026-12-29T05:35:08.000Z", type: "response_item", payload: { type: "message", role: "user", content: "检查" } },
+      { timestamp: "2026-12-29T05:35:09.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } },
+    ]))
+    const found = scanRollouts(dir, { client: "codex", sessionId: sid })
+    assert.equal(found.length, 1)
+    assert.equal(found[0].sessionId, sid)
+    assert.equal(scanRollouts(dir, { client: "codex", sessionId: "00000000-0000-7000-8000-000000000000" }).length, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("指定会话按客户端依次查找，找到后停止扫描", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quality-repair-client-"))
+  const file = join(dir, "session.jsonl")
+  const sid = "01a2c3ba-78b8-7f62-9918-f0d6d9457953"
+  await writeFile(file, "{}\n")
+  const scanClients = []
+  try {
+    const record = { recorded_at: "2026-12-28T09:13:55Z", judged_at: "2026-12-28T11:12:06Z", user_turns: 1, assistant_turns: 3, reason_code: "few_user_turns", verdict: "fail" }
+    const summary = {
+      client: "claude",
+      sessionId: sid,
+      file,
+      threadSource: "user",
+      models: ["pirten-longrun/gpt-6.3-astra"],
+      events: [{ role: "user", time: Date.parse("2026-12-28T09:10:00Z") }, { role: "assistant", time: Date.parse("2026-12-28T09:13:54.500Z") }],
+      taskCompletes: [{ time: Date.parse("2026-12-28T09:13:54.500Z") }],
+    }
+    const result = await run(["--session", sid, "--state", join(dir, "state.json"), "--json"], { stdout: () => {} }, {
+      scanRollouts: (_sessionsDir, opts) => {
+        scanClients.push(opts.client)
+        return opts.client === "claude" ? [summary] : []
+      },
+      fetchQuality: () => [record],
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(result.summary.wouldApply, 1)
+    assert.deepEqual(scanClients, ["codex", "claude"])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test("apply 成功后写入 applied，第二次执行不再调用续跑", async () => {
@@ -327,7 +507,7 @@ test("apply 成功后写入 applied，第二次执行不再调用续跑", async 
       },
     }
     const argv = ["--apply", "--state", state, "--codex-home", dir, "--plugin-options-file", pluginsFile, "--limit", "1"]
-    const first = run(argv, { stdout: () => {} }, deps)
+    const first = await run(argv, { stdout: () => {} }, deps)
     assert.equal(first.exitCode, 0)
     assert.equal(first.summary.applied, 1)
     assert.equal(first.summary.provider, "pirten")
@@ -335,7 +515,7 @@ test("apply 成功后写入 applied，第二次执行不再调用续跑", async 
     assert.equal(first.summary.effort, "medium")
     assert.equal(captured.prompt, "插件配置提示")
     assert.equal(resolveModel(captured), "pirten/gpt-6.3-astra")
-    const second = run(argv, { stdout: () => {} }, deps)
+    const second = await run(argv, { stdout: () => {} }, deps)
     assert.equal(second.exitCode, 0)
     assert.equal(second.summary.skipped, 1)
     assert.equal(calls, 1)
@@ -369,11 +549,11 @@ test("CLI 超时但用户轮次已写入时标 partial，后续 --retry-failed �
       },
     }
     const argv = ["--apply", "--state", state, "--codex-home", dir, "--limit", "1"]
-    const first = run(argv, { stdout: () => {} }, deps)
+    const first = await run(argv, { stdout: () => {} }, deps)
     assert.equal(first.exitCode, 1)
     assert.equal(first.summary.partial, 1)
     assert.equal(JSON.parse(readFileSync(state, "utf8")).records[qualityRecordKey(record)].outcome, "partial")
-    const second = run([...argv, "--retry-failed"], { stdout: () => {} }, deps)
+    const second = await run([...argv, "--retry-failed"], { stdout: () => {} }, deps)
     assert.equal(second.summary.skipped, 1)
     assert.equal(calls, 1)
   } finally {
@@ -410,7 +590,7 @@ test("遗留 running 已写入用户轮次时转 partial，不再次续跑", asy
       env: {},
       executeResume: () => { calls++; throw new Error("should not run") },
     }
-    const result = run(["--apply", "--retry-failed", "--state", state, "--codex-home", dir], { stdout: () => {} }, deps)
+    const result = await run(["--apply", "--retry-failed", "--state", state, "--codex-home", dir], { stdout: () => {} }, deps)
     assert.equal(result.exitCode, 1)
     assert.equal(result.summary.partial, 1)
     assert.equal(calls, 0)
@@ -425,8 +605,8 @@ test("活跃进程持锁时拒绝第二个 apply 实例", async () => {
   const state = join(dir, "state.json")
   try {
     writeFileSync(`${state}.lock`, JSON.stringify({ pid: process.pid, token: "someone-else" }))
-    assert.throws(
-      () => run(["--apply", "--state", state, "--codex-home", dir], { stdout: () => {} }, {
+    await assert.rejects(
+      run(["--apply", "--state", state, "--codex-home", dir], { stdout: () => {} }, {
         fetchQuality: () => { throw new Error("must not fetch while locked") },
       }),
       /state lock exists/,
@@ -436,7 +616,7 @@ test("活跃进程持锁时拒绝第二个 apply 实例", async () => {
   }
 })
 
-test("自动匹配排除非 Pirten 模型、子代理、续写页与分叉会话，并支持 --exact-only 与干跑审计视图", () => {
+test("自动匹配排除非 Pirten 模型、子代理、续写页与分叉会话，并支持 --exact-only 与干跑审计视图", async () => {
   assert.equal(isPirtenModelRef("pirten-longrun/gpt-6.3-astra"), true)
   assert.equal(isPirtenModelRef("auto/gpt-6.3-astra"), true)
   assert.equal(isPirtenModelRef("group/auto-gpt-6-2-sol"), true)
@@ -506,7 +686,7 @@ test("自动匹配排除非 Pirten 模型、子代理、续写页与分叉会话
 
   // 干跑输出包含匹配方式、模型、cwd 与首句预览
   let outText = ""
-  const dry = run(["--exact-only"], { stdout: (chunk) => { outText += chunk } }, {
+  const dry = await run(["--exact-only"], { stdout: (chunk) => { outText += chunk } }, {
     loadPluginOptions: () => ({}),
     env: {},
     fetchQuality: () => [record],
@@ -554,7 +734,7 @@ test("--scan-local 事前扫描本地单轮 Pirten 主会话并支持 --since-ho
 
     const now = () => Date.parse("2026-12-29T06:00:00.000Z")
     let output = ""
-    const dry = run(["--scan-local", "--since-hours", "2", "--codex-home", dir, "--state", state], { stdout: (c) => { output += c } }, {
+    const dry = await run(["--scan-local", "--since-hours", "2", "--codex-home", dir, "--state", state], { stdout: (c) => { output += c } }, {
       loadPluginOptions: () => ({}),
       env: {},
       now,
@@ -569,7 +749,7 @@ test("--scan-local 事前扫描本地单轮 Pirten 主会话并支持 --since-ho
     assert.match(output, /u=1 a=16/)
 
     // --since-hours 窗口过滤旧会话
-    const tooRecent = run(["--scan-local", "--since-hours", "0.1", "--codex-home", dir, "--state", state], { stdout: () => {} }, {
+    const tooRecent = await run(["--scan-local", "--since-hours", "0.1", "--codex-home", dir, "--state", state], { stdout: () => {} }, {
       loadPluginOptions: () => ({}),
       env: {},
       now,
@@ -579,7 +759,7 @@ test("--scan-local 事前扫描本地单轮 Pirten 主会话并支持 --since-ho
 
     // --direct 可脱离质量接口直接补指定单会话（即使原会话已有 2 轮用户）
     let calls = 0
-    const direct = run(["--direct", "--session", safeId, "--apply", "--codex-home", dir, "--state", state], { stdout: () => {} }, {
+    const direct = await run(["--direct", "--session", safeId, "--apply", "--codex-home", dir, "--state", state], { stdout: () => {} }, {
       loadPluginOptions: () => ({}),
       env: {},
       fetchQuality: () => { throw new Error("must not call quality API in --direct") },
@@ -668,7 +848,7 @@ test("支持 Claude 会话扫描与续跑，且会话中途切换模型仍能识
     assert.equal(allScanned.length, 4)
 
     let out = ""
-    const dryAll = run(["--scan-local", "--codex-home", codexHome, "--claude-home", claudeHome], { stdout: (c) => { out += c } }, {
+    const dryAll = await run(["--scan-local", "--codex-home", codexHome, "--claude-home", claudeHome], { stdout: (c) => { out += c } }, {
       loadPluginOptions: () => ({}),
       env: {},
     })
@@ -681,7 +861,7 @@ test("支持 Claude 会话扫描与续跑，且会话中途切换模型仍能识
     assert.match(out, /u=2\(pirten:1\)/)
 
     // --client claude 仅扫描 Claude
-    const claudeOnly = run(["--scan-local", "--client", "claude", "--codex-home", codexHome, "--claude-home", claudeHome], { stdout: () => {} }, {
+    const claudeOnly = await run(["--scan-local", "--client", "claude", "--codex-home", codexHome, "--claude-home", claudeHome], { stdout: () => {} }, {
       loadPluginOptions: () => ({}),
       env: {},
     })
@@ -702,6 +882,38 @@ test("支持 Claude 会话扫描与续跑，且会话中途切换模型仍能识
   }
 })
 
+test("--scan-local dry-run 的 preflight 拦截孤立输出，按 call_id 配对无名调用", async () => {
+  const { dir, file, rows } = await fixture()
+  const call = { type: "function_call", call_id: "c" }
+  const output = { type: "function_call_output", call_id: "c", output: "ok" }
+  async function scan(...payloads) {
+    const items = payloads.map((payload) => ({ timestamp: "2026-12-28T08:48:28Z", type: "response_item", payload }))
+    await writeFile(file, jsonl([...rows.slice(0, 3), ...items, ...rows.slice(3)]))
+    const { summary } = await run([
+      "--scan-local", "--client", "codex", "--codex-home", dir, "--state", join(dir, "state.json"), "--min-assistants", "1",
+    ], { stdout: () => {} }, { loadPluginOptions: () => ({}), env: {} })
+    assert.equal(summary.mode, "dry-run")
+    assert.equal(summary.selected, 1)
+    return summary
+  }
+  try {
+    const paired = await scan(call, output)
+    assert.equal(paired.wouldApply, 1)
+    const missing = await scan(call)
+    assert.match(missing.results[0].reason, /Missing tool result/)
+
+    const orphan = await scan(output)
+    assert.equal(orphan.wouldApply, 0)
+    assert.equal(orphan.skipped, 1)
+    assert.match(orphan.results[0].reason, /orphan tool output/i)
+    const summary = summarizeRollout(file)
+    assert.equal(summary.unmatchedToolCalls, 0)
+    assert.equal(summary.orphanToolOutputs, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test("preflight 拦截残留未配对工具调用的会话，避免触发 Missing tool result", async () => {
   const dir = await mkdtemp(join(tmpdir(), "quality-repair-unmatched-"))
   const sessions = join(dir, "sessions", "2026", "12", "29")
@@ -716,7 +928,7 @@ test("preflight 拦截残留未配对工具调用的会话，避免触发 Missin
       ...Array.from({ length: 16 }, (_, i) => ({ timestamp: "2026-12-29T05:01:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `reply ${i}` }] } })),
       { timestamp: "2026-12-29T05:02:00.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } },
     ]))
-    const res = run(["--scan-local", "--codex-home", dir], { stdout: () => {} }, {
+    const res = await run(["--scan-local", "--codex-home", dir], { stdout: () => {} }, {
       loadPluginOptions: () => ({}),
       env: {},
     })

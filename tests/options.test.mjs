@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { readFile } from "node:fs/promises"
+import { runInNewContext } from "node:vm"
 
 import {
   DEFAULT_OPTIONS,
@@ -112,4 +113,131 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
 test("package.json 的 magpie.options 与代码默认值一致", async () => {
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
   assert.deepEqual(pkg.magpie.options, DEFAULT_OPTIONS)
+})
+
+test("LongRun 供应商面板随插件打包，选项默认值和可选模型符合运行时约束", async () => {
+  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
+  const panel = pkg.magpie.panels?.find(({ slot }) => slot === "provider")
+  assert.ok(panel, "缺少供应商设置面板")
+  assert.ok(pkg.files.includes(panel.file.split("/")[0]))
+  const html = await readFile(new URL(`../${panel.file}`, import.meta.url), "utf8")
+  assert.ok(html.includes('src="_magpie/bridge.js"'))
+  for (const key of ["compactionMode", "compactionModel", "silentFollowupMode", "qualityRepairModel", "qualityRepairEffort"]) {
+    const list = html.split(`<select name="${key}">`)[1]?.split("</select>")[0]
+    assert.ok(list, key)
+    const values = [...list.matchAll(/<option value="([^"]+)"/g)].map((match) => match[1])
+    assert.equal(values[0], DEFAULT_OPTIONS[key])
+    if (key === "compactionModel") {
+      assert.ok(values.length > 1)
+      assert.ok(list.includes('<option value="">'))
+    }
+    for (const value of values) normalizeOptions({ [key]: value })
+  }
+})
+
+async function mountSettings(options) {
+  const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
+  const fields = []
+  for (const name of ["compactionMode", "compactionModel", "customModel", "silentFollowupMode",
+    "silentFollowupIdleMs", "silentFollowupMinAssistants", "qualityRepairModel", "qualityRepairEffort"]) {
+    const value = name === "silentFollowupIdleMs" ? 45 : DEFAULT_OPTIONS[name] ?? ""
+    fields[name] = { name, value: String(value), valueAsNumber: Number(value), reportValidity: () => true }
+    fields.push(fields[name])
+  }
+  fields.qualityRepairEffort.querySelector = () => ({})
+  const panel = Object.assign(new EventTarget(), { elements: fields })
+  const button = new EventTarget()
+  const output = {}
+  const status = {}
+  const document = { querySelector: selector => ({ fieldset: panel, button, output, "#compressionStatus": status })[selector] }
+  const waits = []
+  const setTimeout = (resume, delay) => { waits.push(delay); return setImmediate(resume) }
+  await runInNewContext(source, {
+    document, magpie: { ready: Promise.resolve(), options }, setTimeout, clearTimeout: clearImmediate, Date: { now: () => 100 },
+  })
+  function change(name, value) {
+    fields[name].value = value
+    const event = new Event("change")
+    Object.defineProperty(event, "target", { value: fields[name] })
+    panel.dispatchEvent(event)
+  }
+  return { fields, button, panel, output, status, waits, change }
+}
+
+test("压缩下拉框自动保存，重开仍选中 OpenCode Go，保留其他选项和待保存的守卫编辑", async () => {
+  let stored = { maxInputTokens: 200000, silentFollowupMode: "subagent" }
+  const writes = []
+  const options = {
+    get: async () => ({ ...stored }),
+    set: async next => { stored = { ...next }; writes.push(stored) },
+  }
+  const editor = await mountSettings(options)
+  editor.change("silentFollowupMode", "off")
+  editor.change("compactionMode", "model")
+  editor.change("compactionModel", "opencode-go/deepseek-v4.1-flash")
+  await new Promise(setImmediate)
+  assert.deepEqual(writes, [{
+    maxInputTokens: 200000, silentFollowupMode: "subagent",
+    compactionMode: "model", compactionModel: "opencode-go/deepseek-v4.1-flash",
+  }])
+  assert.match(editor.status.textContent, /已保存/)
+  assert.equal(editor.fields.silentFollowupMode.value, "off")
+  assert.equal(editor.button.disabled, false)
+  const reopened = await mountSettings(options)
+  assert.equal(reopened.fields.compactionMode.value, "model")
+  assert.equal(reopened.fields.compactionModel.value, "opencode-go/deepseek-v4.1-flash")
+  reopened.change("compactionMode", "local")
+  await new Promise(setImmediate)
+  assert.equal(stored.compactionMode, "local")
+  assert.equal(stored.compactionModel, "opencode-go/deepseek-v4.1-flash")
+})
+
+test("面板重开后命中 Magpie 限频，会重新合并配置并重试一次", async () => {
+  let stored = { compactionMode: "model" }
+  let attempts = 0
+  const editor = await mountSettings({
+    get: async () => ({ ...stored }),
+    set: async next => {
+      attempts++
+      if (attempts === 1) {
+        stored.maxInputTokens = 150000
+        throw new Error("a page sets its options once a second at most")
+      }
+      stored = { ...next }
+    },
+  })
+  editor.change("compactionModel", "opencode-go/deepseek-v4.1-flash")
+  await new Promise(setImmediate)
+  await new Promise(setImmediate)
+  assert.equal(attempts, 2)
+  assert.deepEqual(editor.waits, [1000])
+  assert.deepEqual(stored, {
+    compactionMode: "model", compactionModel: "opencode-go/deepseek-v4.1-flash", maxInputTokens: 150000,
+  })
+  assert.match(editor.status.textContent, /已保存/)
+})
+
+test("手动保存压缩方式和默认模型，并检查 Magpie 回读结果", async () => {
+  let stored = { silentFollowupMode: "subagent" }
+  const options = { get: async () => ({ ...stored }), set: async next => next }
+  const { fields, panel, button, output, waits } = await mountSettings(options)
+  fields.compactionMode.value = "model"
+  panel.dispatchEvent(new Event("change"))
+  assert.equal(button.disabled, false)
+  assert.equal(fields.compactionModel.disabled, false)
+  button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.match(output.textContent, /保存失败/)
+  assert.equal(button.disabled, false)
+  stored.maxInputTokens = 123456
+  options.set = async next => { stored = { ...next }; return stored }
+  button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.deepEqual(stored, {
+    silentFollowupMode: "subagent", maxInputTokens: 123456,
+    compactionMode: "model", compactionModel: DEFAULT_OPTIONS.compactionModel,
+  })
+  assert.equal(button.disabled, true)
+  assert.match(output.textContent, /已保存/)
+  assert.deepEqual(waits, [1000])
 })
