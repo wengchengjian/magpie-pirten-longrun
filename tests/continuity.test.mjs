@@ -317,7 +317,7 @@ test("未轮换时可保留 turn state，独立 request id 不被改写，仅有
   assert.equal(rewritten.body.prompt_cache_key, "alias-uuid")
 })
 
-test("主会话超过 90 次仍复用原别名，真实触界才轮换，并发去重且不泄露原始 ID", async () => {
+test("别名存储在未强制时复用原别名，强制轮换并发去重且不泄露原始 ID", async () => {
   const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-store-"))
   try {
     let clock = 10_000
@@ -346,6 +346,34 @@ test("主会话超过 90 次仍复用原别名，真实触界才轮换，并发�
       assert.match(row.alias, /^[0-9a-f-]{36}$/)
       assert.equal(typeof row.count, "number")
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("待交接摘要指纹持久化，轮换后清除且只保存哈希", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-pending-"))
+  try {
+    const identity = "account-hash\npending-session"
+    const summaryHash = "a".repeat(64)
+    const store = createAliasStore({ stateDir: dir })
+    const first = store.reserve(identity)
+    store.markPendingHandoff(identity, first.alias, summaryHash)
+    assert.equal(store.current(identity).pendingHandoff, summaryHash)
+
+    const reopened = createAliasStore({ stateDir: dir })
+    assert.equal(reopened.reserve(identity).pendingHandoff, summaryHash)
+    const rotated = reopened.reserve(identity, {
+      force: true,
+      previousAlias: first.alias,
+      handoff: { index: 0, hash: "b".repeat(64), summaryHash },
+    })
+    assert.notEqual(rotated.alias, first.alias)
+    assert.equal(rotated.pendingHandoff, undefined)
+    assert.equal(rotated.handoff.summaryHash, summaryHash)
+    const raw = await readFile(join(dir, "sessions.json"), "utf8")
+    assert.equal(raw.includes(identity), false)
+    assert.equal(raw.includes(summaryHash), true)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

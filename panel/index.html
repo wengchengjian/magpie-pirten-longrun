@@ -24,13 +24,13 @@
 <body>
   <fieldset disabled>
     <div class="row">
-      <label>压缩方式
+      <label>交接摘要方式
         <select name="compactionMode">
-          <option value="local">本地压缩</option>
-          <option value="model">模型压缩</option>
+          <option value="local">本地交接摘要</option>
+          <option value="model">模型交接摘要</option>
         </select>
       </label>
-      <label>压缩模型
+      <label>交接模型
         <select name="compactionModel">
           <option value="openkodo/deepseek-v4.1-flash-1214">OpenKodo · DeepSeek V4.1 Flash 1214</option>
           <option value="openkodo/kimi-k3.2-flash">OpenKodo · Kimi K3.2 Flash</option>
@@ -50,7 +50,7 @@
         </select>
       </label>
     </div>
-    <input name="customModel" aria-label="自定义压缩模型" placeholder="供应商 ID/模型 ID" spellcheck="false" hidden disabled required>
+    <input name="customModel" aria-label="自定义交接模型" placeholder="供应商 ID/模型 ID" spellcheck="false" hidden disabled required>
     <div id="routingSettings" hidden>
       <div class="row">
         <label>路由组 ID
@@ -62,7 +62,7 @@
       </div>
       <p id="routingHint">填写 Magpie 路由页显示的完整 ID，或在 ID 框内粘贴 <code>magpie groups</code> 的输出再选择。成员由 Magpie 路由组决定；如果组内包含 Pirten provider，摘要也会发送给该成员，请只选择确认不含 Pirten 的组。</p>
     </div>
-    <p><strong id="compressionStatus" role="status">压缩设置自动保存。</strong> 模型压缩会将上下文发给所选模型或路由组成员，调用失败时使用本地压缩。</p>
+    <p><strong id="compressionStatus" role="status">交接设置自动保存。</strong> 模型交接摘要会将上下文发给所选模型或路由组成员，调用失败时使用本地交接摘要。</p>
     <div class="row">
       <label>质量守卫 · 空闲追问
         <select name="silentFollowupMode">
