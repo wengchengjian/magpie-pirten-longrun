@@ -201,8 +201,15 @@ export function buildMinimalCodexConfigToml({
   sandboxMode = "workspace-write",
   model = "pirten-longrun/gpt-6.3-astra",
   includeModelCatalog = false,
+  hostWindows = false,
 } = {}) {
-  const safeSandbox = sandboxMode === "read-only" ? "read-only" : "workspace-write"
+  const isReadOnly = sandboxMode === "read-only"
+  // On Windows host (non-container), Codex CLI's unelevated restricted-token sandbox works for
+  // read-only tasks, whereas workspace-write fails on git repos ("split writable root sets").
+  // Container mode (Linux) and POSIX hosts always stay strictly on read-only / workspace-write.
+  const safeSandbox = isReadOnly
+    ? "read-only"
+    : (hostWindows ? "danger-full-access" : "workspace-write")
   const origin = String(gatewayBaseOrigin || `http://127.0.0.1:${DEFAULT_GATEWAY_PORT}`).replace(/\/+$/, "")
   const lines = [
     "# Auto-generated minimal isolated Codex config for Pirten quality workflows.",
@@ -221,6 +228,7 @@ export function buildMinimalCodexConfigToml({
     'wire_api = "responses"',
     "requires_openai_auth = true",
     `base_url = ${JSON.stringify(`${origin}/v1`)}`,
+    ...(hostWindows && isReadOnly ? ["", "[windows]", 'sandbox = "unelevated"'] : []),
     "",
   ]
   return lines.join("\n")
@@ -244,6 +252,7 @@ export function prepareIsolatedCodexHome({
   hostCodexHome = join(homedir(), ".codex"),
   sandboxMode = "workspace-write",
   model = "pirten-longrun/gpt-6.3-astra",
+  hostWindows = false,
 } = {}) {
   const targetDir = resolve(String(dir || ""))
   mkdirSync(join(targetDir, "sessions"), { recursive: true })
@@ -262,6 +271,7 @@ export function prepareIsolatedCodexHome({
     sandboxMode,
     model,
     includeModelCatalog,
+    hostWindows,
   })
   writeFileSync(join(targetDir, "config.toml"), configToml, { encoding: "utf8", mode: 0o600 })
 

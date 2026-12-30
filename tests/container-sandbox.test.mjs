@@ -91,6 +91,18 @@ test("prepareIsolatedCodexHome 生成无个人配置/MCP/web_search 的最小 co
     assert.ok(!toml.includes("danger-full-access"))
     assert.ok(!toml.includes("unified-computer-use"))
     assert.ok(!toml.includes("[hooks"))
+
+    // Windows host read-only isolation configures [windows] sandbox = "unelevated" so exec_command works
+    const winRo = prepareIsolatedCodexHome({
+      dir,
+      gatewayBaseOrigin: "http://127.0.0.1:3425",
+      hostCodexHome: hostDir,
+      sandboxMode: "read-only",
+      hostWindows: true,
+    })
+    const winRoToml = await readFile(winRo.configPath, "utf8")
+    assert.match(winRoToml, /sandbox_mode = "read-only"/)
+    assert.match(winRoToml, /\[windows\]\r?\nsandbox = "unelevated"/)
   } finally {
     await rm(dir, { recursive: true, force: true })
     await rm(hostDir, { recursive: true, force: true })

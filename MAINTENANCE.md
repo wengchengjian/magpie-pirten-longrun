@@ -16,9 +16,9 @@
 ## 二、当前状态（2026-12-30）
 
 ```text
-分支        feat/task-runner-isolation-v0.1.17
-版本        0.1.17
-本批新增    task-runner 双档执行隔离（--isolation host|container|off）、src/container-sandbox.mjs、docker/pirten-sandbox.Dockerfile、带用户同意与授权门禁的 scripts/setup-sandbox.mjs、全链路自动代理识别与回环改写、以及 pirten-quality 质量提升技能隔离规范同步
+分支        fix/windows-host-isolation-sandbox-v0.1.18
+版本        0.1.18
+本批新增    修复 Windows --isolation host 隔离 CODEX_HOME 下 Codex 0.180 exec_command 被 policy / split writable root sets 拦截的问题（只读自动配 [windows] sandbox = "unelevated"，可写避开 Windows unelevated 限制，容器与 POSIX 保持严格 workspace-write）
 ```
 
 | 资产 | 数量 |
