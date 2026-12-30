@@ -11,7 +11,7 @@ import {
 } from "./continuation.mjs"
 import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
 import {
-  bindingIdentities, identityKey, rewriteRequestForAlias, sessionHash,
+  bindingIdentities, identityKey, rewriteRequestForAlias, sessionHash, stringifyHeaderJson,
 } from "./continuity.mjs"
 import {
   createBindingCache, discoverAccountBindings, mergeEffectiveProfiles,
@@ -526,7 +526,7 @@ function stripCompactionMetadataHeaders(headers) {
   try {
     const turn = JSON.parse(raw)
     const cleaned = cleanCompactionTurn(turn)
-    if (cleaned !== turn) headers.set("x-codex-turn-metadata", JSON.stringify(cleaned))
+    if (cleaned !== turn) headers.set("x-codex-turn-metadata", stringifyHeaderJson(cleaned))
   } catch {}
 }
 

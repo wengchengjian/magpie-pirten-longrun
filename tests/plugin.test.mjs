@@ -2570,6 +2570,32 @@ test("普通指令和带工具的残留压缩标记均不触发压缩", async ()
   }, { compactionMode: "local" })
 })
 
+test("turn metadata 含转义中文和 emoji 时可改写别名并清理压缩标记", async () => {
+  await withPlugin(async ({ loader }) => {
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = { headers: new Headers(init.headers), body: parseBody(init) }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const original = "01a2b104-64ad-79f0-9f27-90d5a5fb1ec4"
+    const incoming = `{"thread_id":"${original}","compaction":{"summary":"synthetic"},"label":"\\u4e2d\\u6587 \\ud83d\\ude80"}`
+    const response = await send(loader, conversation(1), {
+      "x-magpie-session": original,
+      "x-codex-turn-metadata": incoming,
+    }, { stream: false })
+
+    assert.equal(response.status, 200)
+    assert.ok(sent)
+    const serialized = sent.headers.get("x-codex-turn-metadata")
+    assert.match(serialized, /^[\x20-\x7e]+$/)
+    const parsed = JSON.parse(serialized)
+    assert.match(parsed.thread_id, /^[0-9a-f-]{36}$/)
+    assert.notEqual(parsed.thread_id, original)
+    assert.equal(parsed.compaction, undefined)
+    assert.equal(parsed.label, "中文 🚀")
+  }, { compactionMode: "local" })
+})
+
 test("仅完整模板触发摘要，空客户端元数据不遮蔽请求头，旧摘要独立保留", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []

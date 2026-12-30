@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.19 — 2026-12-30
+
+- 修复 `x-codex-turn-metadata` 经会话别名改写或压缩标记清理后包含中文、emoji 等非 ASCII 字符，导致 Node `Headers` 抛出 `invalid header value` 并让宿主返回 `502 Bad Gateway` 的问题。请求头改用纯 ASCII JSON 序列化，将 UTF-16 非 ASCII 码元编码为 `\uXXXX`，emoji 代理对保持正确。正文 metadata 仍使用普通 JSON。新增中文字段与 emoji 的单元测试和 loader 端到端回归。
+
 ## 0.1.18 — 2026-12-30
 
 - 修复 Windows `--isolation host` 全新隔离 `CODEX_HOME` 中 `exec_command` 被 Codex 0.180 拒绝的问题：只读模式（`read-only`）自动写入 `[windows] sandbox = "unelevated"` 以启用原生 Restricted Token 只读沙箱并恢复只读 shell 命令执行；Windows 宿主机可写模式避开 Codex `unelevated` 沙箱在 git 仓库上的 `split writable root sets` 限制，同时保留独立匿名 `CODEX_HOME`、零个人 `AGENTS.md`/MCP/插件/hooks/`web_search`、深度凭据环境变量清洗与匿名 Git 隔离（容器与 POSIX 主机仍严格维持 `workspace-write`/`read-only`）。
