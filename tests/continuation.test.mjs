@@ -781,20 +781,21 @@ test("共享前缀对齐：固定指令前置，记忆与易变会话上下文�
     message("developer", "<t3_code_tools>\nfixed tools\n</t3_code_tools>"),
   ]
   const runtime = message("developer", "<t3_code_runtime>runtime A</t3_code_runtime>")
+  const agents = message("user", "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>keep</INSTRUCTIONS>")
   const tail = [
-    message("user", "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>keep</INSTRUCTIONS>"),
     message("user", "task A"),
     message("assistant", "done"),
     message("developer", "<current_time_reminder>now</current_time_reminder>"),
   ]
-  const input = [memory, role, sessionNote, developerInstructions, ...fixed, runtime, ...tail]
+  const input = [memory, role, sessionNote, developerInstructions, ...fixed, runtime, agents, ...tail]
   const original = structuredClone(input)
   const aligned = alignSharedPrefix(input)
   assert.deepEqual(input, original)
   assert.notEqual(aligned, input)
   assert.deepEqual(aligned.slice(0, fixed.length), fixed)
-  assert.deepEqual(aligned.slice(fixed.length, fixed.length + 5), [memory, role, sessionNote, developerInstructions, runtime])
-  assert.deepEqual(aligned.slice(fixed.length + 5), tail)
+  assert.equal(aligned[fixed.length], agents)
+  assert.deepEqual(aligned.slice(fixed.length + 1, fixed.length + 6), [memory, role, sessionNote, developerInstructions, runtime])
+  assert.deepEqual(aligned.slice(fixed.length + 6), tail)
   assert.equal(alignSharedPrefix(aligned), aligned)
 })
 

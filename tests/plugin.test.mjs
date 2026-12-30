@@ -1620,18 +1620,18 @@ test("批量 Codex 会话共享前置固定指令，记忆等会话上下文后�
     await send(loader, build("A"), { "x-magpie-session": "batch-A" })
     await send(loader, build("B"), { "x-magpie-session": "batch-B" })
     assert.equal(sent.length, 2)
-    assert.deepEqual(sent[0].slice(0, 3), fixed)
-    assert.deepEqual(sent[1].slice(0, 3), fixed)
-    assert.equal(JSON.stringify(sent[0].slice(0, 3)), JSON.stringify(sent[1].slice(0, 3)))
-    assert.match(sent[0][3].content, /A specific memory/)
-    assert.match(sent[1][3].content, /B specific memory/)
+    const agents = { role: "user", content: "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>keep</INSTRUCTIONS>" }
+    assert.deepEqual(sent[0].slice(0, 4), [...fixed, agents])
+    assert.deepEqual(sent[1].slice(0, 4), [...fixed, agents])
+    assert.equal(JSON.stringify(sent[0].slice(0, 4)), JSON.stringify(sent[1].slice(0, 4)))
+    assert.match(sent[0][4].content, /A specific memory/)
+    assert.match(sent[1][4].content, /B specific memory/)
     const taskIndex = sent[0].findIndex((item) => item.content === "task A")
     assert.equal(taskIndex, 8)
     assert.equal(sent[0].findIndex((item) => item.content === "answer A"), taskIndex + 1)
     assert.match(sent[0].at(-1).content, /current_time_reminder/)
     assert.match(sent[1].at(-1).content, /current_time_reminder/)
-    assert.deepEqual(sent[0].slice(taskIndex - 1, taskIndex + 2).map((item) => item.content), [
-      "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>keep</INSTRUCTIONS>",
+    assert.deepEqual(sent[0].slice(taskIndex, taskIndex + 2).map((item) => item.content), [
       "task A",
       "answer A",
     ])

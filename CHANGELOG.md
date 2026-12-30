@@ -2,7 +2,7 @@
 
 ## 0.1.28 — 2026-12-31
 
-- 出站前对齐跨会话共享前缀：将 `## Memory`、`<multi_agent_*>`、`<model_switch>`、`<t3_code_runtime>` 等会话特有或易变的 developer 上下文后置到固定指令块之后，使批量新会话可复用更长的公共缓存前缀；不改变用户、助手和工具对话顺序，也不移动尾部时间提醒。
+- 出站前对齐跨会话共享前缀：将固定 `developer` 指令与稳定的 `# AGENTS.md instructions` 前置，把 `## Memory`、`<multi_agent_*>`、`<model_switch>`、`<t3_code_runtime>` 等会话特有或易变 developer 上下文后置，使批量新会话可复用更长的公共缓存前缀；任务、助手、工具调用与结果以及尾部时间提醒的相对顺序保持不变。
 
 ## 0.1.27 — 2026-12-30
 

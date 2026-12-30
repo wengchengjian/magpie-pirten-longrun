@@ -238,7 +238,7 @@ var DEFERRED_PREFIX_TAG_RE = /^<(?:current_time_reminder|command_sessions|model_
 var DEFERRED_PREFIX_TEXT_RE = /^(?:##\s+Memory\b|This session may have run before\b)/i;
 
 function isPrefixInstruction(item) {
-  return message(item) && (item.role === 'developer' || item.role === 'system');
+  return message(item) && (item.role === 'developer' || item.role === 'system' || isAgentsInstruction(item));
 }
 
 function shouldDeferPrefixItem(item) {
