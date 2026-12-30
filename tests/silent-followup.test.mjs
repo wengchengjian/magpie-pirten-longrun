@@ -510,6 +510,74 @@ test("进入第二轮用户消息后一次性记录 multi_user 跳过并取消�
   })
 })
 
+test("同一别名的新请求已进入工具循环，旧文本响应迟到时不再安排复核", async () => {
+  await withLoader({ silentFollowupMode: "all" }, async ({ fetch, guardEvents }) => {
+    const ready = Promise.withResolvers()
+    const late = Promise.withResolvers()
+    let calls = 0
+    globalThis.fetch = async () => {
+      if (++calls === 1) {
+        ready.resolve()
+        return late.promise
+      }
+      return Response.json({ status: "completed", output: [{ type: "function_call", name: "read", call_id: "more", arguments: "{}" }] })
+    }
+    const old = sendRequest(fetch, makeToolHistory(14))
+    await ready.promise
+    await sendRequest(fetch, makeToolHistory(15))
+    late.resolve(Response.json({ status: "completed", output: [{ role: "assistant", content: "旧回复" }] }))
+    await old
+    await sleep(75)
+    assert.equal(guardEvents.some(e => e.action === "scheduled"), false)
+    assert.equal(calls, 2)
+  })
+})
+
+test("交接后按新别名独立判断，旧段多用户标记不遮蔽新段，迟到响应不取消新段复核", async () => {
+  await withLoader({ silentFollowupMode: "all" }, async ({ fetch, guardEvents }) => {
+    const sent = []
+    const late = Promise.withResolvers()
+    const ready = Promise.withResolvers()
+    const done = () => Response.json({ status: "completed", output: [{ role: "assistant", content: "已检查" }] })
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      if (sent.length === 2) {
+        ready.resolve()
+        return late.promise
+      }
+      if (sent.length === 3) return Response.json({ error: { message: "Pirten: 当前会话已达 100 轮上限，请新开会话继续" } }, { status: 400 })
+      if (sent.length === 4) return Response.json({ status: "completed", output: [] })
+      return done()
+    }
+    const history = [...makeToolHistory(15), { role: "user", content: "核对边界" }]
+    await sendRequest(fetch, history)
+    const old = sendRequest(fetch, history)
+    await ready.promise
+    const next = [...history, { role: "assistant", content: "已检查" }, { role: "user", content: "查验下一项" }]
+    await sendRequest(fetch, next)
+    const more = makeToolHistory(28).slice(history.length - 1)
+    assert.equal((await sendRequest(fetch, [...next, ...more])).status, 200)
+    const observed = await waitFor(() => guardEvents.some(e => e.action === "deferred" && e.reason === "busy"))
+    late.resolve(done())
+    await old
+    assert.equal(observed, true)
+    assert.equal(await waitFor(() => guardEvents.some(e => e.action === "sent")), true)
+    assert.equal(sent.length, 6)
+    assert.equal(sent[5].prompt_cache_key, sent[4].prompt_cache_key)
+    const scheduled = guardEvents.filter(e => e.action === "scheduled")
+    assert.equal(scheduled.length, 1)
+    const handoff = guardEvents.find(e => e.action === "handoff")
+    assert.equal(handoff.reason, "turn_100")
+    assert.equal(handoff.guardReason, "multi_user")
+    assert.equal(handoff.userTurns, 2)
+    assert.equal(scheduled[0].alias, handoff.alias)
+    assert.equal(scheduled[0].userTurns, 1)
+    assert.equal(scheduled[0].assistantTurns, 14)
+    assert.equal(guardEvents.filter(e => e.reason === "multi_user").length, 1)
+    assert.equal(guardEvents.some(e => e.action === "cancelled"), false)
+  })
+})
+
 test("默认质量守卫日志写入 console.error 的 Magpie 插件 JSON 行", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pirten-silent-log-"))
   const originalFetch = globalThis.fetch
@@ -837,8 +905,8 @@ test("持续 busy 超过旧退避上限后仍会顺延并在前台请求结束�
     },
     onEvent: (event) => guardEvents.push(event),
   })
-  const releaseForeground = scheduler.beginRequest("busy-foreground")
-  const releaseCompletedResponse = scheduler.beginRequest("eligible-followup")
+  const foreground = scheduler.beginRequest("busy-foreground")
+  const completedRequest = scheduler.beginRequest("eligible-followup")
   const input = makeToolHistory(14)
   const completed = {
     status: "completed",
@@ -856,7 +924,7 @@ test("持续 busy 超过旧退避上限后仍会顺延并在前台请求结束�
     getAuth: async () => ({}),
     args: { scope: "eligible-followup", accountKey: "account-test", source: {}, input, rawInput: input },
   })
-  releaseCompletedResponse()
+  completedRequest.release()
   for (let attempt = 0; attempt < 10 && !guardEvents.some((event) => event.action === "scheduled"); attempt++) {
     await new Promise((resolve) => setImmediate(resolve))
   }
@@ -868,7 +936,7 @@ test("持续 busy 超过旧退避上限后仍会顺延并在前台请求结束�
   assert.ok(guardEvents.filter((event) => event.action === "deferred" && event.reason === "busy").length >= 2)
   assert.equal(guardEvents.some((event) => event.action === "deferred" && event.delayMs === 60_000), true)
 
-  releaseForeground()
+  foreground.release()
   context.mock.timers.tick(60_000)
   await scheduler.flushQueue()
   assert.equal(dispatched.length, 1)
@@ -888,8 +956,8 @@ test("busy 等待超过 30 分钟上限后取消，避免异常流让定时器�
     dispatch: async () => ({ ok: true, status: 200 }),
     onEvent: (event) => guardEvents.push(event),
   })
-  const releaseForeground = scheduler.beginRequest("busy-foreground")
-  const releaseCompletedResponse = scheduler.beginRequest("eligible-followup")
+  const foreground = scheduler.beginRequest("busy-foreground")
+  const completedRequest = scheduler.beginRequest("eligible-followup")
   const input = makeToolHistory(14)
   const completed = {
     status: "completed",
@@ -907,14 +975,14 @@ test("busy 等待超过 30 分钟上限后取消，避免异常流让定时器�
     getAuth: async () => ({}),
     args: { scope: "eligible-followup", accountKey: "account-test", source: {}, input, rawInput: input },
   })
-  releaseCompletedResponse()
+  completedRequest.release()
   for (let attempt = 0; attempt < 10 && !guardEvents.some((event) => event.action === "scheduled"); attempt++) {
     await new Promise((resolve) => setImmediate(resolve))
   }
   context.mock.timers.tick(10)
   context.mock.timers.tick(30 * 60_000 + 60_000)
   assert.equal(guardEvents.some((event) => event.action === "cancelled" && event.reason === "busy"), true)
-  releaseForeground()
+  foreground.release()
   scheduler.dispose()
   context.mock.timers.reset()
 })

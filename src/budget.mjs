@@ -32,7 +32,7 @@ function isModel(item) {
   return isObject(item) && ((item.role === "assistant" && (!item.type || item.type === "message")) || MODEL_TYPES.has(item.type))
 }
 
-export function isToolOutput(item) {
+function isToolOutput(item) {
   return isObject(item) && (item.role === "tool" || item.type === "tool_search_output"
     || (typeof item.type === "string" && item.type.endsWith("_call_output")))
 }
