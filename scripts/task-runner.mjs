@@ -13,6 +13,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -495,6 +496,7 @@ async function acquireFileLock(lockPath, {
       released = true
       if (heartbeat) clearInterval(heartbeat)
       removeCandidate()
+      try { rmdirSync(lockDir) } catch {}
     },
   }
 }
@@ -1777,8 +1779,19 @@ function localQualityStatus(rec) {
 function isRemoteQualityWarning(remoteQuality) {
   if (!remoteQuality || remoteQuality.ok) return false
   if (remoteQuality.status === "ambiguous") return true
+  if (remoteQuality.status === "pending") {
+    return !String(remoteQuality.record?.reasonCode || "").trim()
+  }
   return remoteQuality.status === "error" &&
     (remoteQuality.reasons || []).some((reason) => /timed out|timeout/i.test(String(reason)))
+}
+
+function isUnresolvedDoneTask(prev) {
+  if (!prev || prev.status !== "done" || !prev.sessionId || !prev.stage) return false
+  if (prev.commitStatus === "deferred") return true
+  const remote = prev.remoteQuality
+  if (remote?.applicable === false || remote?.status === "skipped") return false
+  return remote?.ok !== true
 }
 
 function remoteQualityStatus(remoteQuality) {
@@ -2001,6 +2014,7 @@ async function runTasksUnlocked({
   cooldownMs = DEFAULT_COOLDOWN_MS,
   maxRetries = DEFAULT_MAX_RETRIES,
   retryFailed = false,
+  retryUnresolved = false,
   onlyIds = null,
   stopFile = null,
   stopController = null,
@@ -2069,7 +2083,8 @@ async function runTasksUnlocked({
     }
     seenRepoKeys.add(repoKey)
     const deferredCommit = prev?.status === "done" && prev.commitStatus === "deferred" && shouldCommitTask(task)
-    if (prev?.status === "done" && !deferredCommit) {
+    const unresolvedRetry = retryUnresolved && isUnresolvedDoneTask(prev)
+    if (prev?.status === "done" && !deferredCommit && !unresolvedRetry) {
       skipped.push({ id: task.id, reason: "already done" })
       continue
     }
@@ -2762,6 +2777,7 @@ export function createRemoteQualityInspector({
   browserProfile = "",
   allAccounts = false,
   pluginOptionsFile = "",
+  expectedAccountSource = "",
   stateDir = "",
   timeoutMs = DEFAULT_REMOTE_QUALITY_TIMEOUT_MS,
   now = Date.now,
@@ -2776,6 +2792,7 @@ export function createRemoteQualityInspector({
   let cachedAuths = null
   const useMulti = Boolean(allAccounts || (Array.isArray(authTokenFiles) && authTokenFiles.length > 1))
   const authUsable = (auth) => Boolean(auth?.token) && (!auth.exp || auth.exp * 1000 > now() + 5_000)
+  const profileKey = (value) => String(value || "").trim().replace(/^browser:/i, "").toLowerCase()
   return async ({ sessionId, task, quality, deadlineMs }) => {
     if (!isPirtenModelRef(task?.model)) {
       return {
@@ -2812,6 +2829,36 @@ export function createRemoteQualityInspector({
       return failure("invalid", finishedAt
         ? `invalid session completion time: ${finishedAt}`
         : "session completion time unavailable for remote quality match")
+    }
+    if (/^browser:/i.test(expectedAccountSource)) {
+      const expectedProfile = browserProfile || expectedAccountSource.replace(/^browser:/i, "")
+      if (!sessionId) {
+        return failure("account_mismatch", "expected account requires a session id to verify the session owner profile")
+      }
+      if (typeof resolveSessionProfile !== "function") {
+        return failure("account_mismatch", "session owner profile resolver is unavailable")
+      }
+      let hit = null
+      try {
+        hit = resolveSessionProfile(sessionId, { pluginOptionsFile, stateDir, env })
+      } catch (error) {
+        return failure(
+          "account_mismatch",
+          `session owner profile could not be verified: ${String(error?.message || error)}`,
+        )
+      }
+      if (!hit?.profile) {
+        return failure(
+          "account_mismatch",
+          `session owner profile not found for session ${sessionId}`,
+        )
+      }
+      if (profileKey(hit.profile) !== profileKey(expectedProfile)) {
+        return failure(
+          "account_mismatch",
+          `session owner profile ${hit.profile} does not match expected browser profile ${expectedProfile}`,
+        )
+      }
     }
     let effectiveProfile = browserProfile
     if (!useMulti && !effectiveProfile && !authTokenFile && !(Array.isArray(authTokenFiles) && authTokenFiles.length)
@@ -2865,6 +2912,22 @@ export function createRemoteQualityInspector({
       ...(effectiveProfile ? { browserProfile: effectiveProfile } : {}),
       env,
     })
+    let accountSource = result?.record?.accountSource || (!useMulti ? activeAuth?.source || "" : "")
+    if (result?.ok && result?.record && !result.record.accountSource && accountSource) {
+      result.record = { ...result.record, accountSource }
+    }
+    if (result?.ok && expectedAccountSource && accountSource !== expectedAccountSource) {
+      return {
+        ...result,
+        ok: false,
+        status: "account_mismatch",
+        verdict: null,
+        record: result.record ? { ...result.record, accountSource: accountSource || null } : null,
+        reasons: [
+          `remote quality record account ${accountSource || "unknown"} does not match expected account ${expectedAccountSource}`,
+        ],
+      }
+    }
     if (!result?.ok && /authentication|unauthorized|expired|\b401\b|\b403\b|no Pirten auth_token/i.test((result?.reasons || []).join(" "))) {
       if (effectiveProfile && effectiveProfile !== browserProfile) cachedAuthByProfile.delete(effectiveProfile)
       else cachedAuth = null
@@ -2913,10 +2976,12 @@ export function parseCliArgs(argv) {
     containerImage: DEFAULT_SANDBOX_IMAGE,
     containerMemory: "4g",
     containerCpus: "2",
+    gatewayApiKeyFile: null,
     timeoutMs: null,
     cooldownMs: DEFAULT_COOLDOWN_MS,
     maxRetries: DEFAULT_MAX_RETRIES,
     retryFailed: false,
+    retryUnresolved: false,
     only: null,
     stopFile: null,
     codex: process.env.CODEX_BIN || "codex",
@@ -2929,6 +2994,7 @@ export function parseCliArgs(argv) {
     browserProfile: "",
     accountKey: "",
     pluginOptionsFile: "",
+    expectedAccountSource: "",
     allAccounts: false,
     json: false,
     help: false,
@@ -2986,10 +3052,12 @@ export function parseCliArgs(argv) {
     else if (arg === "--container-image") opts.containerImage = next().trim()
     else if (arg === "--container-memory") opts.containerMemory = next().trim()
     else if (arg === "--container-cpus") opts.containerCpus = next().trim()
+    else if (arg === "--gateway-api-key-file") opts.gatewayApiKeyFile = next()
     else if (arg === "--timeout-ms") opts.timeoutMs = nextInteger(1_000)
     else if (arg === "--cooldown-ms") opts.cooldownMs = nextInteger()
     else if (arg === "--max-retries") opts.maxRetries = nextInteger()
     else if (arg === "--retry-failed") opts.retryFailed = true
+    else if (arg === "--retry-unresolved") opts.retryUnresolved = true
     else if (arg === "--only") opts.only = new Set(next().split(",").map((s) => s.trim()).filter(Boolean))
     else if (arg === "--stop-file") opts.stopFile = next()
     else if (arg === "--codex") opts.codex = next()
@@ -3006,6 +3074,7 @@ export function parseCliArgs(argv) {
     else if (arg === "--browser-profile") opts.browserProfile = next().trim()
     else if (arg === "--key") opts.accountKey = next().trim()
     else if (arg === "--plugin-options-file") opts.pluginOptionsFile = resolve(next())
+    else if (arg === "--expected-account-source") opts.expectedAccountSource = next().trim()
     else if (arg === "--all-accounts") opts.allAccounts = true
     else if (arg === "--json") opts.json = true
     else throw new Error(`Unknown option: ${arg}`)
@@ -3060,10 +3129,12 @@ Options:
   --container-image <img > With --isolation container: image tag (default: ${DEFAULT_SANDBOX_IMAGE})
   --container-memory <m>  Container memory limit (default: 4g)
   --container-cpus <n>    Container CPU limit (default: 2)
+  --gateway-api-key-file <file>  Isolated CODEX_HOME uses this gateway key instead of host auth.json
   --timeout-ms <ms>     Per-stage timeout, capped by remaining task budget (default: ${DEFAULT_QUALITY_TIME_BUDGET_MS / 60_000}m for --github-search, ${DEFAULT_TIMEOUT_MS / 60_000}m otherwise)
   --cooldown-ms <ms>    Initial backoff on 429/rate-limit (default: ${DEFAULT_COOLDOWN_MS})
   --max-retries <N>     Retries on 429/rate-limit (default: ${DEFAULT_MAX_RETRIES})
   --retry-failed        Re-run previously failed tasks in state file
+  --retry-unresolved    Re-check previously done tasks with unresolved remote quality in the same session
   --only <id1,id2>      Run only matching task IDs
   --stop-file <file>    Graceful stop before dispatching more tasks; active tasks finish their full workflow
   --verify-session      Check the session locally and via Pirten for Pirten models (default: on for --github-search and engineering)
@@ -3071,6 +3142,7 @@ Options:
   --min-session-tool-calls <N>  Minimum paired tool calls for session quality (default: 1)
   --remote-quality-timeout-ms <ms>  Max wait for the remote Pirten quality record (default: ${DEFAULT_REMOTE_QUALITY_TIMEOUT_MS})
   --auth-token-file <file>  Optional Pirten auth_token file; otherwise PIRTEN_AUTH_TOKEN or local browser login
+  --expected-account-source <source>  Reject a remote quality match from any other account source
   --codex-home <dir>    Codex data directory used by session quality gate (default: $CODEX_HOME or ~/.codex)
   --state <file>        Checkpoint state file path (default: <artifactDir>/<runKey>/.task-runner-state.json)
   --report <file>       Markdown report output path (default: <artifactDir>/<runKey>/task-runner-report.md)
@@ -3113,6 +3185,7 @@ export function createIsolatedExecRunner({
   containerImage = DEFAULT_SANDBOX_IMAGE,
   containerMemory = "4g",
   containerCpus = "2",
+  gatewayApiKey = "",
   isolatedCodexHome = "",
   readOnly = false,
   platform = process.platform,
@@ -3130,6 +3203,7 @@ export function createIsolatedExecRunner({
     const prepared = prepareIsolatedCodexHome({
       dir: isolatedCodexHome,
       gatewayBaseOrigin: `http://127.0.0.1:${gatewayPort}`,
+      gatewayApiKey,
       sandboxMode: readOnly ? "read-only" : "workspace-write",
       hostWindows: isHostWindows,
     })
@@ -3175,6 +3249,7 @@ export function createIsolatedExecRunner({
   const prepared = prepareIsolatedCodexHome({
     dir: isolatedCodexHome,
     gatewayBaseOrigin: `http://${gatewayHost}:${gatewayPort}`,
+    gatewayApiKey,
     sandboxMode: readOnly ? "read-only" : "workspace-write",
   })
 
@@ -3366,6 +3441,18 @@ async function main() {
   const repoLedgerFile = resolve(opts.repoLedger || runFiles.repoLedgerFile)
   const shouldVerifySession = opts.verifySession ?? (opts.githubSearch || tasks.some(task => task.requireDiff))
   const isolationMode = normalizeIsolationMode(opts.isolation, "off")
+  let gatewayApiKey = ""
+  if (opts.gatewayApiKeyFile) {
+    if (isolationMode === "off") {
+      throw new Error("--gateway-api-key-file requires --isolation host or container")
+    }
+    const keyFile = resolve(opts.gatewayApiKeyFile)
+    if (!existsSync(keyFile)) throw new Error(`gateway api key file not found: ${keyFile}`)
+    gatewayApiKey = readFileSync(keyFile, "utf8").trim()
+    if (!gatewayApiKey || /\s/.test(gatewayApiKey)) {
+      throw new Error("gateway api key file must contain exactly one non-empty key")
+    }
+  }
   const defaultIsolatedHome = join(dirname(stateFile), "isolated-codex-home")
   let codexHome = resolve(opts.codexHome || (isolationMode !== "off" ? defaultIsolatedHome : (process.env.CODEX_HOME || join(homedir(), ".codex"))))
   let isolatedExecRunner = runProcessAsync
@@ -3376,6 +3463,7 @@ async function main() {
       containerImage: opts.containerImage,
       containerMemory: opts.containerMemory,
       containerCpus: opts.containerCpus,
+      gatewayApiKey,
       isolatedCodexHome: codexHome,
       readOnly: resolveIsolationReadOnly({ manifestMode: Boolean(opts.tasks), preset: opts.preset, tasks }),
       env: process.env,
@@ -3408,6 +3496,7 @@ async function main() {
         browserProfile: resolvedBrowserProfile,
         allAccounts: Boolean(opts.allAccounts),
         pluginOptionsFile: opts.pluginOptionsFile || "",
+        expectedAccountSource: opts.expectedAccountSource || "",
         timeoutMs: opts.remoteQualityTimeoutMs,
         onLog: log,
       })
@@ -3433,6 +3522,7 @@ async function main() {
       cooldownMs: opts.cooldownMs,
       maxRetries: opts.maxRetries,
       retryFailed: opts.retryFailed,
+      retryUnresolved: opts.retryUnresolved,
       onlyIds: opts.only,
       stopFile: opts.stopFile ? resolve(opts.stopFile) : null,
       stopController,

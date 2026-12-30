@@ -1,0 +1,1526 @@
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { existsSync } from "node:fs"
+import { access, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises"
+import { hostname, tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import test from "node:test"
+
+import {
+  acquireInstanceLock,
+  cleanupIdleRepos,
+  normalizeCampaignConfig,
+  parseOrchestratorCli,
+  resumeCampaign,
+  resolveOrchestratorAccounts,
+  runCampaign,
+  superviseCampaign,
+} from "../scripts/quality-orchestrator.mjs"
+import {
+  createRemoteQualityInspector,
+  parseCliArgs as parseTaskRunnerCli,
+  runTasks,
+} from "../scripts/task-runner.mjs"
+
+const NOW = Date.parse("2026-12-30T12:00:00.000Z")
+const FINISHED_AT = new Date(NOW).toISOString()
+
+async function writeJson(path, value) {
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, JSON.stringify(value, null, 2) + "\n", "utf8")
+}
+
+async function makeFixture(context, {
+  taskIds = ["task-a", "task-b"],
+  accounts = { a001: "Chrome/Profile 1", b002: "Chrome/Profile 2" },
+  config = {},
+} = {}) {
+  const root = await mkdtemp(join(tmpdir(), "quality-orchestrator-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const campaignDir = join(root, "campaign")
+  await mkdir(campaignDir, { recursive: true })
+  const repos = []
+  const tasks = []
+  for (const id of taskIds) {
+    const cwd = join(root, "repos", id)
+    await mkdir(cwd, { recursive: true })
+    repos.push(cwd)
+    tasks.push({
+      id,
+      cwd,
+      prompt: `处理 ${id}`,
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "low",
+      timeoutMs: 60_000,
+    })
+  }
+  const manifestPath = join(campaignDir, "tasks.json")
+  await writeJson(manifestPath, { tasks })
+  let effectiveAccounts = accounts
+  if (accounts && !Array.isArray(accounts) && Object.keys(accounts).length > 1
+      && Object.values(accounts).every((value) => typeof value === "string")) {
+    const keysDir = join(root, "gateway-keys")
+    await mkdir(keysDir, { recursive: true })
+    effectiveAccounts = {}
+    for (const [id, profile] of Object.entries(accounts)) {
+      const keyFile = join(keysDir, `${id}.key`)
+      await writeFile(keyFile, `gateway-key-${id}\n`, "utf8")
+      effectiveAccounts[id] = { profile, gatewayKeyFile: keyFile }
+    }
+  }
+  const effective = normalizeCampaignConfig({
+    source: { type: "manifest", manifest: manifestPath },
+    accounts: effectiveAccounts,
+    maxRounds: 1,
+    tasksPerRound: taskIds.length,
+    concurrency: 1,
+    isolation: "host",
+    browserCreds: false,
+    verifySession: true,
+    commitChanges: false,
+    maxReplacementsPerSlot: 3,
+    pauseAfterFailures: 4,
+    retryBaseMs: 1_000,
+    retryMaxMs: 10_000,
+    maxUnresolvedRetries: 2,
+    maxWorkerCrashes: 3,
+    probeTtlMs: 0,
+    ...config,
+  }, { campaignDir, baseDir: campaignDir })
+  return { root, campaignDir, repos, tasks, manifestPath, config: effective }
+}
+
+function taskFromManifest(manifest, id) {
+  return manifest.tasks.find((task) => task.id === id)
+}
+
+function doneRecord(task, invocation, overrides = {}) {
+  return {
+    id: task.id,
+    cwd: task.cwd,
+    model: task.model,
+    status: "done",
+    attempts: 1,
+    sessionId: "01a2c0d0-1111-7b50-bc49-7a5d9227f823",
+    stage: "followup_done",
+    quality: { ok: true, status: "complete", finishedAt: FINISHED_AT, reasons: [] },
+    remoteQuality: {
+      ok: true,
+      applicable: true,
+      status: "pass",
+      verdict: "pass",
+      finishedAt: FINISHED_AT,
+      record: {
+        recordedAt: FINISHED_AT,
+        judgedAt: FINISHED_AT,
+        verdict: "pass",
+        accountSource: invocation.expectedAccountSource,
+      },
+      reasons: [],
+    },
+    commitStatus: "no_changes",
+    error: null,
+    finishedAt: FINISHED_AT,
+    durationMs: 1_000,
+    ...overrides,
+  }
+}
+
+async function writeRunnerState(invocation, records) {
+  const manifest = JSON.parse(await readFile(invocation.manifestPath, "utf8"))
+  const existing = existsSync(invocation.statePath)
+    ? JSON.parse(await readFile(invocation.statePath, "utf8"))
+    : { version: 1, tasks: {} }
+  for (const taskId of invocation.taskIds) {
+    if (!records[taskId]) continue
+    const task = taskFromManifest(manifest, taskId)
+    if (!task) continue
+    existing.tasks[taskId] = records[taskId](task, invocation)
+  }
+  await writeJson(invocation.statePath, existing)
+  return { exitCode: 0, signal: null, stdout: "", stderr: "" }
+}
+
+function readyProbe({ account }) {
+  return {
+    ready: true,
+    concurrency: 1,
+    accountSource: `browser:${account.profile}`,
+    authSource: `browser:${account.profile}`,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+  }
+}
+
+test("多账号按独立 CODEX_HOME、状态目录和单账号 Profile 运行，且清除全局 token 覆盖", async (context) => {
+  const fixture = await makeFixture(context)
+  const invocations = []
+  const env = {
+    PATH: "C:\\bin",
+    PIRTEN_AUTH_TOKEN: "global-token-must-not-leak",
+    PIRTEN_AUTH_TOKEN_FILE: "global-token-file-must-not-leak",
+    PIRTEN_BROWSER_PROFILE: "Chrome/Profile 9",
+  }
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env,
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        invocations.push(invocation)
+        return writeRunnerState(invocation, Object.fromEntries(
+          invocation.taskIds.map((id) => [id, doneRecord]),
+        ))
+      },
+    },
+  })
+
+  assert.equal(result.state.status, "completed")
+  assert.equal(invocations.length, 2)
+  const profiles = invocations.map((item) => {
+    const index = item.args.indexOf("--browser-profile")
+    return index >= 0 ? item.args[index + 1] : ""
+  }).sort()
+  assert.deepEqual(profiles, ["Chrome/Profile 1", "Chrome/Profile 2"])
+  const gatewayKeyFiles = invocations.map((item) => {
+    const index = item.args.indexOf("--gateway-api-key-file")
+    return index >= 0 ? item.args[index + 1] : ""
+  })
+  assert.equal(new Set(gatewayKeyFiles).size, 2)
+  for (const gatewayKeyFile of gatewayKeyFiles) {
+    assert.match(gatewayKeyFile, /gateway-keys[\\/][ab]00[12]\.key$/)
+  }
+  for (const invocation of invocations) {
+    assert.ok(!invocation.args.includes("--all-accounts"))
+    assert.equal(invocation.env.PIRTEN_AUTH_TOKEN, undefined)
+    assert.equal(invocation.env.PIRTEN_AUTH_TOKEN_FILE, undefined)
+    assert.equal(invocation.env.PIRTEN_BROWSER_PROFILE, undefined)
+    assert.ok(invocation.isolatedCodexHome.includes("accounts"))
+    assert.ok(invocation.statePath.includes("accounts"))
+    assert.match(invocation.expectedAccountSource, /^browser:Chrome\/Profile [12]$/)
+    assert.notEqual(invocation.stopFile, "")
+  }
+  assert.notEqual(invocations[0].isolatedCodexHome, invocations[1].isolatedCodexHome)
+  assert.notEqual(invocations[0].statePath, invocations[1].statePath)
+  assert.equal(result.state.accounts.a001.gate, null)
+  assert.equal(result.state.accounts.b002.gate, null)
+  assert.equal(result.state.rounds.length, 1)
+  assert.equal(result.state.rounds[0].summary.activeDone, 2)
+  const saved = JSON.parse(await readFile(join(fixture.campaignDir, "orchestrator-state.json"), "utf8"))
+  assert.equal(saved.status, "completed")
+  assert.ok(saved.lastCleanup)
+  const roundState = JSON.parse(await readFile(join(fixture.campaignDir, result.state.rounds[0].roundId, "state.json"), "utf8"))
+  assert.deepEqual(roundState.orchestrator.libraryIds, ["task-a", "task-b"])
+  assert.deepEqual(roundState.orchestrator.activeLibraryIds, ["task-a", "task-b"])
+  assert.equal(roundState.orchestrator.libraries.length, 2)
+  assert.equal(roundState.orchestrator.manifestTaskCount, 2)
+  assert.match(roundState.orchestrator.concurrencySource, /a001|b002/)
+  assert.equal(roundState.tasks["task-a"].accountId, "a001")
+  assert.equal(roundState.tasks["task-b"].accountId, "b002")
+  assert.equal(roundState.orchestrator.summary.remoteCounts.pass, 2)
+})
+
+test("账号映射必须 1 对 1，重复 Profile 在启动前拒绝", async (context) => {
+  const fixture = await makeFixture(context)
+  const config = normalizeCampaignConfig({
+    ...fixture.config,
+    accounts: {
+      a001: "Chrome/Profile 1",
+      b002: "chrome/profile 1",
+    },
+  }, { campaignDir: fixture.campaignDir, baseDir: fixture.campaignDir })
+  assert.throws(
+    () => resolveOrchestratorAccounts(config, { loadProfiles: () => ({}) }),
+    /1-to-1|distinct|same browser profile/i,
+  )
+})
+
+test("多账号隔离要求每账号独立 gatewayKeyFile，缺失、重复或关闭隔离均在启动前拒绝", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1 },
+  })
+  const probeAccount = () => { throw new Error("validation must fail before account probe") }
+
+  const missing = normalizeCampaignConfig({
+    ...fixture.config,
+    accounts: { a001: "Chrome/Profile 1", b002: "Chrome/Profile 2" },
+    isolation: "host",
+  }, { campaignDir: join(fixture.root, "missing-keys"), baseDir: fixture.root })
+  await assert.rejects(
+    () => runCampaign({
+      campaignDir: join(fixture.root, "missing-keys"),
+      config: missing,
+      env: {},
+      deps: { now: () => NOW, probeAccount },
+    }),
+    /gatewayKeyFile|gateway key/i,
+  )
+
+  const keysDir = join(fixture.root, "duplicate-keys")
+  await mkdir(keysDir, { recursive: true })
+  const keyA = join(keysDir, "a.key")
+  const keyB = join(keysDir, "b.key")
+  await writeFile(keyA, "same-gateway-key\n", "utf8")
+  await writeFile(keyB, "same-gateway-key\n", "utf8")
+  const duplicate = normalizeCampaignConfig({
+    ...fixture.config,
+    accounts: {
+      a001: { profile: "Chrome/Profile 1", gatewayKeyFile: keyA },
+      b002: { profile: "Chrome/Profile 2", gatewayKeyFile: keyB },
+    },
+    isolation: "host",
+  }, { campaignDir: join(fixture.root, "duplicate-campaign"), baseDir: fixture.root })
+  await assert.rejects(
+    () => runCampaign({
+      campaignDir: join(fixture.root, "duplicate-campaign"),
+      config: duplicate,
+      env: {},
+      deps: { now: () => NOW, probeAccount },
+    }),
+    /same Magpie gateway key|own gateway key/i,
+  )
+
+  const offKeyA = join(keysDir, "off-a.key")
+  const offKeyB = join(keysDir, "off-b.key")
+  await writeFile(offKeyA, "off-gateway-key-a\n", "utf8")
+  await writeFile(offKeyB, "off-gateway-key-b\n", "utf8")
+  const offIsolation = normalizeCampaignConfig({
+    ...fixture.config,
+    accounts: {
+      a001: { profile: "Chrome/Profile 1", gatewayKeyFile: offKeyA },
+      b002: { profile: "Chrome/Profile 2", gatewayKeyFile: offKeyB },
+    },
+    isolation: "off",
+  }, { campaignDir: join(fixture.root, "off-campaign"), baseDir: fixture.root })
+  await assert.rejects(
+    () => runCampaign({
+      campaignDir: join(fixture.root, "off-campaign"),
+      config: offIsolation,
+      env: {},
+      deps: { now: () => NOW, probeAccount },
+    }),
+    /isolated CODEX_HOME|isolation=off/i,
+  )
+})
+
+test("失败任务自动替换并在同轮补位，随后继续下一轮", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a", "task-b", "task-c"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 2, maxReplacementsPerSlot: 3 },
+  })
+  const invocations = []
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        invocations.push(invocation)
+        return writeRunnerState(invocation, {
+          "task-a": (task, inv) => ({
+            ...doneRecord(task, inv),
+            status: "failed",
+            error: "verifyCmd baseline failed (exit=1): inherited FORCE_COLOR",
+            baselineExitCode: 1,
+          }),
+          "task-b": doneRecord,
+          "task-c": doneRecord,
+        })
+      },
+    },
+  })
+
+  assert.equal(result.state.status, "completed")
+  assert.equal(result.state.rounds.length, 2)
+  assert.equal(result.state.rounds[0].status, "completed_with_replacements")
+  assert.equal(result.state.rounds[0].replacements.length, 1)
+  assert.equal(result.state.rounds[0].replacements[0].failedTaskId, "task-a")
+  assert.equal(result.state.rounds[0].replacements[0].replacementTaskId, "task-b")
+  assert.deepEqual(invocations.map((item) => item.taskIds), [["task-a"], ["task-b"], ["task-c"]])
+  assert.equal(result.state.rounds[1].summary.activeDone, 1)
+})
+
+test("全部账号门禁阻塞时持久化等待，凭据恢复后自动继续", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    tasksPerRound: 1,
+    config: { tasksPerRound: 1, maxRounds: 1, retryBaseMs: 1_000 },
+  })
+  let clock = NOW
+  let ready = false
+  const invocations = []
+  const probe = ({ account }) => ready
+    ? readyProbe({ account })
+    : {
+        ready: false,
+        gate: {
+          kind: "account_auth",
+          message: "Pirten auth_token expired; sign in again",
+          retryAt: new Date(NOW + 1_000).toISOString(),
+        },
+      }
+  const deps = {
+    now: () => clock,
+    probeAccount: probe,
+    spawnTaskRunner: async (invocation) => {
+      invocations.push(invocation)
+      return writeRunnerState(invocation, { "task-a": doneRecord })
+    },
+  }
+
+  const first = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps,
+  })
+  assert.equal(first.state.status, "waiting_gate")
+  assert.equal(invocations.length, 0)
+  assert.equal(first.state.accounts.a001.gate.kind, "account_auth")
+  assert.equal(first.state.accounts.b002.gate.kind, "account_auth")
+
+  clock = NOW + 5_000
+  ready = true
+  const second = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps,
+  })
+  assert.equal(second.state.status, "completed")
+  assert.equal(invocations.length, 1)
+  assert.equal(invocations[0].taskIds[0], "task-a")
+  assert.equal(second.state.accounts.a001.gate, null)
+  assert.equal(second.state.accounts.b002.gate, null)
+})
+
+test("容器门禁仅在显式预授权时自动安装，否则保持等待", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1, isolation: "container" },
+  })
+  let installed = false
+  let installs = 0
+  const mkDeps = () => ({
+    now: () => NOW,
+    probeAccount: readyProbe,
+    checkSandbox: () => ({ fullyReady: installed, ready: true, imageExists: installed }),
+    installSandbox: async () => {
+      installs++
+      installed = true
+      return { ok: true }
+    },
+    spawnTaskRunner: async (invocation) => writeRunnerState(invocation, { "task-a": doneRecord }),
+  })
+
+  const waiting = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: mkDeps(),
+  })
+  assert.equal(waiting.state.status, "waiting_gate")
+  assert.equal(waiting.state.gates.sandbox.kind, "sandbox_install_required")
+  assert.equal(installs, 0)
+
+  const authorizedConfig = normalizeCampaignConfig({
+    ...fixture.config,
+    autoInstallSandbox: true,
+  }, { campaignDir: fixture.campaignDir, baseDir: fixture.campaignDir })
+  const installedResult = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: authorizedConfig,
+    env: {},
+    deps: mkDeps(),
+  })
+  assert.equal(installedResult.state.status, "completed")
+  assert.equal(installs, 1)
+  assert.equal(installedResult.state.gates.sandbox, null)
+})
+
+test("远端待核任务自动用 retry-unresolved 复检，不重复执行任务", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1, retryBaseMs: 0, maxUnresolvedRetries: 3 },
+  })
+  const invocations = []
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        invocations.push(invocation)
+        if (invocations.length === 1) {
+          return writeRunnerState(invocation, {
+            "task-a": (task, inv) => doneRecord(task, inv, {
+              remoteQuality: {
+                ok: false,
+                applicable: true,
+                status: "ambiguous",
+                verdict: null,
+                record: null,
+                reasons: ["multiple remote quality records near session completion"],
+              },
+              commitStatus: "deferred",
+            }),
+          })
+        }
+        return writeRunnerState(invocation, { "task-a": doneRecord })
+      },
+    },
+  })
+
+  assert.equal(result.state.status, "completed")
+  assert.equal(invocations.length, 2)
+  assert.ok(invocations[1].args.includes("--retry-unresolved"))
+  assert.deepEqual(invocations[1].taskIds, ["task-a"])
+  assert.equal(result.state.rounds[0].summary.unresolvedRetries, 1)
+})
+
+test("子进程崩溃后保留活动轮次，重启时从持久状态续跑而不新开轮", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1, retryBaseMs: 1_000 },
+  })
+  let clock = NOW
+  let calls = 0
+  const deps = {
+    now: () => clock,
+    probeAccount: readyProbe,
+    spawnTaskRunner: async (invocation) => {
+      calls++
+      if (calls === 1) return { exitCode: 1, signal: null, stdout: "", stderr: "process crashed" }
+      return writeRunnerState(invocation, { "task-a": doneRecord })
+    },
+  }
+
+  const first = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps,
+  })
+  assert.equal(first.state.status, "waiting_gate")
+  assert.ok(first.state.activeRound)
+  assert.equal(first.state.activeRound.status, "running")
+  const roundId = first.state.activeRound.roundId
+
+  clock = NOW + 5_000
+  const second = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    env: {},
+    deps,
+  })
+  assert.equal(second.state.status, "completed")
+  assert.equal(second.state.rounds.length, 1)
+  assert.equal(second.state.rounds[0].roundId, roundId)
+  assert.equal(calls, 2)
+})
+
+test("停止请求传播到 task-runner，保留已开始/未开始统计并归档 stop.request", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a", "task-b"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 2, maxRounds: 1, retryBaseMs: 1_000 },
+  })
+  const stopPath = join(fixture.campaignDir, "stop.request")
+  let stopPropagated = false
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        await writeJson(stopPath, { reason: "operator stop", requestedAt: new Date(NOW).toISOString() })
+        for (let i = 0; i < 200 && !existsSync(invocation.stopFile); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5))
+        }
+        stopPropagated = existsSync(invocation.stopFile)
+        return writeRunnerState(invocation, { "task-a": doneRecord })
+      },
+    },
+  })
+
+  assert.equal(stopPropagated, true)
+  assert.equal(result.state.status, "stopped_gracefully")
+  assert.equal(result.state.stopReason, "operator stop")
+  assert.equal(result.state.stopDecision, "stopped_gracefully")
+  assert.equal(result.state.summary.startedTaskCount, 1)
+  assert.deepEqual(result.state.summary.notStartedTaskIds, ["task-b"])
+  assert.equal(existsSync(stopPath), false)
+  const files = await readdir(fixture.campaignDir)
+  assert.ok(files.some((name) => name.startsWith("stop.request.consumed-")))
+})
+
+test("远端结算账号来源与分配账号不一致时 fail-closed 暂停，不把错配任务当成功", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1, retryBaseMs: 1_000 },
+  })
+  let calls = 0
+  const deps = {
+    now: () => NOW,
+    probeAccount: readyProbe,
+    spawnTaskRunner: async (invocation) => {
+      calls++
+      return writeRunnerState(invocation, {
+        "task-a": (task, inv) => doneRecord(task, inv, {
+          remoteQuality: {
+            ok: true,
+            applicable: true,
+            status: "pass",
+            verdict: "pass",
+            record: {
+              recordedAt: FINISHED_AT,
+              judgedAt: FINISHED_AT,
+              verdict: "pass",
+              accountSource: "browser:Chrome/Profile 2",
+            },
+            reasons: [],
+          },
+        }),
+      })
+    },
+  }
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps,
+  })
+
+  assert.equal(result.state.status, "paused")
+  assert.equal(result.state.accounts.a001.gate.kind, "account_mismatch")
+  assert.equal(result.state.gates.failure.kind, "account_mismatch")
+  assert.equal(result.state.rounds.length, 0)
+  assert.equal(result.state.summary.roundsCompleted, 0)
+  assert.equal(result.state.summary.tasksDone, 0)
+  assert.ok(result.state.activeRound)
+  assert.equal(result.state.activeRound.status, "paused_account_mismatch")
+  assert.equal(result.state.activeRound.slots[0].status, "retry_wait")
+  const repeated = await runCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(repeated.state.status, "paused")
+  assert.equal(calls, 1)
+  const resumed = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(resumed.state.status, "paused")
+  assert.equal(resumed.state.gates.failure.kind, "account_mismatch")
+  assert.equal(calls, 1)
+})
+
+test("supervisor 在 worker 异常退出后重启，并在终态停止", async () => {
+  let spawns = 0
+  let clock = NOW
+  const result = await superviseCampaign({
+    campaignDir: join(tmpdir(), "quality-orchestrator-supervisor-test"),
+    childArgs: ["daemon", "--campaign", "unused"],
+    env: {},
+    deps: {
+      now: () => clock,
+      sleep: async (ms) => { clock += ms },
+      spawnWorker: async () => {
+        spawns++
+        return { exitCode: spawns === 3 ? 0 : 1, signal: null }
+      },
+      readState: async () => ({ status: spawns >= 3 ? "completed" : "waiting_gate" }),
+      isStopRequested: () => false,
+      logger: () => {},
+    },
+  })
+  assert.equal(spawns, 3)
+  assert.equal(result.status, "completed")
+  assert.equal(result.restarts, 2)
+})
+
+test("task-runner 支持 retry-unresolved 与 expected-account-source 参数和账号错配拒绝", async () => {
+  const cli = parseTaskRunnerCli([
+    "--retry-unresolved",
+    "--expected-account-source", "browser:Chrome/Profile 2",
+  ])
+  assert.equal(cli.retryUnresolved, true)
+  assert.equal(cli.expectedAccountSource, "browser:Chrome/Profile 2")
+
+  const inspector = createRemoteQualityInspector({
+    env: {},
+    browserProfile: "Chrome/Profile 2",
+    expectedAccountSource: "browser:Chrome/Profile 2",
+    resolveSessionProfile: () => ({ profile: "Chrome/Profile 2" }),
+    resolveAuth: () => ({
+      token: "synthetic-test-token",
+      source: "browser:Chrome/Profile 2",
+      exp: Math.floor(NOW / 1000) + 3600,
+    }),
+    check: async () => ({
+      ok: true,
+      applicable: true,
+      status: "pass",
+      verdict: "pass",
+      sessionId: "s-1",
+      finishedAt: FINISHED_AT,
+      record: {
+        recordedAt: FINISHED_AT,
+        verdict: "pass",
+        accountSource: "browser:Chrome/Profile 1",
+      },
+      reasons: [],
+    }),
+    now: () => NOW,
+  })
+  const mismatch = await inspector({
+    sessionId: "s-1",
+    task: { model: "pirten-longrun/gpt-6.3-astra" },
+    quality: { finishedAt: FINISHED_AT },
+  })
+  assert.equal(mismatch.ok, false)
+  assert.equal(mismatch.status, "account_mismatch")
+  assert.match(mismatch.reasons[0], /account/i)
+
+  const ownerMismatchInspector = createRemoteQualityInspector({
+    env: {},
+    browserProfile: "Chrome/Profile 2",
+    expectedAccountSource: "browser:Chrome/Profile 2",
+    resolveAuth: () => ({
+      token: "synthetic-test-token",
+      source: "browser:Chrome/Profile 2",
+      exp: Math.floor(NOW / 1000) + 3600,
+    }),
+    resolveSessionProfile: () => ({ profile: "Chrome/Profile 1" }),
+    check: async () => {
+      throw new Error("remote check must not run after session owner mismatch")
+    },
+    now: () => NOW,
+  })
+  const ownerMismatch = await ownerMismatchInspector({
+    sessionId: "s-owner-mismatch",
+    task: { model: "pirten-longrun/gpt-6.3-astra" },
+    quality: { finishedAt: FINISHED_AT },
+  })
+  assert.equal(ownerMismatch.ok, false)
+  assert.equal(ownerMismatch.status, "account_mismatch")
+  assert.match(ownerMismatch.reasons[0], /session owner profile/i)
+
+  const missingOwnerInspector = createRemoteQualityInspector({
+    env: {},
+    browserProfile: "Chrome/Profile 2",
+    expectedAccountSource: "browser:Chrome/Profile 2",
+    resolveAuth: () => ({
+      token: "synthetic-test-token",
+      source: "browser:Chrome/Profile 2",
+      exp: Math.floor(NOW / 1000) + 3600,
+    }),
+    resolveSessionProfile: () => ({ profile: "" }),
+    check: async () => {
+      throw new Error("remote check must not run without a resolved session owner")
+    },
+    now: () => NOW,
+  })
+  const missingOwner = await missingOwnerInspector({
+    sessionId: "s-owner-missing",
+    task: { model: "pirten-longrun/gpt-6.3-astra" },
+    quality: { finishedAt: FINISHED_AT },
+  })
+  assert.equal(missingOwner.ok, false)
+  assert.equal(missingOwner.status, "account_mismatch")
+  assert.match(missingOwner.reasons[0], /session owner profile/i)
+
+  const throwingOwnerInspector = createRemoteQualityInspector({
+    env: {},
+    browserProfile: "Chrome/Profile 2",
+    expectedAccountSource: "browser:Chrome/Profile 2",
+    resolveAuth: () => ({
+      token: "synthetic-test-token",
+      source: "browser:Chrome/Profile 2",
+      exp: Math.floor(NOW / 1000) + 3600,
+    }),
+    resolveSessionProfile: () => { throw new Error("account binding cache unreadable") },
+    check: async () => {
+      throw new Error("remote check must not run when owner resolution fails")
+    },
+    now: () => NOW,
+  })
+  const throwingOwner = await throwingOwnerInspector({
+    sessionId: "s-owner-throw",
+    task: { model: "pirten-longrun/gpt-6.3-astra" },
+    quality: { finishedAt: FINISHED_AT },
+  })
+  assert.equal(throwingOwner.ok, false)
+  assert.equal(throwingOwner.status, "account_mismatch")
+  assert.match(throwingOwner.reasons[0], /could not be verified/i)
+})
+
+test("task-runner retry-unresolved 只复检原会话，不重新执行任务", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-retry-unresolved-"))
+  try {
+    const repo = join(dir, "repo")
+    await mkdir(repo, { recursive: true })
+    const stateFile = join(dir, "state.json")
+    await writeJson(stateFile, {
+      version: 1,
+      tasks: {
+        "task-a": {
+          id: "task-a",
+          cwd: repo,
+          model: "pirten-longrun/gpt-6.3-astra",
+          status: "done",
+          attempts: 1,
+          sessionId: "01a2c0d0-1111-7b50-bc49-7a5d9227f823",
+          stage: "followup_done",
+          quality: { ok: true, status: "complete", finishedAt: FINISHED_AT, reasons: [] },
+          remoteQuality: {
+            ok: false,
+            applicable: true,
+            status: "ambiguous",
+            verdict: null,
+            record: null,
+            reasons: ["multiple records"],
+          },
+          commitStatus: "deferred",
+        },
+      },
+    })
+    let remoteChecks = 0
+    let executions = 0
+    const tasks = [{
+      id: "task-a",
+      cwd: repo,
+      prompt: "work",
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "low",
+      sandbox: null,
+      timeoutMs: 60_000,
+      verifyCmd: null,
+      followUpPrompt: "review",
+      repoUrl: null,
+      commit: null,
+      requireDiff: false,
+      commitChanges: false,
+    }]
+    const result = await runTasks({
+      tasks,
+      stateFile,
+      apply: true,
+      retryUnresolved: true,
+      sessionInspector: async () => ({
+        ok: true,
+        status: "complete",
+        sessionId: "01a2c0d0-1111-7b50-bc49-7a5d9227f823",
+        userTurns: 2,
+        meaningfulUserTurns: 2,
+        assistantTurns: 15,
+        toolCalls: 1,
+        finishedAt: FINISHED_AT,
+        reasons: [],
+      }),
+      remoteQualityInspector: async () => {
+        remoteChecks++
+        return {
+          ok: true,
+          applicable: true,
+          status: "pass",
+          verdict: "pass",
+          record: { verdict: "pass", accountSource: "browser:Chrome/Profile 2" },
+          reasons: [],
+        }
+      },
+      execRunner: async () => {
+        executions++
+        throw new Error("task must not execute again")
+      },
+      shellRunner: async () => ({ status: 0, stdout: "", stderr: "" }),
+    })
+    assert.equal(executions, 0)
+    assert.equal(remoteChecks, 1)
+    assert.equal(result.done, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("orchestrator CLI 校验与状态报告参数", () => {
+  const run = parseOrchestratorCli([
+    "daemon",
+    "--campaign", "campaign",
+    "--config", "campaign.json",
+    "--poll-ms", "5000",
+  ])
+  assert.equal(run.command, "daemon")
+  assert.equal(run.campaign, "campaign")
+  assert.equal(run.config, "campaign.json")
+  assert.equal(run.pollMs, 5000)
+  const stop = parseOrchestratorCli(["stop", "--campaign", "campaign", "--reason", "maintenance"])
+  assert.equal(stop.command, "stop")
+  assert.equal(stop.reason, "maintenance")
+  const cleanup = parseOrchestratorCli(["cleanup", "--campaign", "campaign"])
+  assert.equal(cleanup.command, "cleanup")
+  assert.throws(() => parseOrchestratorCli(["run", "--poll-ms", "0"]), /poll-ms/i)
+})
+
+test("空闲仓库与过期临时副本按托管台账清理，活动、排队、失败现场与持锁仓库保留", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["seed"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: {
+      cleanup: {
+        enabled: true,
+        idleMs: 1_000,
+        minAgeMs: 1_000,
+        maxRepos: 20,
+        keepFailed: true,
+        tempFiles: true,
+      },
+    },
+  })
+  const reposRoot = join(fixture.campaignDir, "repos")
+  const oldDate = new Date(NOW - 10_000)
+  const dirs = {}
+  for (const name of ["idle", "failed", "queued", "active", "fresh", "locked"]) {
+    dirs[name] = join(reposRoot, `owner--${name}`)
+    await mkdir(dirs[name], { recursive: true })
+    await writeFile(join(dirs[name], "README.md"), name, "utf8")
+    if (name !== "fresh") await utimes(dirs[name], oldDate, oldDate)
+  }
+  const lockedKey = "remote:github.com/owner/locked"
+  const lockDir = join(
+    tmpdir(),
+    "magpie-task-runner-locks",
+    `${createHash("sha256").update(`repo:${lockedKey}`).digest("hex")}.lock`,
+  )
+  await writeJson(join(lockDir, "owner-test.json"), {
+    pid: process.pid,
+    host: hostname(),
+    token: "test",
+    ticket: 1,
+    taskId: "live-lock-task",
+  })
+  context.after(() => rm(lockDir, { recursive: true, force: true }))
+  const ledgerPath = join(fixture.campaignDir, "repo-ledger.json")
+  await writeJson(ledgerPath, {
+    version: 1,
+    repos: {
+      "remote:github.com/owner/idle": {
+        repoKey: "remote:github.com/owner/idle",
+        repoUrl: "https://github.com/owner/idle.git",
+        cwd: dirs.idle,
+        status: "done",
+        updatedAt: oldDate.toISOString(),
+      },
+      "remote:github.com/owner/failed": {
+        repoKey: "remote:github.com/owner/failed",
+        repoUrl: "https://github.com/owner/failed.git",
+        cwd: dirs.failed,
+        status: "failed",
+        updatedAt: oldDate.toISOString(),
+      },
+    },
+  })
+  const config = normalizeCampaignConfig({
+    ...fixture.config,
+    repoLedgerFile: ledgerPath,
+    reposDir: reposRoot,
+  }, { campaignDir: fixture.campaignDir, baseDir: fixture.campaignDir })
+  const state = {
+    campaignDir: fixture.campaignDir,
+    config,
+    summary: {},
+    queue: [{ id: "queued-task", cwd: dirs.queued, repoUrl: "https://github.com/owner/queued.git" }],
+    activeRound: { tasks: [{ id: "active-task", cwd: dirs.active, repoUrl: "https://github.com/owner/active.git" }] },
+    managedRepos: Object.fromEntries(["idle", "failed", "queued", "active", "fresh", "locked"].map((name) => [
+      `remote:github.com/owner/${name}`,
+      {
+        repoKey: `remote:github.com/owner/${name}`,
+        repoUrl: `https://github.com/owner/${name}.git`,
+        cwd: dirs[name],
+        registeredAt: oldDate.toISOString(),
+        lastUsedAt: name === "fresh" ? new Date(NOW).toISOString() : oldDate.toISOString(),
+      },
+    ])),
+  }
+  const staleTemp = join(fixture.campaignDir, "orchestrator-state.json.123.tmp")
+  await writeFile(staleTemp, "stale", "utf8")
+  await utimes(staleTemp, oldDate, oldDate)
+
+  const result = cleanupIdleRepos({ state, config, now: () => NOW })
+  assert.deepEqual(result.removedRepos.map((item) => item.repoKey), ["remote:github.com/owner/idle"])
+  assert.ok(result.removedTempFiles.includes(staleTemp))
+  assert.equal(existsSync(dirs.idle), false)
+  assert.equal(existsSync(staleTemp), false)
+  for (const name of ["failed", "queued", "active", "fresh", "locked"]) {
+    assert.equal(existsSync(dirs[name]), true, `${name} should be retained`)
+  }
+  assert.equal(state.summary.cleanedRepos, 1)
+  assert.ok(state.lastCleanup)
+})
+
+test("cleanup 超过 maxRepos 时只淘汰最旧且已过最小保护期的托管成功仓库", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["seed"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: {
+      cleanup: {
+        enabled: true,
+        idleMs: 60_000,
+        minAgeMs: 1_000,
+        maxRepos: 2,
+        keepFailed: true,
+        tempFiles: false,
+      },
+    },
+  })
+  const reposRoot = join(fixture.campaignDir, "repos")
+  const dirs = []
+  for (let index = 0; index < 3; index++) {
+    const dir = join(reposRoot, `owner--repo-${index}`)
+    dirs.push(dir)
+    await mkdir(dir, { recursive: true })
+    const ageMs = 5_000 - index * 1_000
+    await utimes(dir, new Date(NOW - ageMs), new Date(NOW - ageMs))
+  }
+  const config = normalizeCampaignConfig({
+    ...fixture.config,
+    reposDir: reposRoot,
+  }, { campaignDir: fixture.campaignDir, baseDir: fixture.campaignDir })
+  const state = {
+    campaignDir: fixture.campaignDir,
+    config,
+    summary: {},
+    managedRepos: Object.fromEntries(dirs.map((cwd, index) => {
+      const key = `remote:github.com/owner/repo-${index}`
+      return [key, {
+        repoKey: key,
+        repoUrl: `https://github.com/owner/repo-${index}.git`,
+        cwd,
+        registeredAt: new Date(NOW - 5_000).toISOString(),
+        lastUsedAt: new Date(NOW - 5_000 + index * 1_000).toISOString(),
+      }]
+    })),
+  }
+  const result = cleanupIdleRepos({ state, config, now: () => NOW })
+  assert.deepEqual(result.removedRepos.map((item) => item.repoKey), ["remote:github.com/owner/repo-0"])
+  assert.equal(result.removedRepos[0].reason, "max_repos")
+  assert.equal(existsSync(dirs[0]), false)
+  assert.equal(existsSync(dirs[1]), true)
+  assert.equal(existsSync(dirs[2]), true)
+})
+
+test("cleanup 保留 paused 轮次与 retry_wait 槽位仓库，即使台账 done 且 keepFailed=false", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["seed"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: {
+      cleanup: {
+        enabled: true,
+        idleMs: 1_000,
+        minAgeMs: 0,
+        maxRepos: 0,
+        keepFailed: false,
+        tempFiles: false,
+      },
+    },
+  })
+  const reposRoot = join(fixture.campaignDir, "repos")
+  const oldDate = new Date(NOW - 10_000)
+  const pausedDir = join(reposRoot, "owner--paused")
+  const historicDir = join(reposRoot, "owner--historic-paused")
+  await mkdir(pausedDir, { recursive: true })
+  await mkdir(historicDir, { recursive: true })
+  await utimes(pausedDir, oldDate, oldDate)
+  await utimes(historicDir, oldDate, oldDate)
+  const ledgerPath = join(fixture.campaignDir, "repo-ledger.json")
+  await writeJson(ledgerPath, {
+    version: 1,
+    repos: {
+      "remote:github.com/owner/paused": {
+        repoKey: "remote:github.com/owner/paused",
+        repoUrl: "https://github.com/owner/paused.git",
+        cwd: pausedDir,
+        status: "done",
+        updatedAt: oldDate.toISOString(),
+      },
+      "remote:github.com/owner/historic-paused": {
+        repoKey: "remote:github.com/owner/historic-paused",
+        repoUrl: "https://github.com/owner/historic-paused.git",
+        cwd: historicDir,
+        status: "done",
+        updatedAt: oldDate.toISOString(),
+      },
+    },
+  })
+  const config = normalizeCampaignConfig({
+    ...fixture.config,
+    repoLedgerFile: ledgerPath,
+    reposDir: reposRoot,
+  }, { campaignDir: fixture.campaignDir, baseDir: fixture.campaignDir })
+  const state = {
+    campaignDir: fixture.campaignDir,
+    config,
+    summary: {},
+    queue: [],
+    managedRepos: {
+      "remote:github.com/owner/paused": {
+        repoKey: "remote:github.com/owner/paused",
+        repoUrl: "https://github.com/owner/paused.git",
+        cwd: pausedDir,
+        registeredAt: oldDate.toISOString(),
+        lastUsedAt: oldDate.toISOString(),
+      },
+      "remote:github.com/owner/historic-paused": {
+        repoKey: "remote:github.com/owner/historic-paused",
+        repoUrl: "https://github.com/owner/historic-paused.git",
+        cwd: historicDir,
+        registeredAt: oldDate.toISOString(),
+        lastUsedAt: oldDate.toISOString(),
+      },
+    },
+    activeRound: {
+      status: "paused_remote_quality_unresolved",
+      tasks: [{ id: "paused-task", cwd: pausedDir, repoUrl: "https://github.com/owner/paused.git" }],
+      slots: [{ slotId: 1, currentTaskId: "paused-task", status: "retry_wait", history: [] }],
+      replacements: [],
+    },
+    rounds: [{
+      status: "paused_failure_threshold",
+      tasks: [{ id: "historic-task", cwd: historicDir, repoUrl: "https://github.com/owner/historic-paused.git" }],
+      slots: [{ slotId: 1, currentTaskId: "historic-task", status: "retry_wait", history: [] }],
+      replacements: [],
+    }],
+  }
+  const result = cleanupIdleRepos({ state, config, now: () => NOW })
+  assert.deepEqual(result.removedRepos, [])
+  assert.equal(existsSync(pausedDir), true)
+  assert.equal(existsSync(historicDir), true)
+})
+
+test("远端待核重试遵守退避窗口，不会在等待期内重复拉起 task-runner", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1, retryBaseMs: 1_000, maxUnresolvedRetries: 2 },
+  })
+  let clock = NOW
+  let calls = 0
+  const deps = {
+    now: () => clock,
+    probeAccount: readyProbe,
+    spawnTaskRunner: async (invocation) => {
+      calls++
+      if (calls === 1) {
+        return writeRunnerState(invocation, {
+          "task-a": (task, inv) => doneRecord(task, inv, {
+            remoteQuality: {
+              ok: false,
+              applicable: true,
+              status: "pending",
+              verdict: "pending",
+              record: { verdict: "pending" },
+              reasons: ["remote quality record is still pending"],
+            },
+            commitStatus: "deferred",
+          }),
+        })
+      }
+      return writeRunnerState(invocation, { "task-a": doneRecord })
+    },
+  }
+
+  const first = await runCampaign({ campaignDir: fixture.campaignDir, config: fixture.config, env: {}, deps })
+  assert.equal(first.state.status, "waiting_gate")
+  assert.equal(calls, 1)
+  assert.equal(first.state.activeRound.slots[0].retry.kind, "unresolved")
+  assert.equal(first.state.activeRound.slots[0].retry.nextAt, new Date(NOW + 1_000).toISOString())
+
+  clock = NOW + 500
+  const early = await runCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(early.state.status, "waiting_gate")
+  assert.equal(calls, 1)
+
+  clock = NOW + 1_500
+  const resumed = await runCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(resumed.state.status, "completed")
+  assert.equal(calls, 2)
+})
+
+test("task-runner 启动前先持久化 inFlight，并在 spawn 后回写 PID", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1 },
+  })
+  let observed = null
+  let observedPid = null
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        observed = JSON.parse(await readFile(join(fixture.campaignDir, "orchestrator-state.json"), "utf8"))
+        invocation.onSpawn?.(process.pid)
+        const afterSpawn = JSON.parse(await readFile(join(fixture.campaignDir, "orchestrator-state.json"), "utf8"))
+        observedPid = afterSpawn.activeRound.inFlight.a001.pid
+        return writeRunnerState(invocation, { "task-a": doneRecord })
+      },
+    },
+  })
+  assert.equal(result.state.status, "completed")
+  assert.deepEqual(observed.activeRound.inFlight.a001.taskIds, ["task-a"])
+  assert.equal(observed.activeRound.inFlight.a001.pid, null)
+  assert.equal(observedPid, process.pid)
+})
+
+test("停止请求保留前几轮的累计统计，只追加本轮 started/notStarted 信息", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a", "task-b"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 2, retryBaseMs: 0 },
+  })
+  const stopPath = join(fixture.campaignDir, "stop.request")
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        if (invocation.taskIds[0] === "task-b") {
+          await writeJson(stopPath, { reason: "operator stop during round 2", requestedAt: FINISHED_AT })
+          for (let i = 0; i < 200 && !existsSync(invocation.stopFile); i++) {
+            await new Promise((resolve) => setTimeout(resolve, 5))
+          }
+          return { exitCode: 0, signal: null, stdout: "", stderr: "" }
+        }
+        return writeRunnerState(invocation, { "task-a": doneRecord })
+      },
+    },
+  })
+  assert.equal(result.state.status, "stopped_gracefully")
+  assert.equal(result.state.rounds.length, 1)
+  assert.equal(result.state.summary.roundsCompleted, 1)
+  assert.equal(result.state.summary.tasksDone, 1)
+  assert.equal(result.state.summary.startedTaskCount, 0)
+  assert.deepEqual(result.state.summary.notStartedTaskIds, ["task-b"])
+  assert.equal(result.state.lastRoundSummary.notStartedTaskIds[0], "task-b")
+})
+
+test("Pirten 任务缺少远端结算或远端 error 时不会计为完成，而是进入待核暂停", async (context) => {
+  const cases = [
+    ["missing", null],
+    ["error", { ok: false, applicable: true, status: "error", verdict: null, record: null, reasons: ["auth failed"] }],
+  ]
+  for (const [name, remoteQuality] of cases) {
+    const fixture = await makeFixture(context, {
+      taskIds: ["task-a"],
+      accounts: { a001: "Chrome/Profile 1" },
+      config: { tasksPerRound: 1, maxRounds: 1, maxUnresolvedRetries: 0 },
+    })
+    const result = await runCampaign({
+      campaignDir: fixture.campaignDir,
+      config: fixture.config,
+      env: {},
+      deps: {
+        now: () => NOW,
+        probeAccount: readyProbe,
+        spawnTaskRunner: async (invocation) => writeRunnerState(invocation, {
+          "task-a": (task, inv) => doneRecord(task, inv, { remoteQuality }),
+        }),
+      },
+    })
+    assert.equal(result.state.status, "paused", name)
+    assert.equal(result.state.gates.failure.kind, "remote_quality_unresolved", name)
+    assert.equal(result.state.summary.tasksDone, 0, name)
+  }
+})
+
+test("远端待核达到上限后转为明确 paused，不再永久等待", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: {
+      tasksPerRound: 1,
+      maxRounds: 1,
+      retryBaseMs: 0,
+      maxUnresolvedRetries: 1,
+    },
+  })
+  let calls = 0
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        calls++
+        return writeRunnerState(invocation, {
+          "task-a": (task, inv) => doneRecord(task, inv, {
+            remoteQuality: {
+              ok: false,
+              applicable: true,
+              status: "ambiguous",
+              verdict: null,
+              record: null,
+              reasons: ["multiple remote quality records"],
+            },
+            commitStatus: "deferred",
+          }),
+        })
+      },
+    },
+  })
+  assert.equal(calls, 2)
+  assert.equal(result.state.status, "paused")
+  assert.equal(result.state.gates.failure.kind, "remote_quality_unresolved")
+})
+
+test("paused 轮保留为活动轮，resume 清除门禁后继续同一轮并正确计入完成统计", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1, retryBaseMs: 0, maxUnresolvedRetries: 0 },
+  })
+  let calls = 0
+  const deps = {
+    now: () => NOW,
+    probeAccount: readyProbe,
+    spawnTaskRunner: async (invocation) => {
+      calls++
+      if (calls === 1) {
+        return writeRunnerState(invocation, {
+          "task-a": (task, inv) => doneRecord(task, inv, {
+            remoteQuality: {
+              ok: false,
+              applicable: true,
+              status: "ambiguous",
+              verdict: null,
+              record: null,
+              reasons: ["remote record not settled"],
+            },
+          }),
+        })
+      }
+      return writeRunnerState(invocation, { "task-a": doneRecord })
+    },
+  }
+  const first = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps,
+  })
+  assert.equal(first.state.status, "paused")
+  assert.equal(first.state.rounds.length, 0)
+  assert.equal(first.state.summary.roundsCompleted, 0)
+  assert.equal(first.state.summary.tasksDone, 0)
+  assert.equal(first.state.activeRound.status, "paused_remote_quality_unresolved")
+  assert.equal(first.state.activeRound.slots[0].status, "retry_wait")
+  assert.equal(calls, 1)
+
+  const resumed = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(resumed.state.status, "completed")
+  assert.equal(resumed.state.rounds.length, 1)
+  assert.equal(resumed.state.summary.roundsCompleted, 1)
+  assert.equal(resumed.state.summary.tasksDone, 1)
+  assert.equal(resumed.state.summary.tasksFailed, 0)
+  assert.equal(resumed.state.activeRound, null)
+  assert.equal(calls, 2)
+  const noop = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(noop.outcome, "not_paused")
+  assert.equal(calls, 2)
+})
+
+test("显式 browserCreds 默认关闭，Windows 默认隔离为 container 避免静默 danger-full-access", () => {
+  const fixtureConfig = normalizeCampaignConfig({
+    campaignDir: join(tmpdir(), "orchestrator-defaults-test"),
+    source: { type: "manifest", manifest: join(tmpdir(), "never-read.json") },
+  }, { campaignDir: join(tmpdir(), "orchestrator-defaults-test") })
+  assert.equal(fixtureConfig.browserCreds, false)
+  if (process.platform === "win32") assert.equal(fixtureConfig.isolation, "container")
+})
+
+test("runCampaign 导出接口同样受实例锁保护，过期锁可被安全回收", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1 },
+  })
+  let release = null
+  let entered = null
+  const enteredPromise = new Promise((resolve) => { entered = resolve })
+  const releasePromise = new Promise((resolve) => { release = resolve })
+  const first = runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        entered()
+        await releasePromise
+        return writeRunnerState(invocation, { "task-a": doneRecord })
+      },
+    },
+  })
+  await enteredPromise
+  await assert.rejects(
+    () => runCampaign({ campaignDir: fixture.campaignDir, env: {}, deps: { now: () => NOW, probeAccount: readyProbe } }),
+    /lock is held/i,
+  )
+  release()
+  assert.equal((await first).state.status, "completed")
+
+  const staleCampaign = join(fixture.root, "stale-lock-campaign")
+  await mkdir(staleCampaign, { recursive: true })
+  await writeJson(join(staleCampaign, "orchestrator.lock"), {
+    pid: 999999,
+    host: hostname(),
+    token: "dead",
+    startedAt: new Date(NOW - 10_000).toISOString(),
+    heartbeatAt: new Date(NOW - 10_000).toISOString(),
+  })
+  const recovered = acquireInstanceLock(staleCampaign, { now: () => NOW, isAlive: () => false })
+  assert.notEqual(recovered.token, "dead")
+  recovered.release()
+  assert.equal(existsSync(join(staleCampaign, "orchestrator.lock")), false)
+})
+
+test("实例锁被替换时发出中止信号、runCampaign 失败退出且不删除新持有者的锁", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1 },
+  })
+  const lockPath = join(fixture.campaignDir, "orchestrator.lock")
+  await assert.rejects(
+    () => runCampaign({
+      campaignDir: fixture.campaignDir,
+      config: fixture.config,
+      env: {},
+      deps: {
+        now: () => NOW,
+        probeAccount: readyProbe,
+        spawnTaskRunner: async (invocation) => {
+          await writeJson(lockPath, {
+            pid: process.pid,
+            host: hostname(),
+            token: "other-owner",
+            startedAt: new Date(NOW).toISOString(),
+            heartbeatAt: new Date(NOW).toISOString(),
+          })
+          return writeRunnerState(invocation, { "task-a": doneRecord })
+        },
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, "CAMPAIGN_LOCK_LOST")
+      return true
+    },
+  )
+  const remaining = JSON.parse(await readFile(lockPath, "utf8"))
+  assert.equal(remaining.token, "other-owner")
+})
+
+test("实例锁校验会标记丢失并让旧持有者不能释放或覆盖新锁；回收目录按所有权串行接管", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "quality-orchestrator-lock-race-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const dir = join(root, "campaign")
+  await mkdir(dir, { recursive: true })
+  const lock = acquireInstanceLock(dir, { now: () => NOW })
+  let aborted = false
+  lock.signal.addEventListener("abort", () => { aborted = true })
+  await writeJson(join(dir, "orchestrator.lock"), {
+    pid: process.pid,
+    host: hostname(),
+    token: "replacement",
+    startedAt: new Date(NOW).toISOString(),
+    heartbeatAt: new Date(NOW).toISOString(),
+  })
+  assert.equal(lock.verify(), false)
+  assert.equal(lock.lost, true)
+  assert.equal(aborted, true)
+  lock.release()
+  assert.equal(JSON.parse(await readFile(join(dir, "orchestrator.lock"), "utf8")).token, "replacement")
+
+  const staleDir = join(root, "stale-reclaim")
+  await mkdir(staleDir, { recursive: true })
+  await writeJson(join(staleDir, "orchestrator.lock"), {
+    pid: 999999,
+    host: hostname(),
+    token: "dead",
+    startedAt: new Date(NOW - 10_000).toISOString(),
+    heartbeatAt: new Date(NOW - 10_000).toISOString(),
+  })
+  const reclaimPath = join(staleDir, "orchestrator.lock.reclaim")
+  await mkdir(reclaimPath, { recursive: true })
+  await writeJson(join(reclaimPath, "owner-live.json"), {
+    pid: process.pid,
+    host: hostname(),
+    token: "live-reclaimer",
+    startedAt: new Date(NOW).toISOString(),
+  })
+  const isAlive = (pid) => pid === process.pid
+  assert.throws(
+    () => acquireInstanceLock(staleDir, { now: () => NOW, isAlive }),
+    /reclaiming/i,
+  )
+  assert.equal(existsSync(reclaimPath), true)
+
+  await rm(join(reclaimPath, "owner-live.json"), { force: true })
+  await writeJson(join(reclaimPath, "owner-dead.json"), {
+    pid: 999999,
+    host: hostname(),
+    token: "dead-reclaimer",
+    startedAt: new Date(NOW - 120_000).toISOString(),
+  })
+  const recovered = acquireInstanceLock(staleDir, { now: () => NOW, isAlive })
+  assert.notEqual(recovered.token, "dead")
+  assert.equal(existsSync(reclaimPath), false)
+  recovered.release()
+})
+
+test("PIRTEN_QUALITY_STOP_FILE 停止文件被识别、归档且不派发任务", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1 },
+  })
+  const external = join(fixture.root, "external-stop.json")
+  await writeJson(external, { reason: "external maintenance", requestedAt: FINISHED_AT })
+  let calls = 0
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: { PIRTEN_QUALITY_STOP_FILE: external },
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async () => {
+        calls++
+        throw new Error("must not spawn")
+      },
+    },
+  })
+  assert.equal(result.state.status, "stopped_gracefully")
+  assert.equal(result.state.stopReason, "external maintenance")
+  assert.equal(calls, 0)
+  assert.equal(existsSync(external), false)
+  const files = await readdir(fixture.root)
+  assert.ok(files.some((name) => name.startsWith("external-stop.json.consumed-")))
+})

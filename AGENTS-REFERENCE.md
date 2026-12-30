@@ -101,6 +101,7 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 46 | **Pirten 返回“今日免费额度已用完，北京时间零点恢复”后，Magpie 仍按 15 分钟冷却，账号卡片持续挂着 429** | Magpie 从 `resets_at` 读取具体重置时间，读不到中文相对描述时会按默认 15 分钟冷却且提示长期不消失。插件对匹配的 429 JSON 错误补下一次北京时间 00:00 的 Unix 秒 `resets_at`，不覆盖已有未来 `resets_at` / `resets_in_seconds`，普通 429 原样透传。判据：`tests/continuity.test.mjs` 的零点边界用例与 `tests/plugin.test.mjs` 的每日额度 429 用例通过 | `src/continuity.mjs` · `src/stream.mjs` · `tests/continuity.test.mjs` · `tests/plugin.test.mjs` |
 | 47 | **Pirten 返回 400「本会话已检测到疑似密钥或登录凭据，后续请求已自动中止」绕过 `sensitive_blocked` 恢复分支，或对已冻结会话盲目原会话重试/无限轮换** | 仅匹配“疑似真实密钥”会漏掉新会话级文案；同时必须区分请求级与会话级敏感拦截：`classifyLimit` / `classifyErrorBody` 归入 `sensitive_blocked`，`isSensitiveSessionBlock` / `isSensitiveSessionErrorBody` 仅在结构化错误字段判定会话级冻结，流/非流探针透传 `sessionBlocked`；遇到会话级冻结时先执行强脱敏并省略历史工具输出，仅当正文有变化、原会话为复用会话或已做过脱敏时轮换新上游 `alias` 重试最多 1 次，避免新建空会话盲换与无限轮换，仍失败时输出会话级诊断与可执行建议。判据：`tests/continuity.test.mjs` 的会话级正反例与 `tests/plugin.test.mjs` 的会话级敏感恢复/上限用例通过 | `src/continuity.mjs` · `src/stream.mjs` · `src/loader.mjs` · `tests/continuity.test.mjs` · `tests/plugin.test.mjs` |
 | 48 | **`x-codex-turn-metadata` 含转义中文或 emoji 时，会话别名改写后宿主报 `Header ... has invalid value` 和 `502 Bad Gateway`** | `JSON.parse()` 后再用普通 `JSON.stringify()` 会把 `\uXXXX` 还原成非 ASCII 字符，Node `Headers` 只接受 ByteString。请求头统一使用 `stringifyHeaderJson()`，把非可打印 ASCII 的 UTF-16 码元重新编码为 `\uXXXX`，emoji 代理对不能合并成单码点。正文 metadata 继续使用普通 JSON。判据：`tests/continuity.test.mjs` 的别名改写用例与 `tests/plugin.test.mjs` 的压缩标记清理用例通过 | `src/continuity.mjs` · `src/loader.mjs` · `tests/continuity.test.mjs` · `tests/plugin.test.mjs` |
+| 49 | **无人值守重启后重复开轮/重复派发、跨账号串用凭据或环境、paused 无法续跑、锁竞争或空闲克隆无限膨胀** | 多轮编排器把 campaign/轮次/槽位/`inFlight` PID/门禁/重试/替换状态原子落盘，重启从活动轮次恢复；`stop.request` 等待在途任务完成后才收尾；`paused` 保留当前活动轮、不计入完成轮数，`resume` 清门禁并继续同一轮。账号映射强制 1 对 1，每账号独立 `CODEX_HOME`/状态/清单/日志/并发额度，多账号必须各自提供 `gatewayKeyFile`（并在 Magpie 侧限定到对应 provider 账号），缺失/重复或 `isolation: "off"` 启动前拒绝；只传单 Profile，会话 owner 解析失败或远端 `accountSource` 不一致都 fail-closed。实例锁丢失会中止运行且不删新锁，回收目录用唯一所有权标记隔离。回收只删除台账登记、位于托管 `repos/` 的直接子目录；活动、排队、`paused_*`/`stopped_gracefully` 轮、`retry_wait`/未结算槽位、替换链、失败/持锁与最小保护期内仓库保留，并清理过期 `.tmp` 与空锁目录。判据：`node --test tests/quality-orchestrator.test.mjs` 全过；`cleanup --json` 的 `removedRepos` / `skippedProtected` 与 `lastCleanup` 一致 | `scripts/quality-orchestrator.mjs` · `scripts/task-runner.mjs` · `tests/quality-orchestrator.test.mjs` · README「多轮无人值守编排器」 |
 
 ---
 
@@ -126,6 +127,14 @@ npm view <包名> version
 
 # 语义测试 —— check 查「形状」，它查「语义」（free 三分支 / 三态降级 / 404 vs 401 / 流式 usage）
 node --test
+
+# 多轮无人值守：单次推进 / 守护 / 查看 / 恢复 paused / 优雅停止 / 回收空闲克隆与临时副本
+node scripts/quality-orchestrator.mjs run --campaign <dir> --config campaign.json
+node scripts/quality-orchestrator.mjs supervise --campaign <dir> --config campaign.json --max-restarts 0
+node scripts/quality-orchestrator.mjs status --campaign <dir> --json
+node scripts/quality-orchestrator.mjs resume --campaign <dir>
+node scripts/quality-orchestrator.mjs stop --campaign <dir> --reason "maintenance"
+node scripts/quality-orchestrator.mjs cleanup --campaign <dir> --json
 
 # 维护检查 —— 改了代码有没有 bump、bump 了有没有打 tag、CHANGELOG 有没有这一节
 #   六条全不报错，但后果同一个：用户永远拿不到新版。发布前必跑。
