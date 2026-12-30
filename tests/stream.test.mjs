@@ -107,6 +107,16 @@ test("非 SSE 上限错误返回可重试类型，普通错误保留状态与正
   assert.deepEqual(await result.response.json(), { error: { code: "bad_request", message: "invalid arguments" } })
 })
 
+test("非 SSE 已输出工具调用时遇到上限也不重放", async () => {
+  const output = [{ type: "function_call", call_id: "a", name: "write", arguments: "{}" }]
+  for (const payload of [{ output }, { response: { output } }]) {
+    const body = { ...payload, error: { message: "本会话累计调用已达 100 次上限" } }
+    const result = await probeNonStream(Response.json(body, { status: 400 }))
+    assert.equal(result.limit, null)
+    assert.deepEqual(await result.response.json(), body)
+  }
+})
+
 test("非 SSE 错误正文回显限制字符串且不在 error.message 时不重试", async () => {
   const echoed = Response.json({
     error: { message: "invalid field" },

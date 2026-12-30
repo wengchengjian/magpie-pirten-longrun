@@ -3,27 +3,23 @@
 
 var MODEL_ITEMS = {
   reasoning: true,
-  function_call: true,
-  custom_tool_call: true,
-  local_shell_call: true,
   web_search_call: true,
   file_search_call: true,
   mcp_call: true,
   image_generation_call: true,
   code_interpreter_call: true,
-  tool_search_call: true,
 };
 
 var CALL_OUTPUTS = {
   function_call_output: 'function_call',
   custom_tool_call_output: 'custom_tool_call',
   local_shell_call_output: 'local_shell_call',
+  shell_call_output: 'shell_call',
+  apply_patch_call_output: 'apply_patch_call',
   tool_search_output: 'tool_search_call',
 };
 
-var PAIR_CALLS = {
-  function_call: true, custom_tool_call: true, local_shell_call: true, tool_search_call: true,
-};
+var PAIR_CALLS = new Set(Object.values(CALL_OUTPUTS));
 var MEDIA_BLOCKS = { input_image: true, input_file: true, input_audio: true, input_video: true };
 var TEXT_BLOCKS = { input_text: 'text', output_text: 'text', text: 'text', refusal: 'refusal' };
 var OPAQUE_FIELDS = {
@@ -46,6 +42,7 @@ Include:
 
 Be concise, structured, and focused on helping the next LLM seamlessly continue the work.`;
 var COMPACTED_PREFIX = '[Compacted context]\n';
+var EMPTY_COMPACTION = '[Earlier context was compacted; details are not available in this transcript. Inspect the workspace for the current state.]';
 var SUMMARY_PREFIXES = [COMPACTED_PREFIX.trim(), 'Another language model started to solve this problem', 'Context handoff (full_thread_summary)'];
 var LOCAL_SUMMARY_MAX = 80000;
 var VOLATILE_DEVELOPER_TAGS = [
@@ -170,8 +167,17 @@ function message(item) {
   return object(item) && (item.type === 'message' || (!own(item, 'type') && typeof item.role === 'string'));
 }
 
-function model(item) {
-  return message(item) ? item.role === 'assistant' : object(item) && own(MODEL_ITEMS, item.type);
+export function isPairedToolCall(item) {
+  return object(item) && PAIR_CALLS.has(item.type);
+}
+
+export function isPairedToolOutput(item) {
+  return object(item) && own(CALL_OUTPUTS, item.type) && item.execution !== 'server';
+}
+
+export function isModelItem(item) {
+  if (message(item)) return item.role === 'assistant';
+  return isPairedToolCall(item) || (object(item) && own(MODEL_ITEMS, item.type));
 }
 
 function messageText(item) {
@@ -283,7 +289,8 @@ export function compactedSummary(item) {
   var text = readableText(item).trim();
   if (!SUMMARY_PREFIXES.some(function (prefix) { return text.startsWith(prefix); })) return null;
   var newline = text.indexOf('\n');
-  return newline < 0 ? '' : text.slice(newline + 1).trim();
+  var summary = newline < 0 ? '' : text.slice(newline + 1).trim();
+  return summary === EMPTY_COMPACTION ? '' : summary;
 }
 
 export function isRealUserMessage(item) {
@@ -349,6 +356,14 @@ function callId(item) {
   return null;
 }
 
+function validToolResult(item) {
+  if (item.type === 'tool_search_output') return Array.isArray(item.tools);
+  if (item.type === 'apply_patch_call_output' && item.output == null) {
+    return item.status === 'completed' || item.status === 'failed';
+  }
+  return typeof item.output === 'string' || Array.isArray(item.output);
+}
+
 function validItem(item) {
   if (!object(item)) return false;
   if (item.type === 'additional_tools') return Array.isArray(item.tools);
@@ -356,9 +371,8 @@ function validItem(item) {
   if (message(item)) {
     return ['user', 'assistant', 'system', 'developer'].indexOf(item.role) !== -1 && validContent(item.content);
   }
-  if (own(PAIR_CALLS, item.type)) return Boolean(callId(item, false));
-  if (item.type === 'tool_search_output') return Boolean(callId(item, true));
-  if (own(CALL_OUTPUTS, item.type)) return Boolean(callId(item, true)) && own(item, 'output');
+  if (isPairedToolCall(item)) return Boolean(callId(item, false));
+  if (own(CALL_OUTPUTS, item.type)) return Boolean(callId(item)) && validToolResult(item);
   if (item.type === 'reasoning') return Array.isArray(item.summary) || typeof item.encrypted_content === 'string';
   return own(MODEL_ITEMS, item.type);
 }
@@ -369,7 +383,7 @@ export function countModelTurns(input, start) {
   var count = 0;
   var wasModel = false;
   for (var i = typeof start === 'number' ? start : 0; i < input.length; i++) {
-    var isModel = model(input[i]);
+    var isModel = isModelItem(input[i]);
     if (isModel && !wasModel) count++;
     wasModel = isModel;
   }
@@ -389,20 +403,20 @@ export function redactRefs(text) {
   return text.replace(PIRTEN_REF_RE, '[redacted-reference]');
 }
 
-function cleanArchivedValue(value, depth) {
+function cleanArchivedValue(value, depth, maxDepth = MAX_ARCHIVE_DEPTH) {
   if (typeof value === 'string') return redactRefs(value);
   if (Array.isArray(value)) {
     var changed = false;
     var list = [];
     for (var i = 0; i < value.length; i++) {
-      var next = cleanArchivedValue(value[i], depth + 1);
+      var next = cleanArchivedValue(value[i], depth + 1, maxDepth);
       if (next !== value[i]) changed = true;
       list.push(next);
     }
     return changed ? list : value;
   }
   if (!object(value)) return value;
-  if (depth > MAX_ARCHIVE_DEPTH) return '[deep archive value omitted]';
+  if (depth > maxDepth) return '[deep archive value omitted]';
   if (value.type === 'encrypted_content' && own(value, 'encrypted_content')) {
     return { type: 'input_text', text: '[redacted-reference]' };
   }
@@ -415,7 +429,7 @@ function cleanArchivedValue(value, depth) {
       delete copy[key];
       continue;
     }
-    var entry = cleanArchivedValue(value[key], depth + 1);
+    var entry = cleanArchivedValue(value[key], depth + 1, maxDepth);
     if (entry !== value[key]) {
       if (!copy) copy = clone(value);
       copy[key] = entry;
@@ -517,7 +531,9 @@ export function stripVaultReferences(input) {
       }
       continue;
     }
-    var cleaned = cleanArchivedValue(item, 0);
+    // Live tool definitions need their full schema, even when stripping stale references.
+    var liveTool = isPairedToolCall(item) || isPairedToolOutput(item) || item.type === 'additional_tools';
+    var cleaned = cleanArchivedValue(item, 0, liveTool ? Infinity : MAX_ARCHIVE_DEPTH);
     if (cleaned !== item) changed = true;
     out.push(cleaned);
   }
@@ -675,7 +691,7 @@ export function expandCompactionItems(input) {
     if (object(item) && (item.type === 'compaction' || item.type === 'compaction_summary')) {
       changed = true;
       var text = redactRefs(compactionItemText(item));
-      if (!text) text = '[Earlier context was compacted; details are not available in this transcript. Inspect the workspace for the current state.]';
+      if (!text) text = EMPTY_COMPACTION;
       out.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: COMPACTED_PREFIX + text }] });
       continue;
     }
@@ -760,7 +776,7 @@ function summaryExcerptWithDiagnostics(text, limit) {
 
 function evidenceText(item, redact) {
   if (item.type === 'reasoning') return reasoningText(item);
-  if (own(PAIR_CALLS, item.type)) {
+  if (isPairedToolCall(item)) {
     var args = item.arguments !== undefined ? item.arguments : item.input !== undefined ? item.input : item.action;
     if (typeof args !== 'string') {
       args = cleanArchivedValue(args, 0);
@@ -802,7 +818,7 @@ export function buildCompactionSummary(input, rawOptions, summaryLimit) {
         lastReply = item;
         evidence.push(item);
       }
-    } else if (item.type === 'reasoning' || own(PAIR_CALLS, item.type) || own(CALL_OUTPUTS, item.type)) {
+    } else if (item.type === 'reasoning' || isPairedToolCall(item) || own(CALL_OUTPUTS, item.type)) {
       evidence.push(item);
     }
   }
@@ -958,7 +974,7 @@ export function historyRanges(input, splitCheckpoints, exchanges) {
     if (!object(item)) continue;
     // Pin the whole call group when an instruction falls between a call and its output.
     if (!pending.size) groupStart = i;
-    if (own(PAIR_CALLS, item.type)) pending.add(callId(item));
+    if (isPairedToolCall(item)) pending.add(callId(item));
     if (own(CALL_OUTPUTS, item.type)) pending.delete(callId(item));
     var agentsKey = agentsInstructionKey(item);
     var preserveAgents = agentsKey !== null && !seenAgents[agentsKey];
@@ -1018,7 +1034,7 @@ export function foldResponsesInput(input, rawOptions) {
     var preserved = recentExchanges(output);
     for (i = 0; i < stop; i++) {
       if (preserved.has(i)) continue;
-      if (!model(output[i]) && !own(CALL_OUTPUTS, output[i].type)) continue;
+      if (!isModelItem(output[i]) && !own(CALL_OUTPUTS, output[i].type)) continue;
       output[i] = checkpoint([output[i]], { sourceId: 'c' + (priorCheckpoints + 1) + ':' + i });
       foldedItems++;
     }
@@ -1045,7 +1061,7 @@ export function completeToolPairs(input, safe) {
     if (!object(item)) return false;
     if (safe) safe[i] = pendingCount === 0;
     if (item.execution === 'server' && (item.type === 'tool_search_call' || item.type === 'tool_search_output')) continue;
-    if (own(PAIR_CALLS, item.type)) {
+    if (isPairedToolCall(item)) {
       var id = callId(item);
       if (!id || own(seen, id)) return false;
       seen[id] = true;
@@ -1054,8 +1070,7 @@ export function completeToolPairs(input, safe) {
     } else if (own(CALL_OUTPUTS, item.type)) {
       var outputId = callId(item);
       if (!outputId || pending[outputId] !== CALL_OUTPUTS[item.type]) return false;
-      if (item.type === 'tool_search_output' ? !Array.isArray(item.tools)
-        : typeof item.output !== 'string' && !Array.isArray(item.output)) return false;
+      if (!validToolResult(item)) return false;
       delete pending[outputId];
       pendingCount--;
     }
@@ -1067,7 +1082,7 @@ export function completeToolPairs(input, safe) {
 export function safeFoldCut(input, keep) {
   var safe = [];
   if (!completeToolPairs(input, safe) || !input.every(validItem)) return null;
-  var flags = input.map(model);
+  var flags = input.map(isModelItem);
   var suffixTurns = [];
   suffixTurns[input.length] = 0;
   for (var i = input.length - 1; i >= 0; i--) {
