@@ -27,7 +27,10 @@ import { DEFAULT_OPTIONS } from "../src/options.mjs"
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
 import { isSafetyPolicyBlock } from "../src/continuity.mjs"
 import { proxyEnvFor, resolveProxyEnv } from "../src/proxy.mjs"
-import { checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, parseFinishedAtMs, resolveAllPirtenAuthTokens, resolvePirtenAuthToken, resolveProfileForKey } from "./pirten-quality.mjs"
+import {
+  checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, parseFinishedAtMs,
+  resolveAllPirtenAuthTokens, resolvePirtenAuthToken, resolveProfileForKey, resolveProfileForSession,
+} from "./pirten-quality.mjs"
 import { findCodexSessionFiles, inspectCodexSessionFile, inspectSessionRows, REGRESSION_OUTPUT, RESUME_FIX } from "./quality-slices.mjs"
 
 export { resolveProxyEnv } from "../src/proxy.mjs"
@@ -2716,14 +2719,18 @@ export function createRemoteQualityInspector({
   authTokenFiles = [],
   browserProfile = "",
   allAccounts = false,
+  pluginOptionsFile = "",
+  stateDir = "",
   timeoutMs = DEFAULT_REMOTE_QUALITY_TIMEOUT_MS,
   now = Date.now,
   resolveAuth = resolvePirtenAuthToken,
   resolveAllAuth = resolveAllPirtenAuthTokens,
+  resolveSessionProfile = resolveProfileForSession,
   check = checkRemoteQuality,
   onLog = () => {},
 } = {}) {
   let cachedAuth = null
+  const cachedAuthByProfile = new Map()
   let cachedAuths = null
   const useMulti = Boolean(allAccounts || (Array.isArray(authTokenFiles) && authTokenFiles.length > 1))
   const authUsable = (auth) => Boolean(auth?.token) && (!auth.exp || auth.exp * 1000 > now() + 5_000)
@@ -2764,12 +2771,33 @@ export function createRemoteQualityInspector({
         ? `invalid session completion time: ${finishedAt}`
         : "session completion time unavailable for remote quality match")
     }
+    let effectiveProfile = browserProfile
+    if (!useMulti && !effectiveProfile && !authTokenFile && !(Array.isArray(authTokenFiles) && authTokenFiles.length)
+      && !env?.PIRTEN_AUTH_TOKEN && sessionId && typeof resolveSessionProfile === "function") {
+      try {
+        const hit = resolveSessionProfile(sessionId, { pluginOptionsFile, stateDir, env })
+        if (hit?.profile) effectiveProfile = hit.profile
+      } catch {}
+    }
+    let activeAuth = cachedAuth
     if (useMulti) {
       if (!Array.isArray(cachedAuths) || !cachedAuths.length || cachedAuths.some((item) => !authUsable(item))) {
         cachedAuths = null
         try {
-          cachedAuths = resolveAllAuth({ authTokenFile, authTokenFiles, browserProfile, allAccounts, env, now: now() })
+          cachedAuths = resolveAllAuth({ authTokenFile, authTokenFiles, browserProfile: effectiveProfile, allAccounts, env, now: now() })
           onLog(`[task-runner] remote Pirten quality auth (${cachedAuths.length} account(s)): ${cachedAuths.map((a) => a.source).join(", ")}`)
+        } catch (error) {
+          return failure("error", String(error?.message || error))
+        }
+      }
+    } else if (effectiveProfile && effectiveProfile !== browserProfile) {
+      activeAuth = cachedAuthByProfile.get(effectiveProfile) || null
+      if (!authUsable(activeAuth)) {
+        cachedAuthByProfile.delete(effectiveProfile)
+        try {
+          activeAuth = resolveAuth({ authTokenFile, browserProfile: effectiveProfile, env })
+          cachedAuthByProfile.set(effectiveProfile, activeAuth)
+          onLog(`[task-runner] remote Pirten quality auth (session-bound): ${activeAuth.source} (expires ${activeAuth.expiresAt || "unknown"})`)
         } catch (error) {
           return failure("error", String(error?.message || error))
         }
@@ -2777,7 +2805,8 @@ export function createRemoteQualityInspector({
     } else if (!authUsable(cachedAuth)) {
       cachedAuth = null
       try {
-        cachedAuth = resolveAuth({ authTokenFile, ...(browserProfile ? { browserProfile } : {}), env })
+        cachedAuth = resolveAuth({ authTokenFile, ...(effectiveProfile ? { browserProfile: effectiveProfile } : {}), env })
+        activeAuth = cachedAuth
         onLog(`[task-runner] remote Pirten quality auth: ${cachedAuth.source} (expires ${cachedAuth.expiresAt || "unknown"})`)
       } catch (error) {
         return failure("error", String(error?.message || error))
@@ -2789,13 +2818,14 @@ export function createRemoteQualityInspector({
       model: task.model,
       timeoutMs,
       deadlineMs,
-      ...(useMulti ? { resolvedAuths: cachedAuths, allAccounts, authTokenFiles } : { resolvedAuth: cachedAuth }),
+      ...(useMulti ? { resolvedAuths: cachedAuths, allAccounts, authTokenFiles } : { resolvedAuth: activeAuth }),
       authTokenFile,
-      ...(browserProfile ? { browserProfile } : {}),
+      ...(effectiveProfile ? { browserProfile: effectiveProfile } : {}),
       env,
     })
     if (!result?.ok && /authentication|unauthorized|expired|\b401\b|\b403\b|no Pirten auth_token/i.test((result?.reasons || []).join(" "))) {
-      cachedAuth = null
+      if (effectiveProfile && effectiveProfile !== browserProfile) cachedAuthByProfile.delete(effectiveProfile)
+      else cachedAuth = null
       cachedAuths = null
     }
     return result
@@ -3195,6 +3225,7 @@ async function main() {
         authTokenFiles: opts.authTokenFiles || [],
         browserProfile: resolvedBrowserProfile,
         allAccounts: Boolean(opts.allAccounts),
+        pluginOptionsFile: opts.pluginOptionsFile || "",
         timeoutMs: opts.remoteQualityTimeoutMs,
         onLog: log,
       })

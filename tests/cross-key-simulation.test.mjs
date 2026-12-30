@@ -4,6 +4,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { MagpiePirtenLongRunPlugin } from "../index.mjs"
+import { correlateUsageWithProfileRecords, parseUsageRequestsByKey } from "../src/account-binding.mjs"
+import { loadAccountProfilesOption, resolveProfileForKey, resolveProfileForSession } from "../scripts/pirten-quality.mjs"
+import { createRemoteQualityInspector } from "../scripts/task-runner.mjs"
+import { run as runQualityRepair } from "../scripts/quality-repair.mjs"
 
 const RESPONSES_URL = "https://free.pirten.com/v1/responses"
 const COMPACT_URL = "https://free.pirten.com/v1/responses/compact"
@@ -93,7 +97,8 @@ async function withOfflineSimulation(options, run) {
 
   try {
     const createGateway = async (pluginOptions = options) => {
-      const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir, ...pluginOptions })
+      const mergedOptions = { autoDiscoverAccountProfiles: null, ...pluginOptions }
+      const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir, ...mergedOptions })
       const loaders = new Map()
       const loadAccount = async (key) => {
         if (!loaders.has(key)) {
@@ -620,5 +625,342 @@ test("离线模拟 7: 4 账号完整 1 对 1 并发多任务隔离演练（各�
     }
     // Upstream request count must still be exactly 12 (zero cross-key leakage across all 12 pairs)
     assert.equal(upstreamLog.length, 12)
+  })
+})
+
+/**
+ * Mirrors Magpie Go gateway's resetsIn + retryAfterSaid + LimitNotice.live
+ * (from internal/gateway/routing.go & internal/gateway/limit_notice.go)
+ * so smoke tests prove Magpie itself will expire the 429 notice at Beijing 00:00.
+ */
+function simulateMagpieLimitNotice(status, headers, rawBody, nowMs) {
+  let resetSecondsFromBody = 0
+  try {
+    const parsed = JSON.parse(rawBody)
+    // In Go, `var e struct { Error said; said }` FAILS json.Unmarshal if `error` is a string!
+    if (typeof parsed?.error === "string") {
+      throw new Error("Go json.Unmarshal fails when error is a string instead of struct")
+    }
+    for (const candidate of [parsed?.error, parsed?.response?.error, parsed]) {
+      if (!candidate || typeof candidate !== "object") continue
+      if (Number.isFinite(candidate.resets_at) && candidate.resets_at * 1000 > nowMs) {
+        resetSecondsFromBody = Math.max(resetSecondsFromBody, candidate.resets_at - nowMs / 1000)
+      } else if (Number.isFinite(candidate.resets_in_seconds) && candidate.resets_in_seconds > 0) {
+        resetSecondsFromBody = Math.max(resetSecondsFromBody, candidate.resets_in_seconds)
+      }
+    }
+  } catch {
+    // non-JSON or Go-incompatible JSON error shape -> resetsIn returns 0
+  }
+  let resetSecondsFromHeader = 0
+  const retryAfter = Number(headers.get("retry-after"))
+  if (Number.isFinite(retryAfter) && retryAfter > 0) resetSecondsFromHeader = retryAfter
+  const waitSec = Math.max(resetSecondsFromBody, resetSecondsFromHeader)
+  const untilMs = waitSec > 0 ? nowMs + waitSec * 1000 : 0
+  return {
+    status,
+    atMs: nowMs,
+    untilMs,
+    liveAt: (checkMs) => (untilMs > 0 ? checkMs < untilMs : (checkMs - nowMs) < 30 * 24 * 3600 * 1000),
+  }
+}
+
+test("离线冒烟 8: Pirten 429 每日额度用尽（JSON对象/字符串error/纯文本/SSE流）均对齐北京时间 0 点重置，跨零点自动解除且绝不跨 key", async (t) => {
+  const fixedNowMs = Date.parse("2026-12-30T15:15:12+08:00")
+  const expectedMidnightMs = Date.parse("2026-12-31T00:00:00+08:00")
+  const expectedMidnightSec = Math.floor(expectedMidnightMs / 1000)
+  t.mock.timers.enable({ apis: ["Date"], now: fixedNowMs })
+
+  const { keys, accountProfiles, verifyBrowserProfileAuth } = fourAccountFixture()
+  const [keyA, keyB] = keys
+  const pirten429Msg = "你今日的免费额度已用完，北京时间零点恢复"
+
+  await withOfflineSimulation({ accountProfiles, verifyBrowserProfileAuth }, async ({
+    createGateway, setUpstreamHandler, upstreamCountFor,
+  }) => {
+    const gw = await createGateway()
+    await gw.loadAccount(keyA)
+    await gw.loadAccount(keyB)
+
+    // Bind session to Key A first
+    const init = await gw.sendToKey(keyA, [{ role: "user", content: "bind session" }], { "x-magpie-session": "quota-midnight-smoke" })
+    assert.equal(init.status, 200)
+
+    const cases = [
+      {
+        name: "JSON error object (no Retry-After)",
+        makeResp: () => new Response(JSON.stringify({ error: { message: pirten429Msg } }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        }),
+        expectBodyResetsAt: true,
+        expectHeaderRetryAfter: true,
+      },
+      {
+        name: "JSON string error (normalized for Go json.Unmarshal)",
+        makeResp: () => new Response(JSON.stringify({ error: pirten429Msg }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        }),
+        expectBodyResetsAt: true,
+        expectHeaderRetryAfter: true,
+      },
+      {
+        name: "Plain text 429",
+        makeResp: () => new Response(pirten429Msg, {
+          status: 429,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        }),
+        expectBodyResetsAt: false,
+        expectHeaderRetryAfter: true,
+      },
+      {
+        name: "SSE 429 error frame",
+        makeResp: () => new Response(
+          `event: error\ndata: ${JSON.stringify({ type: "error", error: { message: pirten429Msg } })}\n\n`,
+          { status: 429, headers: { "content-type": "text/event-stream; charset=utf-8" } },
+        ),
+        expectBodyResetsAt: true,
+        expectHeaderRetryAfter: true,
+      },
+    ]
+
+    for (const tc of cases) {
+      setUpstreamHandler(async ({ key }) => {
+        if (key === keyA) return tc.makeResp()
+        return Response.json({ status: "completed", output: [] })
+      })
+
+      // Route through failover simulator: Key A gets 429, Key B MUST be blocked with 400 (zero cross-key)
+      const result = await gw.routeWithFailover(
+        [keyA, keyB],
+        [{ role: "user", content: `case: ${tc.name}` }],
+        { "x-magpie-session": "quota-midnight-smoke" },
+      )
+      assert.equal(result.attempts[0].status, 429, `${tc.name}: first attempt must be 429`)
+      assert.equal(result.attempts[1].status, 400, `${tc.name}: failover to Key B must be blocked with 400`)
+      assert.equal(upstreamCountFor(keyB), 0, `${tc.name}: Key B must receive 0 upstream requests`)
+
+      // Inspect exact 429 response returned to Magpie gateway from Key A
+      const direct429 = await gw.sendToKey(
+        keyA,
+        [{ role: "user", content: `inspect: ${tc.name}` }],
+        { "x-magpie-session": "quota-midnight-smoke" },
+      )
+      assert.equal(direct429.status, 429, tc.name)
+      const rawBody = await direct429.text()
+
+      if (tc.expectHeaderRetryAfter) {
+        const ra = Number(direct429.headers.get("retry-after"))
+        const expectedSec = Math.ceil((expectedMidnightMs - fixedNowMs) / 1000)
+        assert.equal(ra, expectedSec, `${tc.name}: Retry-After must count down to Beijing 00:00`)
+      }
+      if (tc.expectBodyResetsAt) {
+        const jsonPart = rawBody.includes("data: ") ? rawBody.match(/^data:\s*(\{.*\})$/m)?.[1] || "" : rawBody
+        const parsed = JSON.parse(jsonPart)
+        assert.equal(parsed.error?.resets_at, expectedMidnightSec, `${tc.name}: body resets_at must equal Beijing 00:00`)
+      }
+
+      const bodyForGo = rawBody.includes("data: ") ? (rawBody.match(/^data:\s*(\{.*\})$/m)?.[1] || rawBody) : rawBody
+      const notice = simulateMagpieLimitNotice(429, direct429.headers, bodyForGo, fixedNowMs)
+      assert.ok(Math.abs(notice.untilMs - expectedMidnightMs) <= 1000, `${tc.name}: Magpie notice.until must be Beijing 00:00`)
+      assert.equal(notice.liveAt(expectedMidnightMs - 1000), true, `${tc.name}: still resting at 23:59:59+08:00`)
+      assert.equal(notice.liveAt(expectedMidnightMs + 1000), false, `${tc.name}: MUST reset automatically at 00:00:01+08:00`)
+    }
+
+    // Ordinary non-daily 429 must NOT be stamped with Beijing midnight resets_at or Retry-After
+    setUpstreamHandler(async () => new Response(JSON.stringify({ error: { message: "rate limited, slow down" } }), {
+      status: 429,
+      headers: { "content-type": "application/json" },
+    }))
+    const plain429 = await gw.sendToKey(
+      keyA,
+      [{ role: "user", content: "ordinary 429" }],
+      { "x-magpie-session": "quota-midnight-smoke" },
+    )
+    assert.equal(plain429.status, 429)
+    assert.equal(plain429.headers.get("retry-after"), null)
+    assert.equal((await plain429.json()).error?.resets_at, undefined)
+  })
+})
+
+test("离线冒烟 9: 免手填自动 1 对 1 绑定（高置信度时间线对齐 + 持久化缓存 + 重启 0 网络 + 全新 0 记录 key 绝不瞎猜）", async () => {
+  const { keys, verifyBrowserProfileAuth } = fourAccountFixture()
+  const [keyA, keyB, keyC, keyD] = keys
+  const brandNewKey = "sk-test-sim-acct-e005"
+
+  // Build realistic usage CSV & profile quality timestamps for keys A..D (brandNewKey has 0 history)
+  const baseMs = Date.parse("2026-12-30T10:00:00+08:00")
+  const usageCsv = [
+    "time,duration_ms,status,provider,provider_account",
+    `${new Date(baseMs + 0).toISOString()},2000,200,pirten-longrun,API key …a001`,
+    `${new Date(baseMs + 60_000).toISOString()},2000,200,pirten-longrun,API key …b002`,
+    `${new Date(baseMs + 120_000).toISOString()},2000,200,pirten-longrun,API key …c003`,
+    `${new Date(baseMs + 180_000).toISOString()},2000,200,pirten-longrun,API key …d004`,
+  ].join("\n")
+  const reqsByKey = parseUsageRequestsByKey(usageCsv)
+  const correlated = correlateUsageWithProfileRecords({
+    reqsByKey,
+    profileRecords: [
+      { profile: "Chrome/Default", userId: "10001", timestamps: [baseMs + 2500] },
+      { profile: "Chrome/Profile 2", userId: "10002", timestamps: [baseMs + 62_500] },
+      { profile: "Chrome/Profile 3", userId: "10003", timestamps: [baseMs + 122_500] },
+      { profile: "Chrome/Profile 4", userId: "10004", timestamps: [baseMs + 182_500] },
+    ],
+  })
+  assert.deepEqual(correlated.profiles, {
+    a001: "Chrome/Default",
+    b002: "Chrome/Profile 2",
+    c003: "Chrome/Profile 3",
+    d004: "Chrome/Profile 4",
+  })
+
+  let discoverCalls = 0
+  const autoDiscoverAccountProfiles = async () => {
+    discoverCalls++
+    return correlated
+  }
+
+  // Note: NO manual accountProfiles passed!
+  await withOfflineSimulation({
+    verifyBrowserProfileAuth,
+    autoDiscoverAccountProfiles,
+  }, async ({ stateDir, createGateway, upstreamCountFor }) => {
+    const gw = await createGateway()
+    for (const k of keys) await gw.loadAccount(k)
+
+    // All 4 keys auto-bind without manual accountProfiles
+    for (let i = 0; i < keys.length; i++) {
+      const res = await gw.sendToKey(keys[i], [{ role: "user", content: `auto ${i}` }], { "x-magpie-session": `auto-s-${i}` })
+      assert.equal(res.status, 200)
+    }
+    assert.equal(discoverCalls, 1, "All 4 keys should be satisfied by a single auto-discovery pass")
+
+    // Verify account-bindings.json persisted cleanly without raw keys or JWTs
+    const rawBindings = await readFile(join(stateDir, "account-bindings.json"), "utf8")
+    assert.ok(!rawBindings.includes("sk-test-sim-acct-"), "must never write raw API keys")
+    assert.ok(rawBindings.includes("Chrome/Profile 2"))
+
+    // Cross-key is still strictly blocked after auto-binding
+    const cross = await gw.sendToKey(keyB, [{ role: "user", content: "cross" }], { "x-magpie-session": "auto-s-0" })
+    assert.equal(cross.status, 400)
+    assert.equal(upstreamCountFor(keyB), 1)
+
+    // After plugin restart, bindings load from disk with ZERO new discovery calls!
+    const gwRestarted = await createGateway({
+      verifyBrowserProfileAuth,
+      autoDiscoverAccountProfiles,
+    })
+    const callsBeforeRestart = discoverCalls
+    const rAfterRestart = await gwRestarted.sendToKey(keyC, [{ role: "user", content: "after restart" }], { "x-magpie-session": "auto-s-2" })
+    assert.equal(rAfterRestart.status, 200)
+    assert.equal(discoverCalls, callsBeforeRestart, "Restarted plugin must reuse cached account-bindings.json without network discovery")
+
+    // Brand-new key with 0 usage history MUST NOT be guessed -> strictly 400 blocked!
+    const rNew = await gwRestarted.sendToKey(brandNewKey, [{ role: "user", content: "brand new key" }], { "x-magpie-session": "auto-s-new" })
+    assert.equal(rNew.status, 400)
+    assert.match((await rNew.json()).error.message, /尚未映射浏览器 Profile/)
+    assert.equal(upstreamCountFor(brandNewKey), 0)
+
+    // Manual accountProfiles always takes highest priority over cached auto-binding
+    const gwManual = await createGateway({
+      accountProfiles: {
+        a001: "Chrome/Profile 4",
+        d004: "Chrome/Default",
+      },
+      verifyBrowserProfileAuth,
+      autoDiscoverAccountProfiles: null,
+    })
+    const rManual = await gwManual.sendToKey(keyA, [{ role: "user", content: "manual override" }], { "x-magpie-session": "manual-s-1" })
+    assert.equal(rManual.status, 200)
+    assert.equal(keyD, keys[3])
+  })
+})
+
+test("离线冒烟 10: 质量接口闭环（pirten-quality / task-runner / quality-repair 自动读 account-bindings.json 并按 sessions.json 精准选 Profile）", async () => {
+  const { keys, verifyBrowserProfileAuth } = fourAccountFixture()
+  const [keyA, , keyC] = keys
+
+  const autoDiscovered = {
+    profiles: {
+      a001: "Chrome/Default",
+      b002: "Chrome/Profile 2",
+      c003: "Chrome/Profile 3",
+      d004: "Chrome/Profile 4",
+    },
+    metaByKey: {
+      a001: { userId: "10001", hits: 10 },
+      b002: { userId: "10002", hits: 10 },
+      c003: { userId: "10003", hits: 10 },
+      d004: { userId: "10004", hits: 10 },
+    },
+  }
+
+  await withOfflineSimulation({
+    verifyBrowserProfileAuth,
+    autoDiscoverAccountProfiles: async () => autoDiscovered,
+  }, async ({ stateDir, createGateway }) => {
+    const gw = await createGateway()
+    await gw.loadAccount(keyA)
+    await gw.loadAccount(keyC)
+
+    // Route session-A on Key A and session-C on Key C (auto-binds & persists both sessions.json and account-bindings.json)
+    assert.equal((await gw.sendToKey(keyA, [{ role: "user", content: "task A" }], { "x-magpie-session": "sess-qual-a", "session-id": "sess-qual-a" })).status, 200)
+    assert.equal((await gw.sendToKey(keyC, [{ role: "user", content: "task C" }], { "x-magpie-session": "sess-qual-c", "session-id": "sess-qual-c" })).status, 200)
+
+    const env = { ...process.env, MAGPIE_PIRTEN_LONGRUN_DIR: stateDir }
+
+    // 1. pirten-quality reads auto-bound account-bindings.json without manual plugins.json
+    const loaded = loadAccountProfilesOption({ stateDir, env })
+    assert.equal(loaded.a001, "Chrome/Default")
+    assert.equal(loaded.c003, "Chrome/Profile 3")
+    assert.equal(resolveProfileForKey("c003", { stateDir, env }).profile, "Chrome/Profile 3")
+
+    // 2. resolveProfileForSession maps sessionId -> sessions.json owner -> exact Chrome Profile
+    const boundA = resolveProfileForSession("sess-qual-a", { stateDir, env })
+    const boundC = resolveProfileForSession("sess-qual-c", { stateDir, env })
+    assert.equal(boundA?.profile, "Chrome/Default")
+    assert.equal(boundC?.profile, "Chrome/Profile 3")
+    assert.equal(resolveProfileForSession("unknown-session-id", { stateDir, env }), null)
+
+    // 3. task-runner createRemoteQualityInspector automatically picks each session's exact Chrome Profile
+    const checkedProfiles = []
+    const inspector = createRemoteQualityInspector({
+      env,
+      stateDir,
+      resolveAuth: ({ browserProfile }) => ({
+        token: `jwt-for-${browserProfile}`,
+        source: `browser:${browserProfile}`,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      }),
+      check: async ({ sessionId, browserProfile, resolvedAuth }) => {
+        checkedProfiles.push({ sessionId, browserProfile, source: resolvedAuth?.source })
+        return { ok: true, applicable: true, status: "passed", verdict: "pass", sessionId }
+      },
+    })
+    const finishedAt = new Date().toISOString()
+    await inspector({ sessionId: "sess-qual-a", task: { model: "pirten-longrun/gpt-6.3-astra" }, quality: { finishedAt } })
+    await inspector({ sessionId: "sess-qual-c", task: { model: "pirten-longrun/gpt-6.3-astra" }, quality: { finishedAt } })
+    assert.deepEqual(checkedProfiles, [
+      { sessionId: "sess-qual-a", browserProfile: "Chrome/Default", source: "browser:Chrome/Default" },
+      { sessionId: "sess-qual-c", browserProfile: "Chrome/Profile 3", source: "browser:Chrome/Profile 3" },
+    ])
+
+    // 4. quality-repair resolves --key and --session automatically to exact Chrome Profile
+    const repairProfiles = []
+    await runQualityRepair(["--key", "c003", "--json"], { stdout: () => {} }, {
+      env,
+      fetchQuality: async (opts) => { repairProfiles.push({ mode: "key", profile: opts.browserProfile }); return [] },
+      scanRollouts: () => [],
+    })
+    await runQualityRepair(["--session", "sess-qual-a", "--json"], { stdout: () => {} }, {
+      env,
+      fetchQuality: async (opts) => { repairProfiles.push({ mode: "session", profile: opts.browserProfile }); return [] },
+      scanRollouts: () => [],
+    })
+    assert.deepEqual(repairProfiles, [
+      { mode: "key", profile: "Chrome/Profile 3" },
+      { mode: "session", profile: "Chrome/Default" },
+    ])
   })
 })

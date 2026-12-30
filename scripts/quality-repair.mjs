@@ -37,7 +37,7 @@ import {
   summarizeClaudeLikeRollout,
   SUPPORTED_CLIENTS,
 } from "../src/agent-sessions.mjs"
-import { fetchQuality } from "./pirten-quality.mjs"
+import { fetchQuality, resolveProfileForKey, resolveProfileForSession } from "./pirten-quality.mjs"
 import { assistantTurnRows, contentText, isMeaningfulUser, isRealUser, toolPairing } from "./quality-slices.mjs"
 
 export { isPirtenModelRef }
@@ -323,6 +323,7 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     authTokenFile: env.PIRTEN_AUTH_TOKEN_FILE || "",
     authTokenFiles: [],
     browserProfile: env.PIRTEN_BROWSER_PROFILE || "",
+    accountKey: "",
     allAccounts: false,
     sessionsDir: locations.codex,
     claudeHome: locations.claude,
@@ -387,6 +388,7 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
         break
       }
       case "--browser-profile": opts.browserProfile = next().trim(); break
+      case "--key": opts.accountKey = next().trim(); break
       case "--all-accounts": opts.allAccounts = true; break
       case "--plugin-options-file": opts.pluginOptionsFile = resolve(next()); break
       case "--codex-home":
@@ -1388,6 +1390,19 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   }
   const defaults = loadPluginOptionsForRun(argv, deps, env)
   const opts = parseArgs(argv, defaults, env)
+  if (opts.accountKey) {
+    opts.browserProfile = resolveProfileForKey(opts.accountKey, {
+      pluginOptionsFile: opts.pluginOptionsFile || "",
+      env,
+    }).profile
+  } else if (opts.session && !opts.browserProfile && !opts.allAccounts && !opts.authTokenFile
+    && !(opts.authTokenFiles && opts.authTokenFiles.length) && !opts.authToken) {
+    const sessionBound = resolveProfileForSession(opts.session, {
+      pluginOptionsFile: opts.pluginOptionsFile || "",
+      env,
+    })
+    if (sessionBound?.profile) opts.browserProfile = sessionBound.profile
+  }
   const statePath = statePathFor(opts)
   const scan = deps.scanRollouts || scanRollouts
   const loadQuality = deps.fetchQuality || fetchQuality

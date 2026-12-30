@@ -16,9 +16,11 @@ import { homedir } from "node:os"
 import { basename, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
+import { createBindingCache, mergeEffectiveProfiles } from "../src/account-binding.mjs"
 import { contentText, isPirtenModelRef, isRealUser } from "../src/agent-sessions.mjs"
 import { detectBrowserUserAgent, readAllBrowserAuthTokens, readBrowserAuthToken } from "../src/browser-local-storage.mjs"
-import { normalizeAccountKeyId, normalizeAccountProfiles } from "../src/options.mjs"
+import { createAliasStore, defaultStateDir } from "../src/continuity.mjs"
+import { matchAccountProfile, normalizeAccountKeyId, normalizeAccountProfiles } from "../src/options.mjs"
 import { resolveProxyEnv } from "../src/proxy.mjs"
 import { codexRolloutFiles, findCodexSessionFiles, inspectSessionRows, parseJsonLines, sessionIdFor } from "./quality-slices.mjs"
 
@@ -72,30 +74,38 @@ function extractPluginOptionsFromJson(raw) {
   return {}
 }
 
-export function loadAccountProfilesOption({ pluginOptionsFile = "", env = process.env } = {}) {
+export function loadAccountProfilesOption({ pluginOptionsFile = "", stateDir = "", env = process.env } = {}) {
+  const autoDir = String(stateDir || env.MAGPIE_PIRTEN_LONGRUN_DIR || "").trim() || defaultStateDir()
+  const autoProfiles = createBindingCache({ stateDir: autoDir, persist: false }).getProfiles()
   const explicit = String(pluginOptionsFile || env.MAGPIE_PLUGINS_FILE || "").trim()
+  let manualProfiles = {}
   if (explicit) {
     const parsed = JSON.parse(readFileSync(explicit, "utf8"))
-    return normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
+    manualProfiles = normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
+    return mergeEffectiveProfiles(autoProfiles, manualProfiles)
   }
   const data = runMagpieSync(["data"], { env, timeout: 5_000 })
-  if (data.status !== 0 || !data.stdout) return {}
-  for (const line of String(data.stdout).split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    const candidate = trimmed.endsWith("plugins.json") ? trimmed : join(trimmed, "plugins.json")
-    if (!existsSync(candidate)) continue
-    try {
-      const parsed = JSON.parse(readFileSync(candidate, "utf8"))
-      return normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
-    } catch {}
+  if (data.status === 0 && data.stdout) {
+    for (const line of String(data.stdout).split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      const candidate = trimmed.endsWith("plugins.json") ? trimmed : join(trimmed, "plugins.json")
+      if (!existsSync(candidate)) continue
+      try {
+        const parsed = JSON.parse(readFileSync(candidate, "utf8"))
+        manualProfiles = normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
+        break
+      } catch {}
+    }
   }
-  return {}
+  return mergeEffectiveProfiles(autoProfiles, manualProfiles)
 }
 
-export function resolveProfileForKey(keySuffix, { accountProfiles = null, pluginOptionsFile = "", env = process.env } = {}) {
+export function resolveProfileForKey(keySuffix, { accountProfiles = null, pluginOptionsFile = "", stateDir = "", env = process.env } = {}) {
   const normalizedKey = normalizeAccountKeyId(keySuffix, "--key")
-  const map = accountProfiles ? normalizeAccountProfiles(accountProfiles, "accountProfiles") : loadAccountProfilesOption({ pluginOptionsFile, env })
+  const map = accountProfiles
+    ? normalizeAccountProfiles(accountProfiles, "accountProfiles")
+    : loadAccountProfilesOption({ pluginOptionsFile, stateDir, env })
   if (map[normalizedKey]) return { key: normalizedKey, profile: map[normalizedKey] }
   const matched = Object.entries(map).filter(([id]) => id.endsWith(normalizedKey) || normalizedKey.endsWith(id))
   if (matched.length === 1) return { key: matched[0][0], profile: matched[0][1] }
@@ -103,9 +113,46 @@ export function resolveProfileForKey(keySuffix, { accountProfiles = null, plugin
     throw new Error(`key "${keySuffix}" matched multiple accountProfiles entries: ${matched.map(([id]) => id).join(", ")}`)
   }
   throw new Error(
-    `key "${normalizedKey}" has no mapped browser profile in accountProfiles; ` +
+    `key "${normalizedKey}" has no mapped browser profile in accountProfiles or auto-binding cache; ` +
     `configure accountProfiles in Magpie plugin options or run "npm run pirten-quality -- --map-accounts"`,
   )
+}
+
+export function resolveProfileForSession(sessionId, {
+  stateDir = "",
+  accountProfiles = null,
+  pluginOptionsFile = "",
+  env = process.env,
+} = {}) {
+  const sid = String(sessionId || "").trim()
+  if (!sid) return null
+  const dir = String(stateDir || env.MAGPIE_PIRTEN_LONGRUN_DIR || "").trim() || defaultStateDir()
+  let owner = null
+  try {
+    const store = createAliasStore({ stateDir: dir, persist: true })
+    owner = store.ownerOf?.(sid) || null
+  } catch {
+    owner = null
+  }
+  if (!owner) return null
+  let map = {}
+  try {
+    map = accountProfiles
+      ? normalizeAccountProfiles(accountProfiles, "accountProfiles")
+      : loadAccountProfilesOption({ pluginOptionsFile, stateDir: dir, env })
+  } catch {
+    return null
+  }
+  if (!Object.keys(map).length) return null
+  const hintRaw = String(owner.keyHint || "").replace(/^(?:\u2026|\.{2,})/, "").trim()
+  const matched = matchAccountProfile(hintRaw, owner.accountKey, map)
+  if (!matched || matched.conflict) return null
+  return {
+    sessionId: sid,
+    key: matched.id,
+    keyHint: owner.keyHint || "",
+    profile: matched.profile,
+  }
 }
 
 export function correlateAccountsFromUsage({ accounts = [], usageCsv = "", records = [], toleranceMs = 5_000 } = {}) {
@@ -1347,6 +1394,13 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
       env: process.env,
     })
     browserProfile = resolved.profile
+  } else if (opts.session && !browserProfile && !opts.allAccounts && !opts.authTokenFile
+    && !(opts.authTokenFiles && opts.authTokenFiles.length) && !process.env.PIRTEN_AUTH_TOKEN) {
+    const sessionBound = resolveProfileForSession(opts.session, {
+      pluginOptionsFile: opts.pluginOptionsFile,
+      env: process.env,
+    })
+    if (sessionBound?.profile) browserProfile = sessionBound.profile
   }
   const requestOptions = {
     qualityApi: opts.api,

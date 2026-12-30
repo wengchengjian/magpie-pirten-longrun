@@ -13,6 +13,9 @@ import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPr
 import {
   bindingIdentities, identityKey, rewriteRequestForAlias, sessionHash,
 } from "./continuity.mjs"
+import {
+  createBindingCache, discoverAccountBindings, mergeEffectiveProfiles,
+} from "./account-binding.mjs"
 import { keyDisplayHint, matchAccountProfile, normalizeOptions, parseCompactionModel } from "./options.mjs"
 import { readBrowserAuthToken } from "./browser-local-storage.mjs"
 import { createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
@@ -553,9 +556,26 @@ export function createLoader({ store, options = {} } = {}) {
   const profileAuthCache = new Map()
   const webAccountOwners = new Map()
   const PROFILE_CHECK_TTL_MS = 60_000
+  const AUTO_DISCOVER_COOLDOWN_MS = Number(options.autoDiscoverCooldownMs) > 0
+    ? Number(options.autoDiscoverCooldownMs)
+    : 60_000
+  const bindingCache = createBindingCache({ stateDir: store.dir, persist: Boolean(store.file) })
+  const autoDiscoverAccountProfiles = options.autoDiscoverAccountProfiles === false
+    || options.autoDiscoverAccountProfiles === null
+    ? null
+    : typeof options.autoDiscoverAccountProfiles === "function"
+      ? options.autoDiscoverAccountProfiles
+      : (params) => discoverAccountBindings(params)
+  let inFlightDiscovery = null
+  const failedDiscoveryByKey = new Map()
   const verifyBrowserProfileAuth = typeof options.verifyBrowserProfileAuth === "function"
     ? options.verifyBrowserProfileAuth
     : (profile) => readBrowserAuthToken({ browserProfile: profile })
+
+  const effectiveAccountProfiles = () => mergeEffectiveProfiles(
+    bindingCache.getProfiles(),
+    pluginOptions.accountProfiles,
+  )
 
   const registerObservedAccount = (apiKey) => {
     const accountKey = sessionHash(String(apiKey))
@@ -573,16 +593,53 @@ export function createLoader({ store, options = {} } = {}) {
 
   const requireProfileMapping = () => {
     if (!pluginOptions.strictAccountBinding) return false
-    return knownAccountCount() >= 2 || Object.keys(pluginOptions.accountProfiles || {}).length > 0
+    return knownAccountCount() >= 2
+      || Object.keys(pluginOptions.accountProfiles || {}).length > 0
+      || Object.keys(bindingCache.getProfiles()).length > 0
   }
 
-  const checkProfileMapping = (apiKey, accountKey, hint) => {
+  const tryAutoDiscoverProfile = async (apiKey, accountKey, hint, suffix) => {
+    if (!autoDiscoverAccountProfiles) return
+    const nowMs = Date.now()
+    const failedAt = failedDiscoveryByKey.get(accountKey) || 0
+    if (nowMs - failedAt < AUTO_DISCOVER_COOLDOWN_MS) return
+    if (!inFlightDiscovery) {
+      inFlightDiscovery = Promise.resolve()
+        .then(() => autoDiscoverAccountProfiles({
+          apiKey,
+          accountKey,
+          keyHint: hint,
+          targetKeySuffix: suffix,
+        }))
+        .then((result) => {
+          if (result && isObject(result.profiles) && Object.keys(result.profiles).length > 0) {
+            bindingCache.merge(result.profiles, result.metaByKey || {})
+          }
+          return result
+        })
+        .catch(() => null)
+        .finally(() => { inFlightDiscovery = null })
+    }
+    await inFlightDiscovery
+    const afterMatch = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
+    if (!afterMatch) {
+      failedDiscoveryByKey.set(accountKey, Date.now())
+    } else {
+      failedDiscoveryByKey.delete(accountKey)
+    }
+  }
+
+  const checkProfileMapping = async (apiKey, accountKey, hint) => {
     if (!requireProfileMapping()) return null
-    const matched = matchAccountProfile(apiKey, accountKey, pluginOptions.accountProfiles)
     const suffix = String(apiKey ?? "").trim().slice(-4).toLowerCase() || "xxxx"
+    let matched = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
+    if (!matched) {
+      await tryAutoDiscoverProfile(apiKey, accountKey, hint, suffix)
+      matched = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
+    }
     if (!matched) {
       return errorResponse(
-        `LongRun 多账号严格绑定已拦截：检测到多个 Pirten API key，但账号 ${hint} 尚未映射浏览器 Profile，已拒绝路由。` +
+        `LongRun 多账号严格绑定已拦截：检测到多个 Pirten API key，但账号 ${hint} 尚未映射浏览器 Profile（自动对齐未能唯一确认该账号），已拒绝路由。` +
         `请在 Magpie 插件设置面板或 plugins.json 的 accountProfiles 中配置 1 对 1 映射（例如 {"${suffix}": "Chrome/Profile 2"}），` +
         `并在对应浏览器 Profile 登录 https://free.pirten.com/quality。可运行 npm run pirten-quality -- --map-accounts 查看建议映射。`,
         400,
@@ -1033,7 +1090,7 @@ export function createLoader({ store, options = {} } = {}) {
     const identity = identityKey(shape.headers, original, source)
     const ownerIds = bindingIdentities(shape.headers, original, source)
     const { accountKey, hint: keyHint } = registerObservedAccount(current.key)
-    const profileError = checkProfileMapping(current.key, accountKey, keyHint)
+    const profileError = await checkProfileMapping(current.key, accountKey, keyHint)
     if (profileError) return profileError
     if (pluginOptions.strictAccountBinding) {
       let owner = null
@@ -1340,7 +1397,7 @@ export function createLoader({ store, options = {} } = {}) {
           return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
         }
         const { accountKey, hint } = registerObservedAccount(fresh.key)
-        const profileError = checkProfileMapping(fresh.key, accountKey, hint)
+        const profileError = await checkProfileMapping(fresh.key, accountKey, hint)
         if (profileError) return profileError
         return directFetch(shape, fresh.key)
       },
