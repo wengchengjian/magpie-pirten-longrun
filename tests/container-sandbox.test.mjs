@@ -109,6 +109,39 @@ test("prepareIsolatedCodexHome 生成无个人配置/MCP/web_search 的最小 co
   }
 })
 
+test("隔离 CODEX_HOME 使用显式账号网关 Key 而不是宿主 auth.json", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-iso-account-key-"))
+  const hostDir = await mkdtemp(join(tmpdir(), "pirten-host-account-key-"))
+  try {
+    await writeFile(join(hostDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "host-shared-key" }), "utf8")
+    const prepared = prepareIsolatedCodexHome({
+      dir,
+      gatewayBaseOrigin: "http://127.0.0.1:3425",
+      hostCodexHome: hostDir,
+      gatewayApiKey: "account-a-gateway-key",
+    })
+    const auth = JSON.parse(await readFile(join(prepared.codexHome, "auth.json"), "utf8"))
+    assert.equal(auth.OPENAI_API_KEY, "account-a-gateway-key")
+
+    const runnerHome = join(dir, "runner-home")
+    const iso = createIsolatedExecRunner({
+      isolation: "host",
+      isolatedCodexHome: runnerHome,
+      gatewayApiKey: "account-b-gateway-key",
+      platform: "linux",
+      env: { PATH: "/usr/bin" },
+    })
+    const runnerAuth = JSON.parse(await readFile(join(iso.codexHome, "auth.json"), "utf8"))
+    assert.equal(runnerAuth.OPENAI_API_KEY, "account-b-gateway-key")
+
+    const cli = parseCliArgs(["--tasks", "tasks.json", "--isolation", "host", "--gateway-api-key-file", "account.key"])
+    assert.equal(cli.gatewayApiKeyFile, "account.key")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await rm(hostDir, { recursive: true, force: true })
+  }
+})
+
 test("buildContainerRunArgs 为 Podman/Docker 注入非特权隔离参数与最小白名单挂载", () => {
   const podmanArgs = buildContainerRunArgs({
     engine: "podman",

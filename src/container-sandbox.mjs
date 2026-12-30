@@ -250,6 +250,7 @@ export function prepareIsolatedCodexHome({
   dir,
   gatewayBaseOrigin,
   hostCodexHome = join(homedir(), ".codex"),
+  gatewayApiKey = "",
   sandboxMode = "workspace-write",
   model = "pirten-longrun/gpt-6.3-astra",
   hostWindows = false,
@@ -276,7 +277,7 @@ export function prepareIsolatedCodexHome({
   writeFileSync(join(targetDir, "config.toml"), configToml, { encoding: "utf8", mode: 0o600 })
 
   const authPath = join(targetDir, "auth.json")
-  const apiKey = readHostMagpieApiKey(hostCodexHome)
+  const apiKey = nonempty(gatewayApiKey) ? gatewayApiKey.trim() : readHostMagpieApiKey(hostCodexHome)
   writeFileSync(authPath, JSON.stringify({ OPENAI_API_KEY: apiKey }, null, 2) + "\n", {
     encoding: "utf8",
     mode: 0o600,

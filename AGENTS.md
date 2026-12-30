@@ -36,6 +36,8 @@ node scripts/privacy-scan.mjs   # 隐私扫描
 npm pack --dry-run              # 打包面预演
 node scripts/check-docs.mjs     # 文档时新性门禁
 node scripts/check-maintenance.mjs # 发版前维护检查
+node scripts/quality-orchestrator.mjs status --campaign <dir> --json # 多轮无人值守状态
+node scripts/quality-orchestrator.mjs resume --campaign <dir>       # 处理人工门禁后恢复暂停轮
 ```
 
 完整命令见 [AGENTS-REFERENCE.md 第三节](./AGENTS-REFERENCE.md#三命令)。

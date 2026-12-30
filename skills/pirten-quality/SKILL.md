@@ -34,6 +34,18 @@ Pirten 会录制完整编程对话（含系统指令、工具定义与命令输�
      2. 若 `fullyReady=false`，必须先向用户清楚列出缺失项、精确命令、磁盘占用（~1.2GB）及是否需要管理员/系统服务权限，**仅在获得用户明确同意和授权后**再运行 `node scripts/setup-sandbox.mjs --authorized`（或让用户交互运行 `node scripts/setup-sandbox.mjs`）。
      3. 容器环境未就绪时，`--isolation container` 会直接报错中止，不会静默降级裸跑。
 
+## 无人值守多轮编排（首选）
+
+需要多轮续跑、进程守护、门禁恢复与磁盘回收时，使用独立编排器 `node "$project/scripts/quality-orchestrator.mjs"`（`npm run quality-orchestrator`），不要再手工反复创建轮次目录或另起第二个 `task-runner`。
+
+- **命令**：`run --campaign "$campaign" --config <campaign.json>` 单次推进（门禁等待退出码 2）；`supervise --campaign "$campaign" --config <campaign.json> --max-restarts 0` 启动 daemon 并守护异常退出；`status --campaign "$campaign" --json` 只读查看；`stop --campaign "$campaign" --reason ...` 或写入 `PIRTEN_QUALITY_STOP_FILE` / `$campaign/stop.request` 优雅停止；`resume --campaign "$campaign"` 清除 `paused` 门禁并继续同一活动轮；`cleanup --campaign "$campaign" --json` 手动回收。
+- **持久状态**：campaign 根目录的 `orchestrator-state.json`、`progress.json`、`repo-ledger.json`；每轮目录含 `round.json` / `tasks.json` / `state.json` / `report.md`，账号分片在轮内 `accounts/<slug-hash>/`，包含独立 `isolated-codex-home`（跨轮位于 campaign `accounts/`）。重启从活动轮次、`inFlight` PID 和门禁状态恢复，不重复开轮。
+- **自动状态机**：启动前质量探针实时读取每个账号 `summary.concurrency` 并记录 `concurrencySource`；失败槽位自动替换补位、跨轮唯一仓库；待核远端结算自动用 `--retry-unresolved` 复检原会话；429/登录过期/容器门禁自动等待重试；远端待核达到 `maxUnresolvedRetries`、账号来源错配、worker 崩溃达到上限或失败阈值会进入 `paused` 并写 `requiresHuman` gate，此时**当前轮保留为活动轮**、不计入已完成轮数，不静默绕过。处理完外部条件后运行 `resume`（或清掉 `gates.failure` 后重新 `run`/`daemon`）会清除门禁、重置对应槽位重试并继续同一轮；版本和锁文件若被其他实例替换，本次运行以 `CAMPAIGN_LOCK_LOST` 中止且不会删除新锁。
+- **门禁授权**：`browserCreds` 默认关闭；只有用户已明确授权读取本机浏览器登录态时，才设置 `browserCreds: true` / `--browser-creds`，否则使用每账号 `authTokenFile`。容器安装默认 `autoInstallSandbox: false`，保持 `sandbox_install_required`；只有用户明确授权后才可设置 `autoInstallSandbox: true` / `--auto-install-sandbox`。Windows 默认 `isolation: "container"`，显式指定 `host` 才使用宿主机模式。
+- **多账号隔离**：`accounts` / `accountProfiles` 必须 1 对 1 映射不同 Profile；每账号独立 `CODEX_HOME`、状态/清单/报告/日志、token 文件与并发额度，子进程剥离宿主全局 `PIRTEN_*` 凭据并只传单 Profile。多账号必须为每个账号提供独立 `gatewayKeyFile`（文件只放一把 Magpie 网关 key），并在 Magpie 侧用 `magpie gateway-key accounts <id> <provider>/<account>` 或 `magpie gateway-key issue --accounts <provider>/<account>` 限定到该账号；每账号隔离 `auth.json` 只写自己的 key，缺失、重复 key 或 `isolation: "off"` 启动前拒绝。任务记录与插件会话 owner、远端 `accountSource` 都会校验；owner 解析缺失或抛错按 `account_mismatch` fail-closed 暂停。无人值守前仍需确认插件 `strictAccountBinding` 与 `accountProfiles` 和编排器映射一致。
+- **空闲仓库/副本回收**：每轮结束自动执行，或手动 `cleanup`。`cleanup.idleMs`（默认 24h）、`cleanup.maxRepos`（默认 32）、`cleanup.minAgeMs`（默认 1h）控制托管 GitHub 克隆回收；活动/排队/失败/待核/持锁仓库默认保留，`keepFailed: false` 才允许清理失败现场；`paused_*` 轮、`stopped_gracefully` 轮、`retry_wait`/未结算槽位、替换链以及台账 `unresolved`/`running`/`deferred`/`paused*` 状态始终保留；同时清理过期 `.tmp` 与空锁目录。回收只删除 `repos/` 下登记的直接子目录，保留台账与状态审计，不创建 worktree/每轮副本。
+- **配置模板**：参考 `README.md`「多轮无人值守编排器」，至少配置 `source`、`accounts`、`model`、`effort`、`maxRounds`、`tasksPerRound`、`concurrency`、`isolation`、`cleanup`；需要自动提交时配 `commitChanges: true` 与 `verifySession: true`。`source.limit` 可限制 GitHub 搜索累计生成任务数。
+
 ## 角色边界
 
 协调者只负责**任务分发**和**最终验收复审**。目标仓库的开发工作必须由独立 Codex 会话执行。
@@ -80,6 +92,8 @@ node scripts/task-runner.mjs @runArgs
 - 工程任务用 `engineering`。协调者只确认仓库元数据、许可、提交、原项目目录干净、预览中的 `followUp=true` 与 `verify=true`，并把已有验收命令传给编排器；不要亲自安装依赖、运行仓库测试或验证实现。依赖或基线未就绪时，先交给前置准备会话或从本轮移除。GitHub 直接执行仓库命令需显式指定 `--allow-github-verify-cmd`。只读审查改用 `--preset audit`，验收命令默认关闭。
 - 基线、回归检查和最终复验由编排器按清单自动执行；源码定位、回归测试编写和实现修复由独立 Codex 会话承担。协调者只从编排器状态中核对 `baseline=0`、`regression>0`、`verified=0`。构建或环境错误不能算缺陷复现；会话没有可复现的真实问题就应正常停止，不要求强行产出补丁。
 - 需要实跑时执行 `node scripts/task-runner.mjs @runArgs --apply`。各命令在同一个 PowerShell 会话执行，跨终端要恢复变量。启动后持续监控，直到所有已创建任务都到达终态（完成或失败）；完成或失败都读取 `report.md`、`state.json`、`$repoLedger` 并运行 `recheck.mjs`。任务完成后立即继续使用同一队列补位，不另起进程。上面的 `$runArgs` 已显式传入 `--commit-changes`、`--repo-ledger` 和 `--github-quality-time-budget-ms`，预算从单个任务启动计算，搜索、准备耗时另外报告。轮次不足会先在同会话自动续审（受 `--github-max-continuations` 限制）并重新验收，达到上限仍不足才保留 WARN/失败告警；续审记录在 `state.json` 的 `qualityContinuations`，验收时核对轮次增长和远程结算。Pirten 远程匹配歧义或接口超时保持 `commitStatus=deferred`，不把已完成会话改写为失败；最终是否通过仍以远程 `verdict=pass` 为准。
+
+- **pending 细分**：无 `reasonCode` 的 `pending` 按待核告警处理；`pending/short_trajectory` 进入同会话续审，达到续审上限仍不足时按明确未通过处理；带 `few_user_turns` 等不可通过续审修复原因码的 `pending` 直接按明确未通过处理。
 
 ## 监控与分发层处理
 
