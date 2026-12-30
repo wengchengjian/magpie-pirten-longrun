@@ -145,6 +145,30 @@ test("请求发往正确 Responses 地址、使用最新 key 与 Codex UA，并�
   })
 })
 
+test("发往 Pirten 的提示词中和客户端模板占位符", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const prompt = "A user can also tag a plugin using `[@plugin-name](plugin://{{plugin_id}})` or an app using `[$app-name](app://{{connector_id}})`."
+    const response = await send(
+      loader,
+      [{ role: "developer", content: prompt }, { role: "user", content: "hello" }],
+      { "session-id": "template-placeholder-session" },
+      { instructions: prompt },
+    )
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 1)
+    const text = JSON.stringify(seen[0])
+    assert.equal(text.includes("{{plugin_id}}"), false)
+    assert.equal(text.includes("{{connector_id}}"), false)
+    assert.match(text, /plugin:\/\/<plugin_id>/)
+    assert.match(text, /app:\/\/<connector_id>/)
+  }, {}, "pirten-test-key")
+})
+
 test("每次 fetch 重新读取 getAuth，旧或非 Codex UA 被替换", async () => {
   const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-auth-"))
   const originalFetch = globalThis.fetch
@@ -1859,6 +1883,41 @@ test("空 SSE 限流与服务端错误保留状态码和重试时间", async () 
       assert.equal(response.headers.get("retry-after"), "30")
     }
   })
+})
+
+test("每日额度 429 补上北京时间零点 resets_at，普通 429 原样透传", async (context) => {
+  const now = Date.parse("2026-12-30T15:15:12.383+08:00")
+  const expected = Date.parse("2026-12-31T00:00:00+08:00") / 1000
+  context.mock.timers.enable({ apis: ["Date"], now })
+  try {
+    await withPlugin(async ({ loader }) => {
+      globalThis.fetch = async () => Response.json({
+        error: {
+          type: "insufficient_quota",
+          code: "insufficient_quota",
+          message: "你今日的免费额度已用完，北京时间零点恢复",
+        },
+      }, { status: 429, headers: { "retry-after": "60", "x-request-id": "quota-429" } })
+      const response = await send(loader, [{ role: "user", content: "hi" }], { "session-id": "daily-quota-reset" })
+      assert.equal(response.status, 429)
+      assert.equal(response.headers.get("retry-after"), "60")
+      assert.equal(response.headers.get("x-request-id"), "quota-429")
+      assert.deepEqual(await response.json(), {
+        error: {
+          type: "insufficient_quota",
+          code: "insufficient_quota",
+          message: "你今日的免费额度已用完，北京时间零点恢复",
+          resets_at: expected,
+        },
+      })
+
+      globalThis.fetch = async () => Response.json({ error: { message: "rate limited" } }, { status: 429 })
+      const ordinary = await send(loader, [{ role: "user", content: "hi" }], { "session-id": "ordinary-429" })
+      assert.deepEqual(await ordinary.json(), { error: { message: "rate limited" } })
+    })
+  } finally {
+    context.mock.timers.reset()
+  }
 })
 
 test("SSE 零输出提前 EOF 返回 503，不返回空 200", async () => {

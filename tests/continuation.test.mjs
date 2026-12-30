@@ -282,6 +282,38 @@ test("脱敏递归覆盖工具、元数据与调用参数，并保留 Magpie 占
   assert.equal(/\bbearer\b/i.test(text), false)
 })
 
+test("提示词模板变量在中和后出站，同时保留 Magpie 原生占位符", () => {
+  const open = String.fromCharCode(123).repeat(2)
+  const close = String.fromCharCode(125).repeat(2)
+  const native = open + "API_KEY_deadbeef" + close
+  const body = {
+    instructions: "tag plugin with `[@plugin](plugin://{{plugin_id}})` and app `[$app](app://{{connector_id}})`; keep " + native,
+    input: [message("developer", "Use `{{plugin_id}}` or `{{connector_id}}`; keep " + native)],
+  }
+  const result = redactResponsesBody(body).body
+  const text = JSON.stringify(result)
+  assert.equal(text.includes("{{plugin_id}}"), false)
+  assert.equal(text.includes("{{connector_id}}"), false)
+  assert.match(result.instructions, /plugin:\/\/<plugin_id>/)
+  assert.match(result.instructions, /app:\/\/<connector_id>/)
+  assert.equal(text.includes(native), true)
+
+  const noSecrets = redactResponsesBody(
+    { input: [message("user", "keep {{connector_id}}")] },
+    { redactSecrets: false },
+  ).body
+  assert.equal(JSON.stringify(noSecrets).includes("{{connector_id}}"), false)
+
+  const unredacted = redactResponsesBody({
+    instructions: "keep {{connector_id}}",
+    headers: { authorization: "Bearer test-token", api_key: "test-key" },
+    input: [message("user", "keep {{plugin_id}}")],
+  }, { redactSecrets: false }).body
+  assert.equal(unredacted.instructions, "keep <connector_id>")
+  assert.deepEqual(unredacted.headers, { authorization: "Bearer test-token", api_key: "test-key" })
+  assert.equal(JSON.stringify(unredacted).includes("{{plugin_id}}"), false)
+})
+
 test("onProvider 对字符串 input 也会脱敏并保留折叠能力", () => {
   const secret = ["api", "secret", "1234"].join("-")
   const body = { instructions: "api_key=" + secret, input: "Bearer " + secret, metadata: { token: secret } }

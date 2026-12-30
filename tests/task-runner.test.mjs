@@ -297,7 +297,7 @@ test("CLI 参数构建、session id 解析与失败分类", () => {
 
   const cli = parseCliArgs([
     "--tasks", "a.json", "--apply", "--concurrency", "2", "--only", "t1,t2",
-    "--commit-changes", "--repo-ledger", "ledger.json", "--json",
+    "--commit-changes", "--repo-ledger", "ledger.json", "--stop-file", "stop.flag", "--json",
   ])
   assert.equal(cli.tasks, "a.json")
   assert.equal(cli.apply, true)
@@ -305,6 +305,7 @@ test("CLI 参数构建、session id 解析与失败分类", () => {
   assert.deepEqual([...cli.only], ["t1", "t2"])
   assert.equal(cli.commitChanges, true)
   assert.equal(cli.repoLedger, "ledger.json")
+  assert.equal(cli.stopFile, "stop.flag")
   assert.equal(cli.json, true)
 })
 
@@ -453,6 +454,128 @@ test("端到端执行：干跑校验、双阶段续跑、验收命令、断点�
     })
     assert.equal(rerun.done, 0)
     assert.ok(rerun.skipped.some((s) => s.id === "task-a" && s.reason === "already done"))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("停止文件在派发边界生效，已启动任务走完双阶段流程", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-graceful-stop-"))
+  const stateFile = join(dir, "state.json")
+  const reportFile = join(dir, "report.md")
+  const stopFile = join(dir, "stop.flag")
+  const repos = [join(dir, "repo-a"), join(dir, "repo-b"), join(dir, "repo-c")]
+  try {
+    for (const repo of repos) await mkdir(repo, { recursive: true })
+    const { tasks } = parseManifest({
+      tasks: repos.map((cwd, index) => ({
+        id: `stop-${index}`,
+        cwd,
+        prompt: "first step",
+        followUpPrompt: "finish flow",
+        verifyCmd: "verify-flow",
+      })),
+    })
+    let firstTurns = 0
+    let releaseBoth
+    const bothStarted = new Promise((resolve) => { releaseBoth = resolve })
+    let stopWritten = false
+    const calls = []
+    const verifies = []
+    const result = await runTasks({
+      tasks,
+      stateFile,
+      reportFile,
+      apply: true,
+      concurrency: 2,
+      stopFile,
+      execRunner: async (_bin, args, { cwd }) => {
+        const stage = args[1] === "resume" ? "followUp" : "turn1"
+        calls.push({ cwd, stage })
+        if (stage === "turn1") {
+          firstTurns++
+          if (firstTurns === 2) releaseBoth()
+          await bothStarted
+          if (!stopWritten) {
+            stopWritten = true
+            await writeFile(stopFile, "user requested stop", "utf8")
+          }
+        }
+        return { status: 0, stdout: "session id: 01a2c0d0-1111-7b50-bc49-7a5d9227f823\nok\n", stderr: "" }
+      },
+      shellRunner: async (cmd, { cwd }) => {
+        verifies.push({ cmd, cwd })
+        return { status: 0, stdout: "ok", stderr: "" }
+      },
+    })
+    assert.equal(result.stopped, true)
+    assert.equal(result.status, "stopped_gracefully")
+    assert.match(result.stopReason, /stop file detected/)
+    assert.equal(result.startedTaskCount, 2)
+    assert.equal(result.notStartedTaskCount, 1)
+    assert.deepEqual(result.notStartedTaskIds, ["stop-2"])
+    assert.equal(result.done, 2)
+    assert.equal(result.failed, 0)
+    const saved = loadState(stateFile)
+    assert.equal(saved.tasks["stop-0"].status, "done")
+    assert.equal(saved.tasks["stop-1"].status, "done")
+    assert.equal(saved.tasks["stop-2"], undefined)
+    assert.equal(calls.length, 4)
+    assert.equal(calls.filter((call) => call.stage === "followUp").length, 2)
+    assert.equal(calls.some((call) => call.cwd === repos[2]), false)
+    assert.equal(verifies.length, 2)
+    assert.deepEqual(verifies.map((call) => call.cwd).sort(), repos.slice(0, 2).sort())
+    const report = await readFile(reportFile, "utf8")
+    assert.match(report, /Status: `stopped_gracefully`/)
+    assert.match(report, /Started tasks: 2/)
+    assert.match(report, /Not started tasks: 1 \(stop-2\)/)
+    assert.match(report, /`stop-2` \| pending/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("运行前已有停止文件时不派发任何任务", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-prestop-"))
+  const stateFile = join(dir, "state.json")
+  const reportFile = join(dir, "report.md")
+  const stopFile = join(dir, "stop.flag")
+  const repos = [join(dir, "repo-a"), join(dir, "repo-b")]
+  try {
+    for (const repo of repos) await mkdir(repo, { recursive: true })
+    const requestedAt = "2026-12-30T08:00:00.000Z"
+    await writeFile(stopFile, JSON.stringify({ reason: "maintenance", requestedAt }), "utf8")
+    const { tasks } = parseManifest({
+      tasks: repos.map((cwd, index) => ({
+        id: `prestop-${index}`,
+        cwd,
+        prompt: "should not start",
+      })),
+    })
+    let calls = 0
+    const result = await runTasks({
+      tasks,
+      stateFile,
+      reportFile,
+      apply: true,
+      concurrency: 2,
+      stopFile,
+      execRunner: async () => {
+        calls++
+        throw new Error("stop file was present before dispatch")
+      },
+    })
+    assert.equal(result.stopped, true)
+    assert.equal(result.stopReason, "maintenance")
+    assert.equal(result.stopRequestedAt, requestedAt)
+    assert.equal(result.startedTaskCount, 0)
+    assert.equal(result.notStartedTaskCount, 2)
+    assert.deepEqual(result.notStartedTaskIds, ["prestop-0", "prestop-1"])
+    assert.equal(calls, 0)
+    const report = await readFile(reportFile, "utf8")
+    assert.match(report, /Status: `stopped_gracefully`/)
+    assert.match(report, /Stop reason: maintenance/)
+    assert.match(report, /Not started tasks: 2 \(prestop-0, prestop-1\)/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

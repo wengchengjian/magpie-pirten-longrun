@@ -1126,6 +1126,7 @@ function compileCustomRules(patterns) {
 }
 
 var PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g;
+var CLIENT_TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 var SENSITIVE_KEY_RE = /(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie)$/i;
 var MASKED_SECRET = '[REDACTED_VALUE]';
 var MASKED_AUTH_HEADER = '[REDACTED_HEADER]';
@@ -1150,6 +1151,17 @@ function onlyPlaceholders(text) {
   return text.replace(PLACEHOLDER_RE, '').trim() === '';
 }
 
+function neutralizeClientPlaceholders(text) {
+  if (typeof text !== 'string' || text.indexOf('{{') === -1) return text;
+  var parts = splitPlaceholders(text);
+  var out = '';
+  for (var i = 0; i < parts.length; i++) {
+    if (parts[i].placeholder !== undefined) out += parts[i].placeholder;
+    else out += parts[i].text.replace(CLIENT_TEMPLATE_PLACEHOLDER_RE, '<$1>');
+  }
+  return out;
+}
+
 function recordHit(hits, path, rule, length) {
   if (hits && hits.length < 5) hits.push(path + ' ' + rule + '(' + length + ')');
 }
@@ -1159,7 +1171,7 @@ function buildRedactor(options, hits) {
   var custom = compileCustomRules(options.redactPatterns);
   for (var i = 0; i < custom.length; i++) rules.push(custom[i]);
   var terms = options.redactTerms.slice().sort(function (a, b) { return b.length - a.length; });
-  if (rules.length === 0 && terms.length === 0) return null;
+  if (rules.length === 0 && terms.length === 0) return neutralizeClientPlaceholders;
   var protectedPlaceholder = function (text) {
     var markers = text.match(PLACEHOLDER_RE);
     return markers ? markers.join(' ') : MASKED_AUTH_HEADER;
@@ -1258,10 +1270,12 @@ function buildRedactor(options, hits) {
     return segment;
   };
   return function redactText(text, path) {
-    if (typeof text !== 'string' || (text.length < 7 && !custom.length && !terms.length)) return text;
+    if (typeof text !== 'string') return text;
+    text = neutralizeClientPlaceholders(text);
+    if (text.length < 7 && !custom.length && !terms.length) return text;
     if (text.startsWith(CHECKPOINT_HEADER) && text.endsWith(CHECKPOINT_FOOTER)) {
       return mapCheckpointText(text, function (entry, index) {
-        return redactValue(entry, redactText, false, hits, hits && path + '.records[' + index + ']');
+        return redactValue(entry, redactText, false, hits, hits && path + '.records[' + index + ']', undefined, options.redactSecrets);
       }, function (raw) { return redactText(raw, path); });
     }
     if (options.redactSecrets && /authorization/i.test(text)) {
@@ -1315,12 +1329,12 @@ function maskSensitiveText(text) {
 var DIAGNOSTIC_FIELDS = new Set(['input', 'output', 'content', 'text', 'instructions', 'arguments', 'tools',
   'additional_tools', 'metadata', 'client_metadata', 'name', 'description', 'parameters', 'summary', 'reasoning']);
 
-function redactValue(value, redactText, scanIds, hits, path, parentKey) {
+function redactValue(value, redactText, scanIds, hits, path, parentKey, redactSecrets = true) {
   if (typeof value === 'string') return redactText(value, path);
   if (Array.isArray(value)) {
     var changed = false;
     var list = value.map(function (entry, index) {
-      var next = redactValue(entry, redactText, scanIds, hits, hits && path + '[' + index + ']');
+      var next = redactValue(entry, redactText, scanIds, hits, hits && path + '[' + index + ']', undefined, redactSecrets);
       if (next !== entry) changed = true;
       return next;
     });
@@ -1333,13 +1347,13 @@ function redactValue(value, redactText, scanIds, hits, path, parentKey) {
     var key = keys[i];
     if (own(REDACT_SKIP_KEYS, key) && !(scanIds && key === 'id')) continue;
     var field = hits && (path ? path + '.' : '') + (DIAGNOSTIC_FIELDS.has(key) ? key : '*');
-    if (parentKey !== 'properties' && AUTH_HEADER_KEY_RE.test(key) && value[key] !== null && typeof value[key] !== 'boolean') {
+    if (redactSecrets && parentKey !== 'properties' && AUTH_HEADER_KEY_RE.test(key) && value[key] !== null && typeof value[key] !== 'boolean') {
       if (hits) recordHit(hits, field, 'HEADER', typeof value[key] === 'string' ? value[key].length : JSON.stringify(value[key]).length);
       if (!copy) copy = clone(value);
       delete copy[key];
       continue;
     }
-    if (SENSITIVE_KEY_RE.test(key) && typeof value[key] === 'string' && value[key]) {
+    if (redactSecrets && SENSITIVE_KEY_RE.test(key) && typeof value[key] === 'string' && value[key]) {
       var masked = maskSensitiveText(value[key]);
       if (masked !== value[key]) {
         recordHit(hits, field, 'VALUE', value[key].length);
@@ -1350,7 +1364,7 @@ function redactValue(value, redactText, scanIds, hits, path, parentKey) {
     }
     var childScanIds = scanIds || key === 'arguments'
       || (key === 'input' && typeof value.type === 'string' && value.type !== 'message');
-    var next = redactValue(value[key], redactText, childScanIds, hits, field, key);
+    var next = redactValue(value[key], redactText, childScanIds, hits, field, key, redactSecrets);
     if (next === value[key]) continue;
     if (!copy) copy = clone(value);
     copy[key] = next;
@@ -1361,7 +1375,7 @@ function redactValue(value, redactText, scanIds, hits, path, parentKey) {
 function redactBody(body, options, hits) {
   var redactText = buildRedactor(options, hits);
   if (!redactText) return { body: body, changed: false };
-  var next = redactValue(body, redactText, false, hits, '');
+  var next = redactValue(body, redactText, false, hits, '', undefined, options.redactSecrets);
   return { body: next, changed: next !== body };
 }
 
