@@ -9,7 +9,7 @@ import {
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
-import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
+import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, isToolOutput, planToolPreviews } from "./budget.mjs"
 import {
   bindingIdentities, identityKey, rewriteRequestForAlias, sessionHash, stringifyHeaderJson,
 } from "./continuity.mjs"
@@ -23,6 +23,8 @@ import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
 const MIN_CODEX_VERSION = [0, 178, 0]
+const HANDOFF_AFTER_REQUESTS = 75
+const FINAL_TOOL_REQUEST = 80
 const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
 const MAX_COMPACTION_RETRIES = 1
@@ -1151,12 +1153,20 @@ export function createLoader({ store, options = {} } = {}) {
     const transcript = original.input
     const releaseRequest = silentFollowup.beginRequest(scope)
     try {
+      const session = store.current(scope)
+      // A compacted transcript can have far fewer turns than the session has requests.
       let initial
-      if (Array.isArray(transcript) && !store.current(scope) && compactionPrefix(transcript)) {
+      if (Array.isArray(transcript) && !session && compactionPrefix(transcript)) {
         initial = prepareHandoff(transcript, redactOptions)
         if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
+      } else if (session?.count >= HANDOFF_AFTER_REQUESTS && !source.guardian) {
+        const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
+        initial = prepareHandoff(items, redactOptions)
       }
+      let handedOff = Boolean(session && initial)
       const reservation = store.reserve(scope, {
+        force: handedOff,
+        previousAlias: handedOff ? session.alias : null,
         handoff: initial?.boundary,
         sessionIdentity: identity,
         ownerIdentities: ownerIds,
@@ -1165,11 +1175,16 @@ export function createLoader({ store, options = {} } = {}) {
       })
       let activeHandoff = initial?.boundary ?? reservation.handoff
       let alias = reservation.alias
-      let clearTurnState = reservation.rotated
-      let reusedSession = !reservation.rotated
+      let clearTurnState = handedOff || reservation.rotated
+      let reusedSession = !clearTurnState
       let input = initial?.input
-      let handoffRotated = false
-      if (!input && reservation.pendingHandoff) {
+      let handoffRotated = handedOff
+      if (handedOff) {
+        if (reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("turn_100")
+        compacted.delete(session.alias)
+        prefixes.delete(scope)
+      }
+      if (!input && !handedOff && reservation.pendingHandoff) {
         const pending = summaryHandoff(transcript, reservation.pendingHandoff)
         if (pending) {
           const next = store.reserve(scope, {
@@ -1195,7 +1210,7 @@ export function createLoader({ store, options = {} } = {}) {
       if (!input) input = handoffInput(transcript, activeHandoff, redactOptions)
       if (!input) return boundaryResponse("turn_100")
       input = restoreHistory(input, alias)
-      if (!handoffRotated && Array.isArray(input) && Array.isArray(transcript) && countModelTurns(input) >= triggerTurns) {
+      if (!handoffRotated && !source.guardian && Array.isArray(input) && Array.isArray(transcript) && countModelTurns(input) >= triggerTurns) {
         const handoff = prepareHandoff(transcript, redactOptions)
         if (handoff) {
           const next = store.reserve(scope, {
@@ -1215,15 +1230,23 @@ export function createLoader({ store, options = {} } = {}) {
           input = handoff.input
           clearTurnState = true
           reusedSession = false
+          handoffRotated = true
         }
       }
       original.input = input
+      const closing = reusedSession && (session?.count || 0) + 1 >= FINAL_TOOL_REQUEST && !source.guardian
+        && Array.isArray(input) && isToolOutput(input.findLast(item => !isSessionInstruction(item)))
+      if (closing) {
+        original.tool_choice = "none"
+        original.instructions = [original.instructions,
+          "本会话接近调用上限。请依据已有工具结果收尾。若任务尚未完成，请明确说明已完成的工作、验证结果、未完成项和下一步，供用户继续。",
+        ].filter(Boolean).join("\n\n")
+      }
       const rawInput = original.input
       const restored = recoverPrefix(rawInput, alias)
       original.input = restored.input
       const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
       let prepared = prepareBody(original, recovery)
-      let handedOff = false
       let contextRetries = 0
       let vaultRetries = 0
       let compactionRetries = 0
@@ -1315,7 +1338,7 @@ export function createLoader({ store, options = {} } = {}) {
                   if (payload) silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: response.status })
                 }
               : undefined
-            if (silentFollowup.shouldObserve(guardArgs)) {
+            if (!closing && silentFollowup.shouldObserve(guardArgs)) {
               return silentFollowup.wrapResponse({
                 response: inspected.response,
                 contentType,

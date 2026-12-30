@@ -6,6 +6,49 @@ function rate(passed, total) {
   return { passed, total, percent: total ? Number((100 * passed / total).toFixed(1)) : null }
 }
 
+export function normalizeTaskQualityMode(value) {
+  const mode = String(value ?? "").trim().toLowerCase() || "strict"
+  if (!["strict", "lenient"].includes(mode)) {
+    throw new Error(`invalid quality mode: ${value}`)
+  }
+  return mode
+}
+
+const threshold = (value, fallback) => {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? Math.floor(number) : fallback
+}
+
+export function qualityPassed(row, task = {}) {
+  const mode = normalizeTaskQualityMode(row?.qualityMode ?? task.qualityMode)
+  if (mode === "strict") {
+    return row?.status === "done" && row?.remote === "pass"
+  }
+  if (row?.status !== "done" || row?.local !== true) return false
+  if (row?.quality && row.quality.ok === false) return false
+  const quality = task.quality || row.quality
+  if (!quality || typeof quality !== "object") return false
+  const saved = task.qualityThresholds || quality.thresholds || {}
+  const followUp = Boolean(task.followUpPrompt ?? saved.expectFollowUp)
+  const defaults = {
+    minUsers: followUp ? 3 : 2,
+    minMeaningfulUsers: followUp ? 3 : 2,
+    minAssistants: 23,
+    maxAssistants: 100,
+    minToolCalls: 2,
+  }
+  const minUsers = threshold(saved.minUsers, defaults.minUsers)
+  const minMeaningfulUsers = threshold(saved.minMeaningfulUsers, defaults.minMeaningfulUsers)
+  const minAssistants = threshold(saved.minAssistants, defaults.minAssistants)
+  const maxAssistants = threshold(saved.maxAssistants, defaults.maxAssistants)
+  const minToolCalls = threshold(saved.minToolCalls, defaults.minToolCalls)
+  return (quality.userTurns ?? 0) >= minUsers &&
+    (quality.meaningfulUserTurns ?? 0) >= minMeaningfulUsers &&
+    (quality.assistantTurns ?? 0) >= minAssistants &&
+    (quality.assistantTurns ?? 0) <= maxAssistants &&
+    (quality.toolCalls ?? 0) >= minToolCalls
+}
+
 export function failureStage({ status, error }) {
   if (status !== "failed") return null
   const message = String(error || "")
@@ -37,8 +80,9 @@ export function summarize(rows) {
     const key = typeof row.remote === "string" && row.remote ? row.remote : "missing"
     remoteCounts[key] = (remoteCounts[key] || 0) + 1
   }
+  const passed = finished.filter(row => qualityPassed(row))
   const onTime = finished.filter(row =>
-    row.status === "done" && (row.remote === "pass" || (row.remote === "skipped" && row.local)) &&
+    qualityPassed(row) &&
     row.attempts === 1 && Number.isFinite(row.durationMs) && row.durationMs >= 0 && row.durationMs <= 300_000 &&
     Date.parse(row.sessionFinishedAt) <= Date.parse(row.finishedAt)
   )
@@ -49,6 +93,7 @@ export function summarize(rows) {
     failedByStage,
     local: rate(finished.filter(row => row.local).length, finished.length),
     pirten: rate(judged.filter(row => row.remote === "pass").length, judged.length),
+    quality: rate(passed.length, finished.length),
     remoteCounts,
     within5m: rate(onTime.length, finished.length),
   }
@@ -72,7 +117,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     throw new Error("请从 magpie-pirten-longrun 项目根目录运行")
   }
   const { inspectTaskSession, loadState } = await import(pathToFileURL(resolve("scripts/task-runner.mjs")))
-  const inspect = sessionId => inspectTaskSession(sessionId, { expectFollowUp: true })
+  const inspect = (sessionId, task = {}, qualityMode) => inspectTaskSession(sessionId, {
+    expectFollowUp: true,
+    qualityMode,
+    qualityThresholds: task?.qualityThresholds || task?.quality?.thresholds,
+  })
   if (mode === "--session") {
     const result = inspect(target)
     console.log(JSON.stringify(result, null, 2))
@@ -83,10 +132,22 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const rows = Object.values(state.tasks).map(task => {
       const { id, sessionId, model, status, attempts, durationMs } = task
       if (status === "running") return { id, status, sessionId, model }
-      const quality = inspect(sessionId)
-      const remote = !model ? "unknown" : isPirtenModelRef(model) ? savedVerdict(task.remoteQuality, quality) : "skipped"
+      const qualityMode = normalizeTaskQualityMode(task.qualityMode)
+      const quality = inspect(sessionId, task, qualityMode)
+      const remote = qualityMode === "lenient"
+        ? "skipped"
+        : !model ? "unknown" : isPirtenModelRef(model) ? savedVerdict(task.remoteQuality, quality) : "skipped"
+      const qualityMetrics = {
+        ok: quality.ok,
+        userTurns: quality.userTurns,
+        meaningfulUserTurns: quality.meaningfulUserTurns,
+        assistantTurns: quality.assistantTurns,
+        toolCalls: quality.toolCalls,
+        thresholds: quality.thresholds,
+      }
       return {
-        id, sessionId, model, status, attempts, durationMs,
+        id, sessionId, model, status, attempts, durationMs, qualityMode,
+        quality: qualityMetrics,
         finishedAt: task.finishedAt, sessionFinishedAt: quality.finishedAt,
         stage: failureStage(task),
         baseline: task.baselineExitCode, regression: task.regressionExitCode, verified: task.verifyExitCode,

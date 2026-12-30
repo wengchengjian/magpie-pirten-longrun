@@ -89,6 +89,113 @@ const SKIP_SCAN_DIRS = new Set([
   ".venv", "venv", "__pycache__", "vendor", ".cache", ".turbo", ".parcel-cache",
 ])
 const PRESETS = Object.freeze(["audit", "tests", "hygiene", "engineering"])
+
+export const QUALITY_MODES = Object.freeze(["strict", "lenient"])
+export const LENIENT_QUALITY_MULTIPLIER = 1.5
+
+export function normalizeQualityMode(value, fallback = "strict") {
+  const mode = String(value ?? "").trim().toLowerCase() || fallback
+  if (!QUALITY_MODES.includes(mode)) {
+    throw new Error(`qualityMode must be one of: ${QUALITY_MODES.join(", ")}`)
+  }
+  return mode
+}
+
+function optionalInteger(value) {
+  if (value === undefined || value === null || value === "") return null
+  const number = Number(value)
+  return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : null
+}
+
+export function resolveQualityThresholds({
+  qualityMode = "strict",
+  expectFollowUp = false,
+  minUsers = null,
+  minMeaningfulUsers = null,
+  minAssistants = null,
+  maxAssistants = null,
+  minToolCalls = 1,
+} = {}) {
+  const mode = normalizeQualityMode(qualityMode)
+  const followUp = Boolean(expectFollowUp)
+  const baseMinUsers = optionalInteger(minUsers) ?? (followUp ? 2 : 1)
+  const baseMinMeaningfulUsers = optionalInteger(minMeaningfulUsers) ?? baseMinUsers
+  const baseMinAssistants = Math.max(
+    DEFAULT_GITHUB_MIN_ASSISTANTS,
+    optionalInteger(minAssistants) ?? DEFAULT_GITHUB_MIN_ASSISTANTS,
+  )
+  const baseMaxAssistants = optionalInteger(maxAssistants) ?? DEFAULT_GITHUB_MAX_ASSISTANTS
+  const baseMinToolCalls = optionalInteger(minToolCalls) ?? 1
+  const scale = mode === "lenient" ? LENIENT_QUALITY_MULTIPLIER : 1
+  const scaled = (value) => Math.ceil(value * scale)
+  const thresholds = {
+    qualityMode: mode,
+    multiplier: scale,
+    expectFollowUp: followUp,
+    minUsers: scaled(baseMinUsers),
+    minMeaningfulUsers: scaled(baseMinMeaningfulUsers),
+    minAssistants: scaled(baseMinAssistants),
+    maxAssistants: baseMaxAssistants,
+    minToolCalls: scaled(baseMinToolCalls),
+  }
+  if (thresholds.maxAssistants < thresholds.minAssistants) {
+    throw new Error(
+      `maxAssistants (${thresholds.maxAssistants}) must be greater than or equal to minAssistants (${thresholds.minAssistants}) under ${mode} quality mode`,
+    )
+  }
+  return thresholds
+}
+
+function qualityMetric(quality, key) {
+  if (!quality || quality[key] === undefined || quality[key] === null || quality[key] === "") return null
+  const value = Number(quality[key])
+  return Number.isFinite(value) ? value : null
+}
+
+export function qualityThresholdReasons(quality, thresholds) {
+  const reasons = []
+  const checks = [
+    ["userTurns", "user turns", thresholds.minUsers, "min"],
+    ["meaningfulUserTurns", "meaningful user turns", thresholds.minMeaningfulUsers, "min"],
+    ["assistantTurns", "assistant turns", thresholds.minAssistants, "min"],
+    ["assistantTurns", "assistant turns", thresholds.maxAssistants, "max"],
+    ["toolCalls", "tool calls", thresholds.minToolCalls, "min"],
+  ]
+  for (const [key, label, limit, direction] of checks) {
+    const value = qualityMetric(quality, key)
+    if (value === null) {
+      reasons.push(`${label}=missing ${direction === "min" ? "<" : ">"} ${limit}`)
+      continue
+    }
+    if (direction === "min" && value < limit) reasons.push(`${label}=${value} < ${limit}`)
+    if (direction === "max" && value > limit) reasons.push(`${label}=${value} > ${limit}`)
+  }
+  return reasons
+}
+
+export function applyQualityThresholds(quality, thresholds) {
+  const mode = normalizeQualityMode(thresholds?.qualityMode)
+  if (!quality) return quality
+  if (mode === "strict") return { ...quality, qualityMode: mode, thresholds }
+  const extra = qualityThresholdReasons(quality, thresholds)
+  const existing = Array.isArray(quality.reasons) ? quality.reasons : []
+  return {
+    ...quality,
+    ok: quality.ok === true && extra.length === 0,
+    reasons: [...new Set([...existing, ...extra])],
+    qualityMode: mode,
+    thresholds,
+  }
+}
+
+export function qualityGatePassed(record, qualityMode = record?.qualityMode || "strict") {
+  const mode = normalizeQualityMode(qualityMode)
+  if (mode === "lenient") return record?.quality?.ok === true
+  const remote = record?.remoteQuality
+  const verdict = remote?.verdict || remote?.record?.verdict
+  return remote?.applicable === true && remote?.ok === true && remote?.status === "pass" && verdict === "pass"
+}
+
 const SESSION_ID_RE = /session id:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
 const RATE_LIMIT_RE = /\b429\b|too many requests|rate[- ]?limit|503\s+service|502\s+bad gateway|upstream_unavailable/i
 const AUTH_ERROR_RE = /\b401\b|\b403\b|unauthorized|sign_in_required|invalid api key|forbidden/i
@@ -819,6 +926,32 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
     const commitChanges = entry.commitChanges ?? cliDefaults.commitChanges ?? defaults.commitChanges ?? false
     if (typeof commitChanges !== "boolean") throw new Error(`Task "${id}" has invalid commitChanges`)
     const requireDiffFiles = Number(entry.requireDiffFiles ?? defaults.requireDiffFiles ?? 2)
+    const rawQualityMode = entry.qualityMode ?? cliDefaults.qualityMode ?? defaults.qualityMode
+    const qualityMode = rawQualityMode === undefined || rawQualityMode === null || rawQualityMode === ""
+      ? null
+      : normalizeQualityMode(rawQualityMode)
+    const rawMinAssistants = entry.minAssistants ?? defaults.minAssistants ?? cliDefaults.minAssistants
+    const rawMaxAssistants = entry.maxAssistants ?? defaults.maxAssistants ?? cliDefaults.maxAssistants
+    const rawMinToolCalls = entry.minToolCalls ?? defaults.minToolCalls ?? cliDefaults.minToolCalls
+    const optionalThreshold = (value, label) => {
+      if (value === undefined || value === null || value === "") return null
+      const number = Number(value)
+      if (!Number.isSafeInteger(number) || number < 0) throw new Error(`Task "${id}" has invalid ${label}: ${value}`)
+      return number
+    }
+    const baseMinAssistants = optionalThreshold(rawMinAssistants, "minAssistants")
+    if (baseMinAssistants !== null && baseMinAssistants < DEFAULT_GITHUB_MIN_ASSISTANTS) {
+      throw new Error(`Task "${id}" minAssistants must be at least ${DEFAULT_GITHUB_MIN_ASSISTANTS}`)
+    }
+    const baseMaxAssistants = optionalThreshold(rawMaxAssistants, "maxAssistants") ?? DEFAULT_GITHUB_MAX_ASSISTANTS
+    const baseMinToolCalls = optionalThreshold(rawMinToolCalls, "minToolCalls")
+    resolveQualityThresholds({
+      qualityMode: qualityMode || "strict",
+      expectFollowUp: Boolean(followUpPrompt),
+      minAssistants: baseMinAssistants,
+      maxAssistants: baseMaxAssistants,
+      minToolCalls: baseMinToolCalls,
+    })
     if (requireDiff && (!verifyCmd || !followUpPrompt)) {
       throw new Error(`Engineering task "${id}" requires verifyCmd and followUpPrompt`)
     }
@@ -847,6 +980,12 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
       requireDiff,
       commitChanges,
       requireDiffFiles,
+      qualityMode,
+      qualityThresholds: {
+        baseMinAssistants,
+        maxAssistants: baseMaxAssistants,
+        baseMinToolCalls,
+      },
     })
   }
   return { defaults, tasks }
@@ -1501,9 +1640,23 @@ export function inspectTaskSession(sessionId, {
   minToolCalls = 1,
   minAssistants = null,
   maxAssistants = null,
+  qualityMode = "strict",
+  qualityThresholds = null,
 } = {}) {
+  const mode = normalizeQualityMode(qualityMode)
+  const thresholds = isObject(qualityThresholds) && normalizeQualityMode(qualityThresholds.qualityMode) === mode
+    ? { ...qualityThresholds, qualityMode: mode }
+    : resolveQualityThresholds({
+        qualityMode: mode,
+        expectFollowUp,
+        minAssistants,
+        maxAssistants,
+        minToolCalls,
+      })
   const base = {
     ok: false,
+    qualityMode: mode,
+    thresholds,
     sessionId: sessionId || null,
     file: null,
     threadSource: "",
@@ -1541,23 +1694,26 @@ export function inspectTaskSession(sessionId, {
   if (hit.badLines > 0) reasons.push(`invalid JSON lines=${hit.badLines}`)
   if (hit.forkedFrom) reasons.push(`forked session: ${hit.forkedFrom}`)
   if (hit.historyBase) reasons.push("continued rollout page")
-  if (metrics.userTurns < 1) reasons.push("no real user turn")
-  if (meaningfulUserTurns < 1) reasons.push("no meaningful user turn")
-  if (expectFollowUp && metrics.userTurns < 2) reasons.push(`follow-up missing: userTurns=${metrics.userTurns}`)
-  if (expectFollowUp && meaningfulUserTurns < 2) {
-    reasons.push(`follow-up not meaningful: meaningfulUserTurns=${meaningfulUserTurns}`)
-  }
-  const requiredAssistants = Number.isFinite(Number(minAssistants)) && Number(minAssistants) > 0
-    ? Math.max(DEFAULT_GITHUB_MIN_ASSISTANTS, Math.floor(Number(minAssistants)))
-    : DEFAULT_GITHUB_MIN_ASSISTANTS
-  if (metrics.assistantTurns < requiredAssistants) {
-    reasons.push(`assistant turns=${metrics.assistantTurns} < ${requiredAssistants}`)
-  }
-  const requiredMaxAssistants = Number.isFinite(Number(maxAssistants)) && Number(maxAssistants) > 0
-    ? Math.floor(Number(maxAssistants))
-    : DEFAULT_GITHUB_MAX_ASSISTANTS
-  if (metrics.assistantTurns > requiredMaxAssistants) {
-    reasons.push(`assistant turns=${metrics.assistantTurns} > ${requiredMaxAssistants}`)
+  if (mode === "strict") {
+    if (metrics.userTurns < 1) reasons.push("no real user turn")
+    if (meaningfulUserTurns < 1) reasons.push("no meaningful user turn")
+    if (expectFollowUp && metrics.userTurns < thresholds.minUsers) {
+      reasons.push(`follow-up missing: userTurns=${metrics.userTurns}`)
+    }
+    if (expectFollowUp && meaningfulUserTurns < thresholds.minMeaningfulUsers) {
+      reasons.push(`follow-up not meaningful: meaningfulUserTurns=${meaningfulUserTurns}`)
+    }
+    if (metrics.assistantTurns < thresholds.minAssistants) {
+      reasons.push(`assistant turns=${metrics.assistantTurns} < ${thresholds.minAssistants}`)
+    }
+    if (metrics.assistantTurns > thresholds.maxAssistants) {
+      reasons.push(`assistant turns=${metrics.assistantTurns} > ${thresholds.maxAssistants}`)
+    }
+    if (metrics.toolCalls < thresholds.minToolCalls) {
+      reasons.push(`tool calls=${metrics.toolCalls} < ${thresholds.minToolCalls}`)
+    }
+  } else {
+    reasons.push(...qualityThresholdReasons(metrics, thresholds))
   }
   if (status !== "complete") reasons.push(`session status=${status}`)
   if (incompleteSegments.length) {
@@ -1565,8 +1721,6 @@ export function inspectTaskSession(sessionId, {
   }
   if (metrics.unmatchedToolCalls > 0) reasons.push(`unmatched tool calls=${metrics.unmatchedToolCalls}`)
   if (metrics.orphanToolOutputs > 0) reasons.push(`orphan tool outputs=${metrics.orphanToolOutputs}`)
-  const minTools = Math.max(0, Math.floor(Number(minToolCalls)) || 0)
-  if (metrics.toolCalls < minTools) reasons.push(`tool calls=${metrics.toolCalls} < ${minTools}`)
   if ((metrics.failedShellCalls > 0 || metrics.pendingShellCalls > 0) && metrics.successfulShellCalls === 0 && metrics.successfulAlternativeCalls === 0) {
     reasons.push(`shell unavailable: failed=${metrics.failedShellCalls}, pending=${metrics.pendingShellCalls}, no successful shell or alternative tool`)
   }
@@ -1773,11 +1927,14 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
 
 function localQualityStatus(rec) {
   if (rec.quality.ok) return "PASS"
-  return rec.remoteQuality?.applicable ? "WARN" : "FAIL"
+  return rec.qualityMode === "strict" && rec.remoteQuality?.applicable ? "WARN" : "FAIL"
 }
 
 function isRemoteQualityWarning(remoteQuality) {
-  if (!remoteQuality || remoteQuality.ok) return false
+  if (!remoteQuality) return false
+  if (remoteQuality.ok && (remoteQuality.status === "pass" || remoteQuality.applicable === false || remoteQuality.status === "skipped")) {
+    return false
+  }
   if (remoteQuality.status === "ambiguous") return true
   if (remoteQuality.status === "pending") {
     return !String(remoteQuality.record?.reasonCode || "").trim()
@@ -1794,9 +1951,8 @@ function isUnresolvedDoneTask(prev) {
   }
   if (prev.status !== "done") return false
   if (prev.commitStatus === "deferred") return true
-  const remote = prev.remoteQuality
-  if (remote?.applicable === false || remote?.status === "skipped") return false
-  return remote?.ok !== true
+  if ((prev.qualityMode || "strict") === "lenient") return !prev.quality?.ok
+  return !qualityGatePassed(prev, "strict")
 }
 
 function remoteQualityStatus(remoteQuality) {
@@ -1807,12 +1963,14 @@ function remoteQualityStatus(remoteQuality) {
 }
 
 export function renderMarkdownReport({ manifestPath, state, tasks, startedAt, finishedAt, stop = null }) {
+  const qualityMode = normalizeQualityMode(state?.qualityMode)
   const lines = [
     "# Codex Multi-Repo Task Runner Report",
     "",
     `- Manifest: \`${manifestPath}\``,
     `- Started: ${startedAt}`,
     `- Finished: ${finishedAt}`,
+    `- Quality mode: \`${qualityMode}\``,
     ...(stop ? [
       "- Status: `stopped_gracefully`",
       `- Stop reason: ${String(stop.reason || "stop requested").replace(/\s+/g, " ")}`,
@@ -1907,8 +2065,8 @@ export function renderMarkdownReport({ manifestPath, state, tasks, startedAt, fi
             : ""
       lines.push(`- Auto commit: ${rec.commitStatus}${detail}`)
     }
-    if (rec.status === "done" && rec.attempts === 1 && rec.remoteQuality?.ok &&
-        (rec.remoteQuality.applicable || rec.quality?.ok) &&
+    if (rec.status === "done" && rec.attempts === 1 &&
+        qualityGatePassed(rec, rec.qualityMode || qualityMode) &&
         Date.parse(rec.quality?.finishedAt) <= Date.parse(rec.finishedAt) &&
         Number.isFinite(rec.durationMs) && rec.durationMs >= 0) {
       lines.push("- 5m target: " + (rec.durationMs <= 300_000 ? "met" : "exceeded"))
@@ -2036,8 +2194,11 @@ async function runTasksUnlocked({
   remoteQualityInspector = null,
   maxQualityContinuations = DEFAULT_QUALITY_MAX_CONTINUATIONS,
   qualityTimeBudgetMs = null,
+  qualityMode = "strict",
   onLog = () => {},
 } = {}) {
+  const runQualityMode = normalizeQualityMode(qualityMode)
+  const runTasksInput = Array.isArray(tasks) ? tasks : []
   const startedAt = new Date().toISOString()
   const gracefulStop = stopController || createGracefulStop({ stopFile, onLog })
   const state = stateFile ? loadState(stateFile) : { version: 1, tasks: {} }
@@ -2065,13 +2226,15 @@ async function runTasksUnlocked({
     remote: Boolean(prev?.requiresRemoteQuality || prev?.commitStatus === "deferred" || prev?.remoteQuality?.applicable === true),
   })
 
-  const selected = tasks.filter((t) => !onlyIds || onlyIds.has(t.id))
+  const selected = runTasksInput.filter((t) => !onlyIds || onlyIds.has(t.id))
+  if (apply) state.qualityMode = runQualityMode
   const planned = []
   const skipped = []
   const seenRepoKeys = new Set()
 
   for (const task of selected) {
     const prev = state.tasks[task.id]
+    const taskQualityMode = normalizeQualityMode(task.qualityMode || runQualityMode)
     const dirExists = existsSync(task.cwd) && statSync(task.cwd).isDirectory()
     if (!dirExists) {
       skipped.push({ id: task.id, reason: `cwd does not exist: ${task.cwd}` })
@@ -2088,7 +2251,8 @@ async function runTasksUnlocked({
     }
     seenRepoKeys.add(repoKey)
     const deferredCommit = prev?.status === "done" && prev.commitStatus === "deferred" && shouldCommitTask(task)
-    const unresolvedRetry = retryUnresolved && isUnresolvedDoneTask(prev)
+    const unresolvedRetry = retryUnresolved && isUnresolvedDoneTask(prev) &&
+      (prev.qualityMode || "strict") === taskQualityMode
     if (prev?.status === "done" && !deferredCommit && !unresolvedRetry) {
       skipped.push({ id: task.id, reason: "already done" })
       continue
@@ -2103,11 +2267,11 @@ async function runTasksUnlocked({
         skipped.push({ id: task.id, reason: "auto-commit retry requires session quality verification (--verify-session)" })
         continue
       }
-      if (inherited.remote && !remoteQualityInspector) {
+      if (taskQualityMode === "strict" && inherited.remote && !remoteQualityInspector) {
         skipped.push({ id: task.id, reason: "auto-commit retry requires remote quality verification (--verify-session)" })
         continue
       }
-      if (inherited.remote && prev?.model && prev.model !== task.model) {
+      if (taskQualityMode === "strict" && inherited.remote && prev?.model && prev.model !== task.model) {
         skipped.push({ id: task.id, reason: "auto-commit retry requires the original model for remote quality verification" })
         continue
       }
@@ -2131,10 +2295,12 @@ async function runTasksUnlocked({
         hasFollowUp: Boolean(t.followUpPrompt),
         hasVerify: Boolean(t.verifyCmd),
         commitChanges: shouldCommitTask(t),
+        qualityMode: t.qualityMode || runQualityMode,
       })),
       skipped,
       done: 0,
       failed: 0,
+      qualityMode: runQualityMode,
     }
   }
 
@@ -2229,12 +2395,20 @@ async function runTasksUnlocked({
     const startMs = Date.now()
     const qualityContinuations = []
     const prev = state.tasks[task.id] || {}
+    const taskQualityMode = normalizeQualityMode(task.qualityMode || runQualityMode)
+    const taskThresholds = resolveQualityThresholds({
+      qualityMode: taskQualityMode,
+      expectFollowUp: Boolean(task.followUpPrompt),
+      minAssistants: task.qualityThresholds?.baseMinAssistants,
+      maxAssistants: task.qualityThresholds?.maxAssistants,
+      minToolCalls: task.qualityThresholds?.baseMinToolCalls,
+    })
     const resumeFirst = task.requireDiff && prev.sessionId && !prev.stage && prev.baselineExitCode === 0
     const resume = prev.sessionId && (resumeFirst || prev.stage === "turn1_done" || prev.stage === "followup_done")
     const autoCommit = shouldCommitTask(task)
     const inheritedGates = autoCommit ? inheritedQualityGates(prev) : { session: false, remote: false }
     const requiresSessionQuality = autoCommit && (Boolean(sessionInspector) || inheritedGates.session)
-    const requiresRemoteQuality = autoCommit && (
+    const requiresRemoteQuality = autoCommit && taskQualityMode === "strict" && (
       inheritedGates.remote || Boolean(remoteQualityInspector && isPirtenModelRef(task.model))
     )
     const record = {
@@ -2246,6 +2420,8 @@ async function runTasksUnlocked({
       cwd: task.cwd,
       repoKey,
       model: task.model,
+      qualityMode: taskQualityMode,
+      qualityThresholds: taskThresholds,
       status: "running",
       startedAt: new Date(startMs).toISOString(),
       attempts: (prev.attempts || 0) + 1,
@@ -2327,7 +2503,10 @@ async function runTasksUnlocked({
         // A stopped process may already have written a partial rollout. Inspect it without resuming the task.
         if (sessionInspector && sessionId) {
           try {
-            record.quality = await sessionInspector(sessionId, task)
+            record.quality = applyQualityThresholds(
+              await sessionInspector(sessionId, task),
+              taskThresholds,
+            )
           } catch (error) {
             record.quality = null
             onLog(`[task-runner] ${task.id} could not inspect interrupted session: ${error?.message || error}`)
@@ -2440,7 +2619,7 @@ async function runTasksUnlocked({
         persist()
       }
 
-      const useRemoteQuality = remoteQualityInspector && isPirtenModelRef(task.model)
+      const useRemoteQuality = taskQualityMode === "strict" && remoteQualityInspector && isPirtenModelRef(task.model)
       const continuationLimit = Math.max(0, Math.floor(Number(maxQualityContinuations)) || 0)
       const localContinuationLimit = useRemoteQuality ? 0 : continuationLimit
       let continuationCount = 0
@@ -2482,7 +2661,10 @@ async function runTasksUnlocked({
         if (!sessionInspector || (quality?.ok && !force)) return
         for (;;) {
           onLog(`[task-runner] ${task.id} checking session quality: ${sessionId || "unknown"}`)
-          quality = await sessionInspector(sessionId, task)
+          quality = applyQualityThresholds(
+            await sessionInspector(sessionId, task),
+            taskThresholds,
+          )
           record.quality = quality
           persist()
           if (quality?.ok) break
@@ -2494,10 +2676,17 @@ async function runTasksUnlocked({
             /not found|multiple rollouts|non-user|forked|continued rollout|invalid JSON|session status|incomplete segments|reported insufficient evidence/i.test(reason),
           )
           const countOnly = qualityReasons.every((reason) => /assistant turns=\d+ < \d+|tool calls=\d+ < \d+/.test(reason))
+          const onlyUserShortfall = qualityReasons.length > 0 &&
+            qualityReasons.every((reason) => /^user turns=\d+ < \d+$/.test(reason))
           if ((!shortReason && !toolReason) || hardFailure || hasUserFailure || !sessionId || !countOnly) break
+          if (onlyUserShortfall) break
           if (continuationCount >= localContinuationLimit) break
           const targetMatch = shortReason?.match(/assistant turns=\d+ < (\d+)/)
-          const remainingAssistants = Math.max(1, (Number(targetMatch?.[1]) || 15) - (Number(quality?.assistantTurns) || 0))
+          const remainingAssistants = Math.max(
+            1,
+            (Number(targetMatch?.[1]) || quality?.thresholds?.minAssistants || taskThresholds.minAssistants)
+              - (Number(quality?.assistantTurns) || 0),
+          )
           await continueSession(remainingAssistants, shortReason ? "local_short_trajectory" : "local_tool_shortfall")
         }
       }
@@ -2538,7 +2727,7 @@ async function runTasksUnlocked({
       }
       captureCommitSnapshot()
 
-      if (sessionInspector && remoteQualityInspector) {
+      if (sessionInspector && useRemoteQuality) {
         for (;;) {
           stageTimeout()
           onLog(`[task-runner] ${task.id} checking remote Pirten quality: ${sessionId || "unknown"}`)
@@ -2568,6 +2757,10 @@ async function runTasksUnlocked({
             continue
           }
           if (!remoteQuality?.ok && !isRemoteQualityWarning(remoteQuality)) {
+            if (taskQualityMode === "strict" &&
+                (remoteQuality?.applicable === false || remoteQuality?.status === "skipped")) {
+              throw new Error("strict quality mode requires an applicable remote quality pass")
+            }
             throw new Error(`remote quality check failed: ${(remoteQuality?.reasons || ["unknown remote quality failure"]).join("; ")}`)
           }
           if (!remoteQuality?.ok) {
@@ -2576,14 +2769,45 @@ async function runTasksUnlocked({
           break
         }
       }
+      if (taskQualityMode === "lenient" && (sessionInspector || remoteQualityInspector)) {
+        record.remoteQuality = {
+          ok: false,
+          applicable: false,
+          status: "skipped",
+          sessionId: sessionId || null,
+          finishedAt: quality?.finishedAt || null,
+          verdict: null,
+          record: null,
+          matchDeltaMs: null,
+          attempts: 0,
+          durationMs: 0,
+          reasons: [],
+          note: "lenient quality mode uses local 1.5x thresholds and does not call the remote quality API",
+        }
+        persist()
+      }
 
-      if (sessionInspector && !record.remoteQuality?.applicable && !quality?.ok) {
+      const qualityRequired = Boolean(sessionInspector) || requiresRemoteQuality
+      if (qualityRequired && taskQualityMode === "lenient" && !quality?.ok) {
         throw new Error(`session quality check failed: ${(quality?.reasons || ["unknown quality failure"]).join("; ")}`)
       }
-      if (requiresRemoteQuality && !isRemoteQualityWarning(record.remoteQuality) &&
-          !(record.remoteQuality?.applicable === true && record.remoteQuality?.ok === true)) {
+      if (qualityRequired && taskQualityMode === "strict" && !record.remoteQuality &&
+          (!sessionInspector || !quality?.ok)) {
+        throw new Error(`session quality check failed: ${(quality?.reasons || ["unknown quality failure"]).join("; ")}`)
+      }
+      if (qualityRequired && taskQualityMode === "strict") {
+        if (!record.remoteQuality) {
+          throw new Error("strict quality mode requires an applicable remote quality pass")
+        }
+        if (!isRemoteQualityWarning(record.remoteQuality) &&
+            !qualityGatePassed(record, "strict")) {
+          throw new Error(`strict quality mode requires an applicable remote quality pass: ${(record.remoteQuality?.reasons || [record.remoteQuality?.status || "missing"]).join("; ")}`)
+        }
+      }
+      if (requiresRemoteQuality && !isRemoteQualityWarning(record.remoteQuality) && !qualityGatePassed(record, "strict")) {
         throw new Error("auto-commit requires an applicable passing remote quality check")
       }
+      record.qualityGatePassed = qualityGatePassed(record, taskQualityMode)
 
       record.gitDiffStat ??= diffReader(task.cwd)
       const finishedMs = Date.now()
@@ -2706,6 +2930,7 @@ async function runTasksUnlocked({
           : Date.now()
         record.status = "done"
         record.error = null
+        record.qualityGatePassed = qualityGatePassed(record, record.qualityMode || runQualityMode)
         record.finishedAt = new Date(workFinishedMs).toISOString()
         record.durationMs = Math.max(0, workFinishedMs - startMs)
         done++
@@ -2770,6 +2995,7 @@ async function runTasksUnlocked({
     startedTaskCount: startedTaskIds.length,
     notStartedTaskCount: notStartedTaskIds.length,
     notStartedTaskIds,
+    qualityMode: runQualityMode,
     stateFile: stateFile || null,
     reportFile: reportFile || null,
   }
@@ -2958,6 +3184,8 @@ export function parseCliArgs(argv) {
     githubPerKeyword: DEFAULT_GITHUB_PER_KEYWORD,
     githubMinAssistants: DEFAULT_GITHUB_MIN_ASSISTANTS,
     githubMaxAssistants: DEFAULT_GITHUB_MAX_ASSISTANTS,
+    qualityMode: "strict",
+    qualityModeExplicit: false,
     githubMaxContinuations: DEFAULT_QUALITY_MAX_CONTINUATIONS,
     githubQualityTimeBudgetMs: null,
     preset: "audit",
@@ -3034,6 +3262,10 @@ export function parseCliArgs(argv) {
     else if (arg === "--github-per-keyword") opts.githubPerKeyword = nextInteger(1)
     else if (arg === "--github-min-assistants") opts.githubMinAssistants = nextInteger(DEFAULT_GITHUB_MIN_ASSISTANTS)
     else if (arg === "--github-max-assistants") opts.githubMaxAssistants = nextInteger()
+    else if (arg === "--quality-mode") {
+      opts.qualityMode = normalizeQualityMode(next())
+      opts.qualityModeExplicit = true
+    }
     else if (arg === "--github-max-continuations") opts.githubMaxContinuations = nextInteger()
     else if (arg === "--github-quality-time-budget-ms") opts.githubQualityTimeBudgetMs = nextInteger(1_000)
     else if (arg === "--preset") opts.preset = next().trim()
@@ -3084,6 +3316,7 @@ export function parseCliArgs(argv) {
     else if (arg === "--json") opts.json = true
     else throw new Error(`Unknown option: ${arg}`)
   }
+  opts.qualityMode = normalizeQualityMode(opts.qualityMode)
   if (opts.githubMaxAssistants < opts.githubMinAssistants) {
     throw new Error("--github-max-assistants must be an integer greater than or equal to --github-min-assistants")
   }
@@ -3115,6 +3348,7 @@ Options:
   --github-per-keyword <N>  Search results fetched per keyword (default: ${DEFAULT_GITHUB_PER_KEYWORD}; up to 1000 via 10 pages)
   --github-min-assistants <N>  Minimum assistant turns for session quality (cannot be lower than 15)
   --github-max-assistants <N>  Maximum assistant turns for session quality (default: 100)
+  --quality-mode <mode>  strict (remote pass required) | lenient (local thresholds x1.5, no remote API)
   --github-max-continuations <N>  Maximum automatic quality follow-ups per session (default: ${DEFAULT_QUALITY_MAX_CONTINUATIONS})
   --github-quality-time-budget-ms <ms>  Total task budget (default: ${DEFAULT_QUALITY_TIME_BUDGET_MS / 60_000}m for --github-search and engineering, 600000 for 10m)
   --preset <name>       Preset for --scan-repos/--github-search: audit (read-only) | tests | hygiene | engineering (real diff + tests) (default: audit)
@@ -3164,6 +3398,7 @@ function generatedManifest(tasks, cliDefaults) {
       model: cliDefaults.model ?? DEFAULT_OPTIONS.qualityRepairModel,
       effort: cliDefaults.effort ?? DEFAULT_EFFORT,
       timeoutMs: cliDefaults.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      qualityMode: normalizeQualityMode(cliDefaults.qualityMode ?? "strict"),
     },
     tasks: tasks.map(({
       id, cwd, prompt, followUpPrompt, verifyCmd, sandbox, repoUrl, commit, keyword, stars, requireDiff, commitChanges, requireDiffFiles,
@@ -3324,6 +3559,10 @@ async function main() {
     sandbox: opts.sandbox ?? undefined,
     timeoutMs: opts.timeoutMs ?? undefined,
     commitChanges: opts.commitChanges,
+    qualityMode: opts.qualityModeExplicit ? opts.qualityMode : undefined,
+    minAssistants: opts.githubMinAssistants,
+    maxAssistants: opts.githubMaxAssistants,
+    minToolCalls: opts.minSessionToolCalls,
   }
   let tasks = []
   let manifestPath = ""
@@ -3479,22 +3718,46 @@ async function main() {
   }
   const minQualityAssistants = opts.githubMinAssistants
   const maxQualityAssistants = opts.githubMaxAssistants
+  for (const task of tasks) {
+    const saved = task.qualityThresholds || {}
+    task.qualityThresholds = {
+      baseMinAssistants: saved.baseMinAssistants ?? minQualityAssistants,
+      maxAssistants: saved.maxAssistants ?? maxQualityAssistants,
+      baseMinToolCalls: saved.baseMinToolCalls ?? opts.minSessionToolCalls,
+    }
+  }
   const maxQualityContinuations = opts.githubMaxContinuations
   const qualityTimeBudgetMs = opts.githubQualityTimeBudgetMs
     ?? (opts.githubSearch ? DEFAULT_QUALITY_TIME_BUDGET_MS : null)
   const sessionInspector = shouldVerifySession
-    ? (sessionId, task) => inspectTaskSession(sessionId, {
-        codexHome,
-        expectFollowUp: Boolean(task.followUpPrompt),
-        minToolCalls: opts.minSessionToolCalls,
-        minAssistants: minQualityAssistants,
-        maxAssistants: maxQualityAssistants,
-      })
+    ? (sessionId, task) => {
+        const resolvedMode = normalizeQualityMode(task.qualityMode || opts.qualityMode)
+        const taskThresholds = resolveQualityThresholds({
+          qualityMode: resolvedMode,
+          expectFollowUp: Boolean(task.followUpPrompt),
+          minAssistants: task.qualityThresholds?.baseMinAssistants ?? minQualityAssistants,
+          maxAssistants: task.qualityThresholds?.maxAssistants ?? maxQualityAssistants,
+          minToolCalls: task.qualityThresholds?.baseMinToolCalls ?? opts.minSessionToolCalls,
+        })
+        return inspectTaskSession(sessionId, {
+          codexHome,
+          expectFollowUp: Boolean(task.followUpPrompt),
+          minToolCalls: opts.minSessionToolCalls,
+          minAssistants: minQualityAssistants,
+          maxAssistants: maxQualityAssistants,
+          qualityMode: resolvedMode,
+          qualityThresholds: taskThresholds,
+        })
+      }
     : null
-  const resolvedBrowserProfile = opts.accountKey
-    ? resolveProfileForKey(opts.accountKey, { pluginOptionsFile: opts.pluginOptionsFile, env: process.env }).profile
-    : (opts.browserProfile || "")
-  const remoteQualityInspector = shouldVerifySession
+  const needsRemoteQuality = shouldVerifySession &&
+    tasks.some((task) => normalizeQualityMode(task.qualityMode || opts.qualityMode) === "strict")
+  const resolvedBrowserProfile = needsRemoteQuality
+    ? (opts.accountKey
+        ? resolveProfileForKey(opts.accountKey, { pluginOptionsFile: opts.pluginOptionsFile, env: process.env }).profile
+        : (opts.browserProfile || ""))
+    : ""
+  const remoteQualityInspector = needsRemoteQuality
     ? createRemoteQualityInspector({
         authTokenFile: opts.authTokenFile || "",
         authTokenFiles: opts.authTokenFiles || [],
@@ -3537,6 +3800,7 @@ async function main() {
       remoteQualityInspector,
       maxQualityContinuations,
       qualityTimeBudgetMs,
+      qualityMode: opts.qualityMode,
       onLog: log,
     })
   } finally {

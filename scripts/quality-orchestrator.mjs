@@ -43,6 +43,8 @@ import {
   resolvePirtenAuthToken,
 } from "./pirten-quality.mjs"
 import {
+  qualityGatePassed,
+  normalizeQualityMode,
   normalizeRepoIdentity,
   parseManifest,
 } from "./task-runner.mjs"
@@ -84,6 +86,19 @@ function integerOption(value, field, fallback, { min = 0, max = Number.MAX_SAFE_
     throw new Error(`${field} must be an integer from ${min} to ${max}`)
   }
   return number
+}
+
+function qualityModeOption(value, fallback = "strict") {
+  try {
+    return normalizeQualityMode(value, fallback)
+  } catch {
+    throw new Error("qualityMode must be one of: strict, lenient")
+  }
+}
+
+function configForRound(config, round) {
+  const qualityMode = qualityModeOption(round?.qualityMode || config.qualityMode)
+  return qualityMode === config.qualityMode ? config : { ...config, qualityMode }
 }
 
 function booleanOption(value, fallback) {
@@ -243,6 +258,8 @@ export function parseOrchestratorCli(argv = []) {
     accountsFile: "",
     rounds: null,
     tasksPerRound: null,
+    qualityMode: "strict",
+    qualityModeExplicit: false,
     isolation: "",
     autoInstallSandbox: false,
     browserCreds: null,
@@ -273,6 +290,9 @@ export function parseOrchestratorCli(argv = []) {
     else if (arg === "--rounds") options.rounds = integerOption(next(), "--rounds", 0, { min: 0 })
     else if (arg === "--tasks-per-round") {
       options.tasksPerRound = integerOption(next(), "--tasks-per-round", 1, { min: 1 })
+    } else if (arg === "--quality-mode") {
+      options.qualityMode = qualityModeOption(next())
+      options.qualityModeExplicit = true
     } else if (arg === "--isolation") {
       options.isolation = normalizeIsolationMode(next(), "host")
     } else if (arg === "--auto-install-sandbox") options.autoInstallSandbox = true
@@ -362,11 +382,13 @@ export function normalizeCampaignConfig(raw, {
   const reposDir = raw.reposDir ? resolve(configBase, String(raw.reposDir)) : join(campaign, "repos")
   const cleanupRaw = isObject(raw.cleanup) ? raw.cleanup : {}
   const defaultIsolation = process.platform === "win32" ? "container" : "host"
+  const qualityMode = qualityModeOption(raw.qualityMode)
   return {
     version: 1,
     campaignDir: campaign,
     baseDir: configBase,
     source,
+    qualityMode,
     accounts: accounts ?? null,
     accountProfiles: accountProfiles ?? null,
     accountsFile,
@@ -458,12 +480,25 @@ export function resolveOrchestratorAccounts(config, {
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index]
     const id = normalizeAccountKeyId(entry.id, `accounts[${index}].id`)
-    const profile = normalizeBrowserProfileName(entry.profile, `accounts[${index}].profile`)
+    const lenient = config.qualityMode === "lenient"
+    const profile = lenient && (entry.profile === undefined || entry.profile === null || entry.profile === "")
+      ? ""
+      : normalizeBrowserProfileName(entry.profile, `accounts[${index}].profile`)
     if (!/^[a-z0-9_-]{4,64}$/i.test(id)) throw new Error(`invalid account id: ${entry.id}`)
     if (profileMap[id]) throw new Error(`duplicate account id: ${id}`)
     profileMap[id] = profile
   }
-  const normalizedProfiles = normalizeAccountProfiles(profileMap, "accountProfiles")
+  const normalizedProfiles = config.qualityMode === "lenient"
+    ? (() => {
+        const seen = new Map()
+        for (const [id, profile] of Object.entries(profileMap)) {
+          if (!profile) continue
+          if (seen.has(profile)) throw new Error(`accounts ${seen.get(profile)} and ${id} share browser profile ${profile}`)
+          seen.set(profile, id)
+        }
+        return profileMap
+      })()
+    : normalizeAccountProfiles(profileMap, "accountProfiles")
   const tokenFiles = new Map(entries.map((entry) => {
     const id = normalizeAccountKeyId(entry.id, "accounts.id")
     return [
@@ -561,7 +596,11 @@ function loadManifestQueue(config, accounts) {
   const tasks = parsed.tasks.map((task, index) => {
     const sourceTask = rawTasks[index] || {}
     const preferred = sourceTask.accountId ?? sourceTask.accountKey
-    return preferred ? { ...task, accountId: String(preferred).trim() } : task
+    return {
+      ...task,
+      qualityMode: config.qualityMode,
+      ...(preferred ? { accountId: String(preferred).trim() } : {}),
+    }
   })
   validateAccountReferences(tasks, accounts)
   return tasks
@@ -591,6 +630,7 @@ function createCampaignState({ campaignDir, config, accounts, now }) {
   const state = {
     version: 1,
     campaignDir,
+    qualityMode: config.qualityMode,
     createdAt: new Date(now()).toISOString(),
     updatedAt: new Date(now()).toISOString(),
     status: "running",
@@ -668,6 +708,7 @@ function progressSnapshot(state) {
   return {
     version: 1,
     campaignDir: state.campaignDir,
+    qualityMode: state.config?.qualityMode || "strict",
     status: state.status,
     statusReason: state.statusReason,
     updatedAt: state.updatedAt,
@@ -1102,6 +1143,7 @@ function chooseAccountForTask(task, readyAccounts, loads) {
 }
 
 function sanitizedTask(task) {
+  const thresholds = task.qualityThresholds || {}
   return {
     id: task.id,
     cwd: task.cwd,
@@ -1118,6 +1160,9 @@ function sanitizedTask(task) {
     effort: task.effort,
     timeoutMs: task.timeoutMs,
     commitChanges: Boolean(task.commitChanges),
+    ...(thresholds.baseMinAssistants != null ? { minAssistants: thresholds.baseMinAssistants } : {}),
+    ...(thresholds.maxAssistants != null ? { maxAssistants: thresholds.maxAssistants } : {}),
+    ...(thresholds.baseMinToolCalls != null ? { minToolCalls: thresholds.baseMinToolCalls } : {}),
   }
 }
 
@@ -1127,6 +1172,7 @@ function manifestForTasks(config, tasks) {
       model: config.model,
       effort: config.effort,
       timeoutMs: config.timeoutMs,
+      qualityMode: config.qualityMode,
     },
     tasks: tasks.map(sanitizedTask),
   }
@@ -1141,7 +1187,9 @@ function ensureRoundAccount(state, round, accountId) {
     id: account.id,
     profile: account.profile,
     concurrency: Math.max(1, Math.min(32, Number(account.maxConcurrency) || 1)),
-    expectedAccountSource: account.probe?.accountSource || (account.profile ? `browser:${account.profile}` : ""),
+    expectedAccountSource: (round.qualityMode || state.config.qualityMode) === "lenient"
+      ? ""
+      : account.probe?.accountSource || (account.profile ? `browser:${account.profile}` : ""),
     isolatedCodexHome: account.isolatedCodexHome,
     manifestPath: join(shardDir, "tasks.json"),
     statePath: join(shardDir, "state.json"),
@@ -1154,20 +1202,24 @@ function ensureRoundAccount(state, round, accountId) {
 }
 
 function writeRoundManifests(state, round) {
+  const config = configForRound(state.config, round)
   const owners = round.taskOwners || {}
   for (const [accountId, entry] of Object.entries(round.accounts)) {
     const tasks = round.tasks
       .filter((task) => owners[task.id] === accountId)
       .map(sanitizedTask)
-    writeJsonAtomic(entry.manifestPath, manifestForTasks(state.config, tasks))
+    writeJsonAtomic(entry.manifestPath, manifestForTasks(config, tasks))
   }
-  writeJsonAtomic(join(round.dir, "tasks.json"), manifestForTasks(state.config, round.tasks))
+  writeJsonAtomic(join(round.dir, "tasks.json"), manifestForTasks(config, round.tasks))
 }
 
 function roundSummary(round, accountStates) {
   const slots = round.slots || []
+  const qualityMode = qualityModeOption(round.qualityMode || round.config?.qualityMode)
   let localPassed = 0
   let localTotal = 0
+  let qualityPassed = 0
+  let qualityTotal = 0
   let pirtenPassed = 0
   let pirtenTotal = 0
   const remoteCounts = {}
@@ -1195,11 +1247,13 @@ function roundSummary(round, accountStates) {
       pirtenTotal++
       if (remoteKey === "pass") pirtenPassed++
     }
+    qualityTotal++
+    const gateOk = record.status === "done" && qualityGatePassed(record, qualityMode)
+    if (gateOk) qualityPassed++
     within5mTotal++
-    const remoteGateOk = remoteKey === "pass" || remoteKey === "skipped"
     if (record.status === "done" && record.attempts === 1 &&
         Number.isFinite(Number(record.durationMs)) &&
-        Number(record.durationMs) <= 300_000 && localOk && remoteGateOk) {
+        Number(record.durationMs) <= 300_000 && gateOk) {
       within5mPassed++
     }
     if (record.status === "done") {
@@ -1212,6 +1266,7 @@ function roundSummary(round, accountStates) {
   const activeFailed = slots.filter((slot) => slot.status === "failed").length
   const unresolvedRetries = slots.reduce((sum, slot) => sum + (Number(slot.retries?.unresolved) || 0), 0)
   return {
+    qualityMode,
     activeDone,
     activeFailed,
     conclusiveFailureCount: activeFailed,
@@ -1228,9 +1283,16 @@ function roundSummary(round, accountStates) {
     localPassed,
     localTotal,
     localFailed: failedLocal,
+    qualityPassed,
+    qualityTotal,
     pirtenPassed,
     pirtenTotal,
     remoteCounts,
+    within5m: {
+      passed: within5mPassed,
+      total: within5mTotal,
+      percent: within5mTotal ? Number(((within5mPassed / within5mTotal) * 100).toFixed(2)) : null,
+    },
     within5mPassed,
     within5mTotal,
     committedCount,
@@ -1280,6 +1342,7 @@ function renderRoundReport(round, accountStates, summary) {
     "# Pirten Quality Orchestrator Round",
     "",
     `- Round: \`${round.roundId}\``,
+    `- Quality mode: \`${summary.qualityMode}\``,
     `- Status: \`${round.status}\``,
     `- Started: ${round.startedAt}`,
     `- Finished: ${round.finishedAt || "—"}`,
@@ -1326,9 +1389,11 @@ function writeRoundArtifacts(state, round, accountStates, summary, { final = fal
   const manifestPath = join(round.dir, "tasks.json")
   const statePath = join(round.dir, "state.json")
   const reportPath = join(round.dir, "report.md")
+  const qualityMode = qualityModeOption(round.qualityMode || state.config.qualityMode)
   const persistedRound = {
     version: 1,
     roundId: round.roundId,
+    qualityMode,
     campaign: state.campaignDir,
     startedAt: round.startedAt,
     finishedAt: round.finishedAt || null,
@@ -1393,6 +1458,7 @@ function writeRoundArtifacts(state, round, accountStates, summary, { final = fal
       tasks,
       orchestrator: {
         roundId: round.roundId,
+        qualityMode,
         status: round.status,
         concurrency: persistedRound.concurrency,
         concurrencySource: persistedRound.concurrencySource,
@@ -1446,14 +1512,13 @@ function isAccountMismatch(record, expectedAccountSource) {
 }
 
 function isUnresolvedRecord(record, config = {}, task = {}) {
+  if (config.qualityMode === "lenient") return false
   const remote = record?.remoteQuality
   if (record?.commitStatus === "deferred") return true
   if (!remote) {
     return Boolean(config.verifySession && isPirtenModelRef(task.model || record?.model))
   }
-  if (remote.applicable === false || remote.status === "skipped") return false
-  if (remote.ok === true) return false
-  return true
+  return !qualityGatePassed(record, "strict")
 }
 
 function failureClassification(record, config = {}) {
@@ -1571,6 +1636,18 @@ export async function defaultProbeAccount({
   resolveAuth = resolvePirtenAuthToken,
   fetchQuality = fetchPirtenQuality,
 } = {}) {
+  if (config.qualityMode === "lenient") {
+    const nowMs = now()
+    return {
+      ready: true,
+      concurrency: config.concurrency,
+      accountSource: "",
+      authSource: "",
+      expiresAt: null,
+      summary: null,
+      checkedAt: new Date(nowMs).toISOString(),
+    }
+  }
   const cleanEnv = accountEnvironment(config, env)
   let auth = null
   try {
@@ -1622,8 +1699,27 @@ export async function defaultProbeAccount({
 }
 
 async function refreshAccountGates({ state, config, env, deps, now }) {
-  const probe = deps.probeAccount || ((args) => defaultProbeAccount(args))
   const nowMs = now()
+  if (config.qualityMode === "lenient") {
+    for (const account of Object.values(state.accounts)) {
+      account.gate = null
+      account.probe = {
+        at: new Date(nowMs).toISOString(),
+        accountSource: "",
+        authSource: "",
+        expiresAt: null,
+        summary: null,
+      }
+      account.demandConcurrency = config.concurrency
+      if (!account._wasReady) {
+        addEvent(state, "account_ready", now, { accountId: account.id, profile: account.profile })
+        account._wasReady = true
+      }
+    }
+    rebalanceAccountConcurrency(state, config)
+    return
+  }
+  const probe = deps.probeAccount || ((args) => defaultProbeAccount(args))
   for (const account of Object.values(state.accounts)) {
     const gate = account.gate
     const ready = Boolean(account.probe)
@@ -1779,6 +1875,7 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
   if (source.language) args.push("--github-language", source.language)
   if (source.exclude.length) args.push("--exclude", source.exclude.join(","))
   if (source.allowVerifyCmd) args.push("--allow-github-verify-cmd")
+  args.push("--quality-mode", config.qualityMode)
   if (config.commitChanges) args.push("--commit-changes")
   if (config.sandbox) args.push("--sandbox", config.sandbox)
   if (!config.verifySession) args.push("--no-verify-session")
@@ -1861,6 +1958,7 @@ async function prepareRound({ state, config, env, deps, now }) {
   const round = {
     version: 1,
     roundId,
+    qualityMode: config.qualityMode,
     dir: roundDir,
     startedAt: new Date(nowMs).toISOString(),
     status: "running",
@@ -1905,7 +2003,7 @@ function buildAccountInvocation({
   env,
   onSpawn,
 }) {
-  const config = state.config
+  const config = configForRound(state.config, round)
   const account = state.accounts[accountId]
   const entry = ensureRoundAccount(state, round, accountId)
   const tasks = round.tasks.filter((task) => round.taskOwners[task.id] === accountId)
@@ -1930,14 +2028,17 @@ function buildAccountInvocation({
     "--max-retries", String(config.maxRetries),
     "--model", config.model,
     "--effort", config.effort,
+    "--quality-mode", config.qualityMode,
   ]
   if (config.verifySession) args.push("--verify-session")
   else args.push("--no-verify-session")
   if (config.commitChanges) args.push("--commit-changes")
-  if (account.profile) args.push("--browser-profile", account.profile)
-  if (account.authTokenFile) args.push("--auth-token-file", account.authTokenFile)
+  if (config.qualityMode !== "lenient" && account.profile) args.push("--browser-profile", account.profile)
+  if (config.qualityMode !== "lenient" && account.authTokenFile) args.push("--auth-token-file", account.authTokenFile)
   if (account.gatewayKeyFile) args.push("--gateway-api-key-file", account.gatewayKeyFile)
-  if (entry.expectedAccountSource) args.push("--expected-account-source", entry.expectedAccountSource)
+  if (config.qualityMode !== "lenient" && entry.expectedAccountSource) {
+    args.push("--expected-account-source", entry.expectedAccountSource)
+  }
   if (config.pluginOptionsFile) args.push("--plugin-options-file", config.pluginOptionsFile)
   if (config.isolation === "container") {
     args.push(
@@ -2381,6 +2482,7 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
       return { kind: "waiting" }
     }
     await refreshAccountGates({ state, config, env, deps, now })
+    round.qualityMode ||= config.qualityMode
     const accountStates = readAccountStates(round)
     const ready = readyAccounts(state)
     const batches = []
@@ -2392,7 +2494,7 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
       const account = state.accounts[slot.accountId]
       const entry = round.accounts[slot.accountId]
       const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
-      if (isAccountMismatch(record, entry.expectedAccountSource)) {
+      if (config.qualityMode !== "lenient" && isAccountMismatch(record, entry.expectedAccountSource)) {
         if (slot.retry?.kind === "unresolved" && slot.retry.cause === "account_mismatch_resume") {
           if (account.gate) {
             slot.status = "retry_wait"
@@ -2496,7 +2598,7 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
       }
       if (record.status === "done") {
         const task = (round.tasks || []).find((item) => item.id === slot.currentTaskId) || {}
-        if (isUnresolvedRecord(record, config, task)) {
+        if (config.qualityMode !== "lenient" && isUnresolvedRecord(record, config, task)) {
           const pauseGate = state.gates.remote_quality
           if (pauseGate?.requiresHuman && pauseGate.taskId === slot.currentTaskId) {
             slot.status = "retry_wait"
@@ -2601,7 +2703,7 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
           changed = true
           continue
         }
-        if (classification.kind === "account_mismatch") {
+        if (config.qualityMode !== "lenient" && classification.kind === "account_mismatch") {
           const attempts = (slot.retries.unresolved || 0) + 1
           const message = record.error || "account mismatch"
           account.gate = makeGate("account_mismatch", record.error || "account mismatch", {
@@ -2722,6 +2824,7 @@ async function finalizeRound({ state, round, config, now }) {
   writeRoundArtifacts(state, round, accountStates, summary, { final: true })
   state.rounds.push({
     roundId: round.roundId,
+    qualityMode: round.qualityMode || config.qualityMode,
     startedAt: round.startedAt,
     finishedAt: round.finishedAt,
     status: round.status,
@@ -2902,6 +3005,7 @@ function mergeIncomingConfig(state, rawConfig, { campaignDir, env, deps }) {
       }
     }
     state.config = normalized
+    state.qualityMode = normalized.qualityMode
     return normalized
   }
   return normalized
@@ -3098,7 +3202,7 @@ async function runCampaignUnlocked({
     const result = await advanceRound({
       state,
       round: state.activeRound,
-      config,
+      config: configForRound(config, state.activeRound),
       env,
       deps,
       now,
@@ -3108,7 +3212,7 @@ async function runCampaignUnlocked({
     if (result.kind === "waiting") {
       state.status = result.stopping ? "stopping" : "waiting_gate"
       state.statusReason = state.statusReason || describeGates(state)
-      const wakeMs = result.wakeAt ?? earliestWakeAt(state, config, now())
+      const wakeMs = result.wakeAt ?? earliestWakeAt(state, configForRound(config, state.activeRound), now())
       state.nextWakeAt = new Date(wakeMs).toISOString()
       saveCampaignState(state.campaignDir, state, { now })
       return { state, outcome: "waiting", wakeAt: wakeMs }
@@ -3448,6 +3552,7 @@ async function loadCliConfig(options) {
   if (options.browserCreds !== null) raw = { ...raw, browserCreds: options.browserCreds }
   if (options.rounds !== null) raw = { ...raw, maxRounds: options.rounds }
   if (options.tasksPerRound !== null) raw = { ...raw, tasksPerRound: options.tasksPerRound }
+  if (options.qualityModeExplicit) raw = { ...raw, qualityMode: options.qualityMode }
   raw = { ...raw, campaignDir }
   return normalizeCampaignConfig(raw, { campaignDir, baseDir })
 }
@@ -3469,6 +3574,7 @@ Options:
   --accounts-file <file>      Explicit accountProfiles/accounts mapping
   --rounds <n>                Max rounds; 0 means unlimited
   --tasks-per-round <n>       Tasks selected for each round
+  --quality-mode <mode>       strict | lenient (default: strict)
   --isolation <mode>          host | container | off (default: container on Windows, host elsewhere)
   --auto-install-sandbox      Explicitly pre-authorize container setup when missing
   --browser-creds / --no-browser-creds  Allow or forbid local browser token discovery (default: off)
