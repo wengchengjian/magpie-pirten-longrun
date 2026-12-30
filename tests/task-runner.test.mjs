@@ -4,7 +4,7 @@ import { existsSync } from "node:fs"
 import test from "node:test"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import {
@@ -2313,6 +2313,24 @@ test("inspectTaskSession 校验单任务会话轮次、工具配对与完整收�
     assert.equal(quality.toolCalls, 1)
     assert.equal(quality.status, "complete")
     assert.equal(quality.finishedAt, "2026-12-29T10:00:24.000Z")
+
+    // 同一批次可包含多个隔离目录。用同名会话验证复核逐条读取原目录。
+    const otherHome = join(home, "other-slot")
+    await mkdir(join(otherHome, "sessions"), { recursive: true })
+    const otherFile = join(otherHome, "sessions", basename(file))
+    await writeFile(otherFile, rows.slice(0, 21).map((row) => JSON.stringify(row)).join("\n"))
+    const other = inspectTaskSession(sessionId, { codexHome: otherHome, expectFollowUp: true })
+    const stateFile = join(home, "state.json")
+    const tasks = {
+      first: { id: "first", status: "done", sessionId, quality },
+      second: { id: "second", status: "done", sessionId, quality: other },
+    }
+    await writeFile(stateFile, JSON.stringify({ tasks }))
+    const batch = JSON.parse(execFileSync(process.execPath, ["skills/pirten-quality/scripts/recheck.mjs", "--state", stateFile], {
+      encoding: "utf8", env: { ...process.env, CODEX_HOME: otherHome },
+    }))
+    assert.deepEqual(batch.rows.map((row) => row.users), [2, 1])
+    assert.deepEqual(batch.rows.map((row) => row.local), [true, false])
 
     const inspectRetry = async (previous, retry) => {
       const request = text => ({ ...rows[1], payload: { ...rows[1].payload, content: [{ type: "input_text", text }] } })

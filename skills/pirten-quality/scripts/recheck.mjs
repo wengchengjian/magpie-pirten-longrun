@@ -118,6 +118,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   const { inspectTaskSession, loadState } = await import(pathToFileURL(resolve("scripts/task-runner.mjs")))
   const inspect = (sessionId, task = {}, qualityMode) => inspectTaskSession(sessionId, {
+    codexHome: task?.quality?.codexHome,
     expectFollowUp: true,
     qualityMode,
     qualityThresholds: task?.qualityThresholds || task?.quality?.thresholds,

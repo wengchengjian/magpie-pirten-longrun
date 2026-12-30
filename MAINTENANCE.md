@@ -9,17 +9,17 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.26` |
+| 当前版本 | `0.1.27` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        feat/compaction-routing-groups
-版本        0.1.26
+分支        t3/streaming-concurrency-orchestrator
+版本        0.1.27
 本机热修    尚未安装；待分支 PR 合并后发布。
-本批新增    自动读取和刷新交接模型路由组，远程记录去重时区分会话号，沿用 PR #26 的质量门、时间预算和歧义处理。
+本批新增    多轮共享并发池、空闲账号接手未绑定任务、槽位独立执行与复检、同账号结算歧义检查、跨轮停止与恢复；保留 0.1.25/0.1.26 的严格/宽松质量门、路由组与同秒记录去重能力。
 ```
 
 | 资产 | 数量 |
@@ -27,8 +27,9 @@
 | `src/` 模块 | 15 个 |
 | `tests/` | 20 个文件 / 491 项，另有技能复查测试 6 项（`node --test` 共 497 项通过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 51 条 |
+| AGENTS-REFERENCE.md 坑表 | 53 条 |
 
+本批（`0.1.27`）在主线 `0.1.25` 的双质量门 `strict`/`lenient`、本地 1.5 倍门槛和 75 轮交接基础上，合入跨轮流式派发、全局共享并发池、空闲账号接手未绑定任务、槽位独立状态/日志/会话目录、同账号结算歧义检查和跨轮停止恢复。用 `status --json` 的 `activeRounds[].inFlightTaskIds` 查看在途任务；`strict` 保留账号错配暂停与原会话复检，`lenient` 跳过远程接口与账号探针。
 本批（`0.1.22`）新增 `scripts/quality-orchestrator.mjs`：campaign / 轮次 / 槽位 / 账号分片 / inFlight PID / 门禁 / 重试 / 替换状态持久化，`run` / `daemon` / `supervise` / `status` / `stop` / `resume` / `cleanup` 完整状态机；支持自动补位与跨轮续跑、账号/容器/远端门禁自动等待与明确 paused、优雅停止和实例锁。paused 保留当前活动轮且不计入完成轮数，`resume` 清除门禁后继续同一轮；锁被替换时中止运行且不删除新锁，回收目录使用唯一所有权标记隔离。多账号按 1 对 1 Profile、独立 CODEX_HOME/状态/清单/日志、单 Profile 参数、会话 owner 与远端 accountSource 校验隔离；多账号必须每账号独立 `gatewayKeyFile` 并在 Magpie 侧限定到对应 provider 账号，缺失/重复或 `isolation: off` 启动前拒绝；`browserCreds` 默认关闭、容器安装需显式授权。每轮结束与手动 `cleanup` 回收托管 `repos/` 中空闲克隆（默认保留活动/排队/失败/持锁、暂停/停止轮、retry_wait 与未结算槽位、替换链与最近仓库）及过期 `.tmp`，并回收 task-runner 空锁目录。
 
 本批（`0.1.20`）修复质量守卫静默补轮次复用已改写请求并保持派生 ID 一致，按折叠前输入判断 99 轮上限，统一跟踪未包装 SSE 前台流以维持 busy 串行，回写每日额度 429 注入的北京时间零点 `Retry-After`，并清理字符串 metadata 中的过期 compaction 标记；修复 Antigravity/Gemini 完成事件重复或时间错误、Claude 注入消息计入用户事件；修复 `task-runner` 的 `--tasks` 只读误判、`--sandbox` 规范化、`--limit 0`、Podman provider 选择、`setup-sandbox --json`、`privacy-scan` 掩码与扫描范围、`release.mjs` 带点仓库名、`pirten-quality` 的 `magpie data` 解析与多账号回退、`quality-repair` 混合模型轮数过滤；`pirten-quality` 技能明确授权规则：首次读取本机浏览器凭证并调用质量接口前直接向用户请求授权，完全访问模式免询问直接读取凭证并调用接口。

@@ -364,6 +364,10 @@ npm run quality-orchestrator -- cleanup --campaign F:\quality-campaign --json
 npm run quality-orchestrator -- resume --campaign F:\quality-campaign
 ```
 
+默认启用跨轮流式调度。`tasksPerRound` 控制每轮选取和汇总的任务数，`maxRounds` 限制开出的总轮数（含活动轮，0 为不限）。`concurrency` 是单账号上限，受账号探针额度约束，`maxConcurrency` 是整个 campaign 的并发上限。下面两个账号各可运行 2 个任务，全局最多 4 个。第 1 轮中任意一个任务结束，空闲槽位就能开始第 2 轮的任务。显式设置 `roundPauseMs > 0` 会等当前轮完成并按配置间隔开下一轮。
+
+用 `status --json` 查看 `activeRounds[].inFlightTaskIds`。空闲账号优先执行分给自己的任务，也可接手其他账号尚未启动且未指定账号的任务。指定账号、已启动任务及原会话复检都绑定原账号。停止请求会传到全部活动轮，待在途任务结束后统一收尾。
+
 最小 `campaign.json` 示例：
 
 ```json
