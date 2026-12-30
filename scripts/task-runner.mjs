@@ -45,6 +45,20 @@ import {
   validateIsolationWorkspace,
 } from "../src/container-sandbox.mjs"
 import { isSafetyPolicyBlock } from "../src/continuity.mjs"
+import {
+  buildIssueTaskPrompts,
+  createGithubClient,
+  DEFAULT_MAX_PRS_PER_RUN,
+  issueKey,
+  loadIssueLedger,
+  parseRepoFullName,
+  pushPrFeedbackUpdate,
+  readRepoContributionGuide,
+  searchGithubIssueRepos,
+  selectCandidateIssuesForRepos,
+  submitIssuePr,
+  updateIssueLedger,
+} from "../src/issue-farming.mjs"
 import { proxyEnvFor, resolveProxyEnv } from "../src/proxy.mjs"
 import {
   checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, fetchPirtenQuality, parseFinishedAtMs,
@@ -64,13 +78,17 @@ import {
 export { resolveProxyEnv } from "../src/proxy.mjs"
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
+const DEFAULT_ISSUE_TIMEOUT_MS = 30 * 60 * 1000
 const DEFAULT_COOLDOWN_MS = 60_000
 const MAX_COOLDOWN_MS = 300_000
 const DEFAULT_MAX_RETRIES = 2
 const DEFAULT_EFFORT = "low"
 const DEFAULT_S_TIER_EFFORT = "medium"
+const DEFAULT_ISSUE_EFFORT = "high"
 export const MAX_CONCURRENCY = 48
 const DEFAULT_MAX_SELF_CORRECTIONS = 2
+const DEFAULT_ISSUE_MAX_SELF_CORRECTIONS = 5
+const DEFAULT_ISSUE_MAX_CONTINUATIONS = 6
 const DEFAULT_CLONE_CONCURRENCY = 8
 const DEFAULT_SEARCH_CONCURRENCY = 6
 const DEFAULT_COMMIT_CONCURRENCY = 8
@@ -240,7 +258,7 @@ const SKIP_SCAN_DIRS = new Set([
   ".git", "node_modules", "target", "dist", "build", "out", ".next", ".nuxt",
   ".venv", "venv", "__pycache__", "vendor", ".cache", ".turbo", ".parcel-cache",
 ])
-const PRESETS = Object.freeze(["audit", "tests", "hygiene", "engineering"])
+const PRESETS = Object.freeze(["audit", "tests", "hygiene", "engineering", "issue"])
 
 export const QUALITY_MODES = Object.freeze(["strict", "lenient"])
 export const LENIENT_QUALITY_MULTIPLIER = 1.5
@@ -1936,6 +1954,9 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
       focusAngle,
       archetype,
       maxSelfCorrections,
+      issue: isObject(entry.issue) ? entry.issue : null,
+      prFeedback: isObject(entry.prFeedback) ? entry.prFeedback : null,
+      unboundedBudget: Boolean(entry.unboundedBudget || isObject(entry.issue) || isObject(entry.prFeedback)),
       qualityMode,
       qualityThresholds: {
         baseMinAssistants,
@@ -3272,27 +3293,69 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
   if (!PRESETS.includes(preset)) {
     throw new Error(`Unknown preset "${preset}"; expected one of: ${PRESETS.join(", ")}`)
   }
-  if (preset === "engineering" && !allowRepoVerify) {
-    throw new Error("GitHub engineering requires --allow-github-verify-cmd or --out for review")
+  if ((preset === "engineering" || preset === "issue") && !allowRepoVerify) {
+    throw new Error(`GitHub ${preset} requires --allow-github-verify-cmd or --out for review`)
   }
   const resolvedTier = normalizeQualityTier(cliDefaults.tier ?? tier, "standard")
   const usedIds = new Set()
   const model = String(cliDefaults.model ?? DEFAULT_OPTIONS.qualityRepairModel).trim()
   const effort = String(cliDefaults.effort ?? (resolvedTier === "s-tier" ? DEFAULT_S_TIER_EFFORT : DEFAULT_EFFORT)).trim()
   const timeoutMs = Number(cliDefaults.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-  const commitChanges = Boolean(cliDefaults.commitChanges)
+  const commitChanges = Boolean(cliDefaults.commitChanges || (preset === "issue" && cliDefaults.submitPr))
   const maxSelfCorrections = cliDefaults.maxSelfCorrections ?? DEFAULT_MAX_SELF_CORRECTIONS
 
-  return repos.filter(repo => preset !== "engineering" || repo.verifyCmd?.trim()).map((repo) => {
+  return repos.filter(repo => (
+    (preset !== "engineering" && preset !== "issue")
+    || (repo.verifyCmd?.trim() && (preset !== "issue" || repo.issue?.number))
+  )).map((repo) => {
     const verifyCmd = allowRepoVerify ? (repo.verifyCmd || null) : null
     const taskCommitChanges = preset === "audit" || !verifyCmd ? false : commitChanges
-    const baseId = `${slugifyTaskId(repo.name)}-${preset}`
+    const baseId = preset === "issue" && repo.issue?.number
+      ? `${slugifyTaskId(repo.name)}-issue-${repo.issue.number}`
+      : `${slugifyTaskId(repo.name)}-${preset}`
     let id = baseId
     let suffix = 2
     while (usedIds.has(id)) id = `${baseId}-${suffix++}`
     usedIds.add(id)
 
     const verifyHint = verifyCmd ? `，并运行 \`${verifyCmd}\` 确认全部通过` : ""
+    if (preset === "issue") {
+      const ctx = repo.repoContext || (repo.cwd && existsSync(repo.cwd) ? analyzeRepoContext(repo.cwd) : null)
+      const contributionGuide = repo.contributionGuide || (repo.cwd && existsSync(repo.cwd) ? readRepoContributionGuide(repo.cwd) : null)
+      const { prompt, followUpPrompt } = buildIssueTaskPrompts({
+        repo,
+        issue: repo.issue,
+        verifyCmd,
+        repoContext: ctx,
+        contributionGuide,
+      })
+      const issueEffort = String(cliDefaults.effort ?? DEFAULT_ISSUE_EFFORT).trim()
+      const issueTimeoutMs = Number(cliDefaults.timeoutMs ?? DEFAULT_ISSUE_TIMEOUT_MS)
+      const issueMaxSelfCorrections = cliDefaults.maxSelfCorrections ?? DEFAULT_ISSUE_MAX_SELF_CORRECTIONS
+      return {
+        id,
+        cwd: repo.cwd,
+        repoUrl: repo.repoUrl || null,
+        commit: repo.commit || null,
+        keyword: repo.keyword || null,
+        stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
+        commitChanges: taskCommitChanges,
+        tier: resolvedTier,
+        archetype: "issue-fix",
+        maxSelfCorrections: issueMaxSelfCorrections,
+        unboundedBudget: true,
+        issue: repo.issue,
+        prompt,
+        followUpPrompt,
+        verifyCmd,
+        requireDiff: true,
+        requireDiffFiles: 2,
+        model,
+        effort: issueEffort,
+        sandbox: cliDefaults.sandbox || "workspace-write",
+        timeoutMs: issueTimeoutMs,
+      }
+    }
     if (preset === "audit") {
       return {
         id,
@@ -3667,6 +3730,15 @@ async function runTasksUnlocked({
   reportFile,
   repoLedgerFile = null,
   repoCatalogFile = null,
+  issueLedgerFile = null,
+  prDraftDir = null,
+  submitPr = false,
+  prDraft = true,
+  maxPrs = DEFAULT_MAX_PRS_PER_RUN,
+  runPrePrChecks = false,
+  githubClient = null,
+  prSubmitter = submitIssuePr,
+  feedbackPusher = pushPrFeedbackUpdate,
   apply = false,
   commitChanges = false,
   concurrency = 1,
@@ -3879,6 +3951,72 @@ async function runTasksUnlocked({
   const settled = []
   let done = 0
   let failed = 0
+  let prsSubmitted = 0
+  let prDraftsCreated = 0
+  const effectivePrDraftDir = prDraftDir || (stateFile ? join(dirname(resolve(stateFile)), "pr-drafts") : null)
+  const maybeFinalizeIssuePr = async (task, record) => {
+    if ((!task?.issue && !task?.prFeedback) || record?.commitStatus !== "committed" || !record?.commitAfter) return null
+    if (task.prFeedback) {
+      try {
+        const fbRes = await feedbackPusher({
+          task,
+          record,
+          submit: Boolean(submitPr),
+          issueLedgerFile,
+          client: githubClient,
+          gitBin,
+        })
+        record.pr = fbRes
+        if (fbRes?.status === "feedback_pushed") {
+          onLog(`[task-runner] ${task.id} PR feedback pushed: ${fbRes.prUrl || fbRes.branch}`)
+        } else if (fbRes?.reason) {
+          onLog(`[task-runner] ${task.id} PR feedback ${fbRes.status || "skipped"}: ${fbRes.reason}`)
+        }
+        return fbRes
+      } catch (fbErr) {
+        const reason = String(fbErr?.message || fbErr)
+        record.pr = { status: "failed", reason }
+        onLog(`[task-runner] ${task.id} PR feedback push failed: ${reason}`)
+        return record.pr
+      }
+    }
+    const allowSubmit = Boolean(submitPr && prsSubmitted < Math.max(0, Number(maxPrs ?? DEFAULT_MAX_PRS_PER_RUN)))
+    const capReached = Boolean(submitPr && !allowSubmit)
+    try {
+      const prRes = await prSubmitter({
+        task,
+        record,
+        submit: allowSubmit,
+        draft: prDraft,
+        draftDir: effectivePrDraftDir,
+        issueLedgerFile,
+        runExtraChecks: Boolean(runPrePrChecks),
+        client: githubClient,
+        gitBin,
+        licenseChecker: detectRepoRestrictedLicense,
+      })
+      if (capReached && prRes && prRes.status === "local_draft") {
+        prRes.capReached = true
+        prRes.reason = `max_prs_cap_reached (${prsSubmitted}/${maxPrs})`
+      }
+      record.pr = prRes
+      if (prRes?.status === "pr_created") {
+        prsSubmitted++
+        onLog(`[task-runner] ${task.id} ${prRes.draft ? "DRAFT " : ""}PR created: ${prRes.url || prRes.branch}`)
+      } else if (prRes?.draftFile || prRes?.status === "local_draft") {
+        prDraftsCreated++
+        onLog(`[task-runner] ${task.id} PR draft saved (${prRes.status}${prRes.reason ? `: ${prRes.reason}` : ""}): ${prRes.draftFile || prRes.branch}`)
+      } else if (prRes?.reason) {
+        onLog(`[task-runner] ${task.id} PR ${prRes.status || "skipped"}: ${prRes.reason}`)
+      }
+      return prRes
+    } catch (prErr) {
+      const reason = String(prErr?.message || prErr)
+      record.pr = { status: "failed", reason }
+      onLog(`[task-runner] ${task.id} PR submission failed: ${reason}`)
+      return record.pr
+    }
+  }
   let enqueueTaskHook = null
 
   const claimRepository = async (task, repoKey, baseCommit) => {
@@ -4117,6 +4255,16 @@ async function runTasksUnlocked({
         }
       }
       let verifiedClean = false
+      if (task.prFeedback?.branch && !resume) {
+        const preCheck = await inspectGitWorktreeAsync(task.cwd, gitBin)
+        if (preCheck.ok && preCheck.clean) {
+          const branchRef = `refs/heads/${task.prFeedback.branch}`
+          const existsRes = await gitRunner(gitBin, ["show-ref", "--verify", "--quiet", branchRef], { cwd: task.cwd, timeoutMs: 10_000 })
+          if (existsRes?.status === 0) {
+            await gitRunner(gitBin, ["checkout", task.prFeedback.branch], { cwd: task.cwd, timeoutMs: 15_000 })
+          }
+        }
+      }
       if (autoCommit) {
         if (!task.verifyCmd) throw new Error("auto-commit requires verifyCmd")
         const gitState = await inspectGitWorktreeAsync(task.cwd, gitBin)
@@ -4171,11 +4319,20 @@ async function runTasksUnlocked({
         const detail = (result.stderr || result.stdout || "unknown error").trim().slice(-300)
         throw new Error(`${stage} failed (exit=${result.status}): ${detail}`)
       }
+      const isUnboundedTask = Boolean(task.issue || task.prFeedback || task.unboundedBudget)
+      const explicitZeroBudget = qualityTimeBudgetMs === 0
       const budgetMs = Number.isFinite(Number(qualityTimeBudgetMs)) && Number(qualityTimeBudgetMs) > 0
         ? Number(qualityTimeBudgetMs)
         : null
-      const qualityDeadlineMs = task.requireDiff ? startMs + (budgetMs ?? DEFAULT_QUALITY_TIME_BUDGET_MS)
-        : sessionInspector && budgetMs !== null ? startMs + budgetMs : null
+      const qualityDeadlineMs = explicitZeroBudget
+        ? null
+        : isUnboundedTask
+          ? (budgetMs !== null ? startMs + budgetMs : null)
+          : task.requireDiff
+            ? startMs + (budgetMs ?? DEFAULT_QUALITY_TIME_BUDGET_MS)
+            : sessionInspector && budgetMs !== null
+              ? startMs + budgetMs
+              : null
       const stageTimeout = () => {
         if (qualityDeadlineMs === null) return task.timeoutMs
         const remainingMs = qualityDeadlineMs - Date.now()
@@ -4288,6 +4445,9 @@ async function runTasksUnlocked({
           bin: followInvoke.bin,
         })
         await checkTurn(res2, "followUp", followTimeout)
+        if ((task.issue || task.prFeedback) && res2?.stdout) {
+          record.prSummary = String(res2.stdout).trim().slice(-1800)
+        }
         record.stage = "followup_done"
         persist()
       }
@@ -4617,6 +4777,10 @@ async function runTasksUnlocked({
               record.commitStatus = committed.committed ? "committed" : "no_changes"
               record.commitFiles = committed.files
               ledgerCommit = committed.commitAfter
+              if (committed.committed && (task.issue || task.prFeedback)) {
+                record.qualityGatePassed = qualityGatePassed(record, record.qualityMode || runQualityMode)
+                await maybeFinalizeIssuePr(task, record)
+              }
             } catch (commitError) {
               record.commitStatus = "failed"
               record.commitBefore = record.baseCommit || null
@@ -4696,6 +4860,18 @@ async function runTasksUnlocked({
             updatedAt: new Date().toISOString(),
           }
         }).catch(() => {})
+      }
+      if (task.issue && issueLedgerFile && !isBaselineBroken) {
+        const fullName = task.issue.fullName || `${task.issue.owner}/${task.issue.repo}`
+        const isReproFail = record.stage !== "followup_done" || /regression|turn1/i.test(String(record.error || ""))
+        try {
+          updateIssueLedger(issueLedgerFile, issueKey(fullName, task.issue.number), {
+            status: isReproFail ? "repro_failed" : "fix_failed",
+            fullName,
+            issueNumber: task.issue.number,
+            error: String(record.error || "").slice(0, 200),
+          })
+        } catch {}
       }
       if (typeof onTaskFailed === "function" && enqueueTaskHook && !gracefulStop.check()) {
         try {
@@ -4864,6 +5040,10 @@ async function runTasksUnlocked({
               record.commitStatus = committed.committed ? "committed" : "no_changes"
               record.commitFiles = committed.files
               ledgerCommit = committed.commitAfter
+              if (committed.committed && (task.issue || task.prFeedback)) {
+                record.qualityGatePassed = qualityGatePassed(record, record.qualityMode || runQualityMode)
+                await maybeFinalizeIssuePr(task, record)
+              }
             } catch (error) {
               const committedHead = error?.commitAfter || null
               record.status = "failed"
@@ -4981,6 +5161,8 @@ async function runTasksUnlocked({
     total: selected.length,
     done,
     failed,
+    prsSubmitted,
+    prDraftsCreated,
     skipped,
     stopped,
     stopReason: gracefulStop.reason,
@@ -5255,6 +5437,14 @@ export function parseCliArgs(argv) {
     report: null,
     repoLedger: null,
     repoCatalog: null,
+    issueLedger: null,
+    issueRepos: [],
+    issueLabels: [],
+    issueSearch: false,
+    submitPr: false,
+    prReady: false,
+    runPrePrChecks: false,
+    maxPrs: DEFAULT_MAX_PRS_PER_RUN,
     refreshCatalog: false,
     catalogTtlMs: DEFAULT_CATALOG_TTL_MS,
     apply: false,
@@ -5339,7 +5529,13 @@ export function parseCliArgs(argv) {
       opts.githubMaxContinuations = nextInteger()
       opts.githubMaxContinuationsExplicit = true
     }
-    else if (arg === "--github-quality-time-budget-ms") opts.githubQualityTimeBudgetMs = nextInteger(1_000)
+    else if (arg === "--github-quality-time-budget-ms") {
+      const rawBudget = nextInteger(0)
+      if (rawBudget > 0 && rawBudget < 1_000) {
+        throw new Error("--github-quality-time-budget-ms must be 0 (unlimited) or at least 1000")
+      }
+      opts.githubQualityTimeBudgetMs = rawBudget
+    }
     else if (arg === "--preset") {
       opts.preset = next().trim()
       opts.presetExplicit = true
@@ -5354,6 +5550,14 @@ export function parseCliArgs(argv) {
     else if (arg === "--report") opts.report = next()
     else if (arg === "--repo-ledger") opts.repoLedger = next()
     else if (arg === "--repo-catalog") opts.repoCatalog = next()
+    else if (arg === "--issue-ledger") opts.issueLedger = next()
+    else if (arg === "--issue-repos") opts.issueRepos.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    else if (arg === "--issue-labels") opts.issueLabels.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    else if (arg === "--issue-search") opts.issueSearch = true
+    else if (arg === "--submit-pr") opts.submitPr = true
+    else if (arg === "--pr-ready") opts.prReady = true
+    else if (arg === "--run-pre-pr-checks") opts.runPrePrChecks = true
+    else if (arg === "--max-prs") opts.maxPrs = nextInteger(0)
     else if (arg === "--refresh-catalog") opts.refreshCatalog = true
     else if (arg === "--catalog-ttl-ms") opts.catalogTtlMs = nextInteger(0)
     else if (arg === "--apply") opts.apply = true
@@ -5399,13 +5603,26 @@ export function parseCliArgs(argv) {
   if (opts.tier === "s-tier") {
     if (!opts.presetExplicit) opts.preset = "engineering"
     if (!opts.githubMinSizeKbExplicit) opts.githubMinSizeKb = DEFAULT_S_TIER_MIN_SIZE_KB
-    if (!opts.githubMaxContinuationsExplicit) opts.githubMaxContinuations = DEFAULT_S_TIER_MAX_CONTINUATIONS
-    if (opts.effort === null) opts.effort = DEFAULT_S_TIER_EFFORT
+    if (!opts.githubMaxContinuationsExplicit && opts.preset !== "issue") {
+      opts.githubMaxContinuations = DEFAULT_S_TIER_MAX_CONTINUATIONS
+    }
+    if (opts.effort === null && opts.preset !== "issue") opts.effort = DEFAULT_S_TIER_EFFORT
+  }
+  if (opts.preset === "issue") {
+    if (opts.effort === null) opts.effort = DEFAULT_ISSUE_EFFORT
+    if (opts.maxSelfCorrections === null) opts.maxSelfCorrections = DEFAULT_ISSUE_MAX_SELF_CORRECTIONS
+    if (!opts.githubMaxContinuationsExplicit) opts.githubMaxContinuations = DEFAULT_ISSUE_MAX_CONTINUATIONS
+    if (opts.githubQualityTimeBudgetMs === null) opts.githubQualityTimeBudgetMs = 0
+    if (opts.timeoutMs === null) opts.timeoutMs = DEFAULT_ISSUE_TIMEOUT_MS
   }
   if (opts.githubMaxAssistants < opts.githubMinAssistants) {
     throw new Error("--github-max-assistants must be an integer greater than or equal to --github-min-assistants")
   }
-  if (opts.githubSearch) opts.timeoutMs ??= opts.githubQualityTimeBudgetMs ?? DEFAULT_QUALITY_TIME_BUDGET_MS
+  if (opts.submitPr && opts.commitChanges === null) opts.commitChanges = true
+  if (opts.preset === "issue" && (opts.issueRepos.length || opts.issueSearch) && !opts.githubSearch) opts.githubSearch = true
+  if (opts.githubSearch) {
+    opts.timeoutMs ??= (opts.githubQualityTimeBudgetMs > 0 ? opts.githubQualityTimeBudgetMs : DEFAULT_QUALITY_TIME_BUDGET_MS)
+  }
   return opts
 }
 
@@ -5440,7 +5657,15 @@ Options:
   --quality-mode <mode>  strict (remote pass required) | lenient (local thresholds x1.5, no remote API)
   --github-max-continuations <N>  Maximum automatic quality follow-ups per session (default: ${DEFAULT_QUALITY_MAX_CONTINUATIONS})
   --github-quality-time-budget-ms <ms>  Total task budget (default: ${DEFAULT_QUALITY_TIME_BUDGET_MS / 60_000}m for --github-search and engineering, 600000 for 10m)
-  --preset <name>       Preset for --scan-repos/--github-search: audit (read-only) | tests | hygiene | engineering (real diff + tests) (default: audit)
+  --preset <name>       Preset for --scan-repos/--github-search: audit (read-only) | tests | hygiene | engineering (real diff + tests) | issue (solve open GitHub issues & prepare Draft PRs) (default: audit)
+  --submit-pr           With --preset issue, fork/push feature branch and open a Draft PR after all gates pass (default: off, local draft only)
+  --pr-ready            With --submit-pr, open a Ready PR instead of Draft PR (default: Draft PR)
+  --run-pre-pr-checks   Run detected package.json typecheck/lint checks before creating a PR
+  --max-prs <N>         Maximum PRs submitted in one run (default: ${DEFAULT_MAX_PRS_PER_RUN})
+  --issue-repos <a/b>   Comma-separated explicit GitHub repos (owner/repo) for --preset issue
+  --issue-labels <a,b>  Require matching issue labels (e.g. bug,good first issue) for --preset issue
+  --issue-search        Search GitHub globally for open unassigned issues when catalog has no eligible issues
+  --issue-ledger <file> Persistent issue dedupe ledger JSON path
   --exclude <a,b>       Skip repos whose name or relative path contains any term (repeatable)
   --clean-only          With --scan-repos, skip repos with uncommitted git changes
   --max-depth <N>       Max directory depth for --scan-repos (default: 2)
@@ -5495,7 +5720,7 @@ export function generatedManifest(tasks, cliDefaults) {
     },
     tasks: tasks.map(({
       id, cwd, prompt, followUpPrompt, verifyCmd, sandbox, repoUrl, commit, keyword, stars,
-      requireDiff, commitChanges, requireDiffFiles, tier, focusAngle, archetype, maxSelfCorrections,
+      requireDiff, commitChanges, requireDiffFiles, tier, focusAngle, archetype, maxSelfCorrections, issue, prFeedback, unboundedBudget,
     }) => ({
       id,
       cwd,
@@ -5512,6 +5737,9 @@ export function generatedManifest(tasks, cliDefaults) {
       ...(focusAngle ? { focusAngle } : {}),
       ...(archetype ? { archetype } : {}),
       ...(Number.isSafeInteger(maxSelfCorrections) && maxSelfCorrections > 0 ? { maxSelfCorrections } : {}),
+      ...(unboundedBudget ? { unboundedBudget: true } : {}),
+      ...(issue ? { issue } : {}),
+      ...(prFeedback ? { prFeedback } : {}),
       commitChanges: Boolean(commitChanges),
     })),
   }
@@ -5797,7 +6025,7 @@ async function main() {
     const workDir = resolve(opts.githubWorkdir || join(tmpdir(), "magpie-task-runner-github"))
     baseDir = workDir
     manifestPath = `github:${presetName} (${keywords.join(",")}, preset=${opts.preset})`
-    const allowRepoVerify = opts.allowGithubVerify || (opts.preset === "engineering" && Boolean(opts.out))
+    const allowRepoVerify = opts.allowGithubVerify || ((opts.preset === "engineering" || opts.preset === "issue") && Boolean(opts.out))
     runIdentity = [
       "github",
       normalizeCwdKey(workDir),
@@ -5811,14 +6039,15 @@ async function main() {
     const githubCatalogFile = resolve(
       opts.repoCatalog || process.env.PIRTEN_REPO_CATALOG_FILE || join(workDir, "repo-catalog.json"),
     )
+    const githubIssueLedgerFile = resolve(opts.issueLedger || join(workDir, "issue-ledger.json"))
     const githubLimit = opts.limit === null
       ? DEFAULT_GITHUB_LIMIT
       : (Number.isSafeInteger(opts.limit) && opts.limit > 0 ? opts.limit : null)
     const usedRepos = loadRepoLedger(githubLedgerFile).repos
     const githubRunFiles = resolveDefaultRunFiles(baseDir, runIdentity)
     const githubStateKey = normalizeCwdKey(resolve(opts.state || githubRunFiles.stateFile))
-    if (opts.preset === "engineering" && !allowRepoVerify) {
-      throw new Error("GitHub engineering requires --allow-github-verify-cmd or --out for review")
+    if ((opts.preset === "engineering" || opts.preset === "issue") && !allowRepoVerify) {
+      throw new Error(`GitHub ${opts.preset} requires --allow-github-verify-cmd or --out for review`)
     }
     const discoverArgs = {
       catalogFile: githubCatalogFile,
@@ -5827,7 +6056,7 @@ async function main() {
       usedRepos,
       retryFailed: opts.retryFailed,
       stateKey: githubStateKey,
-      limit: githubLimit,
+      limit: opts.preset === "issue" && githubLimit ? Math.max(githubLimit * 2, githubLimit + 4) : githubLimit,
       keywords,
       perKeyword: opts.githubPerKeyword,
       minStars: opts.githubMinStars,
@@ -5838,12 +6067,90 @@ async function main() {
       exclude: opts.exclude,
       excludeToyRepos: opts.tier === "s-tier",
       workDir,
-      requireVerify: opts.preset === "engineering",
+      requireVerify: opts.preset === "engineering" || opts.preset === "issue",
       minSourceFiles: opts.tier === "s-tier" ? DEFAULT_S_TIER_MIN_SOURCE_FILES : 0,
       cloneConcurrency: opts.cloneConcurrency,
       onLog: log,
     }
-    if (opts.apply && !opts.out) {
+    if (opts.preset === "issue") {
+      let candidateRepos = []
+      if (opts.issueRepos.length) {
+        const explicitCandidates = opts.issueRepos
+          .map((raw) => parseRepoFullName(raw))
+          .filter(Boolean)
+          .map((parsed) => ({
+            fullName: parsed.fullName,
+            cloneUrl: `https://github.com/${parsed.fullName}.git`,
+            htmlUrl: `https://github.com/${parsed.fullName}`,
+            keyword: "explicit-issue-repo",
+          }))
+        const clonedExplicit = await cloneGithubRepos(explicitCandidates, {
+          workDir,
+          limit: githubLimit || explicitCandidates.length,
+          requireVerify: true,
+          cloneConcurrency: opts.cloneConcurrency,
+          onLog: log,
+        })
+        candidateRepos.push(...clonedExplicit.repos)
+        for (const skipped of clonedExplicit.skipped) {
+          log(`[task-runner] skipped ${skipped.fullName}: ${skipped.reason}`)
+        }
+      } else {
+        const cloned = await discoverOrReuseGithubRepos(discoverArgs)
+        candidateRepos.push(...cloned.repos)
+        for (const skipped of cloned.skipped) {
+          log(`[task-runner] skipped ${skipped.fullName}: ${skipped.reason}`)
+        }
+      }
+      let issueSelection = await selectCandidateIssuesForRepos(candidateRepos, {
+        requiredLabels: opts.issueLabels,
+        ledger: loadIssueLedger(githubIssueLedgerFile),
+        onLog: log,
+      })
+      for (const s of issueSelection.skipped) {
+        log(`[task-runner] issue-skipped ${s.repo}: ${s.reason}`)
+      }
+      if (!issueSelection.repos.length && !opts.issueRepos.length && opts.issueSearch) {
+        const globalCandidates = await searchGithubIssueRepos({
+          labels: opts.issueLabels.length ? opts.issueLabels : ["bug"],
+          language: opts.githubLanguage || "",
+          limit: Math.max(githubLimit || 6, 8),
+          exclude: opts.exclude,
+          onLog: log,
+        })
+        if (globalCandidates.length) {
+          const clonedGlobal = await cloneGithubRepos(globalCandidates, {
+            workDir,
+            limit: githubLimit || globalCandidates.length,
+            requireVerify: true,
+            cloneConcurrency: opts.cloneConcurrency,
+            onLog: log,
+          })
+          issueSelection = await selectCandidateIssuesForRepos(clonedGlobal.repos, {
+            requiredLabels: opts.issueLabels,
+            ledger: loadIssueLedger(githubIssueLedgerFile),
+            onLog: log,
+          })
+        }
+      }
+      const cappedRepos = githubLimit ? issueSelection.repos.slice(0, githubLimit) : issueSelection.repos
+      if (!cappedRepos.length) {
+        throw new Error("No eligible open GitHub issues found across candidate repositories")
+      }
+      tasks = buildPresetTasks(cappedRepos, {
+        preset: "issue",
+        cliDefaults: { ...cliDefaults, submitPr: opts.submitPr },
+        allowRepoVerify,
+        tier: opts.tier,
+      })
+      if (opts.out) {
+        const outPath = resolve(opts.out)
+        mkdirSync(dirname(outPath), { recursive: true })
+        writeFileSync(outPath, JSON.stringify(generatedManifest(tasks, cliDefaults), null, 2) + "\n", "utf8")
+        console.log(`Generated ${tasks.length} issue task(s) from GitHub -> ${outPath}`)
+        return
+      }
+    } else if (opts.apply && !opts.out) {
       // Streaming fast-launch: dispatch each cloned repository to Codex workers the instant it is ready,
       // rather than waiting for all N clones to finish before the first agent starts.
       const usedStreamIds = new Set()
@@ -5957,8 +6264,9 @@ async function main() {
     }
   }
   const maxQualityContinuations = opts.githubMaxContinuations
-  const qualityTimeBudgetMs = opts.githubQualityTimeBudgetMs
-    ?? (opts.githubSearch ? DEFAULT_QUALITY_TIME_BUDGET_MS : null)
+  const qualityTimeBudgetMs = opts.githubQualityTimeBudgetMs !== null && opts.githubQualityTimeBudgetMs !== undefined
+    ? opts.githubQualityTimeBudgetMs
+    : (opts.preset === "issue" ? 0 : (opts.githubSearch ? DEFAULT_QUALITY_TIME_BUDGET_MS : null))
   const sessionInspector = shouldVerifySession
     ? (sessionId, task) => {
         const resolvedMode = normalizeQualityMode(task.qualityMode || opts.qualityMode)
@@ -6018,6 +6326,11 @@ async function main() {
       reportFile,
       repoLedgerFile,
       repoCatalogFile,
+      issueLedgerFile: opts.issueLedger ? resolve(opts.issueLedger) : join(baseDir, "issue-ledger.json"),
+      submitPr: Boolean(opts.submitPr),
+      prDraft: !opts.prReady,
+      runPrePrChecks: Boolean(opts.runPrePrChecks),
+      maxPrs: opts.maxPrs,
       apply: opts.apply,
       commitChanges: Boolean(opts.commitChanges),
       concurrency: opts.concurrency,

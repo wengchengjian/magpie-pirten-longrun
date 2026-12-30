@@ -38,6 +38,18 @@ import {
   normalizeBrowserProfileName,
 } from "../src/options.mjs"
 import {
+  buildPrFeedbackTasks,
+  DEFAULT_MAX_PRS_PER_RUN,
+  inspectTrackedPrs,
+  loadIssueLedger,
+  parseRepoFullName,
+  promoteReadyPrs,
+  renderPrReportMarkdown,
+  searchGithubIssueRepos,
+  selectCandidateIssuesForRepos,
+  summarizeIssueLedgerReport,
+} from "../src/issue-farming.mjs"
+import {
   fetchPirtenQuality,
   loadAccountProfilesOption,
   resolvePirtenAuthToken,
@@ -47,6 +59,7 @@ import {
   GITHUB_KEYWORD_PRESETS,
   MAX_CONCURRENCY,
   buildPresetTasks,
+  cloneGithubRepos,
   discoverOrReuseGithubRepos,
   generatedManifest,
   isRecoverableLowQualityRecord,
@@ -282,7 +295,10 @@ export function resolveDefaultRepoCatalogPath(home = homedir()) {
 }
 
 export function parseOrchestratorCli(argv = []) {
-  const commands = new Set(["run", "daemon", "supervise", "plan", "status", "watch", "stop", "cleanup", "resume"])
+  const commands = new Set([
+    "run", "daemon", "supervise", "plan", "status", "watch", "stop", "cleanup", "resume",
+    "pr-status", "pr-promote", "pr-feedback", "pr-report",
+  ])
   const options = {
     command: "run",
     campaign: "",
@@ -301,7 +317,20 @@ export function parseOrchestratorCli(argv = []) {
     concurrency: null,
     model: "",
     effort: "",
+    timeoutMs: null,
+    qualityTimeBudgetMs: null,
+    maxSelfCorrections: null,
     commitChanges: null,
+    submitPr: null,
+    prReady: false,
+    runPrePrChecks: false,
+    maxPrs: null,
+    issueRepos: [],
+    issueLabels: [],
+    issueLedger: "",
+    issueSearch: false,
+    apply: false,
+    out: "",
     allowGithubVerifyCmd: false,
     keywordPreset: "",
     keywords: [],
@@ -365,8 +394,28 @@ export function parseOrchestratorCli(argv = []) {
       options.concurrency = integerOption(next(), "--concurrency", 1, { min: 1, max: MAX_CONCURRENCY })
     } else if (arg === "--model") options.model = next().trim()
     else if (arg === "--effort") options.effort = next().trim()
-    else if (arg === "--commit-changes") options.commitChanges = true
+    else if (arg === "--timeout-ms") options.timeoutMs = integerOption(next(), "--timeout-ms", 1_800_000, { min: 1_000 })
+    else if (arg === "--quality-time-budget-ms" || arg === "--github-quality-time-budget-ms") {
+      const val = integerOption(next(), arg, 0, { min: 0 })
+      if (val > 0 && val < 1_000) throw new Error(`${arg} must be 0 (unlimited) or at least 1000`)
+      options.qualityTimeBudgetMs = val
+    } else if (arg === "--max-self-corrections") {
+      options.maxSelfCorrections = integerOption(next(), "--max-self-corrections", 5, { min: 0 })
+    } else if (arg === "--commit-changes") options.commitChanges = true
     else if (arg === "--no-commit-changes") options.commitChanges = false
+    else if (arg === "--submit-pr") options.submitPr = true
+    else if (arg === "--no-submit-pr") options.submitPr = false
+    else if (arg === "--pr-ready") options.prReady = true
+    else if (arg === "--run-pre-pr-checks") options.runPrePrChecks = true
+    else if (arg === "--max-prs") options.maxPrs = integerOption(next(), "--max-prs", DEFAULT_MAX_PRS_PER_RUN, { min: 0 })
+    else if (arg === "--issue-repos") {
+      options.issueRepos.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--issue-labels") {
+      options.issueLabels.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--issue-ledger") options.issueLedger = next()
+    else if (arg === "--issue-search") options.issueSearch = true
+    else if (arg === "--apply") options.apply = true
+    else if (arg === "--out") options.out = next()
     else if (arg === "--allow-github-verify-cmd") options.allowGithubVerifyCmd = true
     else if (arg === "--keyword-preset") options.keywordPreset = next().trim()
     else if (arg === "--keywords") {
@@ -423,9 +472,12 @@ export function parseOrchestratorCli(argv = []) {
     const inferred = resolveDefaultCampaignDir(options)
     if (inferred) options.campaign = inferred
   }
-  if (!options.campaign) throw new Error("--campaign is required (or pass --account <key> / --all-accounts to auto-resolve)")
+  const isPrCommand = ["pr-status", "pr-promote", "pr-feedback", "pr-report"].includes(options.command)
+  if (!options.campaign && !(isPrCommand && options.issueLedger)) {
+    throw new Error("--campaign is required (or pass --account <key> / --all-accounts to auto-resolve)")
+  }
   const hasQuickStart = options.githubSearch || options.accounts.length > 0 || options.allAccounts
-  if (!["status", "watch", "stop", "cleanup", "resume"].includes(options.command) && !options.config && !options.tasks && !hasQuickStart) {
+  if (!["status", "watch", "stop", "cleanup", "resume", "pr-status", "pr-promote", "pr-feedback", "pr-report"].includes(options.command) && !options.config && !options.tasks && !hasQuickStart) {
     throw new Error("run/daemon/supervise/plan requires --config, --tasks, --github-search, --account, or --all-accounts")
   }
   return options
@@ -507,6 +559,17 @@ export function normalizeCampaignConfig(raw, {
   const cleanupRaw = isObject(raw.cleanup) ? raw.cleanup : {}
   const defaultIsolation = process.platform === "win32" ? "container" : "host"
   const qualityMode = qualityModeOption(raw.qualityMode)
+  const resolvedPreset = String(raw.preset || raw.source?.preset || (isSTier ? "engineering" : "audit")).trim()
+  const isIssuePreset = resolvedPreset === "issue"
+  const resolvedQualityBudget = integerOption(
+    raw.qualityTimeBudgetMs,
+    "qualityTimeBudgetMs",
+    isIssuePreset ? 0 : 480_000,
+    { min: 0 },
+  )
+  if (resolvedQualityBudget > 0 && resolvedQualityBudget < 1_000) {
+    throw new Error("qualityTimeBudgetMs must be 0 (unlimited) or at least 1000")
+  }
   return {
     version: 1,
     campaignDir: campaign,
@@ -525,13 +588,14 @@ export function normalizeCampaignConfig(raw, {
     refreshCatalog: booleanOption(raw.refreshCatalog, false),
     reposDir,
     model: String(raw.model || DEFAULT_OPTIONS.qualityRepairModel).trim(),
-    effort: String(raw.effort || (isSTier ? "medium" : "low")).trim(),
-    preset: String(raw.preset || raw.source?.preset || (isSTier ? "engineering" : "audit")).trim(),
-    timeoutMs: integerOption(raw.timeoutMs, "timeoutMs", 300_000, { min: 1_000 }),
-    qualityTimeBudgetMs: integerOption(raw.qualityTimeBudgetMs, "qualityTimeBudgetMs", 480_000, { min: 1_000 }),
+    effort: String(raw.effort || (isIssuePreset ? "high" : isSTier ? "medium" : "low")).trim(),
+    preset: resolvedPreset,
+    timeoutMs: integerOption(raw.timeoutMs, "timeoutMs", isIssuePreset ? 1_800_000 : 300_000, { min: 1_000 }),
+    qualityTimeBudgetMs: resolvedQualityBudget,
     remoteQualityTimeoutMs: integerOption(raw.remoteQualityTimeoutMs, "remoteQualityTimeoutMs", 60_000, { min: 0 }),
-    maxContinuations: integerOption(raw.maxContinuations, "maxContinuations", isSTier ? 2 : 16, { min: 0 }),
-    maxSelfCorrections: integerOption(raw.maxSelfCorrections, "maxSelfCorrections", 2, { min: 0 }),
+    maxContinuations: integerOption(raw.maxContinuations, "maxContinuations", isIssuePreset ? 6 : (isSTier ? 2 : 16), { min: 0 }),
+    maxSelfCorrections: integerOption(raw.maxSelfCorrections, "maxSelfCorrections", isIssuePreset ? 5 : 2, { min: 0 }),
+    stallWarnMs: integerOption(raw.stallWarnMs, "stallWarnMs", isIssuePreset ? 600_000 : DEFAULT_STALL_WARN_MS, { min: 5_000 }),
     cloneConcurrency: integerOption(raw.cloneConcurrency, "cloneConcurrency", isSTier ? 12 : 8, { min: 1, max: 16 }),
     prefetchNextRound: booleanOption(raw.prefetchNextRound, true),
     rollingWindowSize: integerOption(raw.rollingWindowSize, "rollingWindowSize", 50, { min: 1, max: 200 }),
@@ -546,7 +610,17 @@ export function normalizeCampaignConfig(raw, {
     containerMemory: String(raw.containerMemory || "4g").trim(),
     containerCpus: String(raw.containerCpus || "2").trim(),
     verifySession: booleanOption(raw.verifySession, true),
-    commitChanges: booleanOption(raw.commitChanges, false),
+    commitChanges: booleanOption(raw.commitChanges, booleanOption(raw.submitPr, false)),
+    submitPr: booleanOption(raw.submitPr, false),
+    prDraft: !booleanOption(raw.prReady, false),
+    runPrePrChecks: booleanOption(raw.runPrePrChecks, false),
+    maxPrs: integerOption(raw.maxPrs, "maxPrs", DEFAULT_MAX_PRS_PER_RUN, { min: 0 }),
+    issueRepos: Array.isArray(raw.issueRepos) ? raw.issueRepos.map((s) => String(s).trim()).filter(Boolean) : [],
+    issueLabels: Array.isArray(raw.issueLabels) ? raw.issueLabels.map((s) => String(s).trim()).filter(Boolean) : [],
+    issueSearch: booleanOption(raw.issueSearch, false),
+    issueLedgerFile: raw.issueLedgerFile
+      ? resolve(configBase, String(raw.issueLedgerFile))
+      : join(campaignDir, "issue-ledger.json"),
     browserCreds: booleanOption(raw.browserCreds, false),
     probeSummary: booleanOption(raw.probeSummary, true),
     autoInstallSandbox: booleanOption(raw.autoInstallSandbox, false),
@@ -753,6 +827,8 @@ function emptySummary() {
     sessionsRecovered: 0,
     selfCorrections: 0,
     sTierClosedLoops: 0,
+    prsSubmitted: 0,
+    prDraftsCreated: 0,
     rollingSampleCount: 0,
     rollingPassRatePct: null,
     sTierTargetMet: null,
@@ -965,6 +1041,9 @@ export function compactProgressSnapshot(state, { nowMs = Date.now(), stallWarnMs
     samples: full.summary?.rollingSampleCount ?? 0,
     sTierMet: full.summary?.sTierTargetMet ?? null,
     recovered: full.summary?.sessionsRecovered ?? 0,
+    ...((full.summary?.prsSubmitted || full.summary?.prDraftsCreated)
+      ? { prs: full.summary?.prsSubmitted ?? 0, prDrafts: full.summary?.prDraftsCreated ?? 0 }
+      : {}),
     gates: activeGates,
     stalled: full.liveRound?.stalledTasks || [],
     reason: full.statusReason || "",
@@ -985,8 +1064,11 @@ export function formatHumanProgressLine(snapshot) {
   const recPart = (snapshot.summary?.sessionsRecovered || 0) > 0
     ? ` | recovered=${snapshot.summary.sessionsRecovered}`
     : ""
+  const prPart = (snapshot.summary?.prsSubmitted || snapshot.summary?.prDraftsCreated)
+    ? ` | prs=${snapshot.summary?.prsSubmitted || 0} (drafts=${snapshot.summary?.prDraftsCreated || 0})`
+    : ""
   const reasonPart = snapshot.statusReason ? ` | reason=${snapshot.statusReason}` : ""
-  return `[quality-orchestrator] status=${snapshot.status} rounds=${snapshot.roundsCompleted} queue=${snapshot.queueRemaining}${livePart}${tierPart}${recPart}${reasonPart}`
+  return `[quality-orchestrator] status=${snapshot.status} rounds=${snapshot.roundsCompleted} queue=${snapshot.queueRemaining}${livePart}${tierPart}${recPart}${prPart}${reasonPart}`
 }
 
 function progressSnapshot(state, { nowMs = Date.now(), stallWarnMs = DEFAULT_STALL_WARN_MS } = {}) {
@@ -2172,29 +2254,47 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
     const refreshCatalog = Boolean(config.refreshCatalog && !state._catalogRefreshed)
     if (refreshCatalog) state._catalogRefreshed = true
     const preset = String(config.preset || "audit")
-    const allowRepoVerify = Boolean(source.allowVerifyCmd || preset === "engineering")
+    const allowRepoVerify = Boolean(source.allowVerifyCmd || preset === "engineering" || preset === "issue")
     let cloned
     try {
-      cloned = await discoverOrReuseGithubRepos({
-        catalogFile: config.repoCatalogFile,
-        catalogTtlMs: config.catalogTtlMs ?? 7 * 24 * 60 * 60 * 1000,
-        refreshCatalog,
-        usedRepos,
-        limit,
-        keywords,
-        perKeyword: source.perKeyword,
-        minStars: source.minStars,
-        updatedWithinDays: source.updatedDays,
-        language: source.language || "",
-        minSizeKb: source.minSizeKb || 0,
-        maxSizeKb: source.maxSizeKb,
-        exclude: source.exclude || [],
-        excludeToyRepos: config.tier === "s-tier",
-        workDir: config.reposDir,
-        requireVerify: preset === "engineering",
-        minSourceFiles: config.tier === "s-tier" ? DEFAULT_S_TIER_MIN_SOURCE_FILES : 0,
-        cloneConcurrency: config.cloneConcurrency,
-      })
+      if (preset === "issue" && Array.isArray(config.issueRepos) && config.issueRepos.length) {
+        const explicitCandidates = config.issueRepos
+          .map((raw) => parseRepoFullName(raw))
+          .filter(Boolean)
+          .map((parsed) => ({
+            fullName: parsed.fullName,
+            cloneUrl: `https://github.com/${parsed.fullName}.git`,
+            htmlUrl: `https://github.com/${parsed.fullName}`,
+            keyword: "explicit-issue-repo",
+          }))
+        cloned = await cloneGithubRepos(explicitCandidates, {
+          workDir: config.reposDir,
+          limit: Math.max(limit, explicitCandidates.length),
+          requireVerify: true,
+          cloneConcurrency: config.cloneConcurrency,
+        })
+      } else {
+        cloned = await discoverOrReuseGithubRepos({
+          catalogFile: config.repoCatalogFile,
+          catalogTtlMs: config.catalogTtlMs ?? 7 * 24 * 60 * 60 * 1000,
+          refreshCatalog,
+          usedRepos,
+          limit: preset === "issue" ? Math.max(limit * 2, limit + 4) : limit,
+          keywords,
+          perKeyword: source.perKeyword,
+          minStars: source.minStars,
+          updatedWithinDays: source.updatedDays,
+          language: source.language || "",
+          minSizeKb: source.minSizeKb || 0,
+          maxSizeKb: source.maxSizeKb,
+          exclude: source.exclude || [],
+          excludeToyRepos: config.tier === "s-tier",
+          workDir: config.reposDir,
+          requireVerify: preset === "engineering" || preset === "issue",
+          minSourceFiles: config.tier === "s-tier" ? DEFAULT_S_TIER_MIN_SOURCE_FILES : 0,
+          cloneConcurrency: config.cloneConcurrency,
+        })
+      }
     } catch (error) {
       const detail = sanitizeLogMessage(error)
       if (/all eligible github repositories|no eligible repositories|returned no eligible/i.test(detail)) {
@@ -2205,17 +2305,50 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
     if (!cloned.repos.length) {
       return { tasks: [], exhausted: true, error: "No eligible repositories remain after cloning and filtering" }
     }
+    let reposForTasks = cloned.repos
+    if (preset === "issue") {
+      const issueSelector = deps?.selectIssues || selectCandidateIssuesForRepos
+      let issueSelection = await issueSelector(cloned.repos, {
+        requiredLabels: config.issueLabels || [],
+        ledger: loadIssueLedger(config.issueLedgerFile),
+      })
+      if (!(issueSelection.repos || []).length && !config.issueRepos?.length && config.issueSearch) {
+        const globalCandidates = await (deps?.searchGlobalIssues || searchGithubIssueRepos)({
+          labels: config.issueLabels?.length ? config.issueLabels : ["bug"],
+          language: source.language || "",
+          limit: Math.max(limit * 2, 8),
+          exclude: source.exclude || [],
+        })
+        if (globalCandidates.length) {
+          const clonedGlobal = await cloneGithubRepos(globalCandidates, {
+            workDir: config.reposDir,
+            limit: Math.max(limit, globalCandidates.length),
+            requireVerify: true,
+            cloneConcurrency: config.cloneConcurrency,
+          })
+          issueSelection = await issueSelector(clonedGlobal.repos, {
+            requiredLabels: config.issueLabels || [],
+            ledger: loadIssueLedger(config.issueLedgerFile),
+          })
+        }
+      }
+      reposForTasks = (issueSelection.repos || []).slice(0, limit)
+      if (!reposForTasks.length) {
+        return { tasks: [], exhausted: true, error: "No eligible open GitHub issues found across candidate repositories" }
+      }
+    }
     const cliDefaults = {
       model: config.model,
       effort: config.effort,
       timeoutMs: config.timeoutMs,
       sandbox: config.sandbox || undefined,
-      commitChanges: Boolean(config.commitChanges),
+      commitChanges: Boolean(config.commitChanges || config.submitPr),
+      submitPr: Boolean(config.submitPr),
       qualityMode: config.qualityMode,
       tier: config.tier,
       maxSelfCorrections: config.maxSelfCorrections,
     }
-    const builtTasks = buildPresetTasks(cloned.repos, {
+    const builtTasks = buildPresetTasks(reposForTasks, {
       preset,
       cliDefaults,
       allowRepoVerify,
@@ -2264,7 +2397,15 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
   if (source.exclude.length) args.push("--exclude", source.exclude.join(","))
   if (source.allowVerifyCmd) args.push("--allow-github-verify-cmd")
   args.push("--quality-mode", config.qualityMode)
-  if (config.commitChanges) args.push("--commit-changes")
+  if (config.commitChanges || config.submitPr) args.push("--commit-changes")
+  if (config.submitPr) {
+    args.push("--submit-pr", "--max-prs", String(config.maxPrs ?? DEFAULT_MAX_PRS_PER_RUN))
+    if (!config.prDraft) args.push("--pr-ready")
+  }
+  if (config.issueRepos?.length) args.push("--issue-repos", config.issueRepos.join(","))
+  if (config.issueLabels?.length) args.push("--issue-labels", config.issueLabels.join(","))
+  if (config.issueSearch) args.push("--issue-search")
+  if (config.issueLedgerFile) args.push("--issue-ledger", config.issueLedgerFile)
   if (config.sandbox) args.push("--sandbox", config.sandbox)
   if (!config.verifySession) args.push("--no-verify-session")
   const child = await (deps.spawnGenerator || spawnAndWait)(process.execPath, args, {
@@ -2432,7 +2573,13 @@ function buildAccountInvocation({
   }
   if (config.verifySession) args.push("--verify-session")
   else args.push("--no-verify-session")
-  if (config.commitChanges) args.push("--commit-changes")
+  if (config.commitChanges || config.submitPr) args.push("--commit-changes")
+  if (config.submitPr) {
+    args.push("--submit-pr", "--max-prs", String(config.maxPrs ?? DEFAULT_MAX_PRS_PER_RUN))
+    if (!config.prDraft) args.push("--pr-ready")
+    if (config.runPrePrChecks) args.push("--run-pre-pr-checks")
+  }
+  if (config.issueLedgerFile) args.push("--issue-ledger", config.issueLedgerFile)
   if (config.qualityMode !== "lenient" && account.profile) args.push("--browser-profile", account.profile)
   if (config.qualityMode !== "lenient" && account.authTokenFile) args.push("--auth-token-file", account.authTokenFile)
   if (account.gatewayKeyFile) args.push("--gateway-api-key-file", account.gatewayKeyFile)
@@ -3655,6 +3802,11 @@ async function finalizeRound({ state, round, config, now }) {
   for (const slot of round.slots || []) {
     if (slot.status !== "done" && slot.status !== "failed") continue
     const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
+    if (record?.pr?.status === "pr_created") {
+      state.summary.prsSubmitted = (state.summary.prsSubmitted || 0) + 1
+    } else if (record?.pr?.status === "local_draft" || record?.pr?.draftFile) {
+      state.summary.prDraftsCreated = (state.summary.prDraftsCreated || 0) + 1
+    }
     const passed = slot.status === "done" && qualityGatePassed(record, round.qualityMode || config.qualityMode)
     const sTierClosedLoop = record?.quality?.engineeringDepth === "s_tier"
       || Boolean(record?.quality?.hasClosedLoop && record?.selfCorrections?.length > 0)
@@ -4504,8 +4656,23 @@ export function buildQuickStartConfig(options, {
   if (options.preset) raw = { ...raw, preset: options.preset }
   if (options.model) raw = { ...raw, model: options.model }
   if (options.effort) raw = { ...raw, effort: options.effort }
+  if (options.timeoutMs !== null && options.timeoutMs !== undefined) raw = { ...raw, timeoutMs: options.timeoutMs }
+  if (options.qualityTimeBudgetMs !== null && options.qualityTimeBudgetMs !== undefined) {
+    raw = { ...raw, qualityTimeBudgetMs: options.qualityTimeBudgetMs }
+  }
+  if (options.maxSelfCorrections !== null && options.maxSelfCorrections !== undefined) {
+    raw = { ...raw, maxSelfCorrections: options.maxSelfCorrections }
+  }
   if (options.commitChanges !== null) raw = { ...raw, commitChanges: Boolean(options.commitChanges) }
   else if (zeroConfigQuickStart && raw.commitChanges === undefined) raw = { ...raw, commitChanges: true }
+  if (options.submitPr !== null) raw = { ...raw, submitPr: Boolean(options.submitPr) }
+  if (options.prReady) raw = { ...raw, prReady: true }
+  if (options.runPrePrChecks) raw = { ...raw, runPrePrChecks: true }
+  if (options.maxPrs !== null && options.maxPrs !== undefined) raw = { ...raw, maxPrs: options.maxPrs }
+  if (options.issueRepos.length) raw = { ...raw, issueRepos: options.issueRepos }
+  if (options.issueLabels.length) raw = { ...raw, issueLabels: options.issueLabels }
+  if (options.issueSearch) raw = { ...raw, issueSearch: true }
+  if (options.issueLedger) raw = { ...raw, issueLedgerFile: resolve(options.issueLedger) }
   if (options.repoCatalog) raw = { ...raw, repoCatalogFile: resolve(options.repoCatalog) }
   else if (zeroConfigQuickStart && !raw.repoCatalogFile && !env?.PIRTEN_REPO_CATALOG_FILE) {
     raw = { ...raw, repoCatalogFile: resolveDefaultRepoCatalogPath() }
@@ -4582,12 +4749,29 @@ export function planCampaign({ config, env = process.env, deps = {} } = {}) {
     preset: config.preset,
     model: config.model,
     effort: config.effort,
+    timeoutMs: config.timeoutMs,
+    qualityTimeBudgetMs: config.qualityTimeBudgetMs,
+    unboundedTimeBudget: config.qualityTimeBudgetMs === 0,
+    maxSelfCorrections: config.maxSelfCorrections,
+    maxContinuations: config.maxContinuations,
+    stallWarnMs: config.stallWarnMs,
     isolation: config.isolation,
     concurrency: config.concurrency,
     maxConcurrency: config.maxConcurrency,
     maxRounds: config.maxRounds,
     tasksPerRound: config.tasksPerRound,
     commitChanges: config.commitChanges,
+    issueFarming: config.preset === "issue"
+      ? {
+          enabled: true,
+          submitPr: Boolean(config.submitPr),
+          prDraft: Boolean(config.prDraft),
+          maxPrs: config.maxPrs,
+          issueRepos: config.issueRepos,
+          issueLabels: config.issueLabels,
+          issueLedgerFile: config.issueLedgerFile,
+        }
+      : { enabled: false },
     browserCreds: config.browserCreds,
     prefetchNextRound: config.prefetchNextRound,
     maxSessionRecoveries: config.maxSessionRecoveries,
@@ -4821,11 +5005,116 @@ export async function watchCampaign({
   }
 }
 
+export function resolveIssueLedgerPath(options = {}, home = homedir()) {
+  if (options.issueLedger) return resolve(options.issueLedger)
+  const camp = options.campaign ? resolve(options.campaign) : resolveDefaultCampaignDir(options, home)
+  if (camp) return join(camp, "issue-ledger.json")
+  throw new Error("pr-status / pr-promote / pr-feedback requires --issue-ledger <path>, --campaign <dir>, or --account <key>")
+}
+
+export async function runPrLifecycleCommand(options, {
+  client = null,
+  stdout = (s) => process.stdout.write(s),
+  home = homedir(),
+} = {}) {
+  const issueLedgerFile = resolveIssueLedgerPath(options, home)
+  if (options.command === "pr-report") {
+    const ledger = loadIssueLedger(issueLedgerFile)
+    const summary = summarizeIssueLedgerReport(ledger)
+    const markdown = renderPrReportMarkdown(summary)
+    if (options.out) {
+      const outPath = resolve(options.out)
+      mkdirSync(dirname(outPath), { recursive: true })
+      writeFileSync(outPath, markdown, "utf8")
+    }
+    if (options.json) {
+      stdout(JSON.stringify(summary, null, 2) + "\n")
+    } else {
+      stdout(markdown)
+    }
+    return { exitCode: 0, summary, markdown }
+  }
+  if (options.command === "pr-status") {
+    const report = await inspectTrackedPrs({ issueLedgerFile, client, updateLedger: true })
+    if (options.json) {
+      stdout(JSON.stringify(options.compact
+        ? {
+            total: report.total,
+            open: report.open,
+            draft: report.draft,
+            merged: report.merged,
+            ciPassing: report.ciPassing,
+            ciFailing: report.ciFailing,
+            readyToPromote: report.readyToPromote,
+            needsFeedback: report.needsFeedback,
+            items: report.items.map((i) => ({
+              pr: `${i.fullName}#${i.prNumber}`,
+              state: i.prState,
+              draft: i.draft,
+              ci: i.ciState,
+              review: i.reviewState,
+              ready: i.readyToPromote,
+              feedback: i.needsFeedback,
+            })),
+          }
+        : report, null, 2) + "\n")
+    } else {
+      stdout(`[quality-orchestrator] pr-status total=${report.total} open=${report.open} draft=${report.draft} merged=${report.merged} ci_pass=${report.ciPassing} ci_fail=${report.ciFailing} ready_to_promote=${report.readyToPromote} needs_feedback=${report.needsFeedback}\n`)
+      for (const item of report.items) {
+        stdout(`  - ${item.fullName}#${item.prNumber} [${item.prState}${item.draft ? " draft" : ""} ci=${item.ciState || "-"} review=${item.reviewState || "-"}] ${item.prUrl}\n`)
+      }
+    }
+    return { exitCode: 0, report }
+  }
+  if (options.command === "pr-promote") {
+    const result = await promoteReadyPrs({
+      issueLedgerFile,
+      client,
+      apply: Boolean(options.apply),
+      maxPromote: options.maxPrs ?? 5,
+    })
+    if (options.json) {
+      stdout(JSON.stringify(result, null, 2) + "\n")
+    } else {
+      stdout(`[quality-orchestrator] pr-promote mode=${result.mode} eligible=${result.eligible} promoted=${result.promoted} would_promote=${result.wouldPromote} failed=${result.failed}\n`)
+      for (const r of result.results) {
+        stdout(`  - ${r.action} ${r.fullName}#${r.prNumber} ${r.prUrl}${r.error ? ` :: ${r.error}` : ""}\n`)
+      }
+    }
+    return { exitCode: result.failed > 0 ? 1 : 0, result }
+  }
+  const report = await inspectTrackedPrs({ issueLedgerFile, client, updateLedger: false })
+  const tasks = buildPrFeedbackTasks(report, {
+    model: options.model || DEFAULT_OPTIONS.qualityRepairModel,
+    effort: options.effort || "high",
+  })
+  const manifest = generatedManifest(tasks, {
+    model: options.model || DEFAULT_OPTIONS.qualityRepairModel,
+    effort: options.effort || "high",
+    timeoutMs: options.timeoutMs || 1_800_000,
+  })
+  if (options.out) {
+    const outPath = resolve(options.out)
+    mkdirSync(dirname(outPath), { recursive: true })
+    writeJsonAtomic(outPath, manifest)
+  }
+  if (options.json) {
+    stdout(JSON.stringify({ totalFeedbackTasks: tasks.length, out: options.out ? resolve(options.out) : null, tasks }, null, 2) + "\n")
+  } else {
+    stdout(`[quality-orchestrator] pr-feedback tasks=${tasks.length}${options.out ? ` -> ${resolve(options.out)}` : ""}\n`)
+  }
+  return { exitCode: 0, tasks, manifest }
+}
+
 async function main(argv = process.argv.slice(2)) {
   const options = parseOrchestratorCli(argv)
   if (options.help) {
     printOrchestratorHelp()
     return 0
+  }
+  if (options.command === "pr-status" || options.command === "pr-promote" || options.command === "pr-feedback" || options.command === "pr-report") {
+    const res = await runPrLifecycleCommand(options)
+    return res.exitCode
   }
   if (options.command === "plan") {
     const config = await loadCliConfig(options)

@@ -14,6 +14,7 @@ description: 针对单个 Pirten 账号或全账号执行 S 档质量提升编�
 | **A. 单账号提质** | `plan --account <key> --json --compact` → `supervise --account <key> --browser-creds` | `plan ok=true` → `watch --until-done` 终态 → 验收汇报 |
 | **B. 全账号提质** | `--map-accounts` 核对独立网关 key → `plan --all-accounts --gateway-keys-dir <dir> --json --compact` → `supervise` | 1:1 隔离校验通过 → 终态 → 验收汇报 |
 | **C. 只查质量 / 复审** | 1 次 `pirten-quality.mjs --json` + `recheck.mjs` | 汇总通过率、失败归因与待核项，零写入 |
+| **D. Issue Farming（解 Issue + Draft PR）** | `plan --account <key> --preset issue --submit-pr --json --compact` → `supervise --account <key> --preset issue --submit-pr --browser-creds` | 复现失败 → 修复全绿 → 许可/秘钥/diff 闸门过 → 自动建 Draft PR（默认上限 3） |
 
 ---
 
@@ -30,6 +31,8 @@ node scripts/quality-orchestrator.mjs supervise --account "$key" --browser-creds
 ```
 
 - 按需覆写：高并发加 `--concurrency 48`；无远端接口加 `--quality-mode lenient`；需容器硬隔离（1–4 并发）加 `--isolation container`（先 `--check`，获授权再 `setup-sandbox.mjs --authorized`）。
+- **Issue Farming（解开源 Issue + Draft PR）**：加 `--preset issue`（**不受常规 8 分钟总预算和 medium 思考限制**：默认**不限总时长** `qualityTimeBudgetMs=0`、单阶段 30m 超时、`effort=high`（可自由 `--effort xhigh/max/persistent`）、`maxSelfCorrections=5`、卡死预警 10m；优先复用 `repo-catalog.json` 已验证仓库的开放 Issue，自动拉取 Issue 评论与 Timeline 跨引用过滤已有 WIP/PR，自动跳过明确禁止 AI PR 的仓库，读取 `CONTRIBUTING.md`/PR 模板，支持 `--issue-repos` / `--issue-labels` / `--issue-search` 与 `--run-pre-pr-checks`）；默认仅本地分支提交并生成 `pr-drafts/*.md`，加 `--submit-pr` 后通过双阶段 TDD + 许可/秘钥/防弱化测试/调试残留/lockfile 闸门自动 fork 推分支建 **Draft PR**（`--max-prs 3`，每仓限 1 活跃 PR，`issue-ledger.json` 去重与失败切下一候选）。
+- **PR 生命周期追踪**：`pr-status --account "$key" --json --compact` 查 CI/Review/合并状态；`pr-promote --account "$key" --apply` 仅将 CI 全绿无冲突的 Draft PR 升为 Ready；`pr-feedback --account "$key" --out feedback-tasks.json` 生成跟进修复清单并交 `task-runner --tasks ... --submit-pr --apply` 自动重推原分支并回帖；`pr-report --account "$key"` 输出合并率与 CI 通过率 ROI 报告。
 
 ---
 

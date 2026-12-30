@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  CHECKPOINT_FOOTER, CHECKPOINT_HEADER, buildCompactionSummary, countModelTurns, foldResponsesInput,
+  CHECKPOINT_FOOTER, CHECKPOINT_HEADER, alignSharedPrefix, buildCompactionSummary, countModelTurns, foldResponsesInput,
   hasInstructions, isAgentsInstruction, isCompactionRequest, onProvider, redactResponsesBody, sanitizeCheckpoints,
 } from "../src/continuation.mjs"
 
@@ -321,6 +321,20 @@ test("onProvider 对字符串 input 也会脱敏并保留折叠能力", () => {
   assert.equal(result.input, "[" + "REDACTED_HEADER" + "]")
   assert.equal(result.instructions, "api_key=[REDACTED_VALUE]")
   assert.equal(result.metadata.token, "[REDACTED_VALUE]")
+})
+
+test("onProvider 将共享固定指令前置并保持已对齐输入原样透传", () => {
+  const memory = message("developer", "## Memory\nsession")
+  const fixed = message("developer", "<t3_code_tools>fixed</t3_code_tools>")
+  const task = message("user", "task")
+  const ctx = { protocol: "responses", provider: { id: "pirten-longrun" }, options: {} }
+  const result = onProvider({ input: [memory, fixed, task] }, ctx)
+  assert.deepEqual(result.input.map((item) => item.content[0].text), [
+    "<t3_code_tools>fixed</t3_code_tools>",
+    "## Memory\nsession",
+    "task",
+  ])
+  assert.equal(onProvider({ input: [fixed, task] }, ctx), undefined)
 })
 
 test("归档检查点清理不透明引用字段并保留可见摘要与近期原生推理", () => {
@@ -754,4 +768,58 @@ test("短前缀脱敏规则（sk-** / sk-***）不会被长度阈值跳过", () 
   }).body
   assert.equal(result.input[0].content, "[REDACTED_KEY]")
   assert.equal(result.input[1].content, "[REDACTED_KEY]")
+})
+
+test("共享前缀对齐：固定指令前置，记忆与易变会话上下文后置且幂等", () => {
+  const memory = message("developer", "## Memory\nsession-specific memory A")
+  const role = message("developer", "<multi_agent_role>role A<recipient>parent</recipient></multi_agent_role>")
+  const sessionNote = message("developer", "This session may have run before. Call resume.")
+  const developerInstructions = message("developer", "<developer_instructions>\nsession-specific instructions\n</developer_instructions>")
+  const fixed = [
+    message("developer", "PONYTAIL MODE ACTIVE — level: full"),
+    message("developer", "<t3_code_orchestration_01>\nfixed orchestration\n</t3_code_orchestration_01>"),
+    message("developer", "<t3_code_tools>\nfixed tools\n</t3_code_tools>"),
+  ]
+  const runtime = message("developer", "<t3_code_runtime>runtime A</t3_code_runtime>")
+  const tail = [
+    message("user", "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>keep</INSTRUCTIONS>"),
+    message("user", "task A"),
+    message("assistant", "done"),
+    message("developer", "<current_time_reminder>now</current_time_reminder>"),
+  ]
+  const input = [memory, role, sessionNote, developerInstructions, ...fixed, runtime, ...tail]
+  const original = structuredClone(input)
+  const aligned = alignSharedPrefix(input)
+  assert.deepEqual(input, original)
+  assert.notEqual(aligned, input)
+  assert.deepEqual(aligned.slice(0, fixed.length), fixed)
+  assert.deepEqual(aligned.slice(fixed.length, fixed.length + 5), [memory, role, sessionNote, developerInstructions, runtime])
+  assert.deepEqual(aligned.slice(fixed.length + 5), tail)
+  assert.equal(alignSharedPrefix(aligned), aligned)
+})
+
+test("共享前缀对齐不改动无前置易变内容的输入，也不移动对话尾部提醒", () => {
+  const fixed = message("developer", "PONYTAIL MODE ACTIVE — level: full")
+  const input = [fixed, message("user", "task"), message("developer", "<current_time_reminder>now</current_time_reminder>")]
+  assert.equal(alignSharedPrefix(input), input)
+  const onlyReminder = [message("developer", "<current_time_reminder>now</current_time_reminder>")]
+  assert.equal(alignSharedPrefix(onlyReminder), onlyReminder)
+  const twoSessions = [
+    [message("developer", "## Memory\nA"), fixed, message("user", "task A")],
+    [message("developer", "## Memory\nB"), fixed, message("user", "task B")],
+  ].map((items) => alignSharedPrefix(items))
+  assert.deepEqual(twoSessions[0][0], fixed)
+  assert.deepEqual(twoSessions[1][0], fixed)
+})
+
+test("共享前缀对齐保留 additional_tools 在开头并重排其后的指令", () => {
+  const additional = { type: "additional_tools", tools: [{ type: "function", name: "exec" }] }
+  const memory = message("developer", "## Memory\nsession")
+  const fixed = message("developer", "<t3_code_tools>fixed</t3_code_tools>")
+  const task = message("user", "task")
+  const aligned = alignSharedPrefix([additional, memory, fixed, task])
+  assert.equal(aligned[0], additional)
+  assert.equal(aligned[1], fixed)
+  assert.equal(aligned[2], memory)
+  assert.equal(aligned[3], task)
 })

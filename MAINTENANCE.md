@@ -24,8 +24,8 @@
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 14 个 |
-| `tests/` | 19 个 / 517 条（`node --test` 全过） |
+| `src/` 模块 | 15 个 |
+| `tests/` | 20 个 / 534 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 51 条 |
 

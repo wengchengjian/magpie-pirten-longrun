@@ -234,6 +234,49 @@ export function volatileDeveloper(item) {
   return onlyVolatileDeveloperTags(text);
 }
 
+var DEFERRED_PREFIX_TAG_RE = /^<(?:current_time_reminder|command_sessions|model_switch|multi_agent_role|multi_agent_mode|persistent_mode|model_catalog_change|t3_code_runtime|t3_code_workspace|developer_instructions|context_mode_state)(?:\s|>)/;
+var DEFERRED_PREFIX_TEXT_RE = /^(?:##\s+Memory\b|This session may have run before\b)/i;
+
+function isPrefixInstruction(item) {
+  return message(item) && (item.role === 'developer' || item.role === 'system');
+}
+
+function shouldDeferPrefixItem(item) {
+  if (!message(item) || item.role !== 'developer') return false;
+  if (volatileDeveloper(item)) return true;
+  var text = messageText(item);
+  if (text === null) return false;
+  text = text.trim();
+  if (!text) return false;
+  return DEFERRED_PREFIX_TAG_RE.test(text) || DEFERRED_PREFIX_TEXT_RE.test(text);
+}
+
+// Keep session-specific developer context behind shared instruction blocks so
+// fresh sessions can reuse the same cached prompt prefix.
+export function alignSharedPrefix(input) {
+  if (!Array.isArray(input)) return input;
+  var start = 0;
+  while (start < input.length && object(input[start]) && input[start].type === 'additional_tools') start++;
+  var end = start;
+  while (end < input.length && isPrefixInstruction(input[end])) end++;
+  if (end - start < 2) return input;
+  var stable = [];
+  var deferred = [];
+  var seenDeferred = false;
+  var needsReorder = false;
+  for (var i = start; i < end; i++) {
+    if (shouldDeferPrefixItem(input[i])) {
+      deferred.push(input[i]);
+      seenDeferred = true;
+    } else {
+      stable.push(input[i]);
+      if (seenDeferred) needsReorder = true;
+    }
+  }
+  if (!needsReorder) return input;
+  return input.slice(0, start).concat(stable, deferred, input.slice(end));
+}
+
 export function developerMessageKey(item) {
   if (!message(item) || item.role !== 'developer') return null;
   var text = messageText(item);
@@ -1396,6 +1439,14 @@ export function onProvider(body, ctx) {
     if (!object(body)) return undefined;
     var redacted = redactResponsesBody(body, options);
     var workingBody = redacted.body;
+    if (Array.isArray(workingBody.input)) {
+      var aligned = alignSharedPrefix(workingBody.input);
+      if (aligned !== workingBody.input) {
+        workingBody = clone(workingBody);
+        workingBody.input = aligned;
+        redacted = { body: workingBody, changed: true };
+      }
+    }
     var folded = Array.isArray(workingBody.input) ? foldResponsesInput(workingBody.input, options) : null;
     if (!folded) {
       var stripIds = options.stripContinuationFields && (own(workingBody, 'previous_response_id') || own(workingBody, 'conversation'));
