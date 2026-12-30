@@ -48,6 +48,13 @@ const TURN_METADATA_KEYS = ["x-codex-turn-metadata"]
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0
 
+export function stringifyHeaderJson(value) {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (character) => {
+    const code = character.charCodeAt(0).toString(16).padStart(4, "0")
+    return `\\u${code}`
+  })
+}
+
 function parseJsonObject(value) {
   if (isObject(value)) return { value, asString: false }
   if (typeof value !== "string") return null
@@ -171,6 +178,12 @@ function rewriteMetaJson(value, alias, originalIds, clearTurnState = true) {
   const rewritten = rewriteMeta(parsed.value, alias, originalIds, clearTurnState)
   if (rewritten === parsed.value) return value
   return parsed.asString ? JSON.stringify(rewritten) : rewritten
+}
+
+function rewriteHeaderMetaJson(value, alias, originalIds, clearTurnState = true) {
+  const parsed = parseJsonObject(value)
+  if (!parsed) return value
+  return stringifyHeaderJson(rewriteMeta(parsed.value, alias, originalIds, clearTurnState))
 }
 
 function rewriteBodyMetadata(body, alias, originalIds, clearTurnState) {
@@ -305,7 +318,7 @@ export function rewriteRequestForAlias({ headers, body, alias, clearTurnState = 
     for (const name of TURN_STATE_HEADERS) outgoing.delete(name)
   }
   for (const name of TURN_METADATA_KEYS) {
-    if (outgoing.has(name)) outgoing.set(name, rewriteMetaJson(outgoing.get(name), alias, originalIds, clearTurnState))
+    if (outgoing.has(name)) outgoing.set(name, rewriteHeaderMetaJson(outgoing.get(name), alias, originalIds, clearTurnState))
   }
   const rewritten = rewriteBodyMetadata(body, alias, originalIds, clearTurnState)
   if (!nonempty(rewritten.body?.prompt_cache_key)) {

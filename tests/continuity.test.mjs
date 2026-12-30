@@ -267,6 +267,36 @@ test("完整改写 Codex 头、正文与嵌套 turn metadata，不残留旧会�
   assert.equal(serialized.includes(rootTurn), false)
 })
 
+test("turn metadata 请求头改写后保持纯 ASCII，并保留中文与 emoji", () => {
+  const original = "01a2b104-64ad-79f0-9f27-90d5a5fb1ec4"
+  const alias = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+  const incoming = `{"thread_id":"${original}","label":"\\u4e2d\\u6587 \\ud83d\\ude80"}`
+  assert.match(incoming, /^[\x20-\x7e]+$/)
+
+  const rewritten = rewriteRequestForAlias({
+    headers: new Headers({ "x-codex-turn-metadata": incoming }),
+    body: {
+      input: [{ role: "user", content: "synthetic" }],
+      client_metadata: { thread_id: original, "x-codex-turn-metadata": incoming },
+    },
+    alias,
+    clearTurnState: true,
+  })
+  const out = new Headers(rewritten.headers)
+  const serialized = out.get("x-codex-turn-metadata")
+  assert.match(serialized, /^[\x20-\x7e]+$/)
+  assert.match(serialized, /\\u4e2d\\u6587/)
+  assert.match(serialized, /\\ud83d\\ude80/)
+  const parsed = JSON.parse(serialized)
+  assert.equal(parsed.thread_id, alias)
+  assert.equal(parsed.label, "中文 🚀")
+  assert.equal(serialized.includes(original), false)
+
+  const bodyTurn = JSON.parse(rewritten.body.client_metadata["x-codex-turn-metadata"])
+  assert.equal(bodyTurn.thread_id, alias)
+  assert.equal(bodyTurn.label, "中文 🚀")
+})
+
 test("未轮换时可保留 turn state，独立 request id 不被改写，仅有 Magpie session 也会生成载体", () => {
   const headers = new Headers({
     "x-magpie-session": "root",
