@@ -1324,3 +1324,73 @@ test("多浏览器 Profile 发现、--browser-profile 筛选与 --all-accounts �
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("fetchPirtenQuality 支持 stopBeforeMs 分页早停与多账号并发拉取", async () => {
+  let pageRequests = 0
+  const stopped = await fetchPirtenQuality({
+    resolvedAuth: { token: "tok", source: "env", userAgent: "UA" },
+    proxyResolved: true,
+    stopBeforeMs: Date.parse("2026-12-30T10:00:00.000Z"),
+  }, async () => {
+    pageRequests++
+    return {
+      status: 0,
+      httpStatus: 200,
+      stdout: JSON.stringify({
+        recent: [
+          { recorded_at: "2026-12-30T10:05:00.000Z", verdict: "pass" },
+          { recorded_at: "2026-12-30T09:50:00.000Z", verdict: "pass" },
+        ],
+        next_cursor: "page-2-should-not-fetch",
+      }),
+      stderr: "",
+    }
+  })
+  assert.equal(pageRequests, 1)
+  assert.equal(stopped.records.length, 2)
+
+  let active = 0
+  let maxActive = 0
+  const multi = await fetchPirtenQuality({
+    resolvedAuths: [
+      { token: "tok1", source: "browser:Profile 1", userAgent: "UA" },
+      { token: "tok2", source: "browser:Profile 2", userAgent: "UA" },
+      { token: "tok3", source: "browser:Profile 3", userAgent: "UA" },
+    ],
+    proxyResolved: true,
+  }, async () => {
+    active++
+    maxActive = Math.max(maxActive, active)
+    await new Promise((r) => setTimeout(r, 25))
+    active--
+    return {
+      status: 0,
+      httpStatus: 200,
+      stdout: JSON.stringify({ records: [{ recorded_at: "2026-12-30T10:00:00.000Z", verdict: "pass" }] }),
+      stderr: "",
+    }
+  })
+  assert.equal(multi.accounts.length, 3)
+  assert.equal(maxActive, 3, "expected all 3 accounts to be fetched in parallel")
+})
+
+test("matchRemoteQualityRecord 高并发同秒碰撞按 (assistantTurns, userTurns) 唯一消歧", () => {
+  const records = [
+    { recorded_at: "2026-12-30T10:00:00.200Z", verdict: "pass", assistant_turns: 18, user_turns: 2 },
+    { recorded_at: "2026-12-30T10:00:00.900Z", verdict: "pass", assistant_turns: 29, user_turns: 3 },
+  ]
+  // Without turn hints -> still ambiguous
+  const plain = matchRemoteQualityRecord(records, { finishedAt: "2026-12-30T10:00:00.500Z", toleranceMs: 2_000 })
+  assert.equal(plain.status, "ambiguous")
+
+  // With exact local (assistantTurns, userTurns) -> uniquely disambiguated!
+  const matched = matchRemoteQualityRecord(records, {
+    finishedAt: "2026-12-30T10:00:00.500Z",
+    toleranceMs: 2_000,
+    assistantTurns: 29,
+    userTurns: 3,
+  })
+  assert.equal(matched.status, "matched")
+  assert.equal(matched.disambiguatedByTurns, true)
+  assert.equal(matched.record.assistant_turns, 29)
+})

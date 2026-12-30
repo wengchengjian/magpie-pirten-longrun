@@ -4,7 +4,7 @@ import { isIP } from "node:net"
 import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
-  buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
+  alignSharedPrefix, buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
   compactedSummary, expandCompactionItems, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
@@ -953,6 +953,7 @@ export function createLoader({ store, options = {} } = {}) {
       let input = stringInput ? [{ role: "user", content: next.input }] : next.input
       if (recovery.omitBefore) input = sanitizeCheckpoints(input, recovery.omitBefore)
       if (vaultRecovery) input = stripVaultReferences(input)
+      input = alignSharedPrefix(input)
       const overheadTokens = estimateTokens([next.instructions ?? "", next.tools ?? []])
       const prepared = prepareInput(input, overheadTokens, recovery)
       next.input = stringInput ? prepared[0].content : sanitizeCheckpoints(prepared)

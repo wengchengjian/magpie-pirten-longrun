@@ -24,7 +24,7 @@ test("默认压缩为本地模式，质量补全仅使用 Pirten 模型", () => 
   assert.equal(DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX, "[quality-repair]")
   assert.equal(DEFAULT_OPTIONS.silentFollowupMode, "off")
   assert.equal(DEFAULT_OPTIONS.silentFollowupIdleMs, 45_000)
-  assert.equal(DEFAULT_OPTIONS.silentFollowupMinAssistants, 14)
+  assert.equal(DEFAULT_OPTIONS.silentFollowupMinAssistants, 1)
   assert.ok(DEFAULT_QUALITY_REPAIR_PROMPTS.length >= 6)
   assert.equal(new Set(DEFAULT_QUALITY_REPAIR_PROMPTS).size, DEFAULT_QUALITY_REPAIR_PROMPTS.length)
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_QUALITY_REPAIR_PROMPTS[0])

@@ -643,6 +643,8 @@ async function fetchSingleAccountQuality(resolvedAuth, opts, request, proxy) {
   }
   const baseUrl = String(opts.qualityApi || DEFAULT_QUALITY_API)
   const requestTimeoutMs = Math.max(1, Number(opts.requestTimeoutMs) || 30_000)
+  const maxPages = Math.max(1, Math.min(50, Math.floor(Number(opts.maxPages) || 50)))
+  const stopBeforeMs = Number.isFinite(Number(opts.stopBeforeMs)) ? Number(opts.stopBeforeMs) : null
   const recentRows = []
   const retractableRows = []
   let summary = null
@@ -652,7 +654,7 @@ async function fetchSingleAccountQuality(resolvedAuth, opts, request, proxy) {
   const seenCursors = new Set()
   let complete = false
 
-  for (let page = 0; page < 50; page++) {
+  for (let page = 0; page < maxPages; page++) {
     const url = new URL(baseUrl)
     if (cursor) url.searchParams.set("cursor", cursor)
     const result = await request(url.toString(), {
@@ -707,11 +709,32 @@ async function fetchSingleAccountQuality(resolvedAuth, opts, request, proxy) {
     }
     if (!summary && object(data.summary)) summary = data.summary
     if (!reasonCounts.length && Array.isArray(data.reason_counts)) reasonCounts = data.reason_counts
-    if (Array.isArray(data.recent)) recentRows.push(...data.recent)
-    if (Array.isArray(data.records)) recentRows.push(...data.records)
+    const primaryRows = []
+    if (Array.isArray(data.recent)) { recentRows.push(...data.recent); primaryRows.push(...data.recent) }
+    if (Array.isArray(data.records)) { recentRows.push(...data.records); primaryRows.push(...data.records) }
     if (Array.isArray(data.retractable)) retractableRows.push(...data.retractable)
-    if (Array.isArray(data.items)) recentRows.push(...data.items)
-    if (Array.isArray(data.data)) recentRows.push(...data.data)
+    if (Array.isArray(data.items)) { recentRows.push(...data.items); primaryRows.push(...data.items) }
+    if (Array.isArray(data.data)) { recentRows.push(...data.data); primaryRows.push(...data.data) }
+    if (stopBeforeMs !== null && primaryRows.length > 0) {
+      let newestMs = -Infinity
+      let firstMs = null
+      let lastMs = null
+      let timestampCount = 0
+      for (const row of primaryRows) {
+        const ms = Date.parse(row?.recorded_at || "")
+        if (Number.isFinite(ms)) {
+          timestampCount++
+          if (firstMs === null) firstMs = ms
+          lastMs = ms
+          if (ms > newestMs) newestMs = ms
+        }
+      }
+      const descendingPassed = timestampCount >= 2 && firstMs >= lastMs && lastMs < stopBeforeMs
+      if (timestampCount > 0 && (newestMs < stopBeforeMs || descendingPassed)) {
+        complete = true
+        break
+      }
+    }
     const nextCursor = typeof data.next_cursor === "string" ? data.next_cursor.trim() : ""
     if (!nextCursor) {
       complete = true
@@ -781,41 +804,52 @@ export async function fetchPirtenQuality(opts = {}, request = runCurl) {
   const authList = Array.isArray(opts.resolvedAuths) && opts.resolvedAuths.length
     ? opts.resolvedAuths
     : resolveAllPirtenAuthTokens(opts)
-  const succeeded = []
-  const accounts = []
-  const errors = []
-  for (const accountAuth of authList) {
+  const settled = await Promise.all(authList.map(async (accountAuth) => {
     try {
       const report = await fetchSingleAccountQuality(accountAuth, opts, request, proxy)
       const tag = (row) => (object(row) ? { ...row, account_source: accountAuth.source || "" } : row)
-      succeeded.push({
-        ...report,
-        recent: report.recent.map(tag),
-        retractable: report.retractable.map(tag),
-        records: report.records.map(tag),
-      })
-      accounts.push({
-        source: accountAuth.source || "",
-        browser: accountAuth.browser || null,
-        profile: accountAuth.profile || null,
-        expiresAt: accountAuth.expiresAt || null,
-        summary: report.summary,
-        recordsCount: report.records.length,
-        pages: report.pages,
-      })
+      return {
+        ok: true,
+        report: {
+          ...report,
+          recent: report.recent.map(tag),
+          retractable: report.retractable.map(tag),
+          records: report.records.map(tag),
+        },
+        account: {
+          source: accountAuth.source || "",
+          browser: accountAuth.browser || null,
+          profile: accountAuth.profile || null,
+          expiresAt: accountAuth.expiresAt || null,
+          summary: report.summary,
+          recordsCount: report.records.length,
+          pages: report.pages,
+        },
+      }
     } catch (error) {
-      errors.push(error)
-      accounts.push({
-        source: accountAuth.source || "",
-        browser: accountAuth.browser || null,
-        profile: accountAuth.profile || null,
-        expiresAt: accountAuth.expiresAt || null,
-        summary: null,
-        recordsCount: 0,
-        pages: 0,
-        error: String(error?.message || error),
-      })
+      return {
+        ok: false,
+        error,
+        account: {
+          source: accountAuth.source || "",
+          browser: accountAuth.browser || null,
+          profile: accountAuth.profile || null,
+          expiresAt: accountAuth.expiresAt || null,
+          summary: null,
+          recordsCount: 0,
+          pages: 0,
+          error: String(error?.message || error),
+        },
+      }
     }
+  }))
+  const succeeded = []
+  const accounts = []
+  const errors = []
+  for (const item of settled) {
+    accounts.push(item.account)
+    if (item.ok) succeeded.push(item.report)
+    else errors.push(item.error)
   }
   if (!succeeded.length) throw errors[0] || new Error("quality API request failed for all accounts")
 
@@ -863,6 +897,8 @@ export function parseFinishedAtMs(finishedAt) {
 export function matchRemoteQualityRecord(records, {
   finishedAt,
   toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
+  assistantTurns = null,
+  userTurns = null,
 } = {}) {
   const finishedMs = parseFinishedAtMs(finishedAt)
   if (!Number.isFinite(finishedMs)) {
@@ -878,7 +914,31 @@ export function matchRemoteQualityRecord(records, {
   }
   matches.sort((left, right) => Math.abs(left.deltaMs) - Math.abs(right.deltaMs))
   if (!matches.length) return { status: "missing", record: null, deltaMs: null, candidates: [] }
-  if (matches.length > 1) return { status: "ambiguous", record: null, deltaMs: null, candidates: matches }
+  if (matches.length > 1) {
+    // High-concurrency disambiguation: when multiple records land within the same time window,
+    // use exact (assistant_turns, user_turns) counts from the local rollout to uniquely identify ours.
+    const wantAssistant = Number.isSafeInteger(assistantTurns) ? assistantTurns : null
+    const wantUser = Number.isSafeInteger(userTurns) ? userTurns : null
+    if (wantAssistant !== null || wantUser !== null) {
+      const narrowed = matches.filter(({ record }) => {
+        const recAssistant = record?.assistant_turns != null && record.assistant_turns !== "" ? Number(record.assistant_turns) : null
+        const recUser = record?.user_turns != null && record.user_turns !== "" ? Number(record.user_turns) : null
+        if (wantAssistant !== null && Number.isFinite(recAssistant) && recAssistant !== wantAssistant) return false
+        if (wantUser !== null && Number.isFinite(recUser) && recUser !== wantUser) return false
+        return (wantAssistant !== null && Number.isFinite(recAssistant)) || (wantUser !== null && Number.isFinite(recUser))
+      })
+      if (narrowed.length === 1) {
+        return {
+          status: "matched",
+          record: narrowed[0].record,
+          deltaMs: narrowed[0].deltaMs,
+          disambiguatedByTurns: true,
+          candidates: matches,
+        }
+      }
+    }
+    return { status: "ambiguous", record: null, deltaMs: null, candidates: matches }
+  }
   return { status: "matched", record: matches[0].record, deltaMs: matches[0].deltaMs, candidates: matches }
 }
 
@@ -926,6 +986,8 @@ export async function checkRemoteQuality({
   sessionId = "",
   finishedAt = "",
   model = "",
+  assistantTurns = null,
+  userTurns = null,
   timeoutMs = DEFAULT_REMOTE_WAIT_MS,
   pollIntervalMs = DEFAULT_REMOTE_POLL_MS,
   toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
@@ -1009,9 +1071,13 @@ export async function checkRemoteQuality({
         cachedProxy = proxyEnv.httpsProxy || proxyEnv.httpProxy || ""
       }
     }
+    const stopBeforeMs = fetchOptions.stopBeforeMs !== undefined
+      ? fetchOptions.stopBeforeMs
+      : finishedMs - Math.max(60_000, (Number(toleranceMs) || 0) * 10)
     return await fetchPirtenQuality(
       {
         ...fetchOptions,
+        stopBeforeMs,
         ...(useMulti ? { resolvedAuths } : { resolvedAuth }),
         proxy: cachedProxy,
         proxyResolved: true,
@@ -1066,7 +1132,12 @@ export async function checkRemoteQuality({
     try {
       const report = await loadReport()
       if (now() > hardDeadline) throw new Error("quality API request timed out")
-      const match = matchRemoteQualityRecord(reportRecords(report), { finishedAt: finishedMs, toleranceMs })
+      const match = matchRemoteQualityRecord(reportRecords(report), {
+        finishedAt: finishedMs,
+        toleranceMs,
+        assistantTurns,
+        userTurns,
+      })
       lastMatch = match
       if (match.status === "matched") {
         const summary = summarizeRecord(match.record)

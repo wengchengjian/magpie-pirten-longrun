@@ -122,10 +122,10 @@
           <input name="silentFollowupIdleMs" type="number" min="0.01" max="600" step="0.001" value="45" required>
         </label>
         <label>最少助手消息数
-          <input name="silentFollowupMinAssistants" type="number" min="1" max="98" value="14" required>
+          <input name="silentFollowupMinAssistants" type="number" min="1" max="98" value="1" required>
         </label>
       </div>
-      <p class="followup-only">符合条件的单轮会话将用原模型追问一次，额外消耗额度。</p>
+      <p class="followup-only">默认 1 轮：检测到单轮或短轨迹等低质量对话即在空闲后用原模型补齐一次（额外消耗额度）；调高可仅拦截长会话。</p>
     </section>
     <details>
       <summary>质量补全<span id="repairSummary"></span></summary>

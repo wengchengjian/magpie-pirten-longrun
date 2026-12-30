@@ -6,7 +6,11 @@ import { join } from "node:path"
 
 import {
   buildSlices,
+  clearSessionCaches,
   contentText,
+  findCodexSessionFiles,
+  findLatestAgentSessionForCwd,
+  inspectAgentSessionFile,
   inspectSessionRows,
   isMeaningfulUser,
   isRealUser,
@@ -1097,5 +1101,118 @@ test("inspectSessionRows 解析 metadata.exit_code，且 verifyOutput 拒绝空�
     assert.match(checked.errors[1], /invalid slice file path/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("inspectSessionRows 识别 S 档工程闭环（改代码 + 测试失败 -> 修正 -> 测试通过）与快速会话索引", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("定位并修复边界缺陷"),
+    { type: "response_item", payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: JSON.stringify({ cmd: "npm test" }) } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: "Process exited with code 1\nAssertionError" } },
+    { type: "response_item", payload: { type: "function_call", call_id: "c2", name: "apply_patch", arguments: "*** Update File: src/app.js" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "c2", output: "Success" } },
+    { type: "response_item", payload: { type: "function_call", call_id: "c3", name: "exec_command", arguments: JSON.stringify({ cmd: "npm test" }) } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "c3", output: "Process exited with code 0\nPASS" } },
+    assistant("已完成根因修复与测试闭环验证。"),
+    event("task_complete"),
+  ])
+  const metrics = inspectSessionRows(rows)
+  assert.equal(metrics.codeEditCalls, 1)
+  assert.equal(metrics.testRunCalls, 2)
+  assert.equal(metrics.testRunFailed, 1)
+  assert.equal(metrics.testRunPassed, 1)
+  assert.equal(metrics.selfCorrectionCycles, 1)
+  assert.equal(metrics.hasClosedLoop, true)
+  assert.equal(metrics.hasSelfCorrection, true)
+  assert.equal(metrics.engineeringDepth, "s_tier")
+
+  const home = mkdtempSync(join(tmpdir(), "slices-fast-find-"))
+  try {
+    clearSessionCaches()
+    const sessionsDir = join(home, "sessions", "2026", "12", "30")
+    mkdirSync(sessionsDir, { recursive: true })
+    for (let i = 0; i < 60; i++) {
+      const uid = `01a2bb8f-50ef-7cb0-96a2-c66d651e${String(i).padStart(4, "0")}`
+      writeFileSync(
+        join(sessionsDir, `rollout-2026-12-30T00-00-00-${uid}.jsonl`),
+        JSON.stringify({ type: "session_meta", payload: { id: uid, thread_source: "user" } }) + "\n",
+      )
+    }
+    const targetId = "01a2bb8f-50ef-7cb0-96a2-c66d651e0042"
+    const hits = findCodexSessionFiles(home, targetId)
+    assert.equal(hits.length, 1)
+    assert.ok(hits[0].includes(targetId))
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("findLatestAgentSessionForCwd 与 inspectAgentSessionFile 同时支持 Codex 与 Claude 会话按 cwd 找回", () => {
+  const root = mkdtempSync(join(tmpdir(), "slices-multi-client-cwd-"))
+  try {
+    clearSessionCaches()
+    const codexHome = join(root, "codex")
+    const claudeHome = join(root, "claude")
+    const repoA = join(root, "repo-a")
+    const repoB = join(root, "repo-b")
+    mkdirSync(repoA, { recursive: true })
+    mkdirSync(repoB, { recursive: true })
+
+    // Codex rollout for repoA
+    const codexId = "01a2bb8f-50ef-7cb0-96a2-c66d651e1111"
+    const codexDir = join(codexHome, "sessions", "2026", "12", "30")
+    mkdirSync(codexDir, { recursive: true })
+    writeFileSync(
+      join(codexDir, `rollout-2026-12-30T10-00-00-${codexId}.jsonl`),
+      JSON.stringify({
+        type: "session_meta",
+        timestamp: "2026-12-30T10:00:00.000Z",
+        payload: { id: codexId, cwd: repoA, thread_source: "user", timestamp: "2026-12-30T10:00:00.000Z" },
+      }) + "\n",
+    )
+
+    // Claude Code rollout for repoB
+    const claudeId = "01a2bb8f-50ef-7cb0-96a2-c66d651e2222"
+    const claudeDir = join(claudeHome, "projects", "repo-b")
+    mkdirSync(claudeDir, { recursive: true })
+    const claudeFile = join(claudeDir, `${claudeId}.jsonl`)
+    writeFileSync(claudeFile, [
+      JSON.stringify({
+        type: "user",
+        sessionId: claudeId,
+        cwd: repoB,
+        timestamp: "2026-12-30T11:00:00.000Z",
+        message: { role: "user", content: "修复 repoB 的边界条件缺陷并验证测试" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        sessionId: claudeId,
+        cwd: repoB,
+        timestamp: "2026-12-30T11:00:10.000Z",
+        message: {
+          id: "msg_1",
+          role: "assistant",
+          model: "pirten-longrun/gpt-6.3-astra",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "已定位问题。" }],
+        },
+      }),
+    ].join("\n") + "\n")
+
+    const hitA = findLatestAgentSessionForCwd({ codexHome, claudeHome, cwd: repoA })
+    assert.equal(hitA?.client, "codex")
+    assert.equal(hitA?.sessionId, codexId)
+
+    const hitB = findLatestAgentSessionForCwd({ codexHome, claudeHome, cwd: repoB })
+    assert.equal(hitB?.client, "claude")
+    assert.equal(hitB?.sessionId, claudeId)
+
+    const inspectedB = inspectAgentSessionFile({ client: hitB.client, file: hitB.file })
+    assert.equal(inspectedB?.client, "claude")
+    assert.equal(inspectedB?.userTurns, 1)
+    assert.equal(inspectedB?.assistantTurns, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

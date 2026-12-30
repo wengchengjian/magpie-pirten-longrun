@@ -227,8 +227,56 @@ function readJsonLinesWithHash(file) {
   return { rows: out, sourceHash: hashText(text) }
 }
 
-function parseJsonLines(file) {
-  return readJsonLinesWithHash(file).rows
+const CLAUDE_SKIP_LINE_RE = /"type"\s*:\s*"(?:progress|file-history-snapshot)"/
+const RAW_TIMESTAMP_RE = /"timestamp"\s*:\s*"([^"]+)"/
+const AGENT_SUMMARY_CACHE_MAX = 4096
+const AGENT_SUMMARY_CACHE = new Map()
+
+function agentCacheSet(key, entry) {
+  if (AGENT_SUMMARY_CACHE.has(key)) AGENT_SUMMARY_CACHE.delete(key)
+  AGENT_SUMMARY_CACHE.set(key, entry)
+  if (AGENT_SUMMARY_CACHE.size > AGENT_SUMMARY_CACHE_MAX) {
+    AGENT_SUMMARY_CACHE.delete(AGENT_SUMMARY_CACHE.keys().next().value)
+  }
+}
+
+export function clearAgentSessionCache() {
+  AGENT_SUMMARY_CACHE.clear()
+}
+
+function statFileSafe(file) {
+  try {
+    const st = statSync(file)
+    return { mtimeMs: st.mtimeMs, size: st.size }
+  } catch {
+    return null
+  }
+}
+
+function sqliteEffectiveMtimeMs(dbPath) {
+  let maxMtime = 0
+  for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-journal`]) {
+    const st = statFileSafe(candidate)
+    if (st && st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
+  }
+  return maxMtime
+}
+
+function parseJsonLines(file, { skipLineRe = null } = {}) {
+  let text
+  try { text = readFileSync(file, "utf8") } catch { return [] }
+  const out = []
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    if (skipLineRe && skipLineRe.test(line)) continue
+    try {
+      const value = JSON.parse(line)
+      if (object(value)) out.push(value)
+    } catch {
+      // Tolerate truncated trailing line on active sessions.
+    }
+  }
+  return out
 }
 
 function toIso(ts) {
@@ -324,17 +372,50 @@ function claudeAssistantText(content) {
     .trim()
 }
 
-export function summarizeClaudeLikeRollout(file, client = "claude") {
-  const rows = parseJsonLines(file)
+export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly = false } = {}) {
+  let rawText = ""
+  try {
+    rawText = readFileSync(file, "utf8")
+  } catch {
+    rawText = ""
+  }
+  if (pirtenOnly && rawText && !PIRTEN_MODEL_RE.test(rawText)) {
+    return null
+  }
+  const rows = []
+  let skippedStartedAt = ""
+  let skippedLastActivityAt = ""
+  if (rawText) {
+    for (const line of rawText.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      if (CLAUDE_SKIP_LINE_RE.test(line)) {
+        const tsMatch = line.match(RAW_TIMESTAMP_RE)
+        if (tsMatch) {
+          const ts = toIso(tsMatch[1])
+          if (ts) {
+            if (!skippedStartedAt || ts < skippedStartedAt) skippedStartedAt = ts
+            if (!skippedLastActivityAt || ts > skippedLastActivityAt) skippedLastActivityAt = ts
+          }
+        }
+        continue
+      }
+      try {
+        const value = JSON.parse(line)
+        if (object(value)) rows.push(value)
+      } catch {
+        // Tolerate truncated trailing line on active sessions.
+      }
+    }
+  }
   const fileSessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1]
     || basename(file, ".jsonl")
   const isSubagentPath = file.split(/[\\/]/).includes("subagents")
   let sessionId = ""
   let isSidechain = isSubagentPath
-  let startedAt = ""
+  let startedAt = skippedStartedAt
   let cwd = ""
   let lastAssistantAt = ""
-  let lastActivityAt = ""
+  let lastActivityAt = skippedLastActivityAt
   let lastInputTokens = 0
   let taskOpen = false
   let blocked = false
@@ -940,8 +1021,18 @@ function buildOpenCodeSessionRecord(dbPath, meta, orderedMessages, schemaVersion
   }
 }
 
-export function readOpenCodeDb(dbPath, { sessionId = "", client = "opencode", resumable = true } = {}) {
+export function readOpenCodeDb(dbPath, {
+  sessionId = "",
+  client = "opencode",
+  resumable = true,
+  minMtimeMs = 0,
+  pirtenOnly = false,
+} = {}) {
   if (!dbPath || !existsSync(dbPath)) return []
+  if (minMtimeMs > 0 && !sessionId) {
+    const dbMtime = sqliteEffectiveMtimeMs(dbPath)
+    if (dbMtime > 0 && dbMtime < minMtimeMs) return []
+  }
   const sqlite = loadSqlite()
   if (!sqlite?.DatabaseSync) return []
   let db
@@ -961,7 +1052,9 @@ export function readOpenCodeDb(dbPath, { sessionId = "", client = "opencode", re
     if (tables.has("session_v2") && tables.has("session_message")) {
       const sessions = sessionId
         ? db.prepare("SELECT * FROM session_v2 WHERE id = ?").all(sessionId)
-        : db.prepare("SELECT * FROM session_v2 ORDER BY time_updated DESC").all()
+        : minMtimeMs > 0
+          ? db.prepare("SELECT * FROM session_v2 WHERE time_updated >= ? OR (time_updated > 0 AND time_updated < 10000000000 AND time_updated * 1000 >= ?) ORDER BY time_updated DESC").all(minMtimeMs, minMtimeMs)
+          : db.prepare("SELECT * FROM session_v2 ORDER BY time_updated DESC").all()
       if (sessions.length) {
         const msgStmt = db.prepare("SELECT id, type, seq, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC")
         const partStmt = tables.has("session_part")
@@ -970,6 +1063,10 @@ export function readOpenCodeDb(dbPath, { sessionId = "", client = "opencode", re
         for (const sess of sessions) {
           seenSessionIds.add(String(sess.id))
           const msgRows = msgStmt.all(sess.id)
+          if (pirtenOnly && !sessionId) {
+            const hasPirten = msgRows.some((m) => typeof m.data === "string" && PIRTEN_MODEL_RE.test(m.data))
+            if (!hasPirten) continue
+          }
           const partsByMsg = new Map()
           if (partStmt) {
             for (const p of partStmt.all(sess.id)) {
@@ -1043,7 +1140,9 @@ export function readOpenCodeDb(dbPath, { sessionId = "", client = "opencode", re
     if (tables.has("session") && tables.has("message")) {
       const sessions = sessionId
         ? db.prepare("SELECT * FROM session WHERE id = ?").all(sessionId)
-        : db.prepare("SELECT * FROM session ORDER BY time_updated DESC").all()
+        : minMtimeMs > 0
+          ? db.prepare("SELECT * FROM session WHERE time_updated >= ? OR (time_updated > 0 AND time_updated < 10000000000 AND time_updated * 1000 >= ?) ORDER BY time_updated DESC").all(minMtimeMs, minMtimeMs)
+          : db.prepare("SELECT * FROM session ORDER BY time_updated DESC").all()
       if (sessions.length) {
         const msgStmt = db.prepare("SELECT id, time_created, time_updated, data FROM message WHERE session_id = ? ORDER BY time_created ASC")
         const partStmt = tables.has("part")
@@ -1053,6 +1152,10 @@ export function readOpenCodeDb(dbPath, { sessionId = "", client = "opencode", re
           if (seenSessionIds.has(String(sess.id))) continue
           seenSessionIds.add(String(sess.id))
           const msgRows = msgStmt.all(sess.id)
+          if (pirtenOnly && !sessionId) {
+            const hasPirten = msgRows.some((m) => typeof m.data === "string" && PIRTEN_MODEL_RE.test(m.data))
+            if (!hasPirten) continue
+          }
           const partsByMsg = new Map()
           if (partStmt) {
             for (const p of partStmt.all(sess.id)) {
@@ -1123,8 +1226,8 @@ export function readOpenCodeDb(dbPath, { sessionId = "", client = "opencode", re
   }
 }
 
-export function readZCodeDb(dbPath, { sessionId = "" } = {}) {
-  return readOpenCodeDb(dbPath, { sessionId, client: "zcode", resumable: false })
+export function readZCodeDb(dbPath, { sessionId = "", minMtimeMs = 0, pirtenOnly = false } = {}) {
+  return readOpenCodeDb(dbPath, { sessionId, client: "zcode", resumable: false, minMtimeMs, pirtenOnly })
 }
 
 // ---------------------------------------------------------------------------
@@ -2536,77 +2639,182 @@ function claudeProjectsFiles(homeDir) {
   return walkFiles(projects, (_, name) => name.endsWith(".jsonl"))
 }
 
-export function scanOtherAgentSummaries(locations, clients, { sessionId = "" } = {}) {
+function narrowFilesForSession(files, sessionId, matcher) {
+  if (!sessionId || !files.length) return files
+  const matched = files.filter((file) => matcher(file, sessionId))
+  return matched.length ? matched : files
+}
+
+export function scanOtherAgentSummaries(locations, clients, {
+  sessionId = "",
+  minMtimeMs = 0,
+  pirtenOnly = false,
+  stats = null,
+  cache = null,
+} = {}) {
   const results = []
+  const bump = (key) => { if (stats) stats[key] = (stats[key] || 0) + 1 }
+  const readCachedSummary = (client, file, parser, { allowPirtenPrune = false } = {}) => {
+    bump("filesChecked")
+    const st = statFileSafe(file)
+    if (!st) return null
+    if (minMtimeMs > 0 && !sessionId && st.mtimeMs < minMtimeMs) {
+      bump("mtimePruned")
+      return null
+    }
+    const tryCacheEntry = (entry) => {
+      if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) return undefined
+      if (entry.summary) {
+        bump("cacheHits")
+        if (allowPirtenPrune && pirtenOnly && entry.hasPirten === false) {
+          bump("modelPruned")
+          return null
+        }
+        return entry.summary
+      }
+      if (allowPirtenPrune && pirtenOnly && entry.hasPirten === false) {
+        bump("cacheHits")
+        bump("modelPruned")
+        return null
+      }
+      return undefined
+    }
+    const cacheKey = `${client}\0${file}`
+    const extHit = tryCacheEntry(cache?.get?.(cacheKey))
+    if (extHit !== undefined) return extHit
+    const memHit = tryCacheEntry(AGENT_SUMMARY_CACHE.get(cacheKey))
+    if (memHit !== undefined) return memHit
+    bump("filesParsed")
+    const summary = parser(file)
+    const hasPirten = summary
+      ? Boolean((summary.pirtenModels?.length > 0) || (summary.pirtenAssistantTurns > 0) || !(summary.models?.length > 0))
+      : false
+    if (!summary && allowPirtenPrune && pirtenOnly) {
+      bump("modelPruned")
+    }
+    const entry = { mtimeMs: st.mtimeMs, size: st.size, hasPirten, summary: summary || null }
+    // Only cache non-pruned full summaries or definitive non-Pirten markers (safe for both modes if !pirtenOnly)
+    if (!pirtenOnly || summary) {
+      agentCacheSet(cacheKey, entry)
+      cache?.set?.(cacheKey, entry)
+    } else if (allowPirtenPrune) {
+      // Remember definitively that this file has no Pirten models at this (mtime, size)
+      agentCacheSet(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, hasPirten: false, summary: null })
+      cache?.set?.(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, hasPirten: false, summary: null })
+    }
+    return summary || null
+  }
+
   for (const client of clients) {
     if (client === "codex") continue
     const loc = locations[client]
     if (!loc) continue
     if (CLAUDE_FAMILY_CLIENTS.has(client)) {
-      const files = claudeProjectsFiles(loc)
+      let files = narrowFilesForSession(
+        claudeProjectsFiles(loc),
+        sessionId,
+        (file, sid) => basename(file).includes(sid),
+      )
+      if (pirtenOnly && !sessionId) {
+        files = files.filter((file) => !file.split(/[\\/]/).includes("subagents"))
+      }
       for (const file of files) {
-        const summary = summarizeClaudeLikeRollout(file, client)
-        if (summary.sessionId && (!sessionId || summary.sessionId === sessionId)) {
+        const summary = readCachedSummary(
+          client,
+          file,
+          (f) => summarizeClaudeLikeRollout(f, client, { pirtenOnly: pirtenOnly && !sessionId }),
+          { allowPirtenPrune: !sessionId },
+        )
+        if (summary?.sessionId && (!sessionId || summary.sessionId === sessionId)) {
           results.push(summary)
         }
       }
       continue
     }
     if (client === "opencode") {
-      for (const rec of readOpenCodeDb(loc, { sessionId })) {
+      for (const rec of readOpenCodeDb(loc, { sessionId, minMtimeMs, pirtenOnly })) {
         if (rec.summary.sessionId) results.push(rec.summary)
       }
       continue
     }
     if (client === "zcode") {
-      for (const rec of readZCodeDb(loc, { sessionId })) {
+      for (const rec of readZCodeDb(loc, { sessionId, minMtimeMs, pirtenOnly })) {
         if (rec.summary.sessionId) results.push(rec.summary)
       }
       continue
     }
     if (client === "dsh") {
-      for (const file of dshSessionFiles(loc)) {
-        const rec = readDshRollout(file, { sessionId })
-        if (rec?.summary?.sessionId && (!sessionId || rec.summary.sessionId === sessionId)) {
-          results.push(rec.summary)
+      const files = narrowFilesForSession(
+        dshSessionFiles(loc),
+        sessionId,
+        (file, sid) => basename(dirname(file)) === sid,
+      )
+      for (const file of files) {
+        const summary = readCachedSummary(client, file, (f) => readDshRollout(f, { sessionId })?.summary || null)
+        if (summary?.sessionId && (!sessionId || summary.sessionId === sessionId)) {
+          results.push(summary)
         }
       }
       continue
     }
     if (client === "pi") {
-      const files = walkFiles(join(loc, "sessions"), (_, name) => name.endsWith(".jsonl"))
+      const files = narrowFilesForSession(
+        walkFiles(join(loc, "sessions"), (_, name) => name.endsWith(".jsonl")),
+        sessionId,
+        (file, sid) => basename(file).includes(sid),
+      )
       for (const file of files) {
-        const rec = readPiRollout(file)
-        if (rec.summary.sessionId && (!sessionId || rec.summary.sessionId === sessionId)) {
-          results.push(rec.summary)
+        const summary = readCachedSummary(client, file, (f) => readPiRollout(f)?.summary || null)
+        if (summary?.sessionId && (!sessionId || summary.sessionId === sessionId)) {
+          results.push(summary)
         }
       }
       continue
     }
     if (client === "workbuddy") {
-      const files = claudeProjectsFiles(loc)
+      const files = narrowFilesForSession(
+        claudeProjectsFiles(loc),
+        sessionId,
+        (file, sid) => basename(file).includes(sid),
+      )
       for (const file of files) {
-        const rec = readWorkBuddyRollout(file)
-        if (rec.summary.sessionId && (!sessionId || rec.summary.sessionId === sessionId)) {
-          results.push(rec.summary)
+        const summary = readCachedSummary(client, file, (f) => readWorkBuddyRollout(f)?.summary || null)
+        if (summary?.sessionId && (!sessionId || summary.sessionId === sessionId)) {
+          results.push(summary)
         }
       }
       continue
     }
     if (client === "antigravity") {
-      for (const file of antigravityTranscriptFiles(loc)) {
-        const rec = readAntigravityRollout(file)
-        if (rec.summary.sessionId && (!sessionId || rec.summary.sessionId === sessionId)) {
-          results.push(rec.summary)
+      let files
+      if (sessionId) {
+        const logsDir = join(loc, "brain", sessionId, ".system_generated", "logs")
+        const directFull = join(logsDir, "transcript_full.jsonl")
+        const directCompact = join(logsDir, "transcript.jsonl")
+        if (existsSync(directFull)) files = [directFull]
+        else if (existsSync(directCompact)) files = [directCompact]
+        else files = antigravityTranscriptFiles(loc)
+      } else {
+        files = antigravityTranscriptFiles(loc)
+      }
+      for (const file of files) {
+        const summary = readCachedSummary(client, file, (f) => readAntigravityRollout(f)?.summary || null)
+        if (summary?.sessionId && (!sessionId || summary.sessionId === sessionId)) {
+          results.push(summary)
         }
       }
       continue
     }
     if (client === "gemini") {
-      for (const file of geminiChatFiles(loc)) {
-        const rec = readGeminiSession(file)
-        if (rec?.summary?.sessionId && (!sessionId || rec.summary.sessionId === sessionId)) {
-          results.push(rec.summary)
+      const files = narrowFilesForSession(
+        geminiChatFiles(loc),
+        sessionId,
+        (file, sid) => basename(file).includes(sid.slice(0, 8)),
+      )
+      for (const file of files) {
+        const summary = readCachedSummary(client, file, (f) => readGeminiSession(f)?.summary || null)
+        if (summary?.sessionId && (!sessionId || summary.sessionId === sessionId)) {
+          results.push(summary)
         }
       }
     }

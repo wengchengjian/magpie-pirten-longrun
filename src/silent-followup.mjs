@@ -288,7 +288,7 @@ export function parseRetryAfterMs(value, nowMs = Date.now()) {
 export function createSilentFollowupScheduler({
   mode = "off",
   idleMs = 45_000,
-  minAssistants = 14,
+  minAssistants = 1,
   prompts = [],
   timeoutMs = 120_000,
   cooldownMs = DEFAULT_COOLDOWN_MS,
@@ -347,6 +347,7 @@ export function createSilentFollowupScheduler({
       minAssistants: decision.minAssistants,
     }
     if (decision.reason && decision.reason !== "eligible") fields.reason = decision.reason
+    if (decision.qualityRisk) fields.qualityRisk = decision.qualityRisk
     return { ...fields, ...extra }
   }
 
@@ -479,7 +480,10 @@ export function createSilentFollowupScheduler({
     const userTurns = turns?.userTurns ?? countRealUserTurns(raw)
     const assistantTurns = Math.max(turns?.assistantTurns ?? countModelTurns(raw), countModelTurns(input)) + 1
     const sourceKind = source?.guardian ? "guardian" : isSubagentLike(source, raw) ? "subagent" : "main"
-    const decision = { scope, alias, accountKey, mode, source: sourceKind, userTurns, assistantTurns, minAssistants }
+    const qualityRisk = userTurns === 1
+      ? (assistantTurns >= 14 ? "few_user_turns" : "single_user_short")
+      : ""
+    const decision = { scope, alias, accountKey, mode, source: sourceKind, userTurns, assistantTurns, minAssistants, qualityRisk }
     if (disposed || mode === "off" || typeof dispatch !== "function") return { eligible: false, reason: "inactive", ...decision }
     if (source?.guardian) return { eligible: false, reason: "guardian", ...decision }
     if (aliasStates.get(alias)?.completed) return { eligible: false, reason: "completed", ...decision }

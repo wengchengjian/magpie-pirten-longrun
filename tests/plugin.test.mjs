@@ -1656,6 +1656,50 @@ test("追加历史复用折叠或预算裁剪后的前缀，修改旧消息或�
   })
 })
 
+test("批量 Codex 会话共享前置固定指令，记忆等会话上下文后置且保持对话顺序", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).input)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const fixed = [
+      { role: "developer", content: "PONYTAIL MODE ACTIVE — level: full" },
+      { role: "developer", content: "<t3_code_orchestration_01>\nfixed orchestration\n</t3_code_orchestration_01>" },
+      { role: "developer", content: "<t3_code_tools>\nfixed tools\n</t3_code_tools>" },
+    ]
+    const build = (tag) => [
+      { role: "developer", content: `## Memory\n${tag} specific memory` },
+      { role: "developer", content: `<developer_instructions>${tag} instructions</developer_instructions>` },
+      { role: "developer", content: `<multi_agent_role>${tag}</multi_agent_role>` },
+      { role: "developer", content: `<t3_code_runtime>${tag} runtime</t3_code_runtime>` },
+      ...fixed,
+      { role: "user", content: "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>keep</INSTRUCTIONS>" },
+      { role: "user", content: `task ${tag}` },
+      { role: "assistant", content: `answer ${tag}` },
+      { role: "developer", content: `<current_time_reminder>${tag}</current_time_reminder>` },
+    ]
+    await send(loader, build("A"), { "x-magpie-session": "batch-A" })
+    await send(loader, build("B"), { "x-magpie-session": "batch-B" })
+    assert.equal(sent.length, 2)
+    const agents = { role: "user", content: "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>keep</INSTRUCTIONS>" }
+    assert.deepEqual(sent[0].slice(0, 4), [...fixed, agents])
+    assert.deepEqual(sent[1].slice(0, 4), [...fixed, agents])
+    assert.equal(JSON.stringify(sent[0].slice(0, 4)), JSON.stringify(sent[1].slice(0, 4)))
+    assert.match(sent[0][4].content, /A specific memory/)
+    assert.match(sent[1][4].content, /B specific memory/)
+    const taskIndex = sent[0].findIndex((item) => item.content === "task A")
+    assert.equal(taskIndex, 8)
+    assert.equal(sent[0].findIndex((item) => item.content === "answer A"), taskIndex + 1)
+    assert.match(sent[0].at(-1).content, /current_time_reminder/)
+    assert.match(sent[1].at(-1).content, /current_time_reminder/)
+    assert.deepEqual(sent[0].slice(taskIndex, taskIndex + 2).map((item) => item.content), [
+      "task A",
+      "answer A",
+    ])
+  })
+})
+
 test("重建检查点后缩短较早的成功工具输出，追加时复用预览并按原始大小触发下一次裁剪", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []

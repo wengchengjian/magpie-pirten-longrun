@@ -8,23 +8,38 @@ import { basename, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import {
+  ENGINEERING_FOCUS_ANGLES,
+  ENGINEERING_TASK_ARCHETYPES,
   GITHUB_KEYWORD_PRESETS,
+  MAX_CONCURRENCY,
+  analyzeRepoContext,
   buildCodexExecArgs,
   buildCodexResumeArgs,
+  buildClientResumeInvocation,
   buildGithubCurlRequest,
   buildGithubSearchQuery,
   buildPresetTasks,
+  buildSelfCorrectionPrompt,
+  buildSessionRecoveryPrompt,
+  checkVerifyRunnableFast,
   classifyFailure,
   cloneGithubRepos,
+  compactVerifyFailureOutput,
   createSampleManifest,
   createRemoteQualityInspector,
   detectProjectStack,
+  detectRepoRestrictedLicense,
   discoverLocalRepos,
+  discoverOrReuseGithubRepos,
   inspectTaskSession,
+  isPermissiveSpdxLicense,
+  isRecoverableLowQualityRecord,
   buildQualityContinuationPrompt,
+  loadRepoCatalog,
   loadState,
   normalizeRepoIdentity,
   normalizeQualityMode,
+  normalizeQualityTier,
   parseCliArgs,
   parseManifest,
   parseSessionId,
@@ -36,6 +51,8 @@ import {
   resolveRepoIdentity,
   resolveProxyEnv,
   sanitizedCodexEnv,
+  selectEngineeringArchetype,
+  selectEngineeringFocus,
   runTasks,
   searchGithubRepos,
   runProcessAsync,
@@ -1526,10 +1543,11 @@ test("同一状态文件由多个进程并发使用时串行合并结果", async
   assert.equal(saved["state-b"].status, "done")
 })
 
-test("跨仓并行 worker 上限为 32", async () => {
+test("跨仓并行 worker 上限为 48（S 档高峰并发）", async () => {
+  assert.equal(MAX_CONCURRENCY, 48)
   const dir = await mkdtemp(join(tmpdir(), "task-runner-concurrency-"))
   try {
-    const tasks = Array.from({ length: 33 }, (_, index) => ({
+    const tasks = Array.from({ length: 49 }, (_, index) => ({
       id: `t${index}`,
       cwd: join(dir, `repo-${index}`),
       prompt: `work-${index}`,
@@ -1541,18 +1559,18 @@ test("跨仓并行 worker 上限为 32", async () => {
     const res = await runTasks({
       tasks: parsed,
       apply: true,
-      concurrency: 33,
+      concurrency: 49,
       execRunner: async () => {
         active++
         maxActive = Math.max(maxActive, active)
-        await new Promise((resolve) => setTimeout(resolve, 20))
+        await new Promise((resolve) => setTimeout(resolve, 25))
         active--
         return { status: 0, stdout: "session id: 01a2c0d0-4444-7b50-bc49-7a5d9227f82a\n", stderr: "" }
       },
       diffReader: () => "",
     })
-    assert.equal(res.done, 33)
-    assert.equal(maxActive, 32)
+    assert.equal(res.done, 49)
+    assert.equal(maxActive, 48)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -3287,7 +3305,20 @@ test("Pirten 明确远程失败才阻断，匹配异常告警不覆盖已完成�
       ...shortTask,
       remoteQualityInspector: async () => ({ ok: false, applicable: true, status: "missing" }),
     })
-    assert.equal(missing.failed, 1)
+    assert.equal(missing.failed, 0)
+    assert.equal(missing.done, 1)
+    const covered = await runTasks({
+      ...shortTask,
+      remoteQualityInspector: async () => ({
+        ok: false,
+        applicable: true,
+        status: "covered",
+        verdict: "covered",
+        reasons: ["remote verdict=covered (not counted)"],
+      }),
+    })
+    assert.equal(covered.failed, 0)
+    assert.equal(covered.done, 1)
     const authFailed = await runTasks({
       ...shortTask,
       remoteQualityInspector: async () => ({
@@ -3773,4 +3804,962 @@ test("--limit 0 在帮助中表示不限，解析与 scan-repos 发现路径均�
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("S 档自主纠偏闭环：验证失败时在同一会话回传真实报错并修正至通过", async (context) => {
+  const cwd = await mkdtemp(join(tmpdir(), "task-runner-self-correct-"))
+  context.after(() => rm(cwd, { recursive: true, force: true }))
+  const before = await initGitRepo(cwd)
+  const stateFile = join(cwd, ".git", "state.json")
+  const ledger = join(cwd, ".git", "repo-ledger.json")
+  const sessionId = "01a2c0d0-9999-7b50-bc49-7a5d9227f823"
+  const tasks = buildPresetTasks(
+    [{ name: "parser-lib", stack: "node", cwd, verifyCmd: "npm test", commit: before }],
+    { preset: "engineering", tier: "s-tier", cliDefaults: { commitChanges: true } },
+  )
+  assert.equal(tasks[0].tier, "s-tier")
+  assert.equal(tasks[0].effort, "medium")
+  assert.equal(tasks[0].maxSelfCorrections, 2)
+  const prompts = []
+  let verifyAttempts = 0
+  let shellStage = 0
+  const result = await runTasks({
+    tasks,
+    stateFile,
+    repoLedgerFile: ledger,
+    apply: true,
+    execRunner: async (_bin, args) => {
+      prompts.push(args.at(-1))
+      if (args[1] !== "resume") {
+        await writeFile(join(cwd, "parser.test.js"), "assert.equal(parse(''), null)\n")
+      } else if (prompts.length === 2) {
+        await writeFile(join(cwd, "app.js"), "export const value = 'incomplete-fix'\n")
+      } else {
+        await writeFile(join(cwd, "app.js"), "export const value = 'corrected-fix'\n")
+      }
+      return { status: 0, stdout: `session id: ${sessionId}\n`, stderr: "" }
+    },
+    shellRunner: async () => {
+      shellStage++
+      if (shellStage === 1) return { status: 0, stdout: "baseline green" }
+      if (shellStage === 2) return { status: 1, stdout: "AssertionError: expected null" }
+      verifyAttempts++
+      if (verifyAttempts === 1) {
+        return { status: 1, stdout: "FAIL parser.test.js: Expected 'corrected-fix', received 'incomplete-fix'" }
+      }
+      return { status: 0, stdout: "all tests passed" }
+    },
+    sessionInspector: async () => ({
+      ok: true,
+      userTurns: 3,
+      meaningfulUserTurns: 3,
+      assistantTurns: 18,
+      toolCalls: 12,
+      codeEditCalls: 2,
+      testRunPassed: 1,
+      testRunFailed: 1,
+      selfCorrectionCycles: 1,
+      hasClosedLoop: true,
+      hasSelfCorrection: true,
+      engineeringDepth: "s_tier",
+      status: "complete",
+      finishedAt: "2026-12-30T05:00:00.000Z",
+      reasons: [],
+    }),
+    remoteQualityInspector: async () => ({
+      ok: true,
+      applicable: true,
+      status: "pass",
+      verdict: "pass",
+      record: { verdict: "pass" },
+      reasons: [],
+    }),
+  })
+  assert.equal(result.done, 1, loadState(stateFile).tasks[tasks[0].id].error)
+  assert.equal(result.failed, 0)
+  assert.equal(prompts.length, 3)
+  assert.match(prompts[2], /\[自主纠偏 1\/2\]/)
+  assert.match(prompts[2], /Expected 'corrected-fix'/)
+  const saved = loadState(stateFile).tasks[tasks[0].id]
+  assert.equal(saved.selfCorrections.length, 1)
+  assert.equal(saved.commitStatus, "committed")
+  assert.equal(saved.quality.engineeringDepth, "s_tier")
+})
+
+test("S 档一仓一策任务多样性、仓库结构剖析、非凑轮次续审与玩具仓过滤", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-stier-diverse-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const repoA = join(root, "alpha-router")
+  const repoB = join(root, "beta-queue")
+  await mkdir(join(repoA, "src", "router"), { recursive: true })
+  await mkdir(join(repoA, "tests"), { recursive: true })
+  await writeFile(join(repoA, "package.json"), JSON.stringify({ devDependencies: { vitest: "^2.0.0" }, scripts: { test: "vitest run" } }))
+  await writeFile(join(repoA, "src", "router", "matcher.ts"), "export const match = () => true\n")
+  await writeFile(join(repoA, "src", "router", "trie.ts"), "export class Trie {}\n")
+  await writeFile(join(repoA, "src", "index.ts"), "export * from './router/matcher'\n")
+  await writeFile(join(repoA, "tests", "matcher.test.ts"), "test('ok', () => {})\n")
+
+  await mkdir(join(repoB, "pkg", "scheduler"), { recursive: true })
+  await writeFile(join(repoB, "go.mod"), "module example.com/beta-queue\n")
+  await writeFile(join(repoB, "pkg", "scheduler", "heap.go"), "package scheduler\n")
+  await writeFile(join(repoB, "pkg", "scheduler", "worker.go"), "package scheduler\n")
+  await writeFile(join(repoB, "pkg", "scheduler", "queue.go"), "package scheduler\n")
+
+  const ctxA = analyzeRepoContext(repoA)
+  assert.equal(ctxA.testFramework, "vitest")
+  assert.equal(ctxA.isMultiFileComplex, true)
+  assert.ok(ctxA.sourceFileCount >= 3)
+  assert.ok(ctxA.sampleModules.some((m) => m.includes("router")))
+
+  const tasks = buildPresetTasks([
+    { name: "alpha-router", repoUrl: "https://github.com/org/alpha-router.git", stack: "node", cwd: repoA, verifyCmd: "npm test" },
+    { name: "beta-queue", repoUrl: "https://github.com/org/beta-queue.git", stack: "go", cwd: repoB, verifyCmd: "go test ./..." },
+  ], { preset: "engineering", tier: "s-tier" })
+  assert.equal(tasks.length, 2)
+  assert.notEqual(tasks[0].prompt, tasks[1].prompt)
+  assert.match(tasks[0].prompt, /vitest/)
+  assert.match(tasks[1].prompt, /go test/)
+  assert.ok(ENGINEERING_FOCUS_ANGLES.some((angle) => angle.id === selectEngineeringFocus({ name: "alpha-router" }).id))
+
+  const sTierCont = buildQualityContinuationPrompt(0, 7, { tier: "s-tier" })
+  assert.doesNotMatch(sTierCont, /共新增 \d+ 条助手消息/)
+  assert.match(sTierCont, /不凑轮次/)
+
+  const cliSTier = parseCliArgs(["--github-search", "--tier", "s-tier", "--clone-concurrency", "12"])
+  assert.equal(cliSTier.tier, "s-tier")
+  assert.equal(cliSTier.preset, "engineering")
+  assert.equal(cliSTier.effort, "medium")
+  assert.equal(cliSTier.githubMinSizeKb, 50)
+  assert.equal(cliSTier.githubMaxContinuations, 2)
+  assert.equal(cliSTier.cloneConcurrency, 12)
+  assert.equal(normalizeQualityTier("s-tier"), "s-tier")
+  assert.match(buildGithubSearchQuery("parser", { minSizeKb: 50, maxSizeKb: 20_000 }), /size:50\.\.20000/)
+  assert.ok(GITHUB_KEYWORD_PRESETS["s-tier"].length >= 12)
+  assert.match(buildSelfCorrectionPrompt({ attempt: 1, maxAttempts: 2, verifyCmd: "npm test", failureOutput: "AssertionError" }), /自主纠偏 1\/2/)
+})
+
+test("性能加速：并行搜索、并行克隆池早停、Singleflight 远端质量请求合并", async (context) => {
+  // 1. Parallel search + toy exclusion
+  let activeSearch = 0
+  let maxActiveSearch = 0
+  const searchRes = await searchGithubRepos({
+    keywords: ["cli", "sdk", "parser", "database", "testing", "compiler"],
+    limit: 6,
+    perKeyword: 10,
+    excludeToyRepos: true,
+    searchConcurrency: 6,
+    fetchImpl: async (url) => {
+      activeSearch++
+      maxActiveSearch = Math.max(maxActiveSearch, activeSearch)
+      await new Promise((r) => setTimeout(r, 20))
+      activeSearch--
+      const kw = new URL(String(url)).searchParams.get("q").split(" ")[0].replace("topic:", "")
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            {
+              full_name: `toy/${kw}-leetcode`,
+              html_url: `https://github.com/toy/${kw}-leetcode`,
+              default_branch: "main",
+              description: "leetcode interview solutions",
+              stargazers_count: 1000,
+              language: "TypeScript",
+              size: 500,
+              pushed_at: new Date().toISOString(),
+              license: { spdx_id: "MIT" },
+            },
+            {
+              full_name: `real/${kw}-engine`,
+              html_url: `https://github.com/real/${kw}-engine`,
+              default_branch: "main",
+              description: "production library",
+              stargazers_count: 1200,
+              language: "TypeScript",
+              size: 500,
+              pushed_at: new Date().toISOString(),
+              license: { spdx_id: "MIT" },
+            },
+          ],
+        }),
+      }
+    },
+  })
+  assert.equal(searchRes.length, 6)
+  assert.ok(searchRes.every((r) => !r.fullName.includes("leetcode")))
+  assert.ok(maxActiveSearch >= 3, `expected parallel GitHub search, got maxActive=${maxActiveSearch}`)
+
+  // 2. Parallel clone pool
+  const cloneRoot = await mkdtemp(join(tmpdir(), "task-runner-parallel-clone-"))
+  context.after(() => rm(cloneRoot, { recursive: true, force: true }))
+  let activeClones = 0
+  let maxActiveClones = 0
+  const repos = Array.from({ length: 8 }, (_, idx) => ({
+    fullName: `org/lib-${idx}`,
+    name: `lib-${idx}`,
+    repoUrl: `https://github.com/org/lib-${idx}.git`,
+  }))
+  const cloned = await cloneGithubRepos(repos, {
+    workDir: cloneRoot,
+    limit: 6,
+    cloneConcurrency: 6,
+    runner: async (_bin, args) => {
+      if (args[0] === "clone") {
+        activeClones++
+        maxActiveClones = Math.max(maxActiveClones, activeClones)
+        await new Promise((r) => setTimeout(r, 25))
+        activeClones--
+        const target = args.at(-1)
+        await mkdir(join(target, ".git"), { recursive: true })
+        await writeFile(join(target, "package.json"), JSON.stringify({ name: "lib", scripts: { test: "node --test" } }))
+        return { status: 0, stdout: "", stderr: "" }
+      }
+      return { status: 0, stdout: "deadbeef\n", stderr: "" }
+    },
+  })
+  assert.equal(cloned.repos.length, 6)
+  assert.ok(maxActiveClones >= 3, `expected parallel clones, got maxActiveClones=${maxActiveClones}`)
+
+  // 3. Singleflight remote quality coalescing (16 concurrent tasks -> 1 fetch)
+  let remoteFetchCalls = 0
+  const baseMs = Date.parse("2026-12-30T10:00:00.000Z")
+  const remoteRecords = Array.from({ length: 16 }, (_, idx) => ({
+    verdict: "pass",
+    recorded_at: new Date(baseMs + idx * 10_000).toISOString(),
+    user_turns: 3,
+    assistant_turns: 18,
+  }))
+  const inspector = createRemoteQualityInspector({
+    timeoutMs: 5_000,
+    cacheTtlMs: 2_000,
+    now: () => baseMs + 200_000,
+    resolveAuth: () => ({ token: "tok", source: "browser:Profile 1", exp: Math.floor((baseMs + 3_600_000) / 1000) }),
+    fetchQualityImpl: async () => {
+      remoteFetchCalls++
+      await new Promise((r) => setTimeout(r, 25))
+      return { records: remoteRecords, summary: { pass_rate_pct: 98 } }
+    },
+  })
+  const results = await Promise.all(Array.from({ length: 16 }, (_, idx) => inspector({
+    sessionId: `01a2c0d0-0000-7b50-bc49-7a5d9227f8${String(idx).padStart(2, "0")}`,
+    task: { model: "pirten-longrun/gpt-6.3-astra" },
+    quality: { finishedAt: new Date(baseMs + idx * 10_000).toISOString() },
+    deadlineMs: baseMs + 260_000,
+  })))
+  assert.ok(results.every((r) => r.ok && r.status === "pass"))
+  assert.equal(remoteFetchCalls, 1, `expected 1 coalesced remote fetch for 16 concurrent tasks, got ${remoteFetchCalls}`)
+})
+
+test("GitHub 选型持久化（repo-catalog.json）：后续轮次 0 次重搜、永久跳过淘汰仓、池耗尽自动补货", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-catalog-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const catalogFile = join(root, "repo-catalog.json")
+  const workDir = join(root, "repos")
+  let searchCalls = 0
+  const clonedNames = []
+  const nowIso = new Date().toISOString()
+
+  const searchImpl = async () => {
+    searchCalls++
+    const batch = searchCalls === 1
+      ? [
+          { fullName: "org/bad-notest", name: "bad-notest", repoUrl: "https://github.com/org/bad-notest.git", htmlUrl: "https://github.com/org/bad-notest", defaultBranch: "main", description: "no tests", stars: 900, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "cli" },
+          { fullName: "org/good-a", name: "good-a", repoUrl: "https://github.com/org/good-a.git", htmlUrl: "https://github.com/org/good-a", defaultBranch: "main", description: "lib a", stars: 800, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "cli" },
+          { fullName: "org/good-b", name: "good-b", repoUrl: "https://github.com/org/good-b.git", htmlUrl: "https://github.com/org/good-b", defaultBranch: "main", description: "lib b", stars: 700, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "parser" },
+          { fullName: "org/good-c", name: "good-c", repoUrl: "https://github.com/org/good-c.git", htmlUrl: "https://github.com/org/good-c", defaultBranch: "main", description: "lib c", stars: 600, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "sdk" },
+        ]
+      : [
+          { fullName: "org/good-d", name: "good-d", repoUrl: "https://github.com/org/good-d.git", htmlUrl: "https://github.com/org/good-d", defaultBranch: "main", description: "lib d", stars: 650, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "database" },
+        ]
+    return batch
+  }
+
+  const cloneImpl = async (repos, { limit }) => {
+    const out = []
+    const skipped = []
+    for (const repo of repos) {
+      if (limit > 0 && out.length >= limit) break
+      clonedNames.push(repo.fullName)
+      if (repo.fullName === "org/bad-notest") {
+        skipped.push({ fullName: repo.fullName, reason: "no test command detected" })
+        continue
+      }
+      out.push({ ...repo, cwd: join(workDir, repo.name), stack: "node", verifyCmd: "npm test", commit: "abc123" })
+    }
+    return { repos: out, skipped }
+  }
+
+  // Round 1: cold catalog -> 1 GitHub search, persists 4 repos (1 rejected, 1 ready, 2 candidates)
+  const round1 = await discoverOrReuseGithubRepos({
+    catalogFile,
+    usedRepos: {},
+    limit: 1,
+    keywords: ["cli", "parser"],
+    workDir,
+    requireVerify: true,
+    searchImpl,
+    cloneImpl,
+  })
+  assert.equal(searchCalls, 1)
+  assert.equal(round1.searchedGithub, true)
+  assert.equal(round1.repos.length, 1)
+  assert.equal(round1.repos[0].fullName, "org/good-b")
+
+  const savedAfterR1 = loadRepoCatalog(catalogFile)
+  assert.equal(savedAfterR1.repos[normalizeRepoIdentity("https://github.com/org/bad-notest.git")].status, "rejected")
+  assert.equal(savedAfterR1.repos[normalizeRepoIdentity("https://github.com/org/good-b.git")].status, "ready")
+
+  // Round 2: good-b is now in ledger -> 0 GitHub search calls, skips bad-notest without re-cloning!
+  clonedNames.length = 0
+  const round2 = await discoverOrReuseGithubRepos({
+    catalogFile,
+    usedRepos: { [normalizeRepoIdentity("https://github.com/org/good-b.git")]: { status: "done" } },
+    limit: 1,
+    keywords: ["cli", "parser"],
+    workDir,
+    requireVerify: true,
+    searchImpl,
+    cloneImpl,
+  })
+  assert.equal(searchCalls, 1, "Round 2 must reuse persisted catalog with 0 GitHub API searches")
+  assert.equal(round2.fromCatalog, true)
+  assert.equal(round2.searchedGithub, false)
+  assert.equal(round2.repos.length, 1)
+  assert.ok(!clonedNames.includes("org/bad-notest"), "previously rejected repo must never be cloned again")
+
+  // Round 3: pool exhausted -> automatically refills from GitHub search and keeps rejected status
+  const usedAll = {
+    [normalizeRepoIdentity("https://github.com/org/good-a.git")]: { status: "done" },
+    [normalizeRepoIdentity("https://github.com/org/good-b.git")]: { status: "done" },
+    [normalizeRepoIdentity("https://github.com/org/good-c.git")]: { status: "done" },
+  }
+  const round3 = await discoverOrReuseGithubRepos({
+    catalogFile,
+    usedRepos: usedAll,
+    limit: 1,
+    keywords: ["cli", "parser"],
+    workDir,
+    requireVerify: true,
+    searchImpl,
+    cloneImpl,
+  })
+  assert.equal(searchCalls, 2)
+  assert.equal(round3.searchedGithub, true)
+  assert.equal(round3.repos[0].fullName, "org/good-d")
+
+  const cli = parseCliArgs(["--github-search", "--repo-catalog", catalogFile, "--refresh-catalog", "--catalog-ttl-ms", "0"])
+  assert.equal(cli.repoCatalog, catalogFile)
+  assert.equal(cli.refreshCatalog, true)
+  assert.equal(cli.catalogTtlMs, 0)
+})
+
+test("开源许可四层闸门：放行 MIT/Apache/BSD/ISC，全面拦截 GPL/AGPL/LGPL（搜索/选型池/克隆/本地发现/执行）", async (context) => {
+  // 1. SPDX allowlist / copyleft blocklist
+  for (const okId of ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unlicense", "CC0-1.0", "Zlib"]) {
+    assert.equal(isPermissiveSpdxLicense(okId), true, okId)
+  }
+  for (const badId of ["GPL-2.0", "GPL-3.0", "GPL-3.0-only", "AGPL-3.0", "LGPL-2.1", "LGPL-3.0", "MPL-2.0", "SSPL-1.0", "BUSL-1.1", "NOASSERTION", ""]) {
+    assert.equal(isPermissiveSpdxLicense(badId), false, badId)
+  }
+
+  // 2. GitHub search filters out GPL/AGPL/LGPL immediately
+  const nowIso = new Date().toISOString()
+  const makeItem = (fullName, spdxId, name = spdxId) => ({
+    full_name: fullName,
+    html_url: `https://github.com/${fullName}`,
+    default_branch: "main",
+    description: "real project",
+    stargazers_count: 1000,
+    language: "TypeScript",
+    size: 400,
+    pushed_at: nowIso,
+    license: { spdx_id: spdxId, key: spdxId.toLowerCase(), name },
+  })
+  const searched = await searchGithubRepos({
+    keywords: ["parser"],
+    limit: 10,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        items: [
+          makeItem("org/gpl-lib", "GPL-3.0", "GNU General Public License v3.0"),
+          makeItem("org/agpl-lib", "AGPL-3.0", "GNU Affero General Public License v3.0"),
+          makeItem("org/lgpl-lib", "LGPL-2.1", "GNU Lesser General Public License v2.1"),
+          makeItem("org/mit-lib", "MIT", "MIT License"),
+          makeItem("org/apache-lib", "Apache-2.0", "Apache License 2.0"),
+        ],
+      }),
+    }),
+  })
+  assert.deepEqual(searched.map((r) => r.fullName), ["org/mit-lib", "org/apache-lib"])
+
+  // 3. Local filesystem detection + discoverLocalRepos + runTasks + cloneGithubRepos + catalog rejection
+  const root = await mkdtemp(join(tmpdir(), "task-runner-license-gate-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+
+  const gplRepo = join(root, "gpl-repo")
+  await mkdir(join(gplRepo, ".git"), { recursive: true })
+  await writeFile(join(gplRepo, "package.json"), JSON.stringify({ name: "gpl-repo", license: "GPL-3.0-or-later", scripts: { test: "node --test" } }))
+
+  const lgplRepo = join(root, "lgpl-repo")
+  await mkdir(join(lgplRepo, ".git"), { recursive: true })
+  await writeFile(join(lgplRepo, "package.json"), JSON.stringify({ name: "lgpl-repo", scripts: { test: "node --test" } }))
+  await writeFile(join(lgplRepo, "LICENSE"), "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n")
+
+  const mitRepo = join(root, "mit-repo")
+  await mkdir(join(mitRepo, ".git"), { recursive: true })
+  await writeFile(join(mitRepo, "package.json"), JSON.stringify({ name: "mit-repo", license: "MIT", scripts: { test: "node --test" } }))
+  await writeFile(join(mitRepo, "LICENSE"), "MIT License\nPermission is hereby granted, free of charge...\n")
+
+  assert.match(detectRepoRestrictedLicense(gplRepo), /GPL-3\.0/i)
+  assert.match(detectRepoRestrictedLicense(lgplRepo), /GNU LESSER GENERAL PUBLIC LICENSE/i)
+  assert.equal(detectRepoRestrictedLicense(mitRepo), null)
+
+  // discoverLocalRepos automatically skips GPL & LGPL repos
+  const discovered = discoverLocalRepos(root)
+  assert.deepEqual(discovered.map((r) => r.name), ["mit-repo"])
+
+  // runTasks skips manifest tasks pointing to GPL/LGPL repos
+  const manifest = parseManifest({
+    tasks: [
+      { id: "t-gpl", cwd: gplRepo, prompt: "审查" },
+      { id: "t-lgpl", cwd: lgplRepo, prompt: "审查" },
+      { id: "t-mit", cwd: mitRepo, prompt: "审查" },
+    ],
+  })
+  const preview = await runTasks({ tasks: manifest.tasks })
+  assert.deepEqual(preview.wouldRun.map((t) => t.id), ["t-mit"])
+  assert.equal(preview.skipped.length, 2)
+  assert.ok(preview.skipped.every((s) => /restricted copyleft license/i.test(s.reason)))
+
+  // cloneGithubRepos catches disguised GPL LICENSE file even if GitHub metadata claimed MIT, and catalog marks rejected
+  const catalogFile = join(root, "repo-catalog.json")
+  const cloneDir = join(root, "clones")
+  const res = await discoverOrReuseGithubRepos({
+    catalogFile,
+    usedRepos: {},
+    limit: 1,
+    keywords: ["cli"],
+    workDir: cloneDir,
+    searchImpl: async () => [
+      { fullName: "org/disguised-agpl", name: "disguised-agpl", repoUrl: "https://github.com/org/disguised-agpl.git", stars: 1000, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "cli" },
+      { fullName: "org/clean-mit", name: "clean-mit", repoUrl: "https://github.com/org/clean-mit.git", stars: 900, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "cli" },
+    ],
+    cloneImpl: (repos, opts) => cloneGithubRepos(repos, {
+      ...opts,
+      runner: async (_bin, args) => {
+        if (args[0] === "clone") {
+          const target = args.at(-1)
+          await mkdir(join(target, ".git"), { recursive: true })
+          await writeFile(join(target, "package.json"), JSON.stringify({ name: "x", scripts: { test: "node --test" } }))
+          if (target.includes("disguised-agpl")) {
+            await writeFile(join(target, "COPYING"), "GNU AFFERO GENERAL PUBLIC LICENSE Version 3\n")
+          } else {
+            await writeFile(join(target, "LICENSE"), "MIT License\n")
+          }
+          return { status: 0, stdout: "", stderr: "" }
+        }
+        return { status: 0, stdout: "deadbeef\n", stderr: "" }
+      },
+    }),
+  })
+  assert.deepEqual(res.repos.map((r) => r.fullName), ["org/clean-mit"])
+  const cat = loadRepoCatalog(catalogFile)
+  assert.equal(cat.repos[normalizeRepoIdentity("https://github.com/org/disguised-agpl.git")].status, "rejected")
+  assert.match(cat.repos[normalizeRepoIdentity("https://github.com/org/disguised-agpl.git")].rejectReason, /restricted copyleft license/i)
+})
+
+test("流式启动 TTFA 与非模板化 6 类 S 档工程任务原型", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-ttfa-archetype-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+
+  // 1. Deep repo context mining: description, exportedSymbols, hotspots, core non-barrel ranking
+  const repoRich = join(root, "rich-engine")
+  await mkdir(join(repoRich, "src", "core"), { recursive: true })
+  await mkdir(join(repoRich, "tests"), { recursive: true })
+  await writeFile(join(repoRich, "package.json"), JSON.stringify({
+    name: "rich-engine",
+    description: "Deterministic workflow scheduler and state machine",
+    license: "MIT",
+    scripts: { test: "vitest run" },
+    devDependencies: { vitest: "^2.0.0" },
+  }))
+  await writeFile(join(repoRich, "src", "index.ts"), "export * from './core/scheduler'\n")
+  await writeFile(join(repoRich, "src", "core", "scheduler.ts"), [
+    "export class WorkflowScheduler {",
+    "  // FIXME: handle concurrent cancel during retry backoff",
+    "  schedule(job: string) { return job }",
+    "}",
+    "export function parseCronWindow(expr: string) { return expr.trim() }",
+    "// " + "x".repeat(600),
+  ].join("\n"))
+  await writeFile(join(repoRich, "src", "core", "state.ts"), [
+    "export function transitionState(prev: string, next: string) { return next || prev }",
+    "// " + "y".repeat(450),
+  ].join("\n"))
+  await writeFile(join(repoRich, "tests", "scheduler.test.ts"), "test('ok', () => {})\n")
+
+  const ctx = analyzeRepoContext(repoRich)
+  assert.match(ctx.description, /Deterministic workflow scheduler/)
+  assert.equal(ctx.sampleModules[0], "src/core/scheduler.ts")
+  assert.ok(ctx.exportedSymbols.some((s) => s.includes("WorkflowScheduler")))
+  assert.ok(ctx.exportedSymbols.some((s) => s.includes("parseCronWindow")))
+  assert.ok(ctx.hotspots.some((h) => h.includes("FIXME") && h.includes("scheduler.ts:2")))
+
+  // 2. Non-template diversity across 6 engineering archetypes (both prompt AND followUpPrompt vary)
+  assert.equal(ENGINEERING_TASK_ARCHETYPES.length, 6)
+  const sampleRepos = []
+  for (let i = 0; i < 12; i++) {
+    sampleRepos.push({
+      name: `project-${i}-engine`,
+      repoUrl: `https://github.com/org/project-${i}-engine.git`,
+      stack: "node",
+      cwd: repoRich,
+      verifyCmd: "npm test",
+      repoContext: ctx,
+    })
+  }
+  const built = buildPresetTasks(sampleRepos, { preset: "engineering", tier: "s-tier" })
+  const distinctArchetypes = new Set(built.map((t) => t.archetype))
+  const distinctFollowUps = new Set(built.map((t) => t.followUpPrompt))
+  const distinctPrompts = new Set(built.map((t) => t.prompt))
+  assert.ok(distinctArchetypes.size >= 4, `expected diverse archetypes, got ${distinctArchetypes.size}`)
+  assert.ok(distinctFollowUps.size >= 4, `expected non-identical followUpPrompts, got ${distinctFollowUps.size}`)
+  assert.equal(distinctPrompts.size, sampleRepos.length)
+  assert.match(built[0].prompt, /WorkflowScheduler/)
+  assert.match(built[0].prompt, /FIXME/)
+  assert.ok(ENGINEERING_TASK_ARCHETYPES.some((a) => a.id === selectEngineeringArchetype(sampleRepos[0]).id))
+
+  // 3. Streaming taskProducer: Worker #1 starts IMMEDIATELY when task #1 arrives, BEFORE producer finishes
+  const streamRepos = []
+  for (let i = 0; i < 4; i++) {
+    const dir = join(root, `stream-${i}`)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, "LICENSE"), "MIT License\n")
+    streamRepos.push(dir)
+  }
+  const startTimestamps = {}
+  let producerFinishedAt = 0
+  const t0 = Date.now()
+  const streamSummary = await runTasks({
+    manifestPath: "stream-test",
+    tasks: [],
+    apply: true,
+    concurrency: 4,
+    stateFile: join(root, "stream-state.json"),
+    taskProducer: async (enqueue) => {
+      for (let i = 0; i < streamRepos.length; i++) {
+        if (i > 0) await sleep(45)
+        enqueue({
+          id: `stream-task-${i}`,
+          cwd: streamRepos[i],
+          prompt: `task ${i}`,
+          model: "openai/gpt-5.4",
+          effort: "low",
+          timeoutMs: 30_000,
+        })
+      }
+      producerFinishedAt = Date.now() - t0
+    },
+    execRunner: async (_bin, _args, { cwd }) => {
+      const id = cwd.split(/[\\/]/).at(-1)
+      startTimestamps[id] = Date.now() - t0
+      await sleep(15)
+      return { status: 0, stdout: "session id: 01a2c0d0-7777-7b50-bc49-7a5d9227f825\n", stderr: "" }
+    },
+    diffReader: () => "",
+  })
+  assert.equal(streamSummary.done, 4)
+  assert.equal(streamSummary.failed, 0)
+  assert.ok(
+    startTimestamps["stream-0"] < producerFinishedAt,
+    `expected first agent (${startTimestamps["stream-0"]}ms) to start BEFORE producer finished (${producerFinishedAt}ms)`,
+  )
+
+  // 4. cloneGithubRepos fires onRepoReady immediately per repo as soon as each clone finishes
+  const readyOrder = []
+  const cloneWork = join(root, "clone-stream")
+  const cloned = await cloneGithubRepos(
+    [
+      { fullName: "org/slow-repo", name: "slow-repo", repoUrl: "https://github.com/org/slow-repo.git" },
+      { fullName: "org/fast-repo", name: "fast-repo", repoUrl: "https://github.com/org/fast-repo.git" },
+    ],
+    {
+      workDir: cloneWork,
+      cloneConcurrency: 2,
+      onRepoReady: (repo) => readyOrder.push(repo.fullName),
+      runner: async (_bin, args) => {
+        if (args[0] === "clone") {
+          const target = args.at(-1)
+          await sleep(target.includes("slow-repo") ? 60 : 5)
+          await mkdir(join(target, ".git"), { recursive: true })
+          await writeFile(join(target, "LICENSE"), "MIT License\n")
+          await writeFile(join(target, "package.json"), JSON.stringify({ name: "x", scripts: { test: "node --test" } }))
+          return { status: 0, stdout: "", stderr: "" }
+        }
+        return { status: 0, stdout: "cafebabe\n", stderr: "" }
+      },
+    },
+  )
+  assert.equal(cloned.repos.length, 2)
+  assert.equal(readyOrder[0], "org/fast-repo", "expected faster clone to stream first via onRepoReady")
+})
+
+test("中断会话实时落盘 sessionId、跨客户端（Codex + Claude）磁盘找回与低质量原位续跑", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-session-recovery-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+
+  // 1. Live sessionId capture persists to state.json BEFORE turn1 exits
+  const repoLive = join(root, "repo-live")
+  await mkdir(repoLive, { recursive: true })
+  await writeFile(join(repoLive, "LICENSE"), "MIT License\n")
+  const liveStateFile = join(root, "live-state.json")
+  const liveSid = "01a2c0d0-aaaa-7b50-bc49-7a5d9227f825"
+  let persistedMidTurn = null
+  const liveRes = await runTasks({
+    manifestPath: "live-capture",
+    tasks: [{
+      id: "live-1",
+      cwd: repoLive,
+      prompt: "审查核心模块",
+      model: "openai/gpt-5.4",
+      effort: "low",
+      timeoutMs: 30_000,
+    }],
+    stateFile: liveStateFile,
+    apply: true,
+    execRunner: async (_bin, _args, opts) => {
+      opts.onOutput?.(`session id: ${liveSid}\n`, "stdout")
+      persistedMidTurn = loadState(liveStateFile).tasks["live-1"]?.sessionId || null
+      return { status: 0, stdout: `session id: ${liveSid}\n`, stderr: "" }
+    },
+    diffReader: () => "",
+  })
+  assert.equal(liveRes.done, 1)
+  assert.equal(persistedMidTurn, liveSid, "expected sessionId to be persisted immediately mid-turn")
+
+  // 2. Hard-crashed task (status=running, sessionId=null) recovers Claude session from disk by cwd and resumes with claude CLI
+  const repoClaude = join(root, "repo-claude")
+  await mkdir(repoClaude, { recursive: true })
+  await writeFile(join(repoClaude, "LICENSE"), "MIT License\n")
+  const claudeHome = join(root, "claude-home")
+  const claudeSid = "01a2c0d0-bbbb-7b50-bc49-7a5d9227f825"
+  const claudeProj = join(claudeHome, "projects", "repo-claude")
+  await mkdir(claudeProj, { recursive: true })
+  await writeFile(join(claudeProj, `${claudeSid}.jsonl`), [
+    JSON.stringify({
+      type: "user",
+      sessionId: claudeSid,
+      cwd: repoClaude,
+      timestamp: new Date().toISOString(),
+      message: { role: "user", content: "修复 repo-claude 的核心解析问题" },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      sessionId: claudeSid,
+      cwd: repoClaude,
+      timestamp: new Date().toISOString(),
+      message: {
+        id: "m1",
+        role: "assistant",
+        model: "pirten-longrun/gpt-6.3-astra",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "中断前初步分析。" }],
+      },
+    }),
+  ].join("\n") + "\n")
+
+  const crashStateFile = join(root, "crash-state.json")
+  await writeFile(crashStateFile, JSON.stringify({
+    version: 1,
+    tasks: {
+      "claude-crash-1": {
+        id: "claude-crash-1",
+        cwd: repoClaude,
+        model: "pirten-longrun/gpt-6.3-astra",
+        status: "running",
+        startedAt: new Date(Date.now() - 10_000).toISOString(),
+        attempts: 1,
+        sessionId: null,
+      },
+    },
+  }))
+  const invoked = []
+  const crashRes = await runTasks({
+    manifestPath: "claude-recovery",
+    tasks: [{
+      id: "claude-crash-1",
+      cwd: repoClaude,
+      prompt: "修复 repo-claude 的核心解析问题",
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "medium",
+      timeoutMs: 30_000,
+    }],
+    stateFile: crashStateFile,
+    claudeHome,
+    apply: true,
+    execRunner: async (bin, args) => {
+      invoked.push({ bin, args })
+      return { status: 0, stdout: "", stderr: "" }
+    },
+    diffReader: () => "",
+  })
+  assert.equal(crashRes.done, 1)
+  assert.equal(invoked.length, 1)
+  assert.equal(invoked[0].bin, "claude")
+  assert.ok(invoked[0].args.includes("--resume") && invoked[0].args.includes(claudeSid))
+  const savedCrash = loadState(crashStateFile).tasks["claude-crash-1"]
+  assert.equal(savedCrash.sessionId, claudeSid)
+  assert.equal(savedCrash.sessionClient, "claude")
+  assert.equal(savedCrash.sessionRecoveredFromDisk, true)
+
+  // 3. Low-quality failed session (short_trajectory / few_user_turns) resumes in-place on retryFailed
+  const repoLowQ = join(root, "repo-lowq")
+  await mkdir(repoLowQ, { recursive: true })
+  await writeFile(join(repoLowQ, "LICENSE"), "MIT License\n")
+  const lowQState = join(root, "lowq-state.json")
+  const lowQSid = "01a2c0d0-cccc-7b50-bc49-7a5d9227f825"
+  await writeFile(lowQState, JSON.stringify({
+    version: 1,
+    tasks: {
+      "lowq-1": {
+        id: "lowq-1",
+        cwd: repoLowQ,
+        model: "pirten-longrun/gpt-6.3-astra",
+        status: "failed",
+        stage: "followup_done",
+        sessionId: lowQSid,
+        sessionClient: "codex",
+        attempts: 1,
+        error: "remote quality check failed: remote verdict=fail (short_trajectory)",
+        quality: { ok: false, status: "complete", assistantTurns: 8, toolCalls: 2, reasons: ["assistant turns=8 < 15"] },
+        remoteQuality: { ok: false, applicable: true, status: "fail", record: { verdict: "fail", reasonCode: "short_trajectory", assistantTurns: 8 } },
+      },
+    },
+  }))
+  assert.equal(isRecoverableLowQualityRecord(loadState(lowQState).tasks["lowq-1"]), true)
+  assert.equal(isRecoverableLowQualityRecord({ status: "failed", sessionId: lowQSid, error: "verifyCmd baseline failed (exit=1)", baselineExitCode: 1 }), false)
+  assert.equal(isRecoverableLowQualityRecord({ status: "failed", sessionId: lowQSid, error: "auth_error 401" }), false)
+  assert.match(buildSessionRecoveryPrompt({ remoteQuality: { record: { reasonCode: "few_user_turns" } } }, { tier: "s-tier" }), /二次复核/)
+
+  const lowQCalls = []
+  const lowQRes = await runTasks({
+    manifestPath: "lowq-recovery",
+    tasks: [{
+      id: "lowq-1",
+      cwd: repoLowQ,
+      prompt: "排查缺陷",
+      followUpPrompt: "复核修复",
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "medium",
+      tier: "s-tier",
+      timeoutMs: 30_000,
+    }],
+    stateFile: lowQState,
+    apply: true,
+    retryFailed: true,
+    qualityMode: "lenient",
+    execRunner: async (bin, args) => {
+      lowQCalls.push({ bin, args })
+      return { status: 0, stdout: "", stderr: "" }
+    },
+    sessionInspector: async () => ({
+      ok: true, status: "complete", userTurns: 3, meaningfulUserTurns: 3, assistantTurns: 25, toolCalls: 6, finishedAt: new Date().toISOString(), reasons: [],
+    }),
+    diffReader: () => "",
+  })
+  assert.equal(lowQRes.done, 1)
+  assert.equal(lowQCalls.length, 1)
+  assert.ok(lowQCalls[0].args.includes("resume") && lowQCalls[0].args.includes(lowQSid))
+  assert.equal(buildClientResumeInvocation({ client: "claude", sessionId: claudeSid, prompt: "hi", model: "m" }).bin, "claude")
+})
+
+test("选型池基线自愈淘汰、高并发轮次消歧与失败槽位无阻塞滑动补位", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-selfheal-stream-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+
+  // 1. checkVerifyRunnableFast rejects Node repos needing external runner without node_modules, accepts node --test
+  const repoMissingDeps = join(root, "node-missing-deps")
+  await mkdir(repoMissingDeps, { recursive: true })
+  await writeFile(join(repoMissingDeps, "package.json"), JSON.stringify({
+    name: "a",
+    scripts: { test: "vitest run" },
+    devDependencies: { vitest: "^2.0.0" },
+  }))
+  assert.equal(checkVerifyRunnableFast(repoMissingDeps, { stack: "node", verifyCmd: "npm test" }).ok, false)
+
+  const repoZeroDep = join(root, "node-zero-dep")
+  await mkdir(repoZeroDep, { recursive: true })
+  await writeFile(join(repoZeroDep, "package.json"), JSON.stringify({
+    name: "b",
+    scripts: { test: "node --test" },
+  }))
+  assert.equal(checkVerifyRunnableFast(repoZeroDep, { stack: "node", verifyCmd: "npm test" }).ok, true)
+
+  // 2. Baseline failure auto-marks repo rejected in repo-catalog.json AND triggers onTaskFailed immediate refill
+  const brokenRepo = join(root, "broken-repo")
+  const slowRepo = join(root, "slow-repo")
+  const refillRepo = join(root, "refill-repo")
+  for (const r of [brokenRepo, slowRepo, refillRepo]) {
+    await initGitRepo(r)
+    await writeFile(join(r, "LICENSE"), "MIT License\n")
+    git(r, "add", ".")
+    git(r, "commit", "-q", "-m", "license")
+  }
+  const catalogFile = join(root, "repo-catalog.json")
+  const brokenKey = resolveRepoIdentity({ cwd: brokenRepo })
+  await writeFile(catalogFile, JSON.stringify({
+    version: 1,
+    queries: {},
+    repos: {
+      [brokenKey]: { repoKey: brokenKey, fullName: "org/broken", status: "ready" },
+    },
+  }))
+
+  let slowActive = false
+  let refillOverlappedSlow = false
+  let releaseSlow = null
+  const slowGate = new Promise((r) => { releaseSlow = r })
+  const streamRes = await runTasks({
+    manifestPath: "refill-test",
+    tasks: [
+      {
+        id: "t-broken",
+        cwd: brokenRepo,
+        prompt: "fix",
+        followUpPrompt: "verify",
+        verifyCmd: "npm test",
+        requireDiff: true,
+        requireDiffFiles: 2,
+        model: "openai/gpt-5.4",
+        effort: "low",
+        timeoutMs: 30_000,
+      },
+      {
+        id: "t-slow",
+        cwd: slowRepo,
+        prompt: "slow",
+        model: "openai/gpt-5.4",
+        effort: "low",
+        timeoutMs: 30_000,
+      },
+    ],
+    stateFile: join(root, "refill-state.json"),
+    repoCatalogFile: catalogFile,
+    apply: true,
+    concurrency: 2,
+    shellRunner: async () => ({ status: 1, stdout: "", stderr: "baseline broken" }),
+    execRunner: async (_bin, _args, { cwd }) => {
+      if (cwd === slowRepo) {
+        slowActive = true
+        await Promise.race([slowGate, sleep(1500)])
+        slowActive = false
+      } else if (cwd === refillRepo) {
+        refillOverlappedSlow = slowActive
+        releaseSlow?.()
+      }
+      return { status: 0, stdout: "session id: 01a2c0d0-8888-7b50-bc49-7a5d9227f825\n", stderr: "" }
+    },
+    onTaskFailed: async (failedTask, _record, enqueue) => {
+      if (failedTask.id === "t-broken") {
+        await enqueue({
+          id: "t-refill",
+          cwd: refillRepo,
+          prompt: "refill",
+          model: "openai/gpt-5.4",
+          effort: "low",
+          timeoutMs: 30_000,
+        })
+      }
+    },
+    diffReader: () => "",
+  })
+  assert.equal(streamRes.failed, 1)
+  assert.equal(streamRes.done, 2)
+  assert.equal(refillOverlappedSlow, true, "expected refill task to run concurrently while slow straggler is still active")
+  // Wait briefly for async catalog rejection write
+  await sleep(30)
+  const updatedCatalog = loadRepoCatalog(catalogFile)
+  assert.equal(updatedCatalog.repos[brokenKey].status, "rejected")
+  assert.match(updatedCatalog.repos[brokenKey].rejectReason, /baseline_failed/)
+
+  // 3. Two Pirten tasks finishing 500ms apart with DIFFERENT assistantTurns are NOT falsely marked ambiguous
+  const colA = join(root, "col-a")
+  const colB = join(root, "col-b")
+  await mkdir(colA, { recursive: true })
+  await mkdir(colB, { recursive: true })
+  const colRes = await runTasks({
+    manifestPath: "disambiguate-test",
+    tasks: [
+      { id: "col-a", cwd: colA, prompt: "a", model: "pirten-longrun/gpt-6.3-astra", effort: "low", timeoutMs: 30_000 },
+      { id: "col-b", cwd: colB, prompt: "b", model: "pirten-longrun/gpt-6.3-astra", effort: "low", timeoutMs: 30_000 },
+    ],
+    stateFile: join(root, "col-state.json"),
+    apply: true,
+    concurrency: 2,
+    execRunner: async (_bin, _args, { cwd }) => ({
+      status: 0,
+      stdout: `session id: ${cwd === colA ? "01a2c0d0-1111-7b50-bc49-7a5d9227f825" : "01a2c0d0-2222-7b50-bc49-7a5d9227f825"}\n`,
+      stderr: "",
+    }),
+    sessionInspector: async (sid) => (
+      sid.includes("1111")
+        ? { ok: true, status: "complete", userTurns: 2, assistantTurns: 18, toolCalls: 4, finishedAt: "2026-12-30T10:00:00.200Z", reasons: [] }
+        : { ok: true, status: "complete", userTurns: 3, assistantTurns: 27, toolCalls: 6, finishedAt: "2026-12-30T10:00:00.700Z", reasons: [] }
+    ),
+    remoteQualityInspector: async ({ quality }) => ({
+      ok: true,
+      applicable: true,
+      status: "pass",
+      verdict: "pass",
+      record: {
+        verdict: "pass",
+        recordedAt: quality.finishedAt,
+        assistantTurns: quality.assistantTurns,
+        userTurns: quality.userTurns,
+      },
+      reasons: [],
+    }),
+    diffReader: () => "",
+  })
+  assert.equal(colRes.done, 2)
+  const colState = loadState(join(root, "col-state.json"))
+  assert.equal(colState.tasks["col-a"].remoteQuality.status, "pass")
+  assert.equal(colState.tasks["col-b"].remoteQuality.status, "pass")
+})
+
+test("Token 减负：测试报错日志去噪压缩（去 ANSI/通过行/冗余堆栈）与测试目录首轮指引", async (context) => {
+  const noisy = [
+    "\x1B[32m✔ test 1 passed\x1B[0m",
+    "\x1B[32m✔ test 2 passed\x1B[0m",
+    "\x1B[32m✔ test 3 passed\x1B[0m",
+    "\x1B[31m✖ parser fails on escaped quotes\x1B[0m",
+    "AssertionError: expected 'a\"b' to equal 'a\\\"b'",
+    "    at parseToken (src/parser.ts:42:11)",
+    "    at runTest (node_modules/vitest/dist/chunk.js:10:1)",
+    "    at runSuite (node_modules/vitest/dist/chunk.js:20:1)",
+    "    at processTicks (node:internal/process/task_queues:95:5)",
+  ].join("\n")
+  const compacted = compactVerifyFailureOutput(noisy, { maxChars: 1200 })
+  assert.doesNotMatch(compacted, /\x1B\[/)
+  assert.match(compacted, /3 passing lines omitted/)
+  assert.match(compacted, /AssertionError/)
+  assert.match(compacted, /src\/parser\.ts:42:11/)
+  // Keeps at most 1 consecutive internal/node_modules frame
+  assert.equal((compacted.match(/node_modules\/vitest|node:internal/g) || []).length, 1)
+
+  const root = await mkdtemp(join(tmpdir(), "task-runner-testdir-hint-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, "src"), { recursive: true })
+  await mkdir(join(root, "tests"), { recursive: true })
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "demo", scripts: { test: "node --test" } }))
+  await writeFile(join(root, "src", "core.js"), "export function compute(x) { return x }\n")
+  await writeFile(join(root, "tests", "core.test.js"), "test('ok', () => {})\n")
+  const tasks = buildPresetTasks([{ name: "demo", stack: "node", cwd: root, verifyCmd: "npm test" }], {
+    preset: "engineering",
+    tier: "s-tier",
+  })
+  assert.match(tasks[0].prompt, /测试目录：`tests`/)
 })

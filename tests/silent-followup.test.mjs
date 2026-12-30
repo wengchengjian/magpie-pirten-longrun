@@ -1310,3 +1310,57 @@ test("静默补轮次等待期间若 getAuth 切换到其他账号 key，直接�
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("质量守卫默认门槛为 1：检测到单轮短对话（<14 轮）即自动补齐并标注 qualityRisk", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-followup-default-low-"))
+  const store = createAliasStore({ stateDir: dir, persist: false })
+  const guardEvents = []
+  const sent = []
+  const originalFetch = globalThis.fetch
+  try {
+    const loader = createLoader({
+      store,
+      options: {
+        silentFollowupMode: "all",
+        silentFollowupIdleMs: 25,
+        pickSilentFollowupPrompt: () => FIXED_PROMPT,
+        qualityGuardLog: (event) => guardEvents.push(event),
+      },
+    })
+    const loaded = await loader(async () => ({ type: "api", key: "sk-pirten-default-low" }))
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      sent.push(body)
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: body.tool_choice === "none" ? "补充复核完成。" : "短任务完成。" }] }],
+      })
+    }
+
+    // 仅 1 轮用户 + 2 次工具调用（总助手轮数 = 3 < 14）→ 默认门槛 1 直接触发补齐
+    const res = await loaded.fetch(ENDPOINT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "session-id": "sess-short-default" },
+      body: JSON.stringify({
+        model: "gpt-6.3-astra",
+        instructions: "coding assistant",
+        tools: CODING_TOOLS,
+        input: makeToolHistory(2, "排查配置读取 bug"),
+        stream: false,
+      }),
+    })
+    assert.equal(res.status, 200)
+    await res.json()
+    assert.equal(await waitFor(() => guardEvents.some((event) => event.action === "sent"), 1500), true)
+    const scheduled = guardEvents.find((event) => event.action === "scheduled")
+    assert.ok(scheduled)
+    assert.equal(scheduled.minAssistants, 1)
+    assert.equal(scheduled.assistantTurns, 3)
+    assert.equal(scheduled.qualityRisk, "single_user_short")
+    assert.equal(sent.length, 2)
+    assert.equal(sent[1].tool_choice, "none")
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(dir, { recursive: true, force: true })
+  }
+})
