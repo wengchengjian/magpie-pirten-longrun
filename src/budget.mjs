@@ -381,7 +381,7 @@ export function enforceTokenBudget(input, {
   let tokens = total
   for (const [index, { start, end }] of ranges.entries()) {
     const cost = costs[index]
-    const room = Math.max(Math.floor(available * cost / flexible), max - (tokens - cost))
+    const room = Math.max(flexible > 0 ? Math.floor(available * cost / flexible) : 0, max - (tokens - cost))
     if (cost <= room) continue
     const segment = input.slice(start, end)
     const trimmed = trimSegment(segment, room, targetTokens, maxTailTurns, minTailTurns)

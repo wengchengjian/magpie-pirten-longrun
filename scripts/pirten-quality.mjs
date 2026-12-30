@@ -10,16 +10,17 @@
  * --auth-token-file > the browser's free.pirten.com localStorage auth_token.
  */
 
-import { spawn } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
 import { contentText, isPirtenModelRef, isRealUser } from "../src/agent-sessions.mjs"
-import { detectBrowserUserAgent, readBrowserAuthToken } from "../src/browser-local-storage.mjs"
+import { detectBrowserUserAgent, readAllBrowserAuthTokens, readBrowserAuthToken } from "../src/browser-local-storage.mjs"
+import { normalizeAccountKeyId, normalizeAccountProfiles } from "../src/options.mjs"
 import { resolveProxyEnv } from "../src/proxy.mjs"
-import { codexRolloutFiles, inspectSessionRows, parseJsonLines, scanSlices, sessionIdFor } from "./quality-slices.mjs"
+import { codexRolloutFiles, findCodexSessionFiles, inspectSessionRows, parseJsonLines, sessionIdFor } from "./quality-slices.mjs"
 
 export const DEFAULT_QUALITY_API = "https://free.pirten.com/contribute/quality"
 export const PIRTEN_QUALITY_ORIGIN = "https://free.pirten.com"
@@ -38,6 +39,174 @@ function object(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
 }
 
+function runMagpieSync(args, { env = process.env, timeout = 30_000 } = {}) {
+  const bin = env.MAGPIE_BIN || "magpie"
+  if (process.platform === "win32" && !/[\\/]|(\.exe)$/i.test(bin)) {
+    return spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", bin, ...args], {
+      encoding: "utf8",
+      timeout,
+      maxBuffer: 64 * 1024 * 1024,
+      env,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+  }
+  return spawnSync(bin, args, {
+    encoding: "utf8",
+    timeout,
+    maxBuffer: 64 * 1024 * 1024,
+    env,
+    stdio: ["ignore", "pipe", "ignore"],
+  })
+}
+
+function extractPluginOptionsFromJson(raw) {
+  if (!object(raw)) return {}
+  if (object(raw.options)) return raw.options
+  if (object(raw["magpie-pirten-longrun"]?.options)) return raw["magpie-pirten-longrun"].options
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw.plugins) ? raw.plugins : []
+  for (const entry of list) {
+    if (!object(entry)) continue
+    const spec = String(entry.spec || entry.name || entry.package || entry.id || "").toLowerCase()
+    if (spec.includes("magpie-pirten-longrun") && object(entry.options)) return entry.options
+  }
+  return {}
+}
+
+export function loadAccountProfilesOption({ pluginOptionsFile = "", env = process.env } = {}) {
+  const explicit = String(pluginOptionsFile || env.MAGPIE_PLUGINS_FILE || "").trim()
+  if (explicit) {
+    const parsed = JSON.parse(readFileSync(explicit, "utf8"))
+    return normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
+  }
+  const data = runMagpieSync(["data"], { env, timeout: 5_000 })
+  if (data.status !== 0 || !data.stdout) return {}
+  for (const line of String(data.stdout).split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const candidate = trimmed.endsWith("plugins.json") ? trimmed : join(trimmed, "plugins.json")
+    if (!existsSync(candidate)) continue
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, "utf8"))
+      return normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
+    } catch {}
+  }
+  return {}
+}
+
+export function resolveProfileForKey(keySuffix, { accountProfiles = null, pluginOptionsFile = "", env = process.env } = {}) {
+  const normalizedKey = normalizeAccountKeyId(keySuffix, "--key")
+  const map = accountProfiles ? normalizeAccountProfiles(accountProfiles, "accountProfiles") : loadAccountProfilesOption({ pluginOptionsFile, env })
+  if (map[normalizedKey]) return { key: normalizedKey, profile: map[normalizedKey] }
+  const matched = Object.entries(map).filter(([id]) => id.endsWith(normalizedKey) || normalizedKey.endsWith(id))
+  if (matched.length === 1) return { key: matched[0][0], profile: matched[0][1] }
+  if (matched.length > 1) {
+    throw new Error(`key "${keySuffix}" matched multiple accountProfiles entries: ${matched.map(([id]) => id).join(", ")}`)
+  }
+  throw new Error(
+    `key "${normalizedKey}" has no mapped browser profile in accountProfiles; ` +
+    `configure accountProfiles in Magpie plugin options or run "npm run pirten-quality -- --map-accounts"`,
+  )
+}
+
+export function correlateAccountsFromUsage({ accounts = [], usageCsv = "", records = [], toleranceMs = 5_000 } = {}) {
+  const parsedRecords = []
+  for (const row of Array.isArray(records) ? records : []) {
+    const ms = Date.parse(row?.recorded_at || "")
+    const source = String(row?.account_source || "").trim()
+    if (Number.isFinite(ms) && source) parsedRecords.push({ source, ms })
+  }
+  const lines = String(usageCsv || "").split(/\r?\n/)
+  const header = lines[0] ? lines[0].split(",") : []
+  const iTime = header.indexOf("time")
+  const iDur = header.indexOf("duration_ms")
+  const iStatus = header.indexOf("status")
+  const iProv = header.indexOf("provider")
+  const iAcc = header.indexOf("provider_account")
+  const reqsByKey = new Map()
+  if (iTime >= 0 && iAcc >= 0) {
+    for (let i = 1; i < lines.length; i++) {
+      if (!lines[i]) continue
+      const cols = lines[i].split(",")
+      const prov = iProv >= 0 ? String(cols[iProv] || "") : "pirten-longrun"
+      if (iProv >= 0 && !prov.includes("pirten")) continue
+      const status = iStatus >= 0 ? Number(cols[iStatus]) : 200
+      if (status !== 200) continue
+      const rawAcc = String(cols[iAcc] || "").trim()
+      if (!rawAcc) continue
+      let keyId
+      try { keyId = normalizeAccountKeyId(rawAcc) } catch { continue }
+      const startMs = Date.parse(cols[iTime])
+      if (!Number.isFinite(startMs)) continue
+      const dur = iDur >= 0 ? Number(cols[iDur]) || 0 : 0
+      const list = reqsByKey.get(keyId) || []
+      list.push({ startMs, endMs: startMs + dur })
+      reqsByKey.set(keyId, list)
+    }
+  }
+  const configuredKeys = []
+  for (const item of Array.isArray(accounts) ? accounts : []) {
+    const label = typeof item === "string" ? item : String(item?.user || "")
+    if (!label) continue
+    try {
+      const keyId = normalizeAccountKeyId(label)
+      if (!configuredKeys.some((entry) => entry.keyId === keyId)) {
+        configuredKeys.push({ keyId, label, active: Boolean(item?.active), on: item?.on !== false })
+      }
+    } catch {}
+  }
+  for (const keyId of reqsByKey.keys()) {
+    if (!configuredKeys.length) configuredKeys.push({ keyId, label: `API key …${keyId}`, active: false, on: true })
+  }
+  const mappings = []
+  const suggested = {}
+  const claimedProfiles = new Map()
+  for (const entry of configuredKeys) {
+    const reqs = reqsByKey.get(entry.keyId) || []
+    const hits = {}
+    for (const r of parsedRecords) {
+      let best = Infinity
+      for (const req of reqs) {
+        const d = Math.min(Math.abs(req.endMs - r.ms), Math.abs(req.startMs - r.ms))
+        if (d < best) best = d
+      }
+      if (best <= toleranceMs) hits[r.source] = (hits[r.source] || 0) + 1
+    }
+    const ranked = Object.entries(hits).sort((a, b) => b[1] - a[1])
+    const top = ranked[0] || null
+    const second = ranked[1] || null
+    const unambiguous = Boolean(top && (!second || top[1] >= second[1] * 3))
+    const profile = unambiguous ? top[0].replace(/^browser:/i, "") : null
+    let status = "unmapped"
+    if (profile) {
+      const prev = claimedProfiles.get(profile.toLowerCase())
+      if (prev && prev !== entry.keyId) {
+        status = "conflict"
+      } else {
+        claimedProfiles.set(profile.toLowerCase(), entry.keyId)
+        suggested[entry.keyId] = profile
+        status = "mapped"
+      }
+    } else if (ranked.length > 0) {
+      status = "ambiguous"
+    }
+    mappings.push({
+      key: entry.keyId,
+      label: entry.label,
+      active: entry.active,
+      on: entry.on,
+      requests200: reqs.length,
+      hits,
+      profile,
+      status,
+    })
+  }
+  return {
+    mappings,
+    suggestedAccountProfiles: suggested,
+    complete: mappings.length > 0 && mappings.every((m) => m.status === "mapped"),
+    unmappedKeys: mappings.filter((m) => m.status !== "mapped").map((m) => m.key),
+  }
+}
 function parseJwtClaims(token) {
   const parts = String(token || "").split(".")
   if (parts.length < 2) return { iat: 0, exp: 0 }
@@ -59,7 +228,7 @@ function sanitizeRecord(record) {
 }
 
 function qualityRecordKey(record) {
-  return [
+  const parts = [
     record?.recorded_at || "",
     record?.deadline || "",
     record?.judged_at || "",
@@ -67,7 +236,9 @@ function qualityRecordKey(record) {
     record?.user_turns ?? "",
     record?.assistant_turns ?? "",
     record?.reason_code || "",
-  ].join("|")
+  ]
+  if (record?.account_source) parts.push(record.account_source)
+  return parts.join("|")
 }
 
 function dedupeRecords(rows) {
@@ -103,9 +274,59 @@ function normalizeQualityPayload(payload) {
   }
 }
 
+function finalizeResolvedAuth({
+  token,
+  source,
+  browser = "",
+  profile = "",
+  browserUserAgent = "",
+  exp = 0,
+  iat = 0,
+}, {
+  userAgent = "",
+  env = process.env,
+  browserRoots = null,
+  platform = process.platform,
+  now = Date.now(),
+} = {}) {
+  if (!token) {
+    throw new Error(
+      "no Pirten auth_token found; sign in at https://free.pirten.com/quality, or set PIRTEN_AUTH_TOKEN / PIRTEN_AUTH_TOKEN_FILE",
+    )
+  }
+  if (/[\r\n\0]/.test(token)) throw new Error("Pirten auth_token contains control characters")
+
+  const claims = parseJwtClaims(token)
+  const resolvedExp = claims.exp || exp
+  const resolvedIat = claims.iat || iat
+  const expiresAt = resolvedExp ? new Date(resolvedExp * 1000).toISOString() : null
+  if (resolvedExp && resolvedExp * 1000 <= now) {
+    throw new Error(`Pirten auth_token expired at ${expiresAt}; sign in again at https://free.pirten.com/quality`)
+  }
+
+  const resolvedUserAgent = String(
+    userAgent
+      || env.PIRTEN_USER_AGENT
+      || browserUserAgent
+      || detectBrowserUserAgent({ roots: browserRoots, platform, env })?.userAgent
+      || FALLBACK_BROWSER_USER_AGENT,
+  ).trim()
+  return {
+    token,
+    source,
+    browser: browser || null,
+    profile: profile || null,
+    userAgent: resolvedUserAgent,
+    expiresAt,
+    exp: resolvedExp,
+    iat: resolvedIat,
+  }
+}
+
 export function resolvePirtenAuthToken({
   authToken = "",
   authTokenFile = "",
+  browserProfile = "",
   env = process.env,
   browserCreds = true,
   browserRoots = null,
@@ -115,6 +336,7 @@ export function resolvePirtenAuthToken({
 } = {}) {
   const explicit = String(authToken || env.PIRTEN_AUTH_TOKEN || "").trim()
   const tokenFilePath = String(authTokenFile || env.PIRTEN_AUTH_TOKEN_FILE || "").trim()
+  const profileFilter = String(browserProfile || env.PIRTEN_BROWSER_PROFILE || "").trim()
   let token = ""
   let source = ""
   let browser = ""
@@ -141,6 +363,7 @@ export function resolvePirtenAuthToken({
       platform,
       env,
       now,
+      browserProfile: profileFilter,
     })
     if (candidate) {
       token = candidate.token
@@ -152,38 +375,101 @@ export function resolvePirtenAuthToken({
       iat = candidate.iat
     }
   }
-  if (!token) {
+  return finalizeResolvedAuth(
+    { token, source, browser, profile, browserUserAgent, exp, iat },
+    { userAgent, env, browserRoots, platform, now },
+  )
+}
+
+export function resolveAllPirtenAuthTokens({
+  authToken = "",
+  authTokenFile = "",
+  authTokenFiles = [],
+  browserProfile = "",
+  allAccounts = false,
+  env = process.env,
+  browserCreds = true,
+  browserRoots = null,
+  platform = process.platform,
+  userAgent = "",
+  now = Date.now(),
+} = {}) {
+  const files = [
+    ...(Array.isArray(authTokenFiles) ? authTokenFiles : []),
+    ...(authTokenFile ? [authTokenFile] : []),
+  ].map((item) => String(item || "").trim()).filter(Boolean)
+  const uniqueFiles = [...new Set(files)]
+  if (uniqueFiles.length > 1) {
+    const seen = new Set()
+    const out = []
+    for (const file of uniqueFiles) {
+      let token = ""
+      try {
+        token = readFileSync(file, "utf8").trim()
+      } catch (error) {
+        throw new Error(`cannot read Pirten auth_token file ${file}: ${error?.message || error}`)
+      }
+      const auth = finalizeResolvedAuth(
+        { token, source: `file:${file}` },
+        { userAgent, env, browserRoots, platform, now },
+      )
+      if (seen.has(auth.token)) continue
+      seen.add(auth.token)
+      out.push(auth)
+    }
+    return out
+  }
+  const explicit = String(authToken || env.PIRTEN_AUTH_TOKEN || "").trim()
+  const singleFile = uniqueFiles[0] || String(env.PIRTEN_AUTH_TOKEN_FILE || "").trim()
+  if (explicit || singleFile || !allAccounts) {
+    return [resolvePirtenAuthToken({
+      authToken,
+      authTokenFile: singleFile,
+      browserProfile,
+      env,
+      browserCreds,
+      browserRoots,
+      platform,
+      userAgent,
+      now,
+    })]
+  }
+  if (browserCreds === false || env.PIRTEN_NO_BROWSER_CREDS === "1") {
     throw new Error(
-      "no Pirten auth_token found; sign in at https://free.pirten.com/quality, or set PIRTEN_AUTH_TOKEN / PIRTEN_AUTH_TOKEN_FILE",
+      "no Pirten auth_token found; sign in at https://free.pirten.com/quality, or pass multiple --auth-token-file paths",
     )
   }
-  if (/[\r\n\0]/.test(token)) throw new Error("Pirten auth_token contains control characters")
-
-  const claims = parseJwtClaims(token)
-  exp = claims.exp || exp
-  iat = claims.iat || iat
-  const expiresAt = exp ? new Date(exp * 1000).toISOString() : null
-  if (exp && exp * 1000 <= now) {
-    throw new Error(`Pirten auth_token expired at ${expiresAt}; sign in again at https://free.pirten.com/quality`)
+  const profileFilter = String(browserProfile || env.PIRTEN_BROWSER_PROFILE || "").trim()
+  const candidates = readAllBrowserAuthTokens({
+    origin: DEFAULT_BROWSER_AUTH_ORIGIN,
+    key: DEFAULT_BROWSER_AUTH_KEY,
+    roots: browserRoots,
+    platform,
+    env,
+    now,
+    browserProfile: profileFilter,
+  })
+  if (!candidates.length) {
+    throw new Error(
+      profileFilter
+        ? `no Pirten auth_token found in browser profile "${profileFilter}"; sign in at https://free.pirten.com/quality`
+        : "no Pirten auth_token found; sign in at https://free.pirten.com/quality, or set PIRTEN_AUTH_TOKEN / PIRTEN_AUTH_TOKEN_FILE",
+    )
   }
-
-  const resolvedUserAgent = String(
-    userAgent
-      || env.PIRTEN_USER_AGENT
-      || browserUserAgent
-      || detectBrowserUserAgent({ roots: browserRoots, platform, env })?.userAgent
-      || FALLBACK_BROWSER_USER_AGENT,
-  ).trim()
-  return {
-    token,
-    source,
-    browser: browser || null,
-    profile: profile || null,
-    userAgent: resolvedUserAgent,
-    expiresAt,
-    exp,
-    iat,
-  }
+  const valid = candidates.filter((candidate) => !candidate.expired)
+  const selected = valid.length ? valid : [candidates[0]]
+  return selected.map((candidate) => finalizeResolvedAuth(
+    {
+      token: candidate.token,
+      source: candidate.source,
+      browser: candidate.browser,
+      profile: candidate.profile,
+      browserUserAgent: candidate.userAgent,
+      exp: candidate.exp,
+      iat: candidate.iat,
+    },
+    { userAgent, env, browserRoots, platform, now },
+  ))
 }
 
 export function runCurl(url, {
@@ -196,6 +482,7 @@ export function runCurl(url, {
   const args = [
     "-q",
     "-sS",
+    "--globoff",
     "--max-time", String(Math.max(1, Math.ceil(effectiveTimeoutMs / 1000))),
     "-A", String(userAgent || FALLBACK_BROWSER_USER_AGENT),
     "-w", `${HTTP_STATUS_MARKER}%{http_code}`,
@@ -209,14 +496,15 @@ export function runCurl(url, {
     "--config", "-",
   ]
   if (proxy) args.push("--proxy", proxy)
-  args.push(url)
+  args.push("--", url)
   const safeToken = String(token || "").replace(/[\r\n"\\]/g, "")
   const input = safeToken ? `header = "Authorization: Bearer ${safeToken}"\n` : ""
   return new Promise((resolvePromise) => {
     let settled = false
-    let stdout = ""
-    let stderr = ""
+    const stdoutChunks = []
+    const stderrChunks = []
     let timer = null
+    const decodeChunks = (chunks) => (chunks.length ? Buffer.concat(chunks).toString("utf8") : "")
     const finish = (result) => {
       if (settled) return
       settled = true
@@ -231,30 +519,33 @@ export function runCurl(url, {
       try { child.kill("SIGTERM") } catch {}
       const killTimer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} }, 1_000)
       killTimer.unref?.()
+      const stderr = decodeChunks(stderrChunks)
       finish({
         status: null,
         httpStatus: 0,
-        stdout,
+        stdout: decodeChunks(stdoutChunks),
         stderr: `${stderr}\ncurl timeout after ${effectiveTimeoutMs}ms`.trim(),
         error: null,
         timedOut: true,
       })
     }, effectiveTimeoutMs)
     timer.unref?.()
-    child.stdout?.on("data", (chunk) => { stdout += chunk.toString("utf8") })
-    child.stderr?.on("data", (chunk) => { stderr += chunk.toString("utf8") })
+    child.stdout?.on("data", (chunk) => { stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) })
+    child.stderr?.on("data", (chunk) => { stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) })
     child.on("error", (error) => {
+      const stderr = decodeChunks(stderrChunks)
       finish({
         status: null,
         httpStatus: 0,
-        stdout,
+        stdout: decodeChunks(stdoutChunks),
         stderr: `${stderr}\n${error.message}`.trim(),
         error,
         timedOut: false,
       })
     })
     child.on("close", (status) => {
-      const raw = stdout
+      const raw = decodeChunks(stdoutChunks)
+      const stderr = decodeChunks(stderrChunks)
       const markerAt = raw.lastIndexOf(HTTP_STATUS_MARKER)
       const body = markerAt >= 0 ? raw.slice(0, markerAt) : raw
       const httpStatus = markerAt >= 0 ? Number(raw.slice(markerAt + HTTP_STATUS_MARKER.length).trim()) || 0 : 0
@@ -274,33 +565,29 @@ export function runCurl(url, {
   })
 }
 
-export async function fetchPirtenQuality(opts = {}, request = runCurl) {
-  if (opts.qualityFile) {
-    let payload
-    try {
-      payload = JSON.parse(readFileSync(opts.qualityFile, "utf8"))
-    } catch (error) {
-      throw new Error(`cannot read quality JSON: ${opts.qualityFile}: ${error?.message || error}`)
-    }
-    const normalized = normalizeQualityPayload(payload)
-    return {
-      ...normalized,
-      pages: 1,
-      fetchedAt: new Date().toISOString(),
-      auth: { source: `file:${opts.qualityFile}`, browser: null, profile: null, expiresAt: null },
-    }
+function aggregateSummaries(reports) {
+  const summaries = reports.map((item) => item.summary).filter(object)
+  if (!summaries.length) return null
+  if (summaries.length === 1) return summaries[0]
+  const sum = (field) => summaries.reduce((acc, item) => acc + (Number(item[field]) || 0), 0)
+  const passed = sum("passed")
+  const judged = sum("judged")
+  const failed = sum("failed")
+  const in_progress = sum("in_progress")
+  return {
+    ...summaries[0],
+    passed,
+    judged,
+    failed,
+    in_progress,
+    pass_rate_pct: judged > 0 ? Math.round((passed / judged) * 1000) / 10 : summaries[0].pass_rate_pct,
   }
+}
 
-  const resolvedAuth = opts.resolvedAuth || resolvePirtenAuthToken(opts)
+async function fetchSingleAccountQuality(resolvedAuth, opts, request, proxy) {
   const errorDetail = (value) => {
     const text = String(value).trim()
     return (resolvedAuth.token ? text.replaceAll(resolvedAuth.token, "[redacted]") : text).slice(0, 300)
-  }
-  const env = opts.env || process.env
-  let proxy = String(opts.proxy ?? "").trim()
-  if (!proxy && !opts.proxyResolved) {
-    const proxyEnv = resolveProxyEnv({ env, platform: opts.platform || process.platform })
-    proxy = proxyEnv.httpsProxy || proxyEnv.httpProxy || ""
   }
   const baseUrl = String(opts.qualityApi || DEFAULT_QUALITY_API)
   const requestTimeoutMs = Math.max(1, Number(opts.requestTimeoutMs) || 30_000)
@@ -369,6 +656,7 @@ export async function fetchPirtenQuality(opts = {}, request = runCurl) {
     if (!summary && object(data.summary)) summary = data.summary
     if (!reasonCounts.length && Array.isArray(data.reason_counts)) reasonCounts = data.reason_counts
     if (Array.isArray(data.recent)) recentRows.push(...data.recent)
+    if (Array.isArray(data.records)) recentRows.push(...data.records)
     if (Array.isArray(data.retractable)) retractableRows.push(...data.retractable)
     if (Array.isArray(data.items)) recentRows.push(...data.items)
     if (Array.isArray(data.data)) recentRows.push(...data.data)
@@ -400,6 +688,114 @@ export async function fetchPirtenQuality(opts = {}, request = runCurl) {
       browser: resolvedAuth.browser || null,
       profile: resolvedAuth.profile || null,
       expiresAt: resolvedAuth.expiresAt || null,
+    },
+  }
+}
+
+export async function fetchPirtenQuality(opts = {}, request = runCurl) {
+  if (opts.qualityFile) {
+    let payload
+    try {
+      payload = JSON.parse(readFileSync(opts.qualityFile, "utf8"))
+    } catch (error) {
+      throw new Error(`cannot read quality JSON: ${opts.qualityFile}: ${error?.message || error}`)
+    }
+    const normalized = normalizeQualityPayload(payload)
+    return {
+      ...normalized,
+      pages: 1,
+      fetchedAt: new Date().toISOString(),
+      auth: { source: `file:${opts.qualityFile}`, browser: null, profile: null, expiresAt: null },
+    }
+  }
+
+  const env = opts.env || process.env
+  let proxy = String(opts.proxy ?? "").trim()
+  if (!proxy && !opts.proxyResolved) {
+    const proxyEnv = resolveProxyEnv({ env, platform: opts.platform || process.platform })
+    proxy = proxyEnv.httpsProxy || proxyEnv.httpProxy || ""
+  }
+
+  const useMulti = !opts.resolvedAuth && (
+    Boolean(opts.allAccounts)
+    || (Array.isArray(opts.authTokenFiles) && opts.authTokenFiles.length > 1)
+    || (Array.isArray(opts.resolvedAuths) && opts.resolvedAuths.length > 0)
+  )
+  if (!useMulti) {
+    const resolvedAuth = opts.resolvedAuth || resolvePirtenAuthToken(opts)
+    return fetchSingleAccountQuality(resolvedAuth, opts, request, proxy)
+  }
+
+  const authList = Array.isArray(opts.resolvedAuths) && opts.resolvedAuths.length
+    ? opts.resolvedAuths
+    : resolveAllPirtenAuthTokens(opts)
+  const succeeded = []
+  const accounts = []
+  const errors = []
+  for (const accountAuth of authList) {
+    try {
+      const report = await fetchSingleAccountQuality(accountAuth, opts, request, proxy)
+      const tag = (row) => (object(row) ? { ...row, account_source: accountAuth.source || "" } : row)
+      succeeded.push({
+        ...report,
+        recent: report.recent.map(tag),
+        retractable: report.retractable.map(tag),
+        records: report.records.map(tag),
+      })
+      accounts.push({
+        source: accountAuth.source || "",
+        browser: accountAuth.browser || null,
+        profile: accountAuth.profile || null,
+        expiresAt: accountAuth.expiresAt || null,
+        summary: report.summary,
+        recordsCount: report.records.length,
+        pages: report.pages,
+      })
+    } catch (error) {
+      errors.push(error)
+      accounts.push({
+        source: accountAuth.source || "",
+        browser: accountAuth.browser || null,
+        profile: accountAuth.profile || null,
+        expiresAt: accountAuth.expiresAt || null,
+        summary: null,
+        recordsCount: 0,
+        pages: 0,
+        error: String(error?.message || error),
+      })
+    }
+  }
+  if (!succeeded.length) throw errors[0] || new Error("quality API request failed for all accounts")
+
+  const recent = dedupeRecords(succeeded.flatMap((item) => item.recent))
+  const retractable = dedupeRecords(succeeded.flatMap((item) => item.retractable))
+  const records = dedupeRecords(succeeded.flatMap((item) => item.records))
+  const reasonMap = new Map()
+  for (const item of succeeded) {
+    for (const row of Array.isArray(item.reasonCounts) ? item.reasonCounts : []) {
+      const key = String(row?.code || row?.reason_code || row?.label || "")
+      if (!key) continue
+      const prev = reasonMap.get(key)
+      if (!prev) reasonMap.set(key, { ...row })
+      else prev.count = (Number(prev.count) || 0) + (Number(row?.count) || 0)
+    }
+  }
+  return {
+    summary: aggregateSummaries(succeeded),
+    reasonCounts: [...reasonMap.values()],
+    recent,
+    retractable,
+    records,
+    accounts,
+    pages: succeeded.reduce((sum, item) => sum + item.pages, 0),
+    fetchedAt: new Date().toISOString(),
+    auth: {
+      source: accounts.map((a) => a.source).filter(Boolean).join(", "),
+      browser: succeeded.length === 1 ? succeeded[0].auth.browser : null,
+      profile: succeeded.length === 1 ? succeeded[0].auth.profile : null,
+      expiresAt: succeeded.length === 1 ? succeeded[0].auth.expiresAt : null,
+      multiAccount: true,
+      accountCount: authList.length,
     },
   }
 }
@@ -454,6 +850,7 @@ function summarizeRecord(record) {
     adoption: record.adoption || "",
     deadline: record.deadline || "",
     retracted: Boolean(record.retracted),
+    ...(record.account_source ? { accountSource: record.account_source } : {}),
   }
 }
 
@@ -533,11 +930,23 @@ export async function checkRemoteQuality({
   let lastError = ""
   let lastMatch = null
   let resolvedAuth = fetchOptions.resolvedAuth || null
+  let resolvedAuths = Array.isArray(fetchOptions.resolvedAuths) && fetchOptions.resolvedAuths.length
+    ? fetchOptions.resolvedAuths
+    : null
+  const useMulti = !resolvedAuth && (
+    Boolean(fetchOptions.allAccounts)
+    || (Array.isArray(fetchOptions.authTokenFiles) && fetchOptions.authTokenFiles.length > 1)
+    || Boolean(resolvedAuths)
+  )
   let cachedProxy = null
   const loadReport = async () => {
     if (fetchReport) return await fetchReport()
     if (fetchOptions.qualityFile) return await fetchPirtenQuality(fetchOptions, request)
-    if (!resolvedAuth) resolvedAuth = resolvePirtenAuthToken(fetchOptions)
+    if (useMulti) {
+      if (!resolvedAuths) resolvedAuths = resolveAllPirtenAuthTokens({ ...fetchOptions, now: now() })
+    } else if (!resolvedAuth) {
+      resolvedAuth = resolvePirtenAuthToken({ ...fetchOptions, now: now() })
+    }
     if (cachedProxy === null) {
       cachedProxy = String(fetchOptions.proxy ?? "").trim()
       if (!cachedProxy) {
@@ -551,7 +960,7 @@ export async function checkRemoteQuality({
     return await fetchPirtenQuality(
       {
         ...fetchOptions,
-        resolvedAuth,
+        ...(useMulti ? { resolvedAuths } : { resolvedAuth }),
         proxy: cachedProxy,
         proxyResolved: true,
       },
@@ -782,6 +1191,13 @@ export function parseCliArgs(argv) {
     json: false,
     api: DEFAULT_QUALITY_API,
     authTokenFile: "",
+    authTokenFiles: [],
+    browserProfile: "",
+    key: "",
+    pluginOptionsFile: "",
+    mapAccounts: false,
+    days: 14,
+    allAccounts: false,
     browserCreds: true,
     userAgent: "",
     proxy: "",
@@ -812,7 +1228,17 @@ export function parseCliArgs(argv) {
     else if (arg === "--user-turns") opts.userTurns = turnCount(next(), arg)
     else if (arg === "--assistant-turns") opts.assistantTurns = turnCount(next(), arg)
     else if (arg === "--api") opts.api = next()
-    else if (arg === "--auth-token-file" || arg === "--token-file") opts.authTokenFile = resolve(next())
+    else if (arg === "--auth-token-file" || arg === "--token-file") {
+      const file = resolve(next())
+      opts.authTokenFiles.push(file)
+      opts.authTokenFile = opts.authTokenFiles[0]
+    }
+    else if (arg === "--browser-profile") opts.browserProfile = next().trim()
+    else if (arg === "--key") opts.key = next().trim()
+    else if (arg === "--plugin-options-file") opts.pluginOptionsFile = resolve(next())
+    else if (arg === "--map-accounts") opts.mapAccounts = true
+    else if (arg === "--days") opts.days = turnCount(next(), arg)
+    else if (arg === "--all-accounts") opts.allAccounts = true
     else if (arg === "--no-browser-creds") opts.browserCreds = false
     else if (arg === "--user-agent") opts.userAgent = next()
     else if (arg === "--proxy") opts.proxy = next()
@@ -838,7 +1264,13 @@ function printHelp() {
 
 Options:
   --api <url>              Quality API URL (default: ${DEFAULT_QUALITY_API})
-  --auth-token-file <path> Read Pirten auth_token from a file
+  --auth-token-file <path> Read Pirten auth_token from a file (repeatable for multi-account)
+  --browser-profile <name> Select a specific browser profile (e.g. "Profile 1" or "Chrome/Profile 1")
+  --key <suffix>           Resolve browser profile strictly from accountProfiles for this key suffix (e.g. 182b)
+  --plugin-options-file <p> Read accountProfiles from a plugin options JSON or Magpie plugins.json
+  --map-accounts           Correlate Magpie pirten-longrun keys with logged-in browser profiles
+  --days <n>               With --map-accounts, usage lookback days (default: 14)
+  --all-accounts           Query and aggregate all logged-in browser profiles (or multiple token files)
   --no-browser-creds       Do not read free.pirten.com auth_token from local browsers
   --user-agent <ua>        Override User-Agent (default: derived from the matching browser version)
   --proxy <url>            Override proxy (default: env vars or Windows system proxy)
@@ -864,6 +1296,19 @@ function formatReport(report) {
   const lines = [
     `[pirten-quality] source=${report.auth?.source || "unknown"} expires=${report.auth?.expiresAt || "unknown"} records=${report.records?.length || 0}`,
   ]
+  if (Array.isArray(report.accounts) && report.accounts.length > 1) {
+    for (const acc of report.accounts) {
+      if (acc.error) {
+        lines.push(`  [${acc.source || "unknown"}] ERROR: ${acc.error}`)
+      } else {
+        const s = acc.summary
+        const stats = s
+          ? `通过率 ${s.pass_rate_pct ?? "?"}% · 通过 ${s.passed ?? 0}/${s.judged ?? 0} · 失败 ${s.failed ?? 0} · 进行中 ${s.in_progress ?? 0}`
+          : `记录 ${acc.recordsCount}`
+        lines.push(`  [${acc.source || "unknown"}] ${stats} · expires=${acc.expiresAt || "unknown"}`)
+      }
+    }
+  }
   const summary = report.summary
   if (summary) {
     lines.push(
@@ -879,8 +1324,9 @@ function formatReport(report) {
   }
   for (const record of report.records || []) {
     const reason = record.reason_label || record.reason_code || "-"
+    const accountTag = record.account_source ? ` [${record.account_source}]` : ""
     lines.push(
-      `- ${String(record.verdict || "unknown").toUpperCase()} 用户${record.user_turns ?? "?"}轮/助手${record.assistant_turns ?? "?"}轮` +
+      `- ${String(record.verdict || "unknown").toUpperCase()}${accountTag} 用户${record.user_turns ?? "?"}轮/助手${record.assistant_turns ?? "?"}轮` +
       ` 记录=${record.recorded_at || "?"} 判定=${record.judged_at || "?"} 原因=${reason}` +
       (record.adoption ? ` 状态=${record.adoption}` : ""),
     )
@@ -894,14 +1340,60 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
     printHelp()
     return { exitCode: 0 }
   }
+  let browserProfile = opts.browserProfile
+  if (opts.key) {
+    const resolved = resolveProfileForKey(opts.key, {
+      pluginOptionsFile: opts.pluginOptionsFile,
+      env: process.env,
+    })
+    browserProfile = resolved.profile
+  }
   const requestOptions = {
     qualityApi: opts.api,
     qualityFile: opts.qualityFile,
     authTokenFile: opts.authTokenFile,
+    authTokenFiles: opts.authTokenFiles,
+    browserProfile,
+    allAccounts: opts.allAccounts,
     browserCreds: opts.browserCreds,
     userAgent: opts.userAgent,
     proxy: opts.proxy,
     env: process.env,
+  }
+  if (opts.mapAccounts) {
+    const accRes = runMagpieSync(["accounts", "pirten-longrun", "--json"])
+    const accounts = accRes.status === 0 && accRes.stdout ? JSON.parse(accRes.stdout) : []
+    const usageRes = runMagpieSync(["usage", "--provider", "pirten-longrun", "--csv", "--days", String(opts.days || 14)])
+    const usageCsv = usageRes.status === 0 ? String(usageRes.stdout || "") : ""
+    const report = await fetchPirtenQuality({ ...requestOptions, allAccounts: true })
+    const correlation = correlateAccountsFromUsage({
+      accounts,
+      usageCsv,
+      records: report.records,
+    })
+    const configured = loadAccountProfilesOption({ pluginOptionsFile: opts.pluginOptionsFile, env: process.env })
+    const payload = {
+      ...correlation,
+      configuredAccountProfiles: configured,
+      browserAccounts: report.accounts || [],
+    }
+    if (opts.json) {
+      stdout(JSON.stringify(payload, null, 2) + "\n")
+    } else {
+      stdout(`[pirten-quality] --map-accounts configuredKeys=${correlation.mappings.length} browserProfiles=${(report.accounts || []).length} complete=${correlation.complete}\n`)
+      for (const item of correlation.mappings) {
+        const acc = (report.accounts || []).find((a) => a.source === `browser:${item.profile}`)
+        const rate = acc?.summary ? ` 通过率=${acc.summary.pass_rate_pct ?? "?"}% (${acc.summary.passed ?? 0}/${acc.summary.judged ?? 0})` : ""
+        stdout(`- ${item.label} -> ${item.profile || "(未映射)"} [${item.status}] req200=${item.requests200}${rate}\n`)
+      }
+      if (Object.keys(correlation.suggestedAccountProfiles).length) {
+        stdout(`\n建议配置 accountProfiles:\n${JSON.stringify({ strictAccountBinding: true, accountProfiles: correlation.suggestedAccountProfiles }, null, 2)}\n`)
+      }
+      if (correlation.unmappedKeys.length) {
+        stdout(`\n未映射到 Profile 的 key: ${correlation.unmappedKeys.join(", ")}（请先在独立 Chrome Profile 登录 https://free.pirten.com/quality）\n`)
+      }
+    }
+    return { exitCode: correlation.complete ? 0 : 1, result: payload }
   }
   const codexHome = resolve(opts.codexHome || process.env.CODEX_HOME || `${homedir()}/.codex`)
   if (opts.locate) {
@@ -930,11 +1422,11 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
     return { exitCode: result.status === "matched" ? 0 : 1, result }
   }
   if (opts.session) {
-    const hits = scanSlices(codexHome, { clients: ["codex"], session: opts.session })
-    if (hits.length !== 1) {
-      throw new Error(hits.length ? `multiple rollouts found for session ${opts.session}` : `rollout not found for session ${opts.session}`)
+    const files = findCodexSessionFiles(codexHome, opts.session)
+    if (files.length !== 1) {
+      throw new Error(files.length ? `multiple rollouts found for session ${opts.session}` : `rollout not found for session ${opts.session}`)
     }
-    const metrics = inspectSessionRows(parseJsonLines(hits[0].file))
+    const metrics = inspectSessionRows(parseJsonLines(files[0]))
     const finishedAt = metrics.segments.at(-1)?.finishedAt
     if (!Number.isFinite(Date.parse(finishedAt))) {
       throw new Error(`session ${opts.session} has no valid final task_complete timestamp`)
@@ -956,6 +1448,7 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
         `[pirten-quality] session=${opts.session} finishedAt=${finishedAt}`,
         `local: status=${metrics.status} users=${metrics.userTurns} assistants=${metrics.assistantTurns} tools=${metrics.toolCalls}`,
         `remote: ${result.ok ? "PASS" : "FAIL"} status=${result.status} verdict=${result.verdict || "-"} attempts=${result.attempts}` +
+        (record?.accountSource ? ` account=${record.accountSource}` : "") +
         (record ? ` users=${record.userTurns ?? "?"} assistants=${record.assistantTurns ?? "?"} recordedAt=${record.recordedAt || "?"} deltaMs=${result.matchDeltaMs ?? "?"}` : "") +
         (result.reasons?.length ? ` reasons=${result.reasons.join("; ")}` : ""),
       ].join("\n") + "\n")

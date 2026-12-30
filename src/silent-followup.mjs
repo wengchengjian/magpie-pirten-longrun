@@ -4,6 +4,8 @@ import { isSafetyPolicyBlock } from "./continuity.mjs"
 const MAX_TRACKED_SCOPES = 1024
 const MAX_TRACKED_ACCOUNTS = 256
 const MAX_OBSERVED_SSE_BYTES = 256 * 1024
+const MAX_TERMINAL_SSE_BUFFER_CHARS = 2 * 1024 * 1024
+const TERMINAL_SSE_HEAD_RE = /response\.(?:completed|failed|incomplete)|(?:^|\n)event:\s*(?:response\.(?:completed|failed|incomplete)|error)\b/
 const MAX_ASSISTANTS_BEFORE_FOLLOWUP = 98
 const MAX_BUSY_DELAY_MS = 60_000
 const MAX_BUSY_WAIT_MS = 30 * 60_000
@@ -152,8 +154,18 @@ export function observeSseCompletion(response, { onFinish, onStart, onClose }) {
         observedBytes += chunk.byteLength
         if (observedBytes > MAX_OBSERVED_SSE_BYTES) {
           overflowed = true
-          // Keep scanning only a small rolling tail so response.completed at EOF is still seen.
-          if (buffer.length > 32 * 1024) buffer = buffer.slice(-16 * 1024)
+          // Keep terminal events (such as large response.completed payloads) intact across chunks,
+          // while discarding oversized non-terminal event buffers.
+          if (buffer.length > 32 * 1024) {
+            if (!TERMINAL_SSE_HEAD_RE.test(buffer.slice(0, 512))) {
+              buffer = buffer.slice(-16 * 1024)
+            } else if (buffer.length > MAX_TERMINAL_SSE_BUFFER_CHARS) {
+              failed = true
+              completedPayload = null
+              buffer = ""
+              return
+            }
+          }
         }
         buffer += decoder.decode(chunk, { stream: !final })
       } else if (final) {

@@ -108,6 +108,22 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
     qualityRepairEffort: "persistent",
   }), /qualityRepairEffort/)
   assert.throws(() => normalizeOptions({ compactionMode: "remote" }), /compactionMode/)
+  assert.throws(() => normalizeOptions({ redactSecrets: "false" }), /redactSecrets/)
+  assert.equal(normalizeOptions({ redactSecrets: false }).redactSecrets, false)
+  assert.equal(normalizeOptions().strictAccountBinding, true)
+  assert.deepEqual(normalizeOptions().accountProfiles, {})
+  assert.throws(() => normalizeOptions({ strictAccountBinding: "true" }), /strictAccountBinding/)
+  assert.deepEqual(
+    normalizeOptions({
+      accountProfiles: {
+        "API key …182B": "browser:Chrome/Profile 3",
+        "d124": "Chrome/Default",
+      },
+    }).accountProfiles,
+    { "182b": "Chrome/Profile 3", d124: "Chrome/Default" },
+  )
+  assert.throws(() => normalizeOptions({ accountProfiles: { "sk-realkey1234": "Chrome/Default" } }), /never a full sk-/)
+  assert.throws(() => normalizeOptions({ accountProfiles: { "182b": "Chrome/Profile 3", "3552": "chrome/profile 3" } }), /1-to-1/)
 })
 
 test("package.json 的 magpie.options 与代码默认值一致", async () => {
@@ -139,8 +155,15 @@ async function mountSettings(options) {
   const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
   const fields = []
   for (const name of ["compactionMode", "compactionModel", "customModel", "silentFollowupMode",
-    "silentFollowupIdleMs", "silentFollowupMinAssistants", "qualityRepairModel", "qualityRepairEffort"]) {
-    const value = name === "silentFollowupIdleMs" ? 45 : DEFAULT_OPTIONS[name] ?? ""
+    "silentFollowupIdleMs", "silentFollowupMinAssistants", "qualityRepairModel", "qualityRepairEffort",
+    "strictAccountBinding", "accountProfiles"]) {
+    const value = name === "silentFollowupIdleMs"
+      ? 45
+      : name === "strictAccountBinding"
+        ? "true"
+        : name === "accountProfiles"
+          ? ""
+          : DEFAULT_OPTIONS[name] ?? ""
     fields[name] = { name, value: String(value), valueAsNumber: Number(value), reportValidity: () => true }
     fields.push(fields[name])
   }

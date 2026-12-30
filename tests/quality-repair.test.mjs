@@ -940,3 +940,44 @@ test("preflight 拦截残留未配对工具调用的会话，避免触发 Missin
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("干跑 --retry-failed 不会改写状态文件，且 summary 统计 deferred 与 alreadyRemediated", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qr-dryrun-nomutate-"))
+  const sessions = join(dir, "sessions", "2026", "12", "29")
+  const statePath = join(dir, "state.json")
+  await mkdir(sessions, { recursive: true })
+  const sid = "aaaaaaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
+  try {
+    await writeFile(join(sessions, `rollout-2026-12-29T10-00-00-${sid}.jsonl`), jsonl([
+      { timestamp: "2026-12-29T05:00:00.000Z", type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture" } },
+      { timestamp: "2026-12-29T05:00:01.000Z", type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: "2026-12-29T05:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "初始任务" }] } },
+      ...Array.from({ length: 16 }, (_, i) => ({ timestamp: "2026-12-29T05:01:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `reply ${i}` }] } })),
+      { timestamp: "2026-12-29T05:02:00.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } },
+      { timestamp: "2026-12-29T05:05:00.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "已补的追问" }] } },
+    ]))
+    const key = `direct|${sid}|2026-12-29T05:05:00.000Z|2|16`
+    const initialState = {
+      version: 1,
+      records: {
+        [key]: {
+          session_id: sid,
+          outcome: "running",
+          updated_at: "2026-12-29T05:03:00.000Z",
+        },
+      },
+    }
+    const rawState = JSON.stringify(initialState, null, 2) + "\n"
+    await writeFile(statePath, rawState)
+    const res = await run(["--direct", "--session", sid, "--codex-home", dir, "--state", statePath, "--retry-failed"], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(res.summary.partial, 1)
+    assert.equal(res.summary.deferred, 0)
+    assert.equal(res.summary.alreadyRemediated, 0)
+    assert.equal(readFileSync(statePath, "utf8"), rawState)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

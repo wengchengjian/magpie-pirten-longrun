@@ -15,6 +15,7 @@ const CALL_LIMIT = "Pirten: 本会话累计调用已达 100 次上限，请新�
 const TURN_LIMIT = "Pirten: 当前会话已达 100 轮上限，请新开会话继续"
 const CONTEXT_LIMIT = "Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"
 const SENSITIVE_BLOCK = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
+const SENSITIVE_SESSION_BLOCK = "Magpie Pirten 长程 LongRun: 本会话已检测到疑似密钥或登录凭据，后续请求已自动中止；请清理后新开会话继续（账号未受影响）"
 const COMPACT_PROMPT = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\n" +
   "Include:\n- Current progress and key decisions made\n" +
   "- Important context, constraints, or user preferences\n" +
@@ -180,7 +181,7 @@ test("每次 fetch 重新读取 getAuth，旧或非 Codex UA 被替换", async (
       seen.push({ auth: new Headers(init.headers).get("authorization"), ua: new Headers(init.headers).get("user-agent") })
       return Response.json({ ok: version++ })
     }
-    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir, strictAccountBinding: false })
     const loader = await plugin.auth.loader(async () => ({ type: "api", key }))
     await send(loader, [{ role: "user", content: "one" }], { "user-agent": "codex_cli_rs/0.170.9" })
     key = "sk-second"
@@ -212,7 +213,7 @@ test("重试前重新读取最新 API key，并剥离 Cookie/Origin/Sec 等客�
       }
       return Response.json({ status: "completed", output: [] })
     }
-    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir, strictAccountBinding: false })
     const loader = await plugin.auth.loader(async () => ({ type: "api", key }))
     const response = await send(loader, [{ role: "user", content: "hi" }], {
       cookie: "session=abc",
@@ -930,6 +931,134 @@ test("强脱敏后仍被拦截时，省略检查点内的旧工具输出，后�
       assert.ok(!text.includes("old evidence") && !JSON.stringify(body).includes(marker))
       assertToolPairs(text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length).split("\n").map(row => JSON.parse(row).item))
     }
+  })
+})
+
+test("会话级敏感拦截先强脱敏并清理旧工具输出，再有上限地轮换上游会话续跑", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    let frozenAlias = ""
+    globalThis.fetch = async (_url, init) => {
+      const headers = new Headers(init.headers)
+      const body = parseBody(init)
+      seen.push({ headers, body })
+      const currentAlias = headers.get("session-id")
+      if (!frozenAlias) frozenAlias = currentAlias
+      if (currentAlias === frozenAlias) return jsonError(SENSITIVE_SESSION_BLOCK)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const opaqueToken = "opaque" + "SessionToken" + "abcdef" + "1234567890"
+    const input = [
+      { role: "user", content: "inspect config" },
+      { type: "function_call", name: "read", arguments: "{}", call_id: "old" },
+      { type: "function_call_output", output: "old sensitive evidence", call_id: "old" },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "continue with " + opaqueToken },
+    ]
+    const response = await send(loader, input, {
+      "session-id": "session-frozen-recovery",
+      "x-codex-turn-state": "stale-turn-state",
+    })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 2)
+    assert.notEqual(seen[0].headers.get("session-id"), seen[1].headers.get("session-id"))
+    assert.equal(seen[1].headers.get("x-codex-turn-state"), null)
+    assert.equal(JSON.stringify(seen[0].body).includes(opaqueToken), true)
+    assert.equal(JSON.stringify(seen[1].body).includes(opaqueToken), false)
+    assert.doesNotMatch(JSON.stringify(seen[1].body), /old sensitive evidence/)
+    assert.match(seen[1].body.input[2].output, /omitted/)
+    assertToolPairs(seen[1].body.input)
+
+    const followup = await send(loader, [...input, { role: "assistant", content: "next" }, { role: "user", content: "ok" }], {
+      "session-id": "session-frozen-recovery",
+    })
+    assert.equal(followup.status, 200)
+    assert.equal(seen.length, 3)
+    assert.equal(seen[2].headers.get("session-id"), seen[1].headers.get("session-id"))
+    assert.doesNotMatch(JSON.stringify(seen[2].body), /old sensitive evidence/)
+    assert.equal(JSON.stringify(seen[2].body).includes(opaqueToken), false)
+  })
+})
+
+test("已有会话遭会话级敏感冻结时，干净的后续请求也能轮换新会话恢复", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    let frozenAlias = ""
+    globalThis.fetch = async (_url, init) => {
+      const headers = new Headers(init.headers)
+      seen.push({ headers, body: parseBody(init) })
+      if (seen.length === 1) {
+        frozenAlias = headers.get("session-id")
+        return Response.json({ status: "completed", output: [] })
+      }
+      if (headers.get("session-id") === frozenAlias) return jsonError(SENSITIVE_SESSION_BLOCK)
+      return Response.json({ status: "completed", output: [] })
+    }
+    assert.equal((await send(loader, "first turn", { "session-id": "reused-frozen" })).status, 200)
+    const second = await send(loader, "clean retry", { "session-id": "reused-frozen" })
+    assert.equal(second.status, 200)
+    assert.equal(seen.length, 3)
+    assert.equal(seen[1].headers.get("session-id"), frozenAlias)
+    assert.notEqual(seen[2].headers.get("session-id"), frozenAlias)
+  })
+})
+
+test("会话级敏感拦截轮换严格受限：新会话无变化不盲换，持续拦截最多轮换 1 次并返回诊断", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push({ headers: new Headers(init.headers), body: parseBody(init) })
+      return jsonError(SENSITIVE_SESSION_BLOCK)
+    }
+
+    const plain = await send(loader, "hello", { "session-id": "brand-new-plain" })
+    assert.equal(plain.status, 400)
+    const plainPayload = await plain.json()
+    assert.equal(plainPayload.error.code, "invalid_request")
+    assert.match(plainPayload.error.message, /sensitive_blocked.*会话级敏感拦截.*账号未受影响/)
+    assert.match(plainPayload.error.message, /未命中.*误判/)
+    assert.doesNotMatch(plainPayload.error.message, /轮换上游会话重试 1 次/)
+    assert.equal(seen.length, 1)
+
+    const secret = "sk-" + "examplevalue"
+    const opaque = "opaque" + "xyz".repeat(8)
+    const capped = await send(loader, [{ role: "user", content: "check " + secret + " " + opaque }], {
+      "session-id": "brand-new-opaque",
+    })
+    assert.equal(capped.status, 400)
+    const cappedPayload = await capped.json()
+    assert.equal(cappedPayload.error.code, "invalid_request")
+    assert.match(cappedPayload.error.message, /sensitive_blocked.*会话级敏感拦截.*账号未受影响/)
+    assert.match(cappedPayload.error.message, /轮换上游会话重试 1 次/)
+    assert.match(cappedPayload.error.message, /input\[0\]\.content KEY\(15\)/)
+    assert.match(cappedPayload.error.message, /input\[0\]\.content OPAQUE\(30\)/)
+    assert.doesNotMatch(cappedPayload.error.message, /examplevalue|opaquexyz/)
+    assert.equal(seen.length, 3)
+    assert.notEqual(seen[1].headers.get("session-id"), seen[2].headers.get("session-id"))
+  })
+})
+
+test("SSE 错误事件中的会话级敏感拦截同样触发强脱敏并轮换会话", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      const headers = new Headers(init.headers)
+      seen.push({ headers, body: parseBody(init) })
+      if (seen.length === 1) {
+        const sse = `event: response.failed\ndata: ${JSON.stringify({
+          type: "response.failed",
+          response: { error: { type: "invalid_request_error", message: SENSITIVE_SESSION_BLOCK } },
+        })}\n\n`
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+      }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const opaque = "opaque" + "StreamSecret" + "1234567890"
+    const response = await send(loader, [{ role: "user", content: "check " + opaque }], { "session-id": "sse-session-frozen" })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 2)
+    assert.notEqual(seen[0].headers.get("session-id"), seen[1].headers.get("session-id"))
+    assert.equal(JSON.stringify(seen[1].body).includes(opaque), false)
   })
 })
 
@@ -1815,7 +1944,7 @@ test("正常请求只读取一次 getAuth，重试前再读取一次最新 key",
     assert.equal(retried.status, 200)
     assert.equal(authCalls, 2)
     assert.deepEqual(seenAuth, ["Bearer sk-key-1", "Bearer sk-key-2"])
-  })
+  }, { strictAccountBinding: false })
 })
 
 test("首字前读流异常转为统一 503，已输出后的断流不重放", async () => {
@@ -2688,5 +2817,125 @@ test("本地压缩摘要保留带图片消息中的文本", async () => {
     assert.match(text, /LAST_REPLY/)
     assert.equal(calls, 0)
   }, { compactionMode: "local" })
+})
+
+test("多 key 未配置 accountProfiles 时绝不路由并返回 400 配置提示", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-strict-unmapped-"))
+  const originalFetch = globalThis.fetch
+  try {
+    let upstreamCalls = 0
+    globalThis.fetch = async () => {
+      upstreamCalls++
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    const loaderA = await plugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
+    const loaderB = await plugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+
+    const resA = await send(loaderA, [{ role: "user", content: "hi" }], { "session-id": "s-unmapped-a" })
+    const resB = await send(loaderB, [{ role: "user", content: "hi" }], { "session-id": "s-unmapped-b" })
+    assert.equal(resA.status, 400)
+    assert.equal(resB.status, 400)
+    assert.equal(upstreamCalls, 0)
+    const bodyA = await resA.json()
+    assert.equal(bodyA.error.code, "invalid_request")
+    assert.match(bodyA.error.message, /尚未映射浏览器 Profile/)
+    assert.match(bodyA.error.message, /accountProfiles/)
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("多 key 映射的 Profile 缺失、过期或撞同一网页账号时绝不路由；完整 1 对 1 映射放行且会话严格绑定原 key", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-strict-binding-"))
+  const originalFetch = globalThis.fetch
+  try {
+    let upstreamCalls = 0
+    globalThis.fetch = async () => {
+      upstreamCalls++
+      return Response.json({ status: "completed", output: [] })
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    // 1. Missing or expired profile login blocks routing
+    const pluginMissing = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      accountProfiles: {
+        "1111": "Chrome/Profile 1",
+        "2222": "Chrome/Profile 2",
+      },
+      verifyBrowserProfileAuth: (profile) => (
+        profile === "Chrome/Profile 1"
+          ? null
+          : { token: "jwt-expired", expired: true, exp: nowSec - 60, expiresAt: "2026-12-29T00:00:00.000Z" }
+      ),
+    })
+    const mA = await pluginMissing.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
+    const mB = await pluginMissing.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+    const rMissing = await send(mA, [{ role: "user", content: "hi" }], { "x-magpie-session": "s-missing", "session-id": "s-missing" })
+    const rExpired = await send(mB, [{ role: "user", content: "hi" }], { "x-magpie-session": "s-expired", "session-id": "s-expired" })
+    assert.equal(rMissing.status, 400)
+    assert.match((await rMissing.json()).error.message, /未找到/)
+    assert.equal(rExpired.status, 400)
+    assert.match((await rExpired.json()).error.message, /已过期/)
+    assert.equal(upstreamCalls, 0)
+
+    // 2. Two keys resolving to the same web account token are blocked
+    const pluginDupWeb = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      accountProfiles: {
+        "1111": "Chrome/Profile 1",
+        "2222": "Chrome/Profile 2",
+      },
+      verifyBrowserProfileAuth: () => ({ token: "same-web-jwt", expired: false, exp: nowSec + 3600 }),
+    })
+    const dA = await pluginDupWeb.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
+    const dB = await pluginDupWeb.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+    assert.equal((await send(dA, [{ role: "user", content: "hi" }], { "x-magpie-session": "s-dup-1", "session-id": "s-dup-1" })).status, 200)
+    const rDup = await send(dB, [{ role: "user", content: "hi" }], { "x-magpie-session": "s-dup-2", "session-id": "s-dup-2" })
+    assert.equal(rDup.status, 400)
+    assert.match((await rDup.json()).error.message, /同一个 Pirten 网页登录态/)
+    assert.equal(upstreamCalls, 1)
+
+    // 3. Valid distinct 1-to-1 profiles route cleanly, and sessions CANNOT cross from Key A to Key B (even after restart)
+    const validOpts = {
+      stateDir: dir,
+      accountProfiles: {
+        "1111": "Chrome/Profile 1",
+        "2222": "Chrome/Profile 2",
+      },
+      verifyBrowserProfileAuth: (profile) => ({
+        token: `distinct-jwt-${profile}`,
+        expired: false,
+        exp: nowSec + 3600,
+      }),
+    }
+    const pluginOk = await MagpiePirtenLongRunPlugin({}, validOpts)
+    const okA = await pluginOk.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
+    const okB = await pluginOk.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+    assert.equal((await send(okA, [{ role: "user", content: "start task" }], { "x-magpie-session": "bound-sess-1", "session-id": "bound-sess-1" })).status, 200)
+    assert.equal((await send(okB, [{ role: "user", content: "other task" }], { "x-magpie-session": "bound-sess-2", "session-id": "bound-sess-2" })).status, 200)
+    assert.equal(upstreamCalls, 3)
+
+    // Attempt to fail over bound-sess-1 to Key B -> strictly blocked with 400!
+    const cross = await send(okB, [{ role: "user", content: "continue task" }], { "x-magpie-session": "bound-sess-1", "session-id": "bound-sess-1" })
+    assert.equal(cross.status, 400)
+    const crossBody = await cross.json()
+    assert.equal(crossBody.error.code, "invalid_request")
+    assert.match(crossBody.error.message, /已绑定到账号/)
+    assert.match(crossBody.error.message, /拒绝跨 key 路由/)
+    assert.equal(upstreamCalls, 3)
+
+    // Binding persists across plugin restart via sessions.json
+    const restarted = await MagpiePirtenLongRunPlugin({}, validOpts)
+    const restartedB = await restarted.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+    const crossAfterRestart = await send(restartedB, [{ role: "user", content: "after restart" }], { "x-magpie-session": "bound-sess-1", "session-id": "bound-sess-1" })
+    assert.equal(crossAfterRestart.status, 400)
+    assert.equal(upstreamCalls, 3)
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 

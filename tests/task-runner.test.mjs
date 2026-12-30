@@ -3437,4 +3437,20 @@ test("CLI 支持 GitHub 发现与默认开启会话质量校验", () => {
   assert.equal(parseCliArgs(["--github-quality-time-budget-ms", "5000"]).githubQualityTimeBudgetMs, 5000)
   assert.throws(() => parseCliArgs(["--remote-quality-timeout-ms", "-1"]), /non-negative integer/)
   assert.throws(() => parseCliArgs(["--github-quality-time-budget-ms", "999"]), /at least 1000/)
+  assert.throws(() => parseCliArgs(["--limit", "abc"]), /positive integer/)
+  assert.throws(() => parseCliArgs(["--github-min-stars", "nope"]), /non-negative integer/)
+  assert.throws(() => parseCliArgs(["--github-updated-days", "-5"]), /non-negative integer/)
+  assert.throws(() => parseCliArgs(["--github-max-size-kb", "NaN"]), /non-negative integer/)
+  assert.throws(() => parseCliArgs(["--github-per-keyword", "0"]), /positive integer/)
+  assert.throws(() => parseCliArgs(["--max-depth", "-1"]), /non-negative integer/)
+
+  const multiCli = parseCliArgs([
+    "--all-accounts",
+    "--browser-profile", "Profile 2",
+    "--auth-token-file", "t1.txt",
+    "--auth-token-file", "t2.txt",
+  ])
+  assert.equal(multiCli.allAccounts, true)
+  assert.equal(multiCli.browserProfile, "Profile 2")
+  assert.deepEqual(multiCli.authTokenFiles, ["t1.txt", "t2.txt"])
 })

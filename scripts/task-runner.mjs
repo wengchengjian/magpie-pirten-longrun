@@ -7,6 +7,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -26,8 +27,8 @@ import { DEFAULT_OPTIONS } from "../src/options.mjs"
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
 import { isSafetyPolicyBlock } from "../src/continuity.mjs"
 import { proxyEnvFor, resolveProxyEnv } from "../src/proxy.mjs"
-import { checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, parseFinishedAtMs, resolvePirtenAuthToken } from "./pirten-quality.mjs"
-import { inspectSessionRows, parseJsonLines, REGRESSION_OUTPUT, RESUME_FIX, scanSlices } from "./quality-slices.mjs"
+import { checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, parseFinishedAtMs, resolveAllPirtenAuthTokens, resolvePirtenAuthToken, resolveProfileForKey } from "./pirten-quality.mjs"
+import { findCodexSessionFiles, inspectCodexSessionFile, inspectSessionRows, REGRESSION_OUTPUT, RESUME_FIX } from "./quality-slices.mjs"
 
 export { resolveProxyEnv } from "../src/proxy.mjs"
 
@@ -154,6 +155,37 @@ export function buildGithubCurlRequest(url, { headers = {}, proxy = null, timeou
   }
 }
 
+const MAX_CAPTURED_STREAM_BYTES = 16 * 1024 * 1024
+
+function createBoundedBufferCollector(limitBytes = MAX_CAPTURED_STREAM_BYTES) {
+  const chunks = []
+  let totalBytes = 0
+  let truncated = false
+  return {
+    push(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      if (!buf.length) return
+      chunks.push(buf)
+      totalBytes += buf.length
+      while (totalBytes > limitBytes && chunks.length > 1) {
+        const dropped = chunks.shift()
+        totalBytes -= dropped.length
+        truncated = true
+      }
+      if (totalBytes > limitBytes && chunks.length === 1) {
+        chunks[0] = chunks[0].subarray(chunks[0].length - limitBytes)
+        totalBytes = chunks[0].length
+        truncated = true
+      }
+    },
+    toString() {
+      if (!chunks.length) return ""
+      const text = Buffer.concat(chunks).toString("utf8")
+      return truncated ? `...[output truncated to last ${Math.round(limitBytes / (1024 * 1024))}MB]...\n${text}` : text
+    },
+  }
+}
+
 async function systemCurlRequest(url, { headers = {}, proxy = null, timeoutMs = 30_000 } = {}) {
   const { args, stdin } = buildGithubCurlRequest(url, { headers, proxy, timeoutMs })
   const result = await new Promise((resolvePromise) => {
@@ -161,8 +193,8 @@ async function systemCurlRequest(url, { headers = {}, proxy = null, timeoutMs = 
       stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"],
       windowsHide: true,
     })
-    let stdout = ""
-    let stderr = ""
+    const stdoutBuf = createBoundedBufferCollector()
+    const stderrBuf = createBoundedBufferCollector()
     let settled = false
     let timer = null
     const finish = (value) => {
@@ -175,13 +207,14 @@ async function systemCurlRequest(url, { headers = {}, proxy = null, timeoutMs = 
       try { child.kill("SIGTERM") } catch {}
       const killTimer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} }, 1_000)
       killTimer.unref?.()
-      finish({ stdout, stderr: `${stderr}\ncurl timeout after ${timeoutMs}ms`.trim(), status: null })
+      const stderr = stderrBuf.toString()
+      finish({ stdout: stdoutBuf.toString(), stderr: `${stderr}\ncurl timeout after ${timeoutMs}ms`.trim(), status: null })
     }, timeoutMs)
     timer.unref?.()
-    child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8") })
-    child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8") })
-    child.on("error", (error) => finish({ stdout, stderr: `${stderr}\n${error.message}`, status: null }))
-    child.on("close", (status) => finish({ stdout, stderr, status }))
+    child.stdout.on("data", (chunk) => { stdoutBuf.push(chunk) })
+    child.stderr.on("data", (chunk) => { stderrBuf.push(chunk) })
+    child.on("error", (error) => finish({ stdout: stdoutBuf.toString(), stderr: `${stderrBuf.toString()}\n${error.message}`, status: null }))
+    child.on("close", (status) => finish({ stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), status }))
     if (stdin) {
       child.stdin.on("error", () => {})
       child.stdin.end(stdin)
@@ -523,12 +556,26 @@ export function resolveWindowsCmdShim(cmdPath) {
   return { bin: process.execPath, prefixArgs: [scriptPath], nodePath }
 }
 
+const WINDOWS_EXECUTABLE_CACHE = new Map()
+
+function quoteWindowsCmdArg(value) {
+  const text = String(value ?? "")
+  if (!text) return '""'
+  if (!/[\s"&|<>()^%!;,]/.test(text)) return text
+  return `"${text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`
+}
+
 export function resolveExecutable(bin) {
-  if (process.platform !== "win32") return { bin, prefixArgs: [], shell: false, nodePath: "" }
+  if (process.platform !== "win32") return { bin, prefixArgs: [], shell: false, cmdFallback: false, nodePath: "" }
   const raw = String(bin || "").trim()
-  if (!raw) return { bin: raw, prefixArgs: [], shell: false, nodePath: "" }
+  if (!raw) return { bin: raw, prefixArgs: [], shell: false, cmdFallback: false, nodePath: "" }
+  const isBareCommand = !/[\\/]/.test(raw) && !/\.(?:exe|cmd|bat|com)$/i.test(raw)
+  const cacheKey = isBareCommand ? `${raw}\0${process.env.PATH || ""}` : ""
+  if (cacheKey && WINDOWS_EXECUTABLE_CACHE.has(cacheKey)) {
+    return WINDOWS_EXECUTABLE_CACHE.get(cacheKey)
+  }
   const candidates = []
-  if (/[\\/]/.test(raw) || /\.(?:exe|cmd|bat|com)$/i.test(raw)) {
+  if (!isBareCommand) {
     candidates.push(raw)
     if (!/\.[a-z0-9]+$/i.test(raw)) candidates.push(`${raw}.exe`, `${raw}.cmd`, `${raw}.bat`)
   } else {
@@ -537,15 +584,21 @@ export function resolveExecutable(bin) {
       candidates.push(...found.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))
     }
   }
+  let resolved = { bin: raw, prefixArgs: [], shell: false, cmdFallback: false, nodePath: "" }
   const exe = candidates.find((p) => /\.exe$/i.test(p) && existsSync(p))
-  if (exe) return { bin: exe, prefixArgs: [], shell: false, nodePath: "" }
-  const cmd = candidates.find((p) => /\.(?:cmd|bat)$/i.test(p) && existsSync(p))
-  if (cmd) {
-    const shim = resolveWindowsCmdShim(cmd)
-    if (shim) return { bin: shim.bin, prefixArgs: shim.prefixArgs, shell: false, nodePath: shim.nodePath }
-    return { bin: cmd, prefixArgs: [], shell: true, nodePath: "" }
+  if (exe) {
+    resolved = { bin: exe, prefixArgs: [], shell: false, cmdFallback: false, nodePath: "" }
+  } else {
+    const cmd = candidates.find((p) => /\.(?:cmd|bat)$/i.test(p) && existsSync(p))
+    if (cmd) {
+      const shim = resolveWindowsCmdShim(cmd)
+      resolved = shim
+        ? { bin: shim.bin, prefixArgs: shim.prefixArgs, shell: false, cmdFallback: false, nodePath: shim.nodePath }
+        : { bin: cmd, prefixArgs: [], shell: false, cmdFallback: true, nodePath: "" }
+    }
   }
-  return { bin: raw, prefixArgs: [], shell: false, nodePath: "" }
+  if (cacheKey && resolved.bin !== raw) WINDOWS_EXECUTABLE_CACHE.set(cacheKey, resolved)
+  return resolved
 }
 
 export function runProcessAsync(bin, args, { cwd, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, windowsVerbatimArguments = false } = {}) {
@@ -554,8 +607,8 @@ export function runProcessAsync(bin, args, { cwd, env = process.env, timeoutMs =
     const childEnv = resolved.nodePath
       ? { ...env, NODE_PATH: resolved.nodePath }
       : env
-    let stdout = ""
-    let stderr = ""
+    const stdoutBuf = createBoundedBufferCollector()
+    const stderrBuf = createBoundedBufferCollector()
     let timedOut = false
     let settled = false
     let killTimer = null
@@ -570,8 +623,18 @@ export function runProcessAsync(bin, args, { cwd, env = process.env, timeoutMs =
     }
 
     const terminate = () => {
+      if (process.platform === "win32" && child?.pid) {
+        try {
+          const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          })
+          killer.on("error", () => {})
+          killer.unref?.()
+        } catch {}
+      }
       try { child.kill("SIGTERM") } catch {}
-      exitTimer = setTimeout(() => finish({ status: null, signal: "SIGTERM", stdout, stderr, error: null, timedOut: true }), 15_000)
+      exitTimer = setTimeout(() => finish({ status: null, signal: "SIGTERM", stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), error: null, timedOut: true }), 15_000)
       exitTimer.unref?.()
       killTimer = setTimeout(() => {
         try { child.kill("SIGKILL") } catch {}
@@ -582,12 +645,16 @@ export function runProcessAsync(bin, args, { cwd, env = process.env, timeoutMs =
     let timer
     let child
     try {
-      child = spawn(resolved.bin, [...resolved.prefixArgs, ...args], {
+      const spawnBin = resolved.cmdFallback ? (process.env.ComSpec || "cmd.exe") : resolved.bin
+      const spawnArgs = resolved.cmdFallback
+        ? ["/d", "/s", "/c", `"${[resolved.bin, ...resolved.prefixArgs, ...args].map(quoteWindowsCmdArg).join(" ")}"`]
+        : [...resolved.prefixArgs, ...args]
+      child = spawn(spawnBin, spawnArgs, {
         cwd,
         env: proxyEnvFor(sanitizedCodexEnv(childEnv)),
         stdio: ["ignore", "pipe", "pipe"],
-        windowsVerbatimArguments,
-        ...(resolved.shell ? { shell: true } : {}),
+        windowsHide: true,
+        windowsVerbatimArguments: windowsVerbatimArguments || resolved.cmdFallback,
       })
     } catch (error) {
       finish({ status: null, stdout: "", stderr: String(error?.message || error), error, timedOut: false })
@@ -602,13 +669,13 @@ export function runProcessAsync(bin, args, { cwd, env = process.env, timeoutMs =
       : null
     timer?.unref?.()
 
-    child.stdout?.on("data", (chunk) => { stdout += chunk.toString("utf8") })
-    child.stderr?.on("data", (chunk) => { stderr += chunk.toString("utf8") })
-    child.on("error", (error) => finish({ status: null, stdout, stderr: `${stderr}\n${error.message}`.trim(), error, timedOut }))
+    child.stdout?.on("data", (chunk) => { stdoutBuf.push(chunk) })
+    child.stderr?.on("data", (chunk) => { stderrBuf.push(chunk) })
+    child.on("error", (error) => finish({ status: null, stdout: stdoutBuf.toString(), stderr: `${stderrBuf.toString()}\n${error.message}`.trim(), error, timedOut }))
     child.on("exit", (code, signal) => {
-      if (timedOut) finish({ status: code, signal, stdout, stderr, error: null, timedOut: true })
+      if (timedOut) finish({ status: code, signal, stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), error: null, timedOut: true })
     })
-    child.on("close", (code) => finish({ status: code, stdout, stderr, error: null, timedOut }))
+    child.on("close", (code) => finish({ status: code, stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), error: null, timedOut }))
   })
 }
 
@@ -832,10 +899,24 @@ function checkGoTests(cwd, stage, output, tests) {
   if (!ran.length) throw new Error("verifyCmd " + stage + " matched no Go tests")
 }
 
-function changeDigest(cwd, files) {
+function changeDigest(cwd, files, gitBin = "git") {
+  const top = runGitSync(cwd, ["rev-parse", "--show-toplevel"], gitBin)
+  const root = top.status === 0 && String(top.stdout || "").trim()
+    ? resolve(cwd, String(top.stdout).trim())
+    : cwd
   const hash = createHash("sha256")
   for (const file of files) {
-    hash.update(file).update("\0").update(readFileSync(join(cwd, file))).update("\0")
+    hash.update(file).update("\0")
+    const full = join(root, file)
+    let info = null
+    try { info = lstatSync(full) } catch {}
+    if (!info) {
+      hash.update("deleted\0")
+    } else if (info.isDirectory()) {
+      hash.update("dir\0")
+    } else {
+      hash.update(readFileSync(full)).update("\0")
+    }
   }
   return hash.digest("hex")
 }
@@ -1397,15 +1478,15 @@ export function inspectTaskSession(sessionId, {
     reasons: [],
   }
   if (!sessionId) return { ...base, reasons: ["missing session id"] }
-  const hits = scanSlices(codexHome, { clients: ["codex"], session: sessionId })
-  if (hits.length !== 1) {
+  const files = findCodexSessionFiles(codexHome, sessionId)
+  if (files.length !== 1) {
     return {
       ...base,
-      reasons: [hits.length === 0 ? `rollout not found for session ${sessionId}` : `multiple rollouts found for session ${sessionId}`],
+      reasons: [files.length === 0 ? `rollout not found for session ${sessionId}` : `multiple rollouts found for session ${sessionId}`],
     }
   }
-  const hit = hits[0]
-  const rows = parseJsonLines(hit.file)
+  const hit = inspectCodexSessionFile(files[0])
+  const rows = hit.rows
   const metrics = inspectSessionRows(rows)
   const { meaningfulUserTurns, recoveredSegments, incompleteSegments, status } = metrics
   const reasons = []
@@ -2555,11 +2636,13 @@ async function runTasksUnlocked({
       }
 
       if (record.status !== "failed") {
-        const finishedMs = Date.now()
+        const workFinishedMs = Number.isFinite(Date.parse(record.workFinishedAt))
+          ? Date.parse(record.workFinishedAt)
+          : Date.now()
         record.status = "done"
         record.error = null
-        record.finishedAt = new Date(finishedMs).toISOString()
-        record.durationMs = finishedMs - startMs
+        record.finishedAt = new Date(workFinishedMs).toISOString()
+        record.durationMs = Math.max(0, workFinishedMs - startMs)
         done++
         onLog(`[task-runner] ${task.id} DONE (${(record.durationMs / 1000).toFixed(1)}s, session=${record.sessionId || "unknown"})`)
       }
@@ -2630,13 +2713,19 @@ async function runTasksUnlocked({
 export function createRemoteQualityInspector({
   env = process.env,
   authTokenFile = "",
+  authTokenFiles = [],
+  browserProfile = "",
+  allAccounts = false,
   timeoutMs = DEFAULT_REMOTE_QUALITY_TIMEOUT_MS,
   now = Date.now,
   resolveAuth = resolvePirtenAuthToken,
+  resolveAllAuth = resolveAllPirtenAuthTokens,
   check = checkRemoteQuality,
   onLog = () => {},
 } = {}) {
   let cachedAuth = null
+  let cachedAuths = null
+  const useMulti = Boolean(allAccounts || (Array.isArray(authTokenFiles) && authTokenFiles.length > 1))
   const authUsable = (auth) => Boolean(auth?.token) && (!auth.exp || auth.exp * 1000 > now() + 5_000)
   return async ({ sessionId, task, quality, deadlineMs }) => {
     if (!isPirtenModelRef(task?.model)) {
@@ -2675,10 +2764,20 @@ export function createRemoteQualityInspector({
         ? `invalid session completion time: ${finishedAt}`
         : "session completion time unavailable for remote quality match")
     }
-    if (!authUsable(cachedAuth)) {
+    if (useMulti) {
+      if (!Array.isArray(cachedAuths) || !cachedAuths.length || cachedAuths.some((item) => !authUsable(item))) {
+        cachedAuths = null
+        try {
+          cachedAuths = resolveAllAuth({ authTokenFile, authTokenFiles, browserProfile, allAccounts, env, now: now() })
+          onLog(`[task-runner] remote Pirten quality auth (${cachedAuths.length} account(s)): ${cachedAuths.map((a) => a.source).join(", ")}`)
+        } catch (error) {
+          return failure("error", String(error?.message || error))
+        }
+      }
+    } else if (!authUsable(cachedAuth)) {
       cachedAuth = null
       try {
-        cachedAuth = resolveAuth({ authTokenFile, env })
+        cachedAuth = resolveAuth({ authTokenFile, ...(browserProfile ? { browserProfile } : {}), env })
         onLog(`[task-runner] remote Pirten quality auth: ${cachedAuth.source} (expires ${cachedAuth.expiresAt || "unknown"})`)
       } catch (error) {
         return failure("error", String(error?.message || error))
@@ -2690,12 +2789,14 @@ export function createRemoteQualityInspector({
       model: task.model,
       timeoutMs,
       deadlineMs,
-      resolvedAuth: cachedAuth,
+      ...(useMulti ? { resolvedAuths: cachedAuths, allAccounts, authTokenFiles } : { resolvedAuth: cachedAuth }),
       authTokenFile,
+      ...(browserProfile ? { browserProfile } : {}),
       env,
     })
     if (!result?.ok && /authentication|unauthorized|expired|\b401\b|\b403\b|no Pirten auth_token/i.test((result?.reasons || []).join(" "))) {
       cachedAuth = null
+      cachedAuths = null
     }
     return result
   }
@@ -2747,6 +2848,11 @@ export function parseCliArgs(argv) {
     minSessionToolCalls: 1,
     remoteQualityTimeoutMs: DEFAULT_REMOTE_QUALITY_TIMEOUT_MS,
     authTokenFile: null,
+    authTokenFiles: [],
+    browserProfile: "",
+    accountKey: "",
+    pluginOptionsFile: "",
+    allAccounts: false,
     json: false,
     help: false,
   }
@@ -2771,13 +2877,13 @@ export function parseCliArgs(argv) {
     else if (arg === "--github-search") opts.githubSearch = true
     else if (arg === "--github-keywords") opts.githubKeywords = next().split(",").map((s) => s.trim()).filter(Boolean)
     else if (arg === "--github-keyword-preset") opts.githubKeywordPreset = next().trim()
-    else if (arg === "--github-min-stars") opts.githubMinStars = Number(next())
-    else if (arg === "--github-updated-days") opts.githubUpdatedDays = Number(next())
+    else if (arg === "--github-min-stars") opts.githubMinStars = nextInteger(0)
+    else if (arg === "--github-updated-days") opts.githubUpdatedDays = nextInteger(0)
     else if (arg === "--github-language") opts.githubLanguage = next().trim()
-    else if (arg === "--github-max-size-kb") opts.githubMaxSizeKb = Number(next())
+    else if (arg === "--github-max-size-kb") opts.githubMaxSizeKb = nextInteger(0)
     else if (arg === "--github-workdir") opts.githubWorkdir = next()
     else if (arg === "--allow-github-verify-cmd") opts.allowGithubVerify = true
-    else if (arg === "--github-per-keyword") opts.githubPerKeyword = Number(next())
+    else if (arg === "--github-per-keyword") opts.githubPerKeyword = nextInteger(1)
     else if (arg === "--github-min-assistants") opts.githubMinAssistants = nextInteger(DEFAULT_GITHUB_MIN_ASSISTANTS)
     else if (arg === "--github-max-assistants") opts.githubMaxAssistants = nextInteger()
     else if (arg === "--github-max-continuations") opts.githubMaxContinuations = nextInteger()
@@ -2785,8 +2891,8 @@ export function parseCliArgs(argv) {
     else if (arg === "--preset") opts.preset = next().trim()
     else if (arg === "--exclude") opts.exclude.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
     else if (arg === "--clean-only") opts.cleanOnly = true
-    else if (arg === "--max-depth") opts.maxDepth = Number(next())
-    else if (arg === "--limit") opts.limit = Number(next())
+    else if (arg === "--max-depth") opts.maxDepth = nextInteger(0)
+    else if (arg === "--limit") opts.limit = nextInteger(1)
     else if (arg === "--out") opts.out = next()
     else if (arg === "--init-sample") opts.initSample = next()
     else if (arg === "--state") opts.state = next()
@@ -2810,7 +2916,15 @@ export function parseCliArgs(argv) {
     else if (arg === "--no-verify-session") opts.verifySession = false
     else if (arg === "--min-session-tool-calls") opts.minSessionToolCalls = nextInteger()
     else if (arg === "--remote-quality-timeout-ms") opts.remoteQualityTimeoutMs = nextInteger()
-    else if (arg === "--auth-token-file") opts.authTokenFile = next()
+    else if (arg === "--auth-token-file") {
+      const file = next()
+      opts.authTokenFiles.push(file)
+      opts.authTokenFile = opts.authTokenFiles[0]
+    }
+    else if (arg === "--browser-profile") opts.browserProfile = next().trim()
+    else if (arg === "--key") opts.accountKey = next().trim()
+    else if (arg === "--plugin-options-file") opts.pluginOptionsFile = resolve(next())
+    else if (arg === "--all-accounts") opts.allAccounts = true
     else if (arg === "--json") opts.json = true
     else throw new Error(`Unknown option: ${arg}`)
   }
@@ -2958,8 +3072,14 @@ async function main() {
       cleanOnly: opts.cleanOnly,
     })
     const scanLedgerFile = resolve(opts.repoLedger || defaultRepoLedgerFile(scanRoot))
+    const scanRunFiles = resolveDefaultRunFiles(baseDir, runIdentity)
+    const scanStateKey = normalizeCwdKey(resolve(opts.state || scanRunFiles.stateFile))
     const usedRepos = loadRepoLedger(scanLedgerFile).repos
-    const freshRepos = repos.filter((repo) => !usedRepos[resolveRepoIdentity({ cwd: repo.cwd })])
+    const freshRepos = repos.filter((repo) => {
+      const entry = usedRepos[resolveRepoIdentity({ cwd: repo.cwd })]
+      if (!entry) return true
+      return Boolean(opts.retryFailed && entry.status !== "done" && entry.stateKey === scanStateKey)
+    })
     tasks = buildPresetTasks(freshRepos, { preset: opts.preset, cliDefaults })
     if (opts.preset === "engineering" && !tasks.length) throw new Error("No repositories with a detected test command")
     if (Number.isSafeInteger(opts.limit) && opts.limit > 0) {
@@ -3011,7 +3131,13 @@ async function main() {
       throw new Error("GitHub search returned no eligible repositories; adjust keywords or filters")
     }
     const usedRepos = loadRepoLedger(githubLedgerFile).repos
-    const fresh = found.filter((repo) => !usedRepos[normalizeRepoIdentity(repo.repoUrl)])
+    const githubRunFiles = resolveDefaultRunFiles(baseDir, runIdentity)
+    const githubStateKey = normalizeCwdKey(resolve(opts.state || githubRunFiles.stateFile))
+    const fresh = found.filter((repo) => {
+      const entry = usedRepos[normalizeRepoIdentity(repo.repoUrl)]
+      if (!entry) return true
+      return Boolean(opts.retryFailed && entry.status !== "done" && entry.stateKey === githubStateKey)
+    })
     if (!fresh.length) {
       throw new Error(
         `All eligible GitHub repositories are already recorded in ${githubLedgerFile}; increase --github-per-keyword or use a new ledger`,
@@ -3060,9 +3186,15 @@ async function main() {
         maxAssistants: maxQualityAssistants,
       })
     : null
+  const resolvedBrowserProfile = opts.accountKey
+    ? resolveProfileForKey(opts.accountKey, { pluginOptionsFile: opts.pluginOptionsFile, env: process.env }).profile
+    : (opts.browserProfile || "")
   const remoteQualityInspector = shouldVerifySession
     ? createRemoteQualityInspector({
         authTokenFile: opts.authTokenFile || "",
+        authTokenFiles: opts.authTokenFiles || [],
+        browserProfile: resolvedBrowserProfile,
+        allAccounts: Boolean(opts.allAccounts),
         timeoutMs: opts.remoteQualityTimeoutMs,
         onLog: log,
       })

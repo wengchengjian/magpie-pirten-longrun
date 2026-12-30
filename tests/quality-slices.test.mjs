@@ -1065,3 +1065,37 @@ test("inspectSessionRows 取同一用户段最后一个 task_complete 作为完�
   assert.equal(info.segments.length, 1)
   assert.equal(info.segments[0].finishedAt, "2026-12-28T10:01:07.000Z")
 })
+
+test("inspectSessionRows 解析 metadata.exit_code，且 verifyOutput 拒绝空路径或目录穿越", () => {
+  const rows = rollout([
+    { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
+    user("运行测试命令"),
+    { type: "response_item", payload: { type: "function_call", call_id: "sh_fail", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "sh_fail", output: JSON.stringify({ output: "boom", metadata: { exit_code: 1 } }) } },
+    { type: "response_item", payload: { type: "function_call", call_id: "sh_ok", name: "exec_command", arguments: "{}" } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "sh_ok", output: JSON.stringify({ output: "ok", metadata: { exit_code: 0 } }) } },
+    assistant("完成检查。"),
+    event("task_complete"),
+  ])
+  const info = inspectSessionRows(rows)
+  assert.equal(info.failedShellCalls, 1)
+  assert.equal(info.successfulShellCalls, 1)
+  assert.equal(info.toolErrors, 1)
+
+  const dir = mkdtempSync(join(tmpdir(), "slices-verify-edge-"))
+  try {
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({
+      slices: [
+        { id: "empty-path", file: "" },
+        { id: "escape-path", file: "../outside.jsonl" },
+      ],
+    }))
+    const checked = verifyOutput(dir)
+    assert.equal(checked.ok, false)
+    assert.equal(checked.errors.length, 2)
+    assert.match(checked.errors[0], /missing slice file path/)
+    assert.match(checked.errors[1], /invalid slice file path/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

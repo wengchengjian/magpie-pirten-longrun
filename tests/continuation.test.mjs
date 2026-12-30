@@ -744,3 +744,14 @@ test("认证头定义整段移除，普通权限比较与原生占位符保留",
   assert.equal(parsed.status, 200)
   assert.equal(parsed.note, "Authorization policies")
 })
+
+test("短前缀脱敏规则（sk-** / sk-***）不会被长度阈值跳过", () => {
+  const result = redactResponsesBody({
+    input: [
+      { role: "user", content: "sk-**" },
+      { role: "user", content: "sk-***" },
+    ],
+  }).body
+  assert.equal(result.input[0].content, "[REDACTED_KEY]")
+  assert.equal(result.input[1].content, "[REDACTED_KEY]")
+})

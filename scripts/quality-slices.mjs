@@ -285,6 +285,16 @@ function metaIndexFor(rows, firstUserIndex) {
   return -1
 }
 
+function extractExitCode(record) {
+  if (!object(record)) return null
+  for (const key of ["exit_code", "exitCode", "returncode", "return_code"]) {
+    let value = record[key]
+    if (typeof value === "string" && /^-?\d+$/.test(value.trim())) value = Number(value)
+    if (Number.isInteger(value)) return value
+  }
+  return null
+}
+
 function parseToolOutput(output) {
   if (typeof output === "string") {
     const trimmed = output.trim()
@@ -307,14 +317,9 @@ function parseToolOutput(output) {
     return { text: parts.join("\n"), exitCode }
   }
   if (object(output)) {
-    let exitCode = null
-    for (const key of ["exit_code", "exitCode", "returncode", "return_code"]) {
-      let value = output[key]
-      if (typeof value === "string" && /^-?\d+$/.test(value.trim())) value = Number(value)
-      if (Number.isInteger(value)) {
-        exitCode = value
-        break
-      }
+    let exitCode = extractExitCode(output)
+    if (exitCode === null && object(output.metadata)) {
+      exitCode = extractExitCode(output.metadata)
     }
     const parts = []
     for (const key of ["text", "stdout", "stderr", "output", "message", "error"]) {
@@ -358,15 +363,19 @@ export function inspectSessionRows(rows) {
   const pairing = toolPairing(rows)
   const toolOutcomes = new Map()
   const toolCallsById = new Map()
+  let blankOutcomeSeq = 0
   for (const row of rows) {
     if (row.type !== "response_item" || !object(row.payload)) continue
     const payload = row.payload
     if (TOOL_CALLS.has(payload.type)) {
-      toolCallsById.set(String(payload.call_id || ""), payload)
+      const id = String(payload.call_id || "").trim()
+      if (id) toolCallsById.set(`${TOOL_CALLS.get(payload.type)}:${id}`, payload)
       continue
     }
     if (!TOOL_OUTPUTS.has(payload.type)) continue
-    toolOutcomes.set(String(payload.call_id || ""), {
+    const id = String(payload.call_id || "").trim()
+    const key = id ? `${payload.type}:${id}` : `__blank_${blankOutcomeSeq++}`
+    toolOutcomes.set(key, {
       ...toolOutputState(payload.output),
     })
   }
@@ -442,7 +451,7 @@ function endsWithCleanAssistant(sliceRows) {
   return Boolean(lastAgentMsg)
 }
 
-function evaluateCandidate(rows, segments, startSeg, endSeg, opts, reasons) {
+function evaluateCandidate(rows, segments, startSeg, endSeg, opts, reasons, precomputed) {
   const { minUsers, minAssistants, maxAssistants, allowTrivialUsers } = opts
   const firstSeg = segments[startSeg]
   const lastSeg = segments[endSeg]
@@ -469,7 +478,7 @@ function evaluateCandidate(rows, segments, startSeg, endSeg, opts, reasons) {
   }
 
   if (segAssistants > maxAssistants) {
-    reasons.push(`assistant_turns=${segAssistants} exceeds ${maxAssistants}`)
+    reasons.add(`assistant_turns=${segAssistants} exceeds ${maxAssistants}`)
     return { exceededMax: true }
   }
   if (responsiveUsers < minUsers) return null
@@ -478,47 +487,37 @@ function evaluateCandidate(rows, segments, startSeg, endSeg, opts, reasons) {
 
   const firstIndex = firstSeg.start
   const selectedEnd = lastSeg.end
-  const sourcePart = rows.slice(firstIndex, selectedEnd)
 
-  // Reject any slice spanning an internal turn_aborted or injected handoff skill turn
-  for (const row of sourcePart) {
-    if (row.type === "event_msg" && object(row.payload) && INTERRUPTED_TYPES.has(row.payload.type)) {
-      return null
-    }
-    if (isHandoffInjectionRow(row)) return null
-  }
-  if (!endsWithCleanAssistant(sourcePart)) return null
+  // Reject any slice spanning an internal turn_aborted or injected handoff skill turn in O(1)
+  if (precomputed.prefixDisallowed[selectedEnd] - precomputed.prefixDisallowed[firstIndex] > 0) return null
 
-  let assistantTurns = 0
-  let compactions = 0
-  for (let index = firstIndex; index < selectedEnd; index++) {
-    const row = rows[index]
-    if (opts.turns.has(row)) assistantTurns++
-    if (row.type === "compacted" || (row.type === "event_msg" && row.payload?.type === "context_compacted")) {
-      compactions++
-    }
-  }
+  const assistantTurns = precomputed.prefixTurns[selectedEnd] - precomputed.prefixTurns[firstIndex]
+  const compactions = precomputed.prefixCompactions[selectedEnd] - precomputed.prefixCompactions[firstIndex]
   if (assistantTurns > maxAssistants) {
-    reasons.push(`assistant_turns=${assistantTurns} exceeds ${maxAssistants}`)
+    reasons.add(`assistant_turns=${assistantTurns} exceeds ${maxAssistants}`)
     return { exceededMax: true }
   }
   if (assistantTurns < minAssistants) return null
 
-  const metaIdx = metaIndexFor(rows, firstIndex)
-  const context = metaIdx >= 0 ? [rows[metaIdx]] : []
-  const sliceRows = [...context, ...sourcePart]
-  const pairing = toolPairing(sliceRows, { ignoreUnpaired: true })
+  const sourcePart = rows.slice(firstIndex, selectedEnd)
+  if (!endsWithCleanAssistant(sourcePart)) return null
+
+  const metaIdx = precomputed.firstMetaIndex >= 0 && precomputed.firstMetaIndex < firstIndex
+    ? precomputed.firstMetaIndex
+    : -1
+  const contextEvents = metaIdx >= 0 ? 1 : 0
+  const pairing = toolPairing(sourcePart, { ignoreUnpaired: true })
   if (pairing.unmatchedToolCalls) {
-    reasons.push(`slice@${firstIndex} 工具调用缺少输出: unmatched=${pairing.unmatchedToolCalls}`)
+    reasons.add(`slice@${firstIndex} 工具调用缺少输出: unmatched=${pairing.unmatchedToolCalls}`)
     return null
   }
   if (pairing.orphanToolOutputs) {
-    reasons.push(`slice@${firstIndex} 工具输出缺少调用: orphan=${pairing.orphanToolOutputs}`)
+    reasons.add(`slice@${firstIndex} 工具输出缺少调用: orphan=${pairing.orphanToolOutputs}`)
     return null
   }
   const minToolCalls = opts.minToolCalls ?? DEFAULTS.minToolCalls
   if (pairing.toolCalls < minToolCalls) {
-    reasons.push(`coding_tools_unavailable: tool_calls=${pairing.toolCalls}, need=${minToolCalls}`)
+    reasons.add(`coding_tools_unavailable: tool_calls=${pairing.toolCalls}, need=${minToolCalls}`)
     return null
   }
 
@@ -540,9 +539,9 @@ function evaluateCandidate(rows, segments, startSeg, endSeg, opts, reasons) {
     lastAssistantPhase: lastSeg.lastAssistantPhase || "",
     startedAt: firstSeg.userAt,
     finishedAt: lastSeg.finishedAt,
-    _rows: sliceRows,
-    _sourceEvents: sourcePart.length,
-    _contextEvents: context.length,
+    _rows: null,
+    _sourceEvents: selectedEnd - firstIndex,
+    _contextEvents: contextEvents,
     _metaIndex: metaIdx,
   }
 }
@@ -578,7 +577,24 @@ export function buildSlices(rows, options = {}) {
   const opts = { minUsers, minAssistants, maxAssistants, minToolCalls, allowTrivialUsers, turns }
   const users = messagesOf(rows)
   const segments = segmentsOf(rows, users, turns)
-  const reasons = []
+  const reasons = new Set()
+
+  const rowCount = rows.length
+  const prefixDisallowed = new Int32Array(rowCount + 1)
+  const prefixTurns = new Int32Array(rowCount + 1)
+  const prefixCompactions = new Int32Array(rowCount + 1)
+  let firstMetaIndex = -1
+  for (let idx = 0; idx < rowCount; idx++) {
+    const row = rows[idx]
+    if (firstMetaIndex < 0 && row.type === "session_meta") firstMetaIndex = idx
+    const disallowed = (row.type === "event_msg" && object(row.payload) && INTERRUPTED_TYPES.has(row.payload.type))
+      || isHandoffInjectionRow(row)
+    prefixDisallowed[idx + 1] = prefixDisallowed[idx] + (disallowed ? 1 : 0)
+    prefixTurns[idx + 1] = prefixTurns[idx] + (turns.has(row) ? 1 : 0)
+    const compacted = row.type === "compacted" || (row.type === "event_msg" && row.payload?.type === "context_compacted")
+    prefixCompactions[idx + 1] = prefixCompactions[idx] + (compacted ? 1 : 0)
+  }
+  const precomputed = { firstMetaIndex, prefixDisallowed, prefixTurns, prefixCompactions }
 
   const n = segments.length
   const dp = Array.from({ length: n + 1 }, () => ({
@@ -596,7 +612,7 @@ export function buildSlices(rows, options = {}) {
       for (let j = i + 1; j < n; j++) {
         const seg = segments[j]
         if (BLOCKED_SEGMENTS.has(seg.status)) break
-        const cand = evaluateCandidate(rows, segments, i, j, opts, reasons)
+        const cand = evaluateCandidate(rows, segments, i, j, opts, reasons, precomputed)
         if (!cand) continue
         if (cand.exceededMax) break
         const nextPlan = dp[j + 1]
@@ -613,7 +629,10 @@ export function buildSlices(rows, options = {}) {
     dp[i] = best
   }
 
-  const slices = dp[0].chosen
+  const slices = dp[0].chosen.map((slice) => {
+    const context = slice._metaIndex >= 0 ? [rows[slice._metaIndex]] : []
+    return { ...slice, _rows: [...context, ...rows.slice(slice.startEvent, slice.endEvent)] }
+  })
   const totalUsers = users.length
   const meaningfulUsers = segments.filter((seg) => seg.meaningful).length
   const totalAssistants = segments.reduce((sum, item) => sum + item.assistantTurns, 0)
@@ -624,7 +643,7 @@ export function buildSlices(rows, options = {}) {
     slices,
     reasons: slices.length
       ? []
-      : [...new Set(reasons.length ? reasons : summarizeReasons(users, segments, opts))],
+      : (reasons.size ? [...reasons] : summarizeReasons(users, segments, opts)),
   }
 }
 
@@ -767,10 +786,20 @@ export function parseArgs(argv = [], env = process.env) {
 function walkJsonl(dir) {
   if (!existsSync(dir)) return []
   const out = []
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name)
-    if (entry.isDirectory()) out.push(...walkJsonl(full))
-    else if (entry.isFile() && entry.name.endsWith(".jsonl")) out.push(full)
+  const stack = [dir]
+  while (stack.length) {
+    const current = stack.pop()
+    let entries
+    try {
+      entries = readdirSync(current, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) stack.push(full)
+      else if (entry.isFile() && entry.name.endsWith(".jsonl")) out.push(full)
+    }
   }
   return out
 }
@@ -778,6 +807,13 @@ function walkJsonl(dir) {
 export function codexRolloutFiles(codexHome) {
   const roots = [join(codexHome, "sessions"), join(codexHome, "archived_sessions")]
   return [...new Set(roots.flatMap(walkJsonl))].sort()
+}
+
+export function findCodexSessionFiles(codexHome, sessionId) {
+  if (!codexHome || !sessionId) return []
+  const files = codexRolloutFiles(codexHome)
+  const header = Buffer.alloc(32 * 1024)
+  return files.filter((file) => readSessionId(file, header) === sessionId)
 }
 
 export function sessionIdFor(rows, file = "") {
@@ -820,18 +856,45 @@ function isContinuedPage(rows) {
   return rows.some((row) => row.type === "session_meta" && row.payload?.history_base?.thread_id)
 }
 
-function badLineCount(text) {
-  let bad = 0
-  for (const line of text.split(/\r?\n/)) {
+function parseTextLines(text) {
+  const rawLines = text.split(/\r?\n/)
+  const rows = []
+  const rowLines = []
+  let badLines = 0
+  for (let index = 0; index < rawLines.length; index++) {
+    const line = rawLines[index]
     if (!line.trim()) continue
     try {
       const value = JSON.parse(line)
-      if (!object(value)) bad++
+      if (object(value)) {
+        rows.push(value)
+        rowLines.push(index)
+      } else {
+        badLines++
+      }
     } catch {
-      bad++
+      badLines++
     }
   }
-  return bad
+  return { rawLines, rows, rowLines, badLines }
+}
+
+export function inspectCodexSessionFile(file) {
+  const text = readFileSync(file, "utf8")
+  const { rows, badLines } = parseTextLines(text)
+  const sessionId = sessionIdFor(rows, file)
+  const threadSource = threadSourceFor(rows, file)
+  const fork = rows.find((row) => row.type === "session_meta" && row.payload?.forked_from_id)?.payload
+  const historyBase = rows.find((row) => row.type === "session_meta" && row.payload?.history_base?.thread_id)?.payload.history_base || null
+  return {
+    file,
+    sessionId,
+    rows,
+    threadSource,
+    badLines,
+    forkedFrom: fork?.forked_from_id ? String(fork.forked_from_id) : "",
+    historyBase,
+  }
 }
 
 function hashText(text) {
@@ -900,23 +963,7 @@ function publicSlice(slice, source, codexHome) {
 
 function scanFile(file, opts) {
   const text = readFileSync(file, "utf8")
-  const badLines = badLineCount(text)
-  const rawLines = text.split(/\r?\n/)
-  const rows = []
-  const rowLines = []
-  for (let index = 0; index < rawLines.length; index++) {
-    const line = rawLines[index]
-    if (!line.trim()) continue
-    try {
-      const value = JSON.parse(line)
-      if (object(value)) {
-        rows.push(value)
-        rowLines.push(index)
-      }
-    } catch {
-      // A partially written trailing line is expected for active sessions.
-    }
-  }
+  const { rawLines, rows, rowLines, badLines } = parseTextLines(text)
   const sessionId = sessionIdFor(rows, file)
   const plan = buildSlices(rows, opts)
   const threadSource = threadSourceFor(rows, file)
@@ -1035,9 +1082,26 @@ export function verifyOutput(outDir) {
 
   for (const entry of entries) {
     const id = String(entry?.id || "unknown")
-    const slicePath = join(resolvedOut, String(entry?.file || ""))
-    if (!existsSync(slicePath)) {
+    const relFile = String(entry?.file || "").trim()
+    if (!relFile) {
+      errors.push(`${id}: missing slice file path`)
+      continue
+    }
+    const slicePath = resolve(resolvedOut, relFile)
+    const relCheck = relative(resolvedOut, slicePath)
+    if (!relCheck || relCheck.startsWith("..") || relCheck.includes(`..${sep}`) || slicePath === resolvedOut) {
+      errors.push(`${id}: invalid slice file path ${relFile}`)
+      continue
+    }
+    let sliceStat
+    try {
+      sliceStat = lstatSync(slicePath)
+    } catch {
       errors.push(`${id}: missing slice file ${entry?.file}`)
+      continue
+    }
+    if (!sliceStat.isFile()) {
+      errors.push(`${id}: slice path is not a regular file ${entry?.file}`)
       continue
     }
     const text = readFileSync(slicePath, "utf8")
@@ -1045,12 +1109,11 @@ export function verifyOutput(outDir) {
     if (entry.sha256 && actualHash !== entry.sha256) {
       errors.push(`${id}: sha256 mismatch`)
     }
-    const bad = badLineCount(text)
+    const { rows, badLines: bad } = parseTextLines(text)
     if (bad > 0) {
       errors.push(`${id}: contains ${bad} invalid JSON line(s)`)
       continue
     }
-    const rows = parseJsonLines(slicePath)
     if (!rows.length) {
       errors.push(`${id}: empty slice`)
       continue
@@ -1131,23 +1194,36 @@ export function verifyOutput(outDir) {
 function writeJsonAtomic(path, value) {
   mkdirSync(dirname(path), { recursive: true })
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
-  writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
-  renameSync(temp, path)
+  try {
+    writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
+    renameSync(temp, path)
+  } catch (error) {
+    try { if (existsSync(temp)) unlinkSync(temp) } catch {}
+    throw error
+  }
 }
 
 function writeTextAtomic(path, text) {
   mkdirSync(dirname(path), { recursive: true })
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
-  writeFileSync(temp, text, { encoding: "utf8", mode: 0o600 })
-  renameSync(temp, path)
+  try {
+    writeFileSync(temp, text, { encoding: "utf8", mode: 0o600 })
+    renameSync(temp, path)
+  } catch (error) {
+    try { if (existsSync(temp)) unlinkSync(temp) } catch {}
+    throw error
+  }
 }
 
 function ensureSafeOutput(out, codexHome) {
   const resolved = resolve(out)
   const home = resolve(codexHome)
-  if (resolved === home) throw new Error("--out must not equal --codex-home")
-  const roots = [join(home, "sessions"), join(home, "archived_sessions")].map((item) => resolve(item))
-  if (roots.some((root) => resolved === root || resolved.startsWith(root + sep))) {
+  const norm = (value) => (process.platform === "win32" ? value.toLowerCase() : value)
+  const resolvedNorm = norm(resolved)
+  const homeNorm = norm(home)
+  if (resolvedNorm === homeNorm) throw new Error("--out must not equal --codex-home")
+  const roots = [join(home, "sessions"), join(home, "archived_sessions")].map((item) => norm(resolve(item)))
+  if (roots.some((root) => resolvedNorm === root || resolvedNorm.startsWith(root + sep))) {
     throw new Error("--out must not be inside sessions or archived_sessions")
   }
   return resolved
@@ -1291,9 +1367,10 @@ export function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     }
     mkdirSync(join(out, "slices"), { recursive: true })
     if (!opts.session && !opts.limit) {
+      const keepFiles = new Set(manifestSlices.map((item) => item.file))
       const existing = existsSync(join(out, "slices")) ? readdirSync(join(out, "slices")) : []
       for (const name of existing) {
-        if (/^slice-[0-9a-f]{16}\.jsonl$/.test(name) && !manifestSlices.some((item) => item.file === `slices/${name}`)) {
+        if (/^slice-[0-9a-f]{16}\.jsonl$/.test(name) && !keepFiles.has(`slices/${name}`)) {
           const stale = join(out, "slices", name)
           if (lstatSync(stale).isFile()) unlinkSync(stale)
         }

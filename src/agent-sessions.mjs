@@ -211,9 +211,9 @@ export function walkFiles(dir, predicate) {
   return out
 }
 
-function parseJsonLines(file) {
+function readJsonLinesWithHash(file) {
   let text
-  try { text = readFileSync(file, "utf8") } catch { return [] }
+  try { text = readFileSync(file, "utf8") } catch { return { rows: [], sourceHash: "" } }
   const out = []
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue
@@ -224,7 +224,11 @@ function parseJsonLines(file) {
       // Tolerate truncated trailing line on active sessions.
     }
   }
-  return out
+  return { rows: out, sourceHash: hashText(text) }
+}
+
+function parseJsonLines(file) {
+  return readJsonLinesWithHash(file).rows
 }
 
 function toIso(ts) {
@@ -343,7 +347,7 @@ export function summarizeClaudeLikeRollout(file, client = "claude") {
   let lastModel = ""
   let pendingUser = null
   const modelSet = new Set()
-  const seenAssistantIds = new Set()
+  const assistantEntries = new Map()
   const completedAssistantIds = new Set()
   const pendingToolIds = new Set()
   const taskCompletes = []
@@ -410,12 +414,27 @@ export function summarizeClaudeLikeRollout(file, client = "claude") {
       if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
       const msgKey = String(msg.id || `row_${idx}`)
       const isPirten = isPirtenModelRef(model)
-      if (!seenAssistantIds.has(msgKey)) {
-        seenAssistantIds.add(msgKey)
+      let assistantEntry = assistantEntries.get(msgKey)
+      if (!assistantEntry) {
         assistantTurns++
         if (isPirten) pirtenAssistantTurns++
-        events.push({ role: "assistant", text: text || "[tool_use]", time: toMs(ts) })
+        const event = { role: "assistant", text: text || "[tool_use]", time: toMs(ts) }
+        events.push(event)
+        assistantEntry = { event, texts: text ? [text] : [], countedPirten: isPirten }
+        assistantEntries.set(msgKey, assistantEntry)
         lastAssistantAt = ts || lastAssistantAt
+      } else {
+        if (text && !assistantEntry.texts.includes(text)) {
+          assistantEntry.texts.push(text)
+          assistantEntry.event.text = assistantEntry.texts.join("\n")
+        }
+        const rowMs = toMs(ts)
+        if (rowMs > assistantEntry.event.time) assistantEntry.event.time = rowMs
+        if (ts && (!lastAssistantAt || ts > lastAssistantAt)) lastAssistantAt = ts
+        if (isPirten && !assistantEntry.countedPirten) {
+          assistantEntry.countedPirten = true
+          pirtenAssistantTurns++
+        }
       }
       if (pendingUser && !pendingUser.countedForPirten && isPirten) {
         pendingUser.countedForPirten = true
@@ -438,7 +457,8 @@ export function summarizeClaudeLikeRollout(file, client = "claude") {
         if (!completedAssistantIds.has(msgKey) && ts) {
           completedAssistantIds.add(msgKey)
           const ms = toMs(ts)
-          if (ms > 0) taskCompletes.push({ time: ms, lastAgentLength: text.length })
+          const fullText = assistantEntry.texts.join("\n")
+          if (ms > 0) taskCompletes.push({ time: ms, lastAgentLength: fullText.length })
         }
       }
     }
@@ -484,7 +504,7 @@ export function summarizeClaudeLikeRollout(file, client = "claude") {
 }
 
 export function normalizeClaudeLikeToCodexRows(file, client = "claude") {
-  const rows = parseJsonLines(file)
+  const { rows, sourceHash } = readJsonLinesWithHash(file)
   const fileSessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1]
     || basename(file, ".jsonl")
   const isSubagentPath = file.split(/[\\/]/).includes("subagents")
@@ -616,6 +636,7 @@ export function normalizeClaudeLikeToCodexRows(file, client = "claude") {
       }
       for (const call of item.toolCalls) {
         pendingToolIds.add(call.id)
+        lastAssistantText = ""
         out.push({
           timestamp: item.ts,
           type: "response_item",
@@ -646,6 +667,7 @@ export function normalizeClaudeLikeToCodexRows(file, client = "claude") {
   return {
     client,
     file,
+    sourceHash,
     sessionId,
     threadSource: isSidechain ? "subagent" : "user",
     forkedFrom: "",
@@ -816,6 +838,7 @@ function buildOpenCodeSessionRecord(dbPath, meta, orderedMessages, schemaVersion
         })
       }
       for (const tool of item.tools) {
+        lastAsstText = ""
         codexRows.push({
           timestamp: ts,
           type: "response_item",
@@ -1109,42 +1132,79 @@ export function readZCodeDb(dbPath, { sessionId = "" } = {}) {
 // ---------------------------------------------------------------------------
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+const ZSTD_MAGIC_U32 = 0xfd2fb528
+const ZSTD_SKIPPABLE_MASK = 0xfffffff0
+const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50
+const ZSTD_DICT_ID_SIZES = [0, 1, 2, 4]
+
+function parseZstdFrameEnd(buf, start) {
+  if (start + 4 > buf.length) return null
+  const magic = buf.readUInt32LE(start)
+  if ((magic & ZSTD_SKIPPABLE_MASK) === ZSTD_SKIPPABLE_MAGIC) {
+    if (start + 8 > buf.length) return null
+    const size = buf.readUInt32LE(start + 4)
+    const end = start + 8 + size
+    return end <= buf.length ? { end, skippable: true } : null
+  }
+  if (magic !== ZSTD_MAGIC_U32 || start + 5 > buf.length) return null
+  const fhd = buf[start + 4]
+  if ((fhd & 0x08) !== 0) return null
+  const fcsFlag = (fhd >>> 6) & 0x03
+  const singleSegment = ((fhd >>> 5) & 0x01) === 1
+  const contentChecksum = ((fhd >>> 2) & 0x01) === 1
+  const dictIdFlag = fhd & 0x03
+  let pos = start + 5
+  if (!singleSegment) pos += 1
+  pos += ZSTD_DICT_ID_SIZES[dictIdFlag]
+  pos += fcsFlag === 0 ? (singleSegment ? 1 : 0) : (1 << fcsFlag)
+  if (pos > buf.length) return null
+  while (pos + 3 <= buf.length) {
+    const header = buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16)
+    pos += 3
+    const lastBlock = (header & 1) === 1
+    const blockType = (header >>> 1) & 3
+    const blockSize = header >>> 3
+    if (blockType === 3) return null
+    const payloadSize = blockType === 1 ? 1 : blockSize
+    pos += payloadSize
+    if (pos > buf.length) return null
+    if (lastBlock) {
+      if (contentChecksum) pos += 4
+      return pos <= buf.length ? { end: pos, skippable: false } : null
+    }
+  }
+  return null
+}
 
 export function decompressZstdFrames(buf, { maxFrames = 0 } = {}) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) return ""
   if (typeof zlib.zstdDecompressSync !== "function") return ""
-  const offsets = []
-  let pos = 0
-  while (pos < buf.length) {
-    const idx = buf.indexOf(ZSTD_MAGIC, pos)
-    if (idx < 0) break
-    offsets.push(idx)
-    pos = idx + 4
-    if (maxFrames > 0 && offsets.length > maxFrames + 1) break
-  }
-  if (!offsets.length) return ""
   const chunks = []
   let decoded = 0
-  for (let i = 0; i < offsets.length; i++) {
+  let pos = 0
+  while (pos < buf.length) {
     if (maxFrames > 0 && decoded >= maxFrames) break
-    const start = offsets[i]
-    const end = i + 1 < offsets.length ? offsets[i + 1] : buf.length
-    try {
-      chunks.push(zlib.zstdDecompressSync(buf.subarray(start, end)))
-      decoded++
-    } catch {
-      for (let j = i + 2; j <= offsets.length; j++) {
-        const tryEnd = j < offsets.length ? offsets[j] : buf.length
+    const frame = parseZstdFrameEnd(buf, pos)
+    if (frame) {
+      if (!frame.skippable) {
         try {
-          chunks.push(zlib.zstdDecompressSync(buf.subarray(start, tryEnd)))
+          chunks.push(zlib.zstdDecompressSync(buf.subarray(pos, frame.end)))
           decoded++
-          i = j - 1
-          break
-        } catch {}
+        } catch {
+          const next = buf.indexOf(ZSTD_MAGIC, pos + 4)
+          if (next < 0) break
+          pos = next
+          continue
+        }
       }
+      pos = frame.end
+      continue
     }
+    const next = buf.indexOf(ZSTD_MAGIC, pos + 1)
+    if (next < 0) break
+    pos = next
   }
-  return Buffer.concat(chunks).toString("utf8")
+  return chunks.length ? Buffer.concat(chunks).toString("utf8") : ""
 }
 
 function dshFileVersionRank(name) {
@@ -1196,7 +1256,7 @@ function dshToolResultText(message) {
   return parts.filter(Boolean).join("\n")
 }
 
-export function readDshRollout(file) {
+export function readDshRollout(file, { sessionId: filterSessionId = "" } = {}) {
   const isZstd = file.toLowerCase().endsWith(".zstd")
   let rawText = ""
   let rawBytes = null
@@ -1206,14 +1266,15 @@ export function readDshRollout(file) {
     return null
   }
   if (isZstd) {
-    // Fast header peek to skip subagent archives without decompressing tens of MB
+    // Fast header peek to skip subagent archives and non-matching sessions without decompressing tens of MB
     const headText = decompressZstdFrames(rawBytes, { maxFrames: 1 })
     const firstLine = headText.split(/\r?\n/).find((l) => l.trim())
     if (firstLine) {
       try {
         const hdr = JSON.parse(firstLine)
+        const sid = String(hdr.id || basename(dirname(file)))
+        if (filterSessionId && hdr.type === "session" && sid !== filterSessionId) return null
         if (hdr.type === "session" && (hdr.origin === "subagent" || hdr.parentSession || Number(hdr.delegationDepth || 0) > 0)) {
-          const sid = String(hdr.id || basename(dirname(file)))
           const startedAt = toIso(hdr.createdAt)
           return {
             summary: {
@@ -1244,6 +1305,7 @@ export function readDshRollout(file) {
               lastAssistantAt: "",
               lastActivityAt: startedAt,
               lastInputTokens: 0,
+              unmatchedToolCalls: 0,
               taskOpen: false,
               blocked: false,
             },
@@ -1306,6 +1368,7 @@ export function readDshRollout(file) {
   let turnOpen = false
   let lastAsstText = ""
   const pendingCalls = new Set()
+  let abortedUnmatched = 0
   const closeTurn = (ts) => {
     if (!turnOpen) return
     codexRows.push({
@@ -1417,6 +1480,7 @@ export function readDshRollout(file) {
     if (row.type === "tool/call" && data.callId) {
       const id = String(data.callId)
       pendingCalls.add(id)
+      lastAsstText = ""
       codexRows.push({
         timestamp: ts,
         type: "response_item",
@@ -1462,6 +1526,8 @@ export function readDshRollout(file) {
         if (pendingCalls.size === 0) closeTurn(ts)
       } else if (turnOpen) {
         codexRows.push({ timestamp: ts, type: "event_msg", payload: { type: "turn_aborted" } })
+        abortedUnmatched += pendingCalls.size
+        pendingCalls.clear()
         turnOpen = false
         lastAsstText = ""
       }
@@ -1521,7 +1587,7 @@ export function readDshRollout(file) {
       lastAssistantAt,
       lastActivityAt,
       lastInputTokens,
-      unmatchedToolCalls: pendingCalls.size,
+      unmatchedToolCalls: abortedUnmatched + pendingCalls.size,
       taskOpen,
       blocked,
     },
@@ -1554,7 +1620,7 @@ function workBuddyText(content) {
 }
 
 export function readWorkBuddyRollout(file) {
-  const rows = parseJsonLines(file)
+  const { rows, sourceHash } = readJsonLinesWithHash(file)
   const fileSessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1]
     || basename(file, ".jsonl")
   let sessionId = ""
@@ -1581,6 +1647,7 @@ export function readWorkBuddyRollout(file) {
   let turnOpen = false
   let lastAsstText = ""
   const pendingCalls = new Set()
+  let abortedUnmatched = 0
   const closeTurn = (ts) => {
     if (!turnOpen) return
     codexRows.push({
@@ -1655,6 +1722,7 @@ export function readWorkBuddyRollout(file) {
     if (row.type === "function_call" && row.callId) {
       const id = String(row.callId)
       pendingCalls.add(id)
+      lastAsstText = ""
       taskOpen = true
       codexRows.push({
         timestamp: ts,
@@ -1690,6 +1758,8 @@ export function readWorkBuddyRollout(file) {
       if (stopReason === "cancelled" || stopReason === "aborted" || stopReason === "max_tokens" || stopReason === "length" || stopReason === "incomplete") {
         if (turnOpen) {
           codexRows.push({ timestamp: ts, type: "event_msg", payload: { type: "turn_aborted" } })
+          abortedUnmatched += pendingCalls.size
+          pendingCalls.clear()
           turnOpen = false
           lastAsstText = ""
         }
@@ -1757,13 +1827,14 @@ export function readWorkBuddyRollout(file) {
       lastAssistantAt,
       lastActivityAt,
       lastInputTokens,
-      unmatchedToolCalls: pendingCalls.size,
+      unmatchedToolCalls: abortedUnmatched + pendingCalls.size,
       taskOpen,
       blocked,
     },
     normalized: {
       client: "workbuddy",
       file,
+      sourceHash,
       sessionId,
       threadSource: "user",
       forkedFrom: "",
@@ -1778,7 +1849,7 @@ export function readWorkBuddyRollout(file) {
 // ---------------------------------------------------------------------------
 
 export function readPiRollout(file) {
-  const rows = parseJsonLines(file)
+  const { rows, sourceHash } = readJsonLinesWithHash(file)
   const fileSessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1]
     || basename(file, ".jsonl")
   let sessionId = ""
@@ -1805,6 +1876,7 @@ export function readPiRollout(file) {
   let turnOpen = false
   let lastAsstText = ""
   const pendingCalls = new Set()
+  let abortedUnmatched = 0
   const closeTurn = (ts) => {
     if (!turnOpen) return
     codexRows.push({
@@ -1897,6 +1969,7 @@ export function readPiRollout(file) {
       for (const c of calls) {
         const id = String(c.id || c.callId || `pi_${codexRows.length}`)
         pendingCalls.add(id)
+        lastAsstText = ""
         codexRows.push({
           timestamp: mTs,
           type: "response_item",
@@ -1920,6 +1993,8 @@ export function readPiRollout(file) {
         taskOpen = false
         if (turnOpen) {
           codexRows.push({ timestamp: mTs, type: "event_msg", payload: { type: "turn_aborted" } })
+          abortedUnmatched += pendingCalls.size
+          pendingCalls.clear()
           turnOpen = false
           lastAsstText = ""
         }
@@ -1993,13 +2068,14 @@ export function readPiRollout(file) {
       lastAssistantAt,
       lastActivityAt,
       lastInputTokens,
-      unmatchedToolCalls: pendingCalls.size,
+      unmatchedToolCalls: abortedUnmatched + pendingCalls.size,
       taskOpen,
       blocked,
     },
     normalized: {
       client: "pi",
       file,
+      sourceHash,
       sessionId,
       threadSource: "user",
       forkedFrom: "",
@@ -2014,7 +2090,7 @@ export function readPiRollout(file) {
 // ---------------------------------------------------------------------------
 
 export function readAntigravityRollout(file) {
-  const rows = parseJsonLines(file)
+  const { rows, sourceHash } = readJsonLinesWithHash(file)
   const parts = file.split(/[\\/]/)
   const brainIdx = parts.lastIndexOf("brain")
   const sessionId = (brainIdx >= 0 && parts[brainIdx + 1]) ? parts[brainIdx + 1] : basename(dirname(file))
@@ -2112,6 +2188,7 @@ export function readAntigravityRollout(file) {
         const call = calls[cIdx]
         const callId = String(call.id || `ag_${row.step_index ?? i}_${cIdx}`)
         pendingCalls.push(callId)
+        lastAsstText = ""
         codexRows.push({
           timestamp: ts,
           type: "response_item",
@@ -2205,6 +2282,7 @@ export function readAntigravityRollout(file) {
     normalized: {
       client: "antigravity",
       file,
+      sourceHash,
       sessionId,
       threadSource: "user",
       forkedFrom: "",
@@ -2219,9 +2297,14 @@ export function readAntigravityRollout(file) {
 // ---------------------------------------------------------------------------
 
 export function readGeminiSession(file) {
+  let rawText
   let doc
-  try { doc = JSON.parse(readFileSync(file, "utf8")) } catch { return null }
+  try {
+    rawText = readFileSync(file, "utf8")
+    doc = JSON.parse(rawText)
+  } catch { return null }
   if (!object(doc) || !Array.isArray(doc.messages)) return null
+  const sourceHash = hashText(rawText)
   const sessionId = String(doc.sessionId || basename(file, ".json"))
   const startedAt = toIso(doc.startTime)
   let lastAssistantAt = ""
@@ -2329,6 +2412,7 @@ export function readGeminiSession(file) {
           unmatchedToolCalls++
         }
       }
+      if (calls.length > 0 && !text) lastAsstText = ""
       if (text) {
         lastAsstText = text
         codexRows.push({
@@ -2401,6 +2485,7 @@ export function readGeminiSession(file) {
     normalized: {
       client: "gemini",
       file,
+      sourceHash,
       sessionId,
       threadSource: "user",
       forkedFrom: "",
@@ -2477,7 +2562,7 @@ export function scanOtherAgentSummaries(locations, clients, { sessionId = "" } =
     }
     if (client === "dsh") {
       for (const file of dshSessionFiles(loc)) {
-        const rec = readDshRollout(file)
+        const rec = readDshRollout(file, { sessionId })
         if (rec?.summary?.sessionId && (!sessionId || rec.summary.sessionId === sessionId)) {
           results.push(rec.summary)
         }
@@ -2527,11 +2612,13 @@ export function scanOtherAgentSummaries(locations, clients, { sessionId = "" } =
 
 export function scanOtherAgentNormalized(locations, clients, { session = "" } = {}) {
   const results = []
-  const toRelative = (root, file) => {
-    const hashIdx = file.indexOf("#")
-    if (hashIdx >= 0) {
-      const base = basename(file.slice(0, hashIdx))
-      return `${base}${file.slice(hashIdx)}`
+  const toRelative = (root, file, isSqlite = false) => {
+    if (isSqlite) {
+      const hashIdx = file.lastIndexOf("#")
+      if (hashIdx >= 0) {
+        const base = basename(file.slice(0, hashIdx))
+        return `${base}${file.slice(hashIdx)}`.split("\\").join("/")
+      }
     }
     const rel = relative(root, file)
     return (rel && !rel.startsWith("..") ? rel : basename(file)).split("\\").join("/")
@@ -2548,7 +2635,7 @@ export function scanOtherAgentNormalized(locations, clients, { session = "" } = 
         results.push({
           ...rec,
           relativeFile: `${client}/${toRelative(loc, file)}`,
-          sourceHash: hashText(readFileSync(file, "utf8")),
+          sourceHash: rec.sourceHash || hashText(readFileSync(file, "utf8")),
         })
       }
       continue
@@ -2558,7 +2645,7 @@ export function scanOtherAgentNormalized(locations, clients, { session = "" } = 
         if (session && rec.normalized.sessionId !== session) continue
         results.push({
           ...rec.normalized,
-          relativeFile: `opencode/${toRelative(dirname(loc), rec.normalized.file)}`,
+          relativeFile: `opencode/${toRelative(dirname(loc), rec.normalized.file, true)}`,
         })
       }
       continue
@@ -2568,14 +2655,14 @@ export function scanOtherAgentNormalized(locations, clients, { session = "" } = 
         if (session && rec.normalized.sessionId !== session) continue
         results.push({
           ...rec.normalized,
-          relativeFile: `zcode/${toRelative(dirname(loc), rec.normalized.file)}`,
+          relativeFile: `zcode/${toRelative(dirname(loc), rec.normalized.file, true)}`,
         })
       }
       continue
     }
     if (client === "dsh") {
       for (const file of dshSessionFiles(loc)) {
-        const rec = readDshRollout(file)
+        const rec = readDshRollout(file, { sessionId: session })
         if (!rec?.normalized) continue
         if (session && rec.normalized.sessionId !== session) continue
         results.push({
@@ -2592,7 +2679,7 @@ export function scanOtherAgentNormalized(locations, clients, { session = "" } = 
         results.push({
           ...rec,
           relativeFile: `pi/${toRelative(loc, file)}`,
-          sourceHash: hashText(readFileSync(file, "utf8")),
+          sourceHash: rec.sourceHash || hashText(readFileSync(file, "utf8")),
         })
       }
       continue
@@ -2604,7 +2691,7 @@ export function scanOtherAgentNormalized(locations, clients, { session = "" } = 
         results.push({
           ...rec,
           relativeFile: `workbuddy/${toRelative(loc, file)}`,
-          sourceHash: hashText(readFileSync(file, "utf8")),
+          sourceHash: rec.sourceHash || hashText(readFileSync(file, "utf8")),
         })
       }
       continue
@@ -2616,7 +2703,7 @@ export function scanOtherAgentNormalized(locations, clients, { session = "" } = 
         results.push({
           ...rec,
           relativeFile: `antigravity/${toRelative(loc, file)}`,
-          sourceHash: hashText(readFileSync(file, "utf8")),
+          sourceHash: rec.sourceHash || hashText(readFileSync(file, "utf8")),
         })
       }
       continue
@@ -2630,7 +2717,7 @@ export function scanOtherAgentNormalized(locations, clients, { session = "" } = 
         results.push({
           ...rec,
           relativeFile: `gemini/${toRelative(loc, file)}`,
-          sourceHash: hashText(readFileSync(file, "utf8")),
+          sourceHash: rec.sourceHash || hashText(readFileSync(file, "utf8")),
         })
       }
     }
