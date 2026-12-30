@@ -345,7 +345,8 @@ function validateState(value) {
       || !Number.isSafeInteger(row.count) || row.count < 0
       || (row.handoff !== undefined && (!Number.isSafeInteger(row.handoff?.index) || row.handoff.index < 0
         || !/^[a-f0-9]{64}$/.test(row.handoff.hash)
-        || (row.handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(row.handoff.summaryHash))))) {
+        || (row.handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(row.handoff.summaryHash))))
+      || (row.pendingHandoff !== undefined && !/^[a-f0-9]{64}$/.test(row.pendingHandoff))) {
       throw new Error("Pirten long-run session state is invalid")
     }
   }
@@ -561,6 +562,12 @@ export function createAliasStore({
       row.handoff = { ...row.handoff, summaryHash }
       save()
     },
+    markPendingHandoff(identity, alias, summaryHash) {
+      const row = state.sessions[sessionHash(identity)]
+      if (row?.alias !== alias || !/^[a-f0-9]{64}$/.test(String(summaryHash || ""))) return
+      row.pendingHandoff = summaryHash
+      save()
+    },
     reserve(identity, {
       force = false,
       previousAlias = null,
@@ -610,7 +617,7 @@ export function createAliasStore({
       prune()
       save()
       if (generated) rotations++
-      return { alias: row.alias, rotated: generated || force, handoff: row.handoff }
+      return { alias: row.alias, rotated: generated || force, handoff: row.handoff, pendingHandoff: row.pendingHandoff }
     },
     get rotations() { return rotations },
     get writes() { return writes },

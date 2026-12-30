@@ -285,7 +285,7 @@ fields.routingModel.addEventListener("paste", event => {
   routingChoices.hidden = groups.size === 0
   update()
   compressionStatus.textContent = groups.size > 0
-    ? "请选择要用于模型压缩的路由组。"
+    ? "请选择要用于模型交接摘要的路由组。"
     : "粘贴的内容里没有可用的路由组 ID。"
 })
 
@@ -302,10 +302,10 @@ function scheduleCompression(modeChanged = false) {
     return
   }
   if (!Object.keys(changes(true)).length) {
-    compressionStatus.textContent = "压缩设置自动保存。"
+    compressionStatus.textContent = "交接设置自动保存。"
     return
   }
-  compressionStatus.textContent = "正在保存压缩设置…"
+  compressionStatus.textContent = "正在保存交接设置…"
   const delay = Math.max(nextSaveAt - Date.now(), modeChanged && fields.compactionMode.value === "model" ? 600 : 0)
   if (delay > 0) saveTimer = setTimeout(() => persist(true), delay)
   else persist(true)
@@ -336,7 +336,7 @@ async function persist(compressionOnly) {
   }
   if (!fields.customModel.disabled && (!modelReference.test(model)
     || /^(pirten|pirten-2|pirten-longrun)\//.test(model))) {
-    status.textContent = "请填写非 Pirten 的压缩模型，格式为 供应商 ID/模型 ID。"
+    status.textContent = "请填写非 Pirten 的交接模型，格式为 供应商 ID/模型 ID。"
     fields.customModel.focus()
     return
   }
@@ -387,7 +387,7 @@ async function persist(compressionOnly) {
       feedback.textContent = "已保存"
     }
     if (patch.compactionMode && (fields.routingModel.disabled || fields.routingModel.value.trim() === confirmedRoutingModel)) {
-      compressionStatus.textContent = "压缩设置已保存。"
+      compressionStatus.textContent = "交接设置已保存。"
     }
     if (Object.keys(changes(true)).length) scheduleCompression()
   } catch (error) {
