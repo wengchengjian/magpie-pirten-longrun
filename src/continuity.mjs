@@ -12,12 +12,16 @@ export const CONTEXT_LIMIT_RE = /(?:当前会话)?上下文(?:已)?(?:接近|达
 export const VAULT_INVALID_RE = /invalid_vault_reference|历史上下文引用无效/i
 export const COMPACTION_UNSUPPORTED_RE = /本站不支持上下文压缩|不支持上下文压缩|context\s+compaction.{0,32}(?:not\s+supported|unsupported)|compaction.{0,16}(?:not\s+supported|unsupported)/i
 export const REASONING_INCOMPLETE_RE = /incomplete reasoning settings|encrypted reasoning data needed|reasoning settings are unsupported/i
-export const SENSITIVE_BLOCKED_RE = /检测到请求包含疑似真实密钥|疑似真实密钥|疑似真实(?:凭据|私钥)|当前请求包含接口认证头代码|接口认证头代码|认证头代码|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|authentication header.{0,16}(?:blocked|rejected)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
+export const SENSITIVE_BLOCKED_RE = /检测到请求包含疑似真实密钥|疑似真实密钥|疑似真实(?:凭据|私钥)|当前请求包含接口认证头代码|接口认证头代码|认证头代码|检测到.{0,60}脱敏代理.{0,60}占位符|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|authentication header.{0,16}(?:blocked|rejected)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
 export const SAFETY_POLICY_BLOCK_RE = /(?:该会话|当前会话).{0,12}(?:安全策略|安全政策).{0,12}(?:屏蔽|拦截|拒绝)|(?:OpenAI\s*)?判这条请求有安全风险|安全风险.{0,16}(?:已)?退回|session_blocked_by_cyber_policy/i
 export const MAX_SESSIONS = 1024
 const STATE_TTL_MS = 24 * 60 * 60 * 1000
 const LOCK_STALE_MS = 30 * 1000
 const LIMIT_ERROR_STATUSES = new Set([400, 403, 409, 429])
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+const DAILY_QUOTA_USED_RE = /(?:今日|今天|每日|每天).{0,16}额度.{0,12}(?:用完|用尽|耗尽)|额度.{0,12}(?:今日|今天|每日|每天).{0,12}(?:用完|用尽|耗尽)/
+const BEIJING_MIDNIGHT_RESET_RE = /北京时间.{0,8}(?:零点|0\s*点|00:00).{0,8}(?:恢复|重置)/
 
 const PRIMARY_SESSION_HEADERS = [
   "session_id", "session-id", "x-session-id", "x-session-affinity",
@@ -513,4 +517,37 @@ export function classifyErrorBody(buffer, { status } = {}) {
   } catch {
     return null
   }
+}
+
+// Magpie reads quota reset times from resets_at; Pirten only states Beijing midnight in prose.
+export function dailyQuotaResetAt(message, nowMs = Date.now()) {
+  if (typeof message !== "string" || !DAILY_QUOTA_USED_RE.test(message) || !BEIJING_MIDNIGHT_RESET_RE.test(message)) {
+    return null
+  }
+  const now = Number(nowMs)
+  if (!Number.isFinite(now)) return null
+  const nextMidnight = (Math.floor((now + BEIJING_OFFSET_MS) / DAY_MS) + 1) * DAY_MS - BEIJING_OFFSET_MS
+  return Math.floor(nextMidnight / 1000)
+}
+
+export function annotateDailyQuotaReset(buffer, { status, nowMs = Date.now() } = {}) {
+  if (Number(status) !== 429) return null
+  let payload
+  try {
+    payload = JSON.parse(decode(buffer))
+  } catch {
+    return null
+  }
+  if (!isObject(payload)) return null
+  const target = isObject(payload.error) ? payload.error : payload
+  const message = typeof target.message === "string"
+    ? target.message
+    : typeof payload.error === "string" ? payload.error : typeof payload.message === "string" ? payload.message : ""
+  const resetAt = dailyQuotaResetAt(message, nowMs)
+  if (!resetAt) return null
+  const nowSeconds = Number(nowMs) / 1000
+  if (Number.isFinite(target.resets_at) && target.resets_at > nowSeconds) return null
+  if (Number.isFinite(target.resets_in_seconds) && target.resets_in_seconds > 0) return null
+  target.resets_at = resetAt
+  return new TextEncoder().encode(JSON.stringify(payload))
 }

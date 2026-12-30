@@ -1662,13 +1662,19 @@ function remoteQualityStatus(remoteQuality) {
   return isRemoteQualityWarning(remoteQuality) ? "WARN" : "FAIL"
 }
 
-export function renderMarkdownReport({ manifestPath, state, tasks, startedAt, finishedAt }) {
+export function renderMarkdownReport({ manifestPath, state, tasks, startedAt, finishedAt, stop = null }) {
   const lines = [
     "# Codex Multi-Repo Task Runner Report",
     "",
     `- Manifest: \`${manifestPath}\``,
     `- Started: ${startedAt}`,
     `- Finished: ${finishedAt}`,
+    ...(stop ? [
+      "- Status: `stopped_gracefully`",
+      `- Stop reason: ${String(stop.reason || "stop requested").replace(/\s+/g, " ")}`,
+      `- Started tasks: ${stop.startedTaskCount}`,
+      `- Not started tasks: ${stop.notStartedTaskCount}${stop.notStartedTaskIds.length ? ` (${stop.notStartedTaskIds.join(", ")})` : ""}`,
+    ] : []),
     "",
     "| Task ID | Status | Repo (`cwd`) | Model | Session ID | Local Quality | Remote Quality | Verify | Duration |",
     "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: |",
@@ -1799,6 +1805,47 @@ export function createSampleManifest() {
   }
 }
 
+export function createGracefulStop({ stopFile = null, onLog = () => {} } = {}) {
+  let requested = false
+  let reason = null
+  let requestedAt = null
+  const readStopFile = () => {
+    try {
+      const raw = readFileSync(stopFile, "utf8").trim()
+      if (!raw) return {}
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+      return {
+        reason: typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : null,
+        requestedAt: typeof parsed.requestedAt === "string" && parsed.requestedAt.trim() ? parsed.requestedAt.trim() : null,
+      }
+    } catch {
+      return {}
+    }
+  }
+  const request = (why = "stop requested", at = null) => {
+    if (requested) return false
+    requested = true
+    reason = String(why || "stop requested")
+    requestedAt = typeof at === "string" && at.trim() ? at.trim() : new Date().toISOString()
+    onLog(`[task-runner] graceful stop requested (${reason}); active tasks will finish their full workflow`)
+    return true
+  }
+  const check = () => {
+    if (!requested && stopFile && existsSync(stopFile)) {
+      const meta = readStopFile()
+      request(meta.reason || `stop file detected: ${stopFile}`, meta.requestedAt)
+    }
+    return requested
+  }
+  return {
+    request,
+    check,
+    get reason() { return reason },
+    get requestedAt() { return requestedAt },
+  }
+}
+
 export async function runTasks(options = {}) {
   const { stateFile, lockTimeoutMs = DEFAULT_LOCK_WAIT_MS, lockPollMs = DEFAULT_LOCK_POLL_MS } = options
   if (!stateFile || !options.apply) return runTasksUnlocked(options)
@@ -1829,6 +1876,8 @@ async function runTasksUnlocked({
   maxRetries = DEFAULT_MAX_RETRIES,
   retryFailed = false,
   onlyIds = null,
+  stopFile = null,
+  stopController = null,
   codexBin = "codex",
   execRunner = runProcessAsync,
   shellRunner = runShellCommandAsync,
@@ -1845,6 +1894,7 @@ async function runTasksUnlocked({
   onLog = () => {},
 } = {}) {
   const startedAt = new Date().toISOString()
+  const gracefulStop = stopController || createGracefulStop({ stopFile, onLog })
   const state = stateFile ? loadState(stateFile) : { version: 1, tasks: {} }
   const persist = () => {
     if (stateFile) saveStateAtomic(stateFile, state)
@@ -2428,9 +2478,11 @@ async function runTasksUnlocked({
   }
 
   const pending = planned.map(({ task, repoKey }) => ({ task, repoKey }))
+  const startedTaskIds = []
   const workers = Array.from({ length: Math.min(maxWorkers, planned.length) }, async () => {
-    while (pending.length) {
+    while (pending.length && !gracefulStop.check()) {
       const { task, repoKey } = pending.shift()
+      startedTaskIds.push(task.id)
       await executeOne(task, repoKey)
     }
   })
@@ -2529,19 +2581,47 @@ async function runTasksUnlocked({
 
   if (settled.length) persist()
   const finishedAt = new Date().toISOString()
+  const stopped = gracefulStop.check()
+  const notStartedTaskIds = pending.map(({ task }) => task.id)
+  const stopInfo = stopped
+    ? {
+        reason: gracefulStop.reason,
+        requestedAt: gracefulStop.requestedAt,
+        startedTaskCount: startedTaskIds.length,
+        notStartedTaskCount: notStartedTaskIds.length,
+        notStartedTaskIds,
+      }
+    : null
+  if (stopped) {
+    onLog(`[task-runner] graceful stop complete: active tasks finished; notStarted=${notStartedTaskIds.length}${notStartedTaskIds.length ? ` (${notStartedTaskIds.join(", ")})` : ""}`)
+  }
   if (reportFile) {
     mkdirSync(dirname(reportFile), { recursive: true })
-    writeFileSync(reportFile, renderMarkdownReport({ manifestPath: manifestPath || "", state, tasks: selected, startedAt, finishedAt }), "utf8")
+    writeFileSync(reportFile, renderMarkdownReport({
+      manifestPath: manifestPath || "",
+      state,
+      tasks: selected,
+      startedAt,
+      finishedAt,
+      stop: stopInfo,
+    }), "utf8")
   }
 
   return {
     mode: "apply",
+    status: stopped ? "stopped_gracefully" : "completed",
     startedAt,
     finishedAt,
     total: selected.length,
     done,
     failed,
     skipped,
+    stopped,
+    stopReason: gracefulStop.reason,
+    stopRequestedAt: gracefulStop.requestedAt,
+    startedTaskCount: startedTaskIds.length,
+    notStartedTaskCount: notStartedTaskIds.length,
+    notStartedTaskIds,
     stateFile: stateFile || null,
     reportFile: reportFile || null,
   }
@@ -2660,6 +2740,7 @@ export function parseCliArgs(argv) {
     maxRetries: DEFAULT_MAX_RETRIES,
     retryFailed: false,
     only: null,
+    stopFile: null,
     codex: process.env.CODEX_BIN || "codex",
     codexHome: null,
     verifySession: null,
@@ -2722,6 +2803,7 @@ export function parseCliArgs(argv) {
     else if (arg === "--max-retries") opts.maxRetries = nextInteger()
     else if (arg === "--retry-failed") opts.retryFailed = true
     else if (arg === "--only") opts.only = new Set(next().split(",").map((s) => s.trim()).filter(Boolean))
+    else if (arg === "--stop-file") opts.stopFile = next()
     else if (arg === "--codex") opts.codex = next()
     else if (arg === "--codex-home") opts.codexHome = next()
     else if (arg === "--verify-session") opts.verifySession = true
@@ -2782,6 +2864,7 @@ Options:
   --max-retries <N>     Retries on 429/rate-limit (default: ${DEFAULT_MAX_RETRIES})
   --retry-failed        Re-run previously failed tasks in state file
   --only <id1,id2>      Run only matching task IDs
+  --stop-file <file>    Graceful stop before dispatching more tasks; active tasks finish their full workflow
   --verify-session      Check the session locally and via Pirten for Pirten models (default: on for --github-search and engineering)
   --no-verify-session   Disable session rollout quality gate
   --min-session-tool-calls <N>  Minimum paired tool calls for session quality (default: 1)
@@ -2984,26 +3067,41 @@ async function main() {
         onLog: log,
       })
     : null
-  const summary = await runTasks({
-    manifestPath,
-    tasks,
-    stateFile,
-    reportFile,
-    repoLedgerFile,
-    apply: opts.apply,
-    commitChanges: Boolean(opts.commitChanges),
-    concurrency: opts.concurrency,
-    cooldownMs: opts.cooldownMs,
-    maxRetries: opts.maxRetries,
-    retryFailed: opts.retryFailed,
-    onlyIds: opts.only,
-    codexBin: opts.codex,
-    sessionInspector,
-    remoteQualityInspector,
-    maxQualityContinuations,
-    qualityTimeBudgetMs,
+  const stopController = createGracefulStop({
+    stopFile: opts.stopFile ? resolve(opts.stopFile) : null,
     onLog: log,
   })
+  const stopOnSignal = (signal) => stopController.request(`received ${signal}`)
+  process.once("SIGINT", stopOnSignal)
+  process.once("SIGTERM", stopOnSignal)
+  let summary
+  try {
+    summary = await runTasks({
+      manifestPath,
+      tasks,
+      stateFile,
+      reportFile,
+      repoLedgerFile,
+      apply: opts.apply,
+      commitChanges: Boolean(opts.commitChanges),
+      concurrency: opts.concurrency,
+      cooldownMs: opts.cooldownMs,
+      maxRetries: opts.maxRetries,
+      retryFailed: opts.retryFailed,
+      onlyIds: opts.only,
+      stopFile: opts.stopFile ? resolve(opts.stopFile) : null,
+      stopController,
+      codexBin: opts.codex,
+      sessionInspector,
+      remoteQualityInspector,
+      maxQualityContinuations,
+      qualityTimeBudgetMs,
+      onLog: log,
+    })
+  } finally {
+    process.removeListener("SIGINT", stopOnSignal)
+    process.removeListener("SIGTERM", stopOnSignal)
+  }
   if (opts.json) {
     console.log(JSON.stringify(summary, null, 2))
   } else if (summary.mode === "dry-run") {
@@ -3015,7 +3113,7 @@ async function main() {
       console.log(`  - ${s.id} | skipped: ${s.reason}`)
     }
   } else {
-    console.log(`[task-runner] mode=apply total=${summary.total} done=${summary.done} failed=${summary.failed} skipped=${summary.skipped.length}`)
+    console.log(`[task-runner] mode=apply total=${summary.total} done=${summary.done} failed=${summary.failed} skipped=${summary.skipped.length}${summary.stopped ? ` stopped=true notStarted=${summary.notStartedTaskCount}` : ""}`)
     if (summary.reportFile) console.log(`[task-runner] report: ${summary.reportFile}`)
   }
   if (summary.failed > 0) process.exitCode = 1

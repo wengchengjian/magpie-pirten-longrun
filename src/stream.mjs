@@ -1,4 +1,4 @@
-import { classifyErrorBody, classifyLimit } from "./continuity.mjs"
+import { annotateDailyQuotaReset, classifyErrorBody, classifyLimit } from "./continuity.mjs"
 
 const MAX_PREFIX_BYTES = 64 * 1024
 const STARTUP_TIMEOUT_MS = 1000
@@ -258,7 +258,8 @@ export async function probeNonStream(response, { maxBytes = 64 * 1024 } = {}) {
   }
   if (done) {
     try { reader.releaseLock() } catch {}
-    return { limit: null, response: rebuild(response, buffer), errorText }
+    const annotated = annotateDailyQuotaReset(buffer, { status: response.status })
+    return { limit: null, response: rebuild(response, annotated ?? buffer), errorText }
   }
   let index = 0
   const body = new ReadableStream({

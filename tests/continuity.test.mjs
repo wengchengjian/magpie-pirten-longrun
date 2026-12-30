@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import {
-  classifyErrorBody, classifyLimit, createAliasStore, identityKey, isSafetyPolicyBlock, rewriteRequestForAlias,
+  annotateDailyQuotaReset, classifyErrorBody, classifyLimit, createAliasStore, dailyQuotaResetAt, identityKey, isSafetyPolicyBlock, rewriteRequestForAlias,
 } from "../src/continuity.mjs"
 
 test("三类 Pirten 限制识别准确", () => {
@@ -17,19 +17,49 @@ test("三类 Pirten 限制识别准确", () => {
   assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } })), "turn_100")
 })
 
+test("每日额度 429 指向下一次北京时间零点，且不误伤普通限流", () => {
+  const beforeMidnight = Date.parse("2026-12-30T23:59:59.500+08:00")
+  const expected = Date.parse("2026-12-31T00:00:00+08:00") / 1000
+  assert.equal(dailyQuotaResetAt("你今日的免费额度已用完，北京时间零点恢复", beforeMidnight), expected)
+  assert.equal(dailyQuotaResetAt("每日免费额度已用完，北京时间 0 点重置", beforeMidnight), expected)
+  const atMidnight = Date.parse("2026-12-31T00:00:00+08:00")
+  assert.equal(dailyQuotaResetAt("你今日的免费额度已用完，北京时间零点恢复", atMidnight), expected + 86_400)
+  assert.equal(dailyQuotaResetAt("今日免费额度已用完", beforeMidnight), null)
+  assert.equal(dailyQuotaResetAt("rate limited, try again later", beforeMidnight), null)
+  assert.equal(dailyQuotaResetAt("额度已用完，北京时间零点恢复", beforeMidnight), null)
+
+  const encode = (value) => new TextEncoder().encode(JSON.stringify(value))
+  const message = "你今日的免费额度已用完，北京时间零点恢复"
+  const annotated = JSON.parse(new TextDecoder().decode(
+    annotateDailyQuotaReset(encode({ error: { message } }), { status: 429, nowMs: beforeMidnight }),
+  ))
+  assert.equal(annotated.error.resets_at, expected)
+  assert.equal(annotateDailyQuotaReset(encode({ error: { message, resets_at: expected + 3600 } }), {
+    status: 429, nowMs: beforeMidnight,
+  }), null)
+  assert.equal(annotateDailyQuotaReset(encode({ error: { message, resets_in_seconds: 60 } }), {
+    status: 429, nowMs: beforeMidnight,
+  }), null)
+})
+
 test("上游敏感内容拦截可识别，普通 invalid_request 不误判", () => {
   assert.equal(classifyErrorBody(JSON.stringify({ error: { code: "sensitive_blocked" } }), { status: 400 }), "sensitive_blocked")
   assert.equal(classifyLimit("", "sensitive_config_missing"), null)
   const blocked = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
   const headerBlocked = "Magpie Pirten 长程 LongRun: 当前请求包含接口认证头代码（如 Authorization: Bearer ...），为避免隐私与合规校验冲突，平台不转发含认证头代码的请求；请避开该文件/代码片段或新开会话继续（本次不扣额度、不影响通过率）"
+  const placeholderBlocked = "Magpie Pirten 长程 LongRun: 检测到 Magpie 等客户端脱敏代理用占位符替换真实内容，本会话已停止。请关闭脱敏代理后新开会话，切勿提交真实密钥或私密信息。"
   assert.equal(classifyLimit(blocked), "sensitive_blocked")
   assert.equal(classifyLimit(headerBlocked), "sensitive_blocked")
+  assert.equal(classifyLimit(placeholderBlocked), "sensitive_blocked")
   assert.equal(classifyLimit("invalid field"), null)
   assert.equal(classifyErrorBody(JSON.stringify({
     error: { type: "invalid_request_error", message: blocked },
   }), { status: 400 }), "sensitive_blocked")
   assert.equal(classifyErrorBody(JSON.stringify({
     error: { type: "invalid_request_error", message: headerBlocked },
+  }), { status: 400 }), "sensitive_blocked")
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: placeholderBlocked },
   }), { status: 400 }), "sensitive_blocked")
 })
 
