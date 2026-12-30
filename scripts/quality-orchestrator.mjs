@@ -20,7 +20,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs"
-import { hostname, tmpdir } from "node:os"
+import { homedir, hostname, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
@@ -43,11 +43,23 @@ import {
   resolvePirtenAuthToken,
 } from "./pirten-quality.mjs"
 import {
+  DEFAULT_S_TIER_MIN_SOURCE_FILES,
+  GITHUB_KEYWORD_PRESETS,
+  MAX_CONCURRENCY,
+  buildPresetTasks,
+  discoverOrReuseGithubRepos,
+  generatedManifest,
+  isRecoverableLowQualityRecord,
+  loadRepoCatalog,
+  loadRepoLedger,
   qualityGatePassed,
   normalizeQualityMode,
+  normalizeQualityTier,
   normalizeRepoIdentity,
   parseManifest,
 } from "./task-runner.mjs"
+import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
+import { run as runQualityRepairCli } from "./quality-repair.mjs"
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const TASK_RUNNER_PATH = resolve(SCRIPT_DIR, "task-runner.mjs")
@@ -61,6 +73,8 @@ const DEFAULT_RETRY_BASE_MS = 30_000
 const DEFAULT_RETRY_MAX_MS = 15 * 60 * 1000
 const DEFAULT_PROBE_TTL_MS = 5 * 60 * 1000
 const DEFAULT_POLL_MS = 5_000
+const DEFAULT_WATCH_INTERVAL_MS = 3_000
+const DEFAULT_STALL_WARN_MS = 180_000
 const DEFAULT_STOP_POLL_MS = 50
 const DEFAULT_LOCK_STALE_MS = 60_000
 const DEFAULT_CLEANUP_IDLE_MS = 24 * 60 * 60 * 1000
@@ -248,22 +262,72 @@ function sanitizeLogMessage(error) {
   return String(error?.message || error || "unknown error").replace(/\s+/g, " ").trim().slice(0, 800)
 }
 
+export function resolveDefaultCampaignDir(options = {}, home = homedir()) {
+  const root = join(home, "pirten-quality-campaigns")
+  if (options.allAccounts) return join(root, "all-accounts")
+  const accounts = Array.isArray(options.accounts) ? options.accounts.filter(Boolean) : []
+  if (accounts.length === 1) {
+    const clean = String(accounts[0]).replace(/[^a-zA-Z0-9._-]+/g, "-")
+    return join(root, `acct-${clean}`)
+  }
+  if (accounts.length > 1) {
+    const slug = accounts.map((a) => String(a).replace(/[^a-zA-Z0-9._-]+/g, "-")).join("-")
+    return join(root, `accts-${slug}`)
+  }
+  return ""
+}
+
+export function resolveDefaultRepoCatalogPath(home = homedir()) {
+  return join(home, "pirten-quality-campaigns", "repo-catalog.json")
+}
+
 export function parseOrchestratorCli(argv = []) {
-  const commands = new Set(["run", "daemon", "supervise", "status", "stop", "cleanup", "resume"])
+  const commands = new Set(["run", "daemon", "supervise", "plan", "status", "watch", "stop", "cleanup", "resume"])
   const options = {
     command: "run",
     campaign: "",
     config: "",
     tasks: "",
     accountsFile: "",
+    accounts: [],
+    allAccounts: false,
+    browserProfile: "",
+    authTokenFile: "",
+    gatewayKeyFile: "",
+    gatewayKeysDir: "",
+    pluginOptionsFile: "",
+    githubSearch: false,
+    preset: "",
+    concurrency: null,
+    model: "",
+    effort: "",
+    commitChanges: null,
+    allowGithubVerifyCmd: false,
+    keywordPreset: "",
+    keywords: [],
+    language: "",
+    sourceLimit: null,
+    repoCatalog: "",
+    refreshCatalog: false,
+    catalogTtlMs: null,
     rounds: null,
     tasksPerRound: null,
     qualityMode: "strict",
     qualityModeExplicit: false,
+    tier: "standard",
+    tierExplicit: false,
+    prefetchNextRound: null,
+    maxSessionRecoveries: null,
+    repairPriorSessions: null,
+    repairClients: "",
     isolation: "",
     autoInstallSandbox: false,
     browserCreds: null,
     pollMs: DEFAULT_POLL_MS,
+    intervalMs: DEFAULT_WATCH_INTERVAL_MS,
+    stallWarnMs: DEFAULT_STALL_WARN_MS,
+    untilDone: false,
+    compact: false,
     restartDelayMs: 5_000,
     maxRestarts: 0,
     reason: "stop requested by operator",
@@ -287,18 +351,62 @@ export function parseOrchestratorCli(argv = []) {
     else if (arg === "--config") options.config = next()
     else if (arg === "--tasks") options.tasks = next()
     else if (arg === "--accounts-file") options.accountsFile = next()
-    else if (arg === "--rounds") options.rounds = integerOption(next(), "--rounds", 0, { min: 0 })
+    else if (arg === "--account" || arg === "--key") {
+      options.accounts.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--all-accounts") options.allAccounts = true
+    else if (arg === "--browser-profile") options.browserProfile = next().trim()
+    else if (arg === "--auth-token-file") options.authTokenFile = next()
+    else if (arg === "--gateway-key-file") options.gatewayKeyFile = next()
+    else if (arg === "--gateway-keys-dir") options.gatewayKeysDir = next()
+    else if (arg === "--plugin-options-file") options.pluginOptionsFile = next()
+    else if (arg === "--github-search") options.githubSearch = true
+    else if (arg === "--preset") options.preset = next().trim()
+    else if (arg === "--concurrency") {
+      options.concurrency = integerOption(next(), "--concurrency", 1, { min: 1, max: MAX_CONCURRENCY })
+    } else if (arg === "--model") options.model = next().trim()
+    else if (arg === "--effort") options.effort = next().trim()
+    else if (arg === "--commit-changes") options.commitChanges = true
+    else if (arg === "--no-commit-changes") options.commitChanges = false
+    else if (arg === "--allow-github-verify-cmd") options.allowGithubVerifyCmd = true
+    else if (arg === "--keyword-preset") options.keywordPreset = next().trim()
+    else if (arg === "--keywords") {
+      options.keywords.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--language") options.language = next().trim()
+    else if (arg === "--limit") {
+      options.sourceLimit = integerOption(next(), "--limit", 1, { min: 1 })
+    } else if (arg === "--repo-catalog") options.repoCatalog = next()
+    else if (arg === "--refresh-catalog") options.refreshCatalog = true
+    else if (arg === "--catalog-ttl-ms") {
+      options.catalogTtlMs = integerOption(next(), "--catalog-ttl-ms", 7 * 24 * 60 * 60 * 1000, { min: 0 })
+    } else if (arg === "--rounds") options.rounds = integerOption(next(), "--rounds", 0, { min: 0 })
     else if (arg === "--tasks-per-round") {
       options.tasksPerRound = integerOption(next(), "--tasks-per-round", 1, { min: 1 })
     } else if (arg === "--quality-mode") {
       options.qualityMode = qualityModeOption(next())
       options.qualityModeExplicit = true
+    } else if (arg === "--tier") {
+      options.tier = normalizeQualityTier(next())
+      options.tierExplicit = true
+    } else if (arg === "--no-prefetch") {
+      options.prefetchNextRound = false
+    } else if (arg === "--max-session-recoveries") {
+      options.maxSessionRecoveries = integerOption(next(), "--max-session-recoveries", 2, { min: 0, max: 10 })
+    } else if (arg === "--repair-prior-sessions") {
+      options.repairPriorSessions = true
+    } else if (arg === "--no-repair-prior-sessions") {
+      options.repairPriorSessions = false
+    } else if (arg === "--repair-clients") {
+      options.repairClients = next().trim()
     } else if (arg === "--isolation") {
       options.isolation = normalizeIsolationMode(next(), "host")
     } else if (arg === "--auto-install-sandbox") options.autoInstallSandbox = true
     else if (arg === "--browser-creds") options.browserCreds = true
     else if (arg === "--no-browser-creds") options.browserCreds = false
     else if (arg === "--poll-ms") options.pollMs = integerOption(next(), "--poll-ms", DEFAULT_POLL_MS, { min: 1 })
+    else if (arg === "--interval-ms") options.intervalMs = integerOption(next(), "--interval-ms", DEFAULT_WATCH_INTERVAL_MS, { min: 50 })
+    else if (arg === "--stall-warn-ms") options.stallWarnMs = integerOption(next(), "--stall-warn-ms", DEFAULT_STALL_WARN_MS, { min: 1_000 })
+    else if (arg === "--until-done") options.untilDone = true
+    else if (arg === "--compact") options.compact = true
     else if (arg === "--restart-delay-ms") {
       options.restartDelayMs = integerOption(next(), "--restart-delay-ms", 5_000, { min: 0 })
     } else if (arg === "--max-restarts") {
@@ -308,14 +416,22 @@ export function parseOrchestratorCli(argv = []) {
     else throw new Error(`Unknown option: ${arg}`)
   }
   if (options.help) return options
-  if (!options.campaign) throw new Error("--campaign is required")
-  if (!["status", "stop", "cleanup", "resume"].includes(options.command) && !options.config && !options.tasks) {
-    throw new Error("run/daemon/supervise requires --config or --tasks")
+  if (options.accounts.length && options.allAccounts) {
+    throw new Error("--account and --all-accounts cannot be combined")
+  }
+  if (!options.campaign) {
+    const inferred = resolveDefaultCampaignDir(options)
+    if (inferred) options.campaign = inferred
+  }
+  if (!options.campaign) throw new Error("--campaign is required (or pass --account <key> / --all-accounts to auto-resolve)")
+  const hasQuickStart = options.githubSearch || options.accounts.length > 0 || options.allAccounts
+  if (!["status", "watch", "stop", "cleanup", "resume"].includes(options.command) && !options.config && !options.tasks && !hasQuickStart) {
+    throw new Error("run/daemon/supervise/plan requires --config, --tasks, --github-search, --account, or --all-accounts")
   }
   return options
 }
 
-function normalizeSource(raw, { baseDir, campaignDir }) {
+function normalizeSource(raw, { baseDir, campaignDir, tier = "standard" }) {
   const source = isObject(raw?.source)
     ? raw.source
     : raw?.tasks
@@ -328,18 +444,20 @@ function normalizeSource(raw, { baseDir, campaignDir }) {
     return { type: "manifest", manifest: resolve(baseDir, manifest) }
   }
   if (source.type === "github-search") {
+    const isSTier = tier === "s-tier"
     return {
       type: "github-search",
       limit: source.limit === undefined || source.limit === null || source.limit === ""
         ? null
         : integerOption(source.limit, "source.limit", 0, { min: 1 }),
-      keywordPreset: String(source.keywordPreset || source.keyword_preset || "general").trim(),
+      keywordPreset: String(source.keywordPreset || source.keyword_preset || (isSTier ? "s-tier" : "general")).trim(),
       keywords: Array.isArray(source.keywords)
         ? source.keywords.map((item) => String(item).trim()).filter(Boolean)
         : [],
       perKeyword: integerOption(source.perKeyword, "source.perKeyword", 100, { min: 1 }),
       minStars: integerOption(source.minStars, "source.minStars", 500, { min: 0 }),
       updatedDays: integerOption(source.updatedDays, "source.updatedDays", 365, { min: 0 }),
+      minSizeKb: integerOption(source.minSizeKb, "source.minSizeKb", isSTier ? 50 : 0, { min: 0 }),
       maxSizeKb: integerOption(source.maxSizeKb, "source.maxSizeKb", 20_000, { min: 0 }),
       language: String(source.language || "").trim(),
       exclude: Array.isArray(source.exclude) ? source.exclude.map(String).filter(Boolean) : [],
@@ -359,7 +477,9 @@ export function normalizeCampaignConfig(raw, {
   if (!campaignInput) throw new Error("campaignDir is required")
   const campaign = resolve(campaignInput)
   const configBase = resolve(String(baseDir || raw.baseDir || campaign))
-  const source = normalizeSource(raw, { baseDir: configBase, campaignDir: campaign })
+  const tier = normalizeQualityTier(raw.tier, "standard")
+  const isSTier = tier === "s-tier"
+  const source = normalizeSource(raw, { baseDir: configBase, campaignDir: campaign, tier })
   let accounts = raw.accounts
   let accountProfiles = raw.accountProfiles
   const accountsFile = raw.accountsFile ? resolve(configBase, String(raw.accountsFile)) : ""
@@ -374,11 +494,15 @@ export function normalizeCampaignConfig(raw, {
         : fileValue
     accountsBaseDir = dirname(accountsFile)
   }
-  const concurrency = integerOption(raw.concurrency, "concurrency", 1, { min: 1, max: 32 })
-  const maxConcurrency = integerOption(raw.maxConcurrency, "maxConcurrency", 32, { min: 1, max: 32 })
+  const concurrency = integerOption(raw.concurrency, "concurrency", 1, { min: 1, max: MAX_CONCURRENCY })
+  const maxConcurrency = integerOption(raw.maxConcurrency, "maxConcurrency", MAX_CONCURRENCY, { min: 1, max: MAX_CONCURRENCY })
   if (concurrency > maxConcurrency) throw new Error("concurrency must not exceed maxConcurrency")
   const repoLedgerFile = resolve(configBase, String(raw.repoLedgerFile || join("repo-ledger.json")))
   const defaultRepoLedger = raw.repoLedgerFile ? repoLedgerFile : join(campaign, "repo-ledger.json")
+  const envCatalog = String(env?.PIRTEN_REPO_CATALOG_FILE || "").trim()
+  const repoCatalogFile = raw.repoCatalogFile
+    ? resolve(configBase, String(raw.repoCatalogFile))
+    : (envCatalog ? resolve(envCatalog) : join(campaign, "repo-catalog.json"))
   const reposDir = raw.reposDir ? resolve(configBase, String(raw.reposDir)) : join(campaign, "repos")
   const cleanupRaw = isObject(raw.cleanup) ? raw.cleanup : {}
   const defaultIsolation = process.platform === "win32" ? "container" : "host"
@@ -389,20 +513,29 @@ export function normalizeCampaignConfig(raw, {
     baseDir: configBase,
     source,
     qualityMode,
+    tier,
     accounts: accounts ?? null,
     accountProfiles: accountProfiles ?? null,
     accountsFile,
     accountsBaseDir,
     pluginOptionsFile: raw.pluginOptionsFile ? resolve(configBase, String(raw.pluginOptionsFile)) : "",
     repoLedgerFile: defaultRepoLedger,
+    repoCatalogFile,
+    catalogTtlMs: integerOption(raw.catalogTtlMs, "catalogTtlMs", 7 * 24 * 60 * 60 * 1000, { min: 0 }),
+    refreshCatalog: booleanOption(raw.refreshCatalog, false),
     reposDir,
     model: String(raw.model || DEFAULT_OPTIONS.qualityRepairModel).trim(),
-    effort: String(raw.effort || "low").trim(),
-    preset: String(raw.preset || raw.source?.preset || "audit").trim(),
+    effort: String(raw.effort || (isSTier ? "medium" : "low")).trim(),
+    preset: String(raw.preset || raw.source?.preset || (isSTier ? "engineering" : "audit")).trim(),
     timeoutMs: integerOption(raw.timeoutMs, "timeoutMs", 300_000, { min: 1_000 }),
     qualityTimeBudgetMs: integerOption(raw.qualityTimeBudgetMs, "qualityTimeBudgetMs", 480_000, { min: 1_000 }),
     remoteQualityTimeoutMs: integerOption(raw.remoteQualityTimeoutMs, "remoteQualityTimeoutMs", 60_000, { min: 0 }),
-    maxContinuations: integerOption(raw.maxContinuations, "maxContinuations", 16, { min: 0 }),
+    maxContinuations: integerOption(raw.maxContinuations, "maxContinuations", isSTier ? 2 : 16, { min: 0 }),
+    maxSelfCorrections: integerOption(raw.maxSelfCorrections, "maxSelfCorrections", 2, { min: 0 }),
+    cloneConcurrency: integerOption(raw.cloneConcurrency, "cloneConcurrency", isSTier ? 12 : 8, { min: 1, max: 16 }),
+    prefetchNextRound: booleanOption(raw.prefetchNextRound, true),
+    rollingWindowSize: integerOption(raw.rollingWindowSize, "rollingWindowSize", 50, { min: 1, max: 200 }),
+    rollingPassRateTargetPct: integerOption(raw.rollingPassRateTargetPct, "rollingPassRateTargetPct", isSTier ? 95 : 90, { min: 1, max: 100 }),
     maxRetries: integerOption(raw.maxRetries, "maxRetries", 2, { min: 0 }),
     cooldownMs: integerOption(raw.cooldownMs, "cooldownMs", 60_000, { min: 0 }),
     minSessionToolCalls: integerOption(raw.minSessionToolCalls, "minSessionToolCalls", 1, { min: 0 }),
@@ -422,7 +555,11 @@ export function normalizeCampaignConfig(raw, {
     concurrency,
     maxConcurrency,
     maxReplacementsPerSlot: integerOption(raw.maxReplacementsPerSlot, "maxReplacementsPerSlot", 3, { min: 0 }),
+    maxSessionRecoveries: integerOption(raw.maxSessionRecoveries, "maxSessionRecoveries", 2, { min: 0, max: 10 }),
+    repairPriorSessions: booleanOption(raw.repairPriorSessions, false),
+    repairClients: String(raw.repairClients || "resumable").trim() || "resumable",
     pauseAfterFailures: integerOption(raw.pauseAfterFailures, "pauseAfterFailures", 4, { min: 0 }),
+    pauseAfterFailuresExplicit: raw.pauseAfterFailures !== undefined && raw.pauseAfterFailures !== null,
     maxUnresolvedRetries: integerOption(raw.maxUnresolvedRetries, "maxUnresolvedRetries", 12, { min: 0 }),
     maxWorkerCrashes: integerOption(raw.maxWorkerCrashes, "maxWorkerCrashes", 5, { min: 0 }),
     retryBaseMs: integerOption(raw.retryBaseMs, "retryBaseMs", DEFAULT_RETRY_BASE_MS, { min: 0 }),
@@ -613,7 +750,28 @@ function emptySummary() {
     tasksFailed: 0,
     replacements: 0,
     workerCrashes: 0,
+    sessionsRecovered: 0,
+    selfCorrections: 0,
+    sTierClosedLoops: 0,
+    rollingSampleCount: 0,
+    rollingPassRatePct: null,
+    sTierTargetMet: null,
   }
+}
+
+function updateRollingMetrics(state, config) {
+  const windowSize = Math.max(1, Number(config?.rollingWindowSize) || 50)
+  const targetPct = Math.max(1, Number(config?.rollingPassRateTargetPct) || (config?.tier === "s-tier" ? 95 : 90))
+  const outcomes = Array.isArray(state.rollingOutcomes) ? state.rollingOutcomes.slice(-windowSize) : []
+  state.rollingOutcomes = outcomes
+  const count = outcomes.length
+  const passed = outcomes.filter((item) => item?.pass === true).length
+  const pct = count ? Number(((passed / count) * 100).toFixed(2)) : null
+  state.summary ||= emptySummary()
+  state.summary.rollingSampleCount = count
+  state.summary.rollingPassRatePct = pct
+  state.summary.sTierTargetMet = pct === null ? null : pct >= targetPct
+  return { count, passed, pct, targetPct, met: state.summary.sTierTargetMet }
 }
 
 function createCampaignState({ campaignDir, config, accounts, now }) {
@@ -653,6 +811,8 @@ function createCampaignState({ campaignDir, config, accounts, now }) {
     },
     activeRound: null,
     rounds: [],
+    recoveryRounds: [],
+    recoveredSessions: {},
     roundSequence: 0,
     summary: emptySummary(),
     stop: null,
@@ -673,7 +833,7 @@ function rebalanceAccountConcurrency(state, config) {
     return [account.id, demand]
   }))
   const allocated = new Map(ready.map((account) => [account.id, 0]))
-  let budget = Math.max(1, Number(config.maxConcurrency) || 32)
+  let budget = Math.max(1, Number(config.maxConcurrency) || MAX_CONCURRENCY)
   let progressed = true
   while (budget > 0 && progressed) {
     progressed = false
@@ -701,7 +861,135 @@ function addEvent(state, type, now, details = {}) {
   return event
 }
 
-function progressSnapshot(state) {
+function liveActiveRoundProgress(round, { nowMs = Date.now(), stallWarnMs = DEFAULT_STALL_WARN_MS } = {}) {
+  if (!round) return null
+  const accountStates = readAccountStates(round)
+  let done = 0
+  let failed = 0
+  let running = 0
+  let pending = 0
+  let baselineFailed = 0
+  let recovered = 0
+  const stalledTasks = []
+  const byAccount = {}
+  const warnMs = Math.max(1_000, Number(stallWarnMs) || DEFAULT_STALL_WARN_MS)
+  for (const slot of round.slots || []) {
+    const acc = slot.accountId
+    byAccount[acc] ||= { total: 0, done: 0, failed: 0, running: 0, pending: 0 }
+    byAccount[acc].total++
+    const rec = accountStates[acc]?.tasks?.[slot.currentTaskId]
+    if (rec?.sessionRecovered) recovered++
+    if (slot.status === "done" || rec?.status === "done") {
+      done++
+      byAccount[acc].done++
+    } else if (slot.status === "failed" || rec?.status === "failed") {
+      failed++
+      byAccount[acc].failed++
+      if (Number.isInteger(rec?.baselineExitCode) && rec.baselineExitCode !== 0 && !rec?.sessionId) {
+        baselineFailed++
+      }
+    } else if (slot.status === "running" || rec?.status === "running" || rec?.workFinishedAt) {
+      running++
+      byAccount[acc].running++
+      let lastActivityMs = Date.parse(rec?.startedAt || round.startedAt || "") || 0
+      const entry = round.accounts?.[acc]
+      if (rec?.sessionId && entry?.isolatedCodexHome) {
+        try {
+          const files = findCodexSessionFiles(entry.isolatedCodexHome, rec.sessionId)
+          for (const f of files) {
+            const mt = statSync(f).mtimeMs
+            if (mt > lastActivityMs) lastActivityMs = mt
+          }
+        } catch {}
+      }
+      if (lastActivityMs > 0 && nowMs - lastActivityMs >= warnMs) {
+        stalledTasks.push({
+          taskId: slot.currentTaskId,
+          accountId: acc,
+          sessionId: rec?.sessionId || null,
+          silentSec: Math.round((nowMs - lastActivityMs) / 1000),
+        })
+      }
+    } else {
+      pending++
+      byAccount[acc].pending++
+    }
+  }
+  return {
+    roundId: round.roundId,
+    isRecoveryRound: Boolean(round.isRecoveryRound),
+    total: (round.slots || []).length,
+    done,
+    failed,
+    running,
+    pending,
+    baselineFailed,
+    recovered,
+    stalledTasks,
+    byAccount,
+  }
+}
+
+export function compactProgressSnapshot(state, { nowMs = Date.now(), stallWarnMs = DEFAULT_STALL_WARN_MS } = {}) {
+  const full = progressSnapshot(state, { nowMs, stallWarnMs })
+  const activeGates = []
+  if (full.gates.sandbox) activeGates.push(`sandbox:${full.gates.sandbox.kind}`)
+  if (full.gates.source) activeGates.push(`source:${full.gates.source.kind}`)
+  if (full.gates.failure) activeGates.push(`failure:${full.gates.failure.kind}`)
+  if (full.gates.remote_quality) activeGates.push(`remote:${full.gates.remote_quality.kind}`)
+  for (const b of full.gates.blockedAccounts || []) activeGates.push(`acct:${b.id}=${b.gate?.kind || "blocked"}`)
+  const live = full.liveRound
+    ? {
+        round: full.liveRound.roundId,
+        done: full.liveRound.done,
+        run: full.liveRound.running,
+        fail: full.liveRound.failed,
+        pend: full.liveRound.pending,
+        total: full.liveRound.total,
+        stalled: full.liveRound.stalledTasks.length,
+      }
+    : null
+  let nextAction = "wait"
+  if (full.status === "completed") nextAction = "review"
+  else if (full.status === "stopped_gracefully") nextAction = "stopped"
+  else if (full.status === "paused") nextAction = "fix_gate_and_resume"
+  else if (full.status === "failed") nextAction = "inspect_error"
+  else if ((full.liveRound?.stalledTasks?.length || 0) > 0) nextAction = "check_stalled"
+  return {
+    status: full.status,
+    tier: full.tier,
+    rounds: full.roundsCompleted,
+    queue: full.queueRemaining,
+    live,
+    passRatePct: full.summary?.rollingPassRatePct ?? null,
+    samples: full.summary?.rollingSampleCount ?? 0,
+    sTierMet: full.summary?.sTierTargetMet ?? null,
+    recovered: full.summary?.sessionsRecovered ?? 0,
+    gates: activeGates,
+    stalled: full.liveRound?.stalledTasks || [],
+    reason: full.statusReason || "",
+    nextAction,
+  }
+}
+
+export function formatHumanProgressLine(snapshot) {
+  const live = snapshot.liveRound
+  const livePart = live
+    ? ` | live=${live.done}/${live.total} done, ${live.running} run, ${live.failed} fail${live.stalledTasks?.length ? `, ${live.stalledTasks.length} STALLED` : ""}`
+    : ""
+  const rate = snapshot.summary?.rollingPassRatePct
+  const samples = snapshot.summary?.rollingSampleCount || 0
+  const tierPart = rate != null
+    ? ` | pass=${rate}% (${samples}/50)${snapshot.summary?.sTierTargetMet ? " S-OK" : ""}`
+    : ""
+  const recPart = (snapshot.summary?.sessionsRecovered || 0) > 0
+    ? ` | recovered=${snapshot.summary.sessionsRecovered}`
+    : ""
+  const reasonPart = snapshot.statusReason ? ` | reason=${snapshot.statusReason}` : ""
+  return `[quality-orchestrator] status=${snapshot.status} rounds=${snapshot.roundsCompleted} queue=${snapshot.queueRemaining}${livePart}${tierPart}${recPart}${reasonPart}`
+}
+
+function progressSnapshot(state, { nowMs = Date.now(), stallWarnMs = DEFAULT_STALL_WARN_MS } = {}) {
   const blockedAccounts = Object.values(state.accounts)
     .filter((account) => account.gate)
     .map((account) => ({ id: account.id, profile: account.profile, gate: account.gate }))
@@ -709,13 +997,16 @@ function progressSnapshot(state) {
     version: 1,
     campaignDir: state.campaignDir,
     qualityMode: state.config?.qualityMode || "strict",
+    tier: state.config?.tier || "standard",
     status: state.status,
     statusReason: state.statusReason,
     updatedAt: state.updatedAt,
     owner: state.owner || null,
     activeRound: state.activeRound?.roundId || null,
     activeRoundStatus: state.activeRound?.status || null,
+    liveRound: liveActiveRoundProgress(state.activeRound, { nowMs, stallWarnMs }),
     roundsCompleted: state.rounds.length,
+    recoveryRoundsCompleted: (state.recoveryRounds || []).length,
     queueRemaining: state.queue.length,
     sourceExhausted: state.source.exhausted,
     gates: {
@@ -1156,6 +1447,9 @@ function sanitizedTask(task) {
     ...(task.keyword ? { keyword: task.keyword } : {}),
     ...(Number.isFinite(Number(task.stars)) ? { stars: Number(task.stars) } : {}),
     ...(task.requireDiff ? { requireDiff: true, requireDiffFiles: task.requireDiffFiles || 2 } : {}),
+    ...(task.tier && task.tier !== "standard" ? { tier: task.tier } : {}),
+    ...(task.focusAngle ? { focusAngle: task.focusAngle } : {}),
+    ...(Number.isSafeInteger(task.maxSelfCorrections) && task.maxSelfCorrections > 0 ? { maxSelfCorrections: task.maxSelfCorrections } : {}),
     model: task.model,
     effort: task.effort,
     timeoutMs: task.timeoutMs,
@@ -1186,7 +1480,7 @@ function ensureRoundAccount(state, round, accountId) {
   const entry = {
     id: account.id,
     profile: account.profile,
-    concurrency: Math.max(1, Math.min(32, Number(account.maxConcurrency) || 1)),
+    concurrency: Math.max(1, Math.min(MAX_CONCURRENCY, Number(account.maxConcurrency) || 1)),
     expectedAccountSource: (round.qualityMode || state.config.qualityMode) === "lenient"
       ? ""
       : account.probe?.accountSource || (account.profile ? `browser:${account.profile}` : ""),
@@ -1229,6 +1523,8 @@ function roundSummary(round, accountStates) {
   let deferredCount = 0
   let noChangesCount = 0
   let failedLocal = 0
+  let selfCorrectionCount = 0
+  let sTierClosedLoopCount = 0
   for (const slot of slots) {
     const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
     if (!record) continue
@@ -1237,6 +1533,10 @@ function roundSummary(round, accountStates) {
     const localOk = record.status === "done" && record.quality?.ok === true
     if (localOk) localPassed++
     else failedLocal++
+    selfCorrectionCount += Array.isArray(record.selfCorrections) ? record.selfCorrections.length : 0
+    if (record.quality?.engineeringDepth === "s_tier" || (record.quality?.hasClosedLoop && record.selfCorrections?.length > 0)) {
+      sTierClosedLoopCount++
+    }
     const remote = record.remoteQuality
     let remoteKey = "missing"
     if (remote?.applicable === false || remote?.status === "skipped") remoteKey = "skipped"
@@ -1299,6 +1599,8 @@ function roundSummary(round, accountStates) {
     deferredCount,
     noChangesCount,
     unresolvedRetries,
+    selfCorrectionCount,
+    sTierClosedLoopCount,
   }
 }
 
@@ -1675,6 +1977,7 @@ export async function defaultProbeAccount({
     const report = await fetchQuality({
       resolvedAuth: auth,
       allAccounts: false,
+      maxPages: 1,
       env: cleanEnv,
       browserCreds: config.browserCreds,
       now: now(),
@@ -1720,20 +2023,22 @@ async function refreshAccountGates({ state, config, env, deps, now }) {
     return
   }
   const probe = deps.probeAccount || ((args) => defaultProbeAccount(args))
-  for (const account of Object.values(state.accounts)) {
-    const gate = account.gate
-    const ready = Boolean(account.probe)
+  const dueAccounts = Object.values(state.accounts).filter((account) => {
     const probeAge = account.probe?.at ? nowMs - Date.parse(account.probe.at) : Infinity
-    const due = account.gate
+    return account.gate
       ? gateRetryMs(account.gate) <= nowMs
       : !account.probe || config.probeTtlMs === 0 || probeAge >= config.probeTtlMs
-    if (!due) continue
-    let result
+  })
+  const probed = await Promise.all(dueAccounts.map(async (account) => {
     try {
-      result = await probe({ account, config, env, now: nowMs })
+      const result = await probe({ account, config, env, now: nowMs })
+      return { account, result }
     } catch (error) {
-      result = accountProbeError(sanitizeLogMessage(error))
+      return { account, result: accountProbeError(sanitizeLogMessage(error)) }
     }
+  }))
+  for (const { account, result } of probed) {
+    const gate = account.gate
     if (result?.ready) {
       const accountSource = String(
         result.accountSource || result.authSource || (account.profile ? `browser:${account.profile}` : ""),
@@ -1854,6 +2159,77 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
   mkdirSync(outDir, { recursive: true })
   const outPath = join(outDir, `manifest-${Date.now()}-${randomUUID().slice(0, 8)}.json`)
   const source = config.source
+  // Fast in-process path: avoid spawning a cold Node subprocess and re-parsing manifest JSON
+  // when no custom spawnGenerator hook is injected.
+  if (!deps?.spawnGenerator) {
+    const presetName = String(source.keywordPreset || "general").trim()
+    const presetKeywords = GITHUB_KEYWORD_PRESETS[presetName]
+    if (!presetKeywords) {
+      throw new Error(`Unknown GitHub keyword preset "${presetName}"`)
+    }
+    const keywords = Array.isArray(source.keywords) && source.keywords.length ? source.keywords : presetKeywords
+    const usedRepos = loadRepoLedger(config.repoLedgerFile).repos
+    const refreshCatalog = Boolean(config.refreshCatalog && !state._catalogRefreshed)
+    if (refreshCatalog) state._catalogRefreshed = true
+    const preset = String(config.preset || "audit")
+    const allowRepoVerify = Boolean(source.allowVerifyCmd || preset === "engineering")
+    let cloned
+    try {
+      cloned = await discoverOrReuseGithubRepos({
+        catalogFile: config.repoCatalogFile,
+        catalogTtlMs: config.catalogTtlMs ?? 7 * 24 * 60 * 60 * 1000,
+        refreshCatalog,
+        usedRepos,
+        limit,
+        keywords,
+        perKeyword: source.perKeyword,
+        minStars: source.minStars,
+        updatedWithinDays: source.updatedDays,
+        language: source.language || "",
+        minSizeKb: source.minSizeKb || 0,
+        maxSizeKb: source.maxSizeKb,
+        exclude: source.exclude || [],
+        excludeToyRepos: config.tier === "s-tier",
+        workDir: config.reposDir,
+        requireVerify: preset === "engineering",
+        minSourceFiles: config.tier === "s-tier" ? DEFAULT_S_TIER_MIN_SOURCE_FILES : 0,
+        cloneConcurrency: config.cloneConcurrency,
+      })
+    } catch (error) {
+      const detail = sanitizeLogMessage(error)
+      if (/all eligible github repositories|no eligible repositories|returned no eligible/i.test(detail)) {
+        return { tasks: [], exhausted: true, error: detail }
+      }
+      throw error
+    }
+    if (!cloned.repos.length) {
+      return { tasks: [], exhausted: true, error: "No eligible repositories remain after cloning and filtering" }
+    }
+    const cliDefaults = {
+      model: config.model,
+      effort: config.effort,
+      timeoutMs: config.timeoutMs,
+      sandbox: config.sandbox || undefined,
+      commitChanges: Boolean(config.commitChanges),
+      qualityMode: config.qualityMode,
+      tier: config.tier,
+      maxSelfCorrections: config.maxSelfCorrections,
+    }
+    const builtTasks = buildPresetTasks(cloned.repos, {
+      preset,
+      cliDefaults,
+      allowRepoVerify,
+      tier: config.tier,
+    })
+    const manifestObj = generatedManifest(builtTasks, cliDefaults)
+    writeJsonAtomic(outPath, manifestObj)
+    const parsed = parseManifest(manifestObj, { manifestDir: outDir }).tasks.map((task) => ({
+      ...task,
+      commitChanges: config.commitChanges,
+      qualityMode: config.qualityMode,
+    }))
+    return { tasks: parsed, exhausted: false }
+  }
   const args = [
     TASK_RUNNER_PATH,
     "--github-search",
@@ -1870,7 +2246,19 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
     "--github-max-size-kb", String(source.maxSizeKb),
     "--github-workdir", config.reposDir,
     "--repo-ledger", config.repoLedgerFile,
+    "--repo-catalog", config.repoCatalogFile,
+    "--catalog-ttl-ms", String(config.catalogTtlMs ?? 7 * 24 * 60 * 60 * 1000),
   ]
+  if (config.refreshCatalog && !state._catalogRefreshed) {
+    args.push("--refresh-catalog")
+    state._catalogRefreshed = true
+  }
+  if (source.minSizeKb > 0) args.push("--github-min-size-kb", String(source.minSizeKb))
+  if (config.cloneConcurrency) args.push("--clone-concurrency", String(config.cloneConcurrency))
+  if (config.tier && config.tier !== "standard") args.push("--tier", config.tier)
+  if (Number.isSafeInteger(config.maxSelfCorrections)) {
+    args.push("--max-self-corrections", String(config.maxSelfCorrections))
+  }
   if (source.keywords.length) args.push("--github-keywords", source.keywords.join(","))
   if (source.language) args.push("--github-language", source.language)
   if (source.exclude.length) args.push("--exclude", source.exclude.join(","))
@@ -1902,9 +2290,16 @@ async function prepareRound({ state, config, env, deps, now }) {
   if (!ready.length) return { kind: "waiting" }
   if (state.gates.source && gateRetryMs(state.gates.source) > now()) return { kind: "waiting" }
   const totalConcurrency = ready.reduce((sum, account) => sum + (Number(account.maxConcurrency) || 1), 0)
+  // Cold-start TTFA optimization: when auto-sizing a GitHub search round with background prefetching
+  // enabled and an empty queue, prepare 1x concurrency for the first wave so agents launch twice as fast
+  // while runAccountBatches prefetches the next wave in parallel.
+  const coldStartSingleWave = config.tasksPerRound === 0
+    && config.source.type === "github-search"
+    && config.prefetchNextRound !== false
+    && state.queue.length === 0
   const desired = config.tasksPerRound > 0
     ? config.tasksPerRound
-    : Math.max(1, 2 * totalConcurrency)
+    : Math.max(1, coldStartSingleWave ? totalConcurrency : 2 * totalConcurrency)
   if (config.source.type === "github-search" && state.queue.length < desired) {
     await refillQueueFromSource({
       state,
@@ -2014,6 +2409,7 @@ function buildAccountInvocation({
     "--state", entry.statePath,
     "--report", entry.reportPath,
     "--repo-ledger", config.repoLedgerFile,
+    ...(config.repoCatalogFile ? ["--repo-catalog", config.repoCatalogFile] : []),
     "--isolation", config.isolation,
     "--codex-home", entry.isolatedCodexHome,
     "--concurrency", String(Math.max(1, Math.min(entry.concurrency, taskIds.length))),
@@ -2030,6 +2426,10 @@ function buildAccountInvocation({
     "--effort", config.effort,
     "--quality-mode", config.qualityMode,
   ]
+  if (config.tier && config.tier !== "standard") args.push("--tier", config.tier)
+  if (Number.isSafeInteger(config.maxSelfCorrections)) {
+    args.push("--max-self-corrections", String(config.maxSelfCorrections))
+  }
   if (config.verifySession) args.push("--verify-session")
   else args.push("--no-verify-session")
   if (config.commitChanges) args.push("--commit-changes")
@@ -2239,6 +2639,34 @@ async function runAccountBatches({ state, round, batches, env, deps, now, lock =
     return { batch, invocation, before }
   })
   saveCampaignState(state.campaignDir, state, { now })
+  // Pipeline optimization: prefetch the next wave of GitHub repositories in parallel
+  // while the current batch of Codex workers executes, eliminating inter-round clone stalls.
+  let prefetchPromise = null
+  const activeConfig = configForRound(state.config, round)
+  const shouldPrefetch = activeConfig.source.type === "github-search"
+    && activeConfig.prefetchNextRound !== false
+    && !state.source.exhausted
+    && !state.gates.source
+    && (activeConfig.maxRounds === 0 || state.rounds.length + 1 < activeConfig.maxRounds)
+  if (shouldPrefetch) {
+    const targetNextWave = activeConfig.tasksPerRound > 0
+      ? activeConfig.tasksPerRound
+      : Math.max(1, 2 * Math.max(1, Number(round.concurrency) || 1))
+    const deficit = targetNextWave - (state.queue?.length || 0)
+    if (deficit > 0) {
+      let effectiveLimit = deficit
+      if (activeConfig.source.limit !== null && activeConfig.source.limit !== undefined) {
+        const remaining = Number(activeConfig.source.limit) - (Number(state.source.generatedCount) || 0)
+        effectiveLimit = Math.min(effectiveLimit, Math.max(0, remaining))
+      }
+      if (effectiveLimit > 0) {
+        const generator = deps.generateTasks || ((args) => defaultGenerateTasks(args))
+        prefetchPromise = Promise.resolve()
+          .then(() => generator({ limit: effectiveLimit, config: activeConfig, state, env, deps }))
+          .catch(() => null)
+      }
+    }
+  }
   const results = await Promise.all(prepared.map(async (item) => {
     let result
     try {
@@ -2249,6 +2677,39 @@ async function runAccountBatches({ state, round, batches, env, deps, now, lock =
     delete round.inFlight[item.batch.accountId]
     return { ...item, result }
   }))
+  if (prefetchPromise) {
+    const prefetched = await prefetchPromise
+    if (prefetched && !signal?.aborted && !readStopRequest(state.campaignDir, env)) {
+      const tasks = Array.isArray(prefetched)
+        ? prefetched
+        : Array.isArray(prefetched?.tasks) ? prefetched.tasks : []
+      if (prefetched?.exhausted) state.source.exhausted = true
+      if (tasks.length) {
+        try {
+          validateAccountReferences(tasks, state.accounts)
+          const knownKeys = allUsedRepoKeys(state, activeConfig)
+          for (const queued of state.queue || []) knownKeys.add(taskRepoKey(queued))
+          const freshTasks = []
+          for (const task of tasks) {
+            const key = taskRepoKey(task)
+            if (knownKeys.has(key)) continue
+            knownKeys.add(key)
+            freshTasks.push({ ...task })
+          }
+          if (freshTasks.length) {
+            state.queue.push(...freshTasks)
+            registerManagedRepos(state, freshTasks, now)
+            state.source.generatedCount += freshTasks.length
+            if (activeConfig.source.limit !== null && activeConfig.source.limit !== undefined &&
+                state.source.generatedCount >= Number(activeConfig.source.limit)) {
+              state.source.exhausted = true
+            }
+            addEvent(state, "tasks_prefetched", now, { count: freshTasks.length })
+          }
+        } catch {}
+      }
+    }
+  }
   watcher.stop()
   if (signal?.aborted) {
     saveCampaignState(state.campaignDir, state, { now })
@@ -2309,17 +2770,37 @@ function addBatch(batches, accountId, taskId, { retryFailed = false, retryUnreso
   if (retryUnresolved) batch.retryUnresolved = true
 }
 
+function effectivePauseThreshold(round, config) {
+  const base = Number(config?.pauseAfterFailures) || 0
+  if (base <= 0) return 0
+  if (config?.pauseAfterFailuresExplicit) return base
+  const total = Math.max(1, Number(round?.initialManifestTaskCount || round?.slots?.length || 1))
+  return Math.max(base, Math.ceil(total * 0.25))
+}
+
+function isPreCodexBaselineFailure(record) {
+  if (!record || record.sessionId) return false
+  return (Number.isInteger(record.baselineExitCode) && record.baselineExitCode !== 0)
+    || /verifyCmd baseline failed/i.test(String(record.error || ""))
+}
+
 function updateFailureState(state, round, slot, record, accountStates, now) {
   const recordKey = `${slot.accountId}:${slot.currentTaskId}:${record?.attempts || 0}:${record?.finishedAt || ""}`
   if (round.failuresRecorded[recordKey]) return
   round.failuresRecorded[recordKey] = true
-  round.conclusiveFailures.push({
+  const entry = {
     slotId: slot.slotId,
     taskId: slot.currentTaskId,
     accountId: slot.accountId,
     error: record?.error || "task failed",
     at: new Date(now()).toISOString(),
-  })
+  }
+  if (isPreCodexBaselineFailure(record)) {
+    round.baselineFailures ||= []
+    round.baselineFailures.push(entry)
+  } else {
+    round.conclusiveFailures.push(entry)
+  }
   slot.history.push({
     taskId: slot.currentTaskId,
     accountId: slot.accountId,
@@ -2362,7 +2843,8 @@ async function applyReplacement({ state, round, config, env, deps, ready, slot, 
     round.replacementErrors.push(`slot ${slot.slotId} replacement limit reached: ${failureReason}`)
     return { terminal: true }
   }
-  if (config.pauseAfterFailures > 0 && round.conclusiveFailures.length >= config.pauseAfterFailures) {
+  const pauseLimit = effectivePauseThreshold(round, config)
+  if (pauseLimit > 0 && round.conclusiveFailures.length >= pauseLimit) {
     slotTerminalFailed(slot, `failure pause threshold reached: ${failureReason}`)
     return { terminal: true, pause: true }
   }
@@ -2429,6 +2911,265 @@ async function applyReplacement({ state, round, config, env, deps, ready, slot, 
   return { replaced: true }
 }
 
+function recoverMissingSessionIdsFromDisk(round, accountStates, { env = process.env } = {}) {
+  let recoveredCount = 0
+  for (const [accountId, entry] of Object.entries(round.accounts || {})) {
+    if (!entry?.isolatedCodexHome || !entry?.statePath) continue
+    const accState = accountStates[accountId] || { version: 1, tasks: {} }
+    accState.tasks ||= {}
+    const knownIds = new Set(
+      Object.values(accState.tasks)
+        .map((item) => item?.sessionId)
+        .filter(Boolean),
+    )
+    let dirty = false
+    for (const slot of round.slots || []) {
+      if (slot.accountId !== accountId || slot.status === "done" || slot.status === "failed") continue
+      const taskId = slot.currentTaskId
+      const task = (round.tasks || []).find((t) => t.id === taskId)
+      if (!task?.cwd) continue
+      const rec = accState.tasks[taskId]
+      if (rec?.sessionId) continue
+      if (rec && rec.status !== "running" && rec.status !== "failed") continue
+      const startedAfterMs = Date.parse(rec?.startedAt || round.startedAt || "") || 0
+      const found = findLatestAgentSessionForCwd({
+        codexHome: entry.isolatedCodexHome,
+        cwd: task.cwd,
+        startedAfterMs,
+        excludeIds: knownIds,
+      })
+      if (!found?.sessionId) continue
+      knownIds.add(found.sessionId)
+      accState.tasks[taskId] = {
+        ...(rec || {
+          id: taskId,
+          cwd: task.cwd,
+          model: task.model,
+          status: "running",
+          attempts: 1,
+          startedAt: round.startedAt,
+        }),
+        sessionId: found.sessionId,
+        sessionClient: found.client || "codex",
+        ...(found.file ? { sessionFile: found.file } : {}),
+        sessionRecoveredFromDisk: true,
+      }
+      accountStates[accountId] = accState
+      dirty = true
+      recoveredCount++
+    }
+    if (dirty) {
+      writeJsonAtomic(entry.statePath, accState)
+    }
+  }
+  return recoveredCount
+}
+
+function collectRecoverableSessionsFromPriorRounds({ state, config, ready }) {
+  const maxRec = Math.max(0, Number(config.maxSessionRecoveries) || 0)
+  if (maxRec <= 0) return []
+  const readyIds = new Set(ready.map((acc) => acc.id))
+  const seenSessions = new Set()
+  const candidates = []
+  const priorRounds = [...(state.rounds || [])].reverse()
+  for (const prevRound of priorRounds) {
+    const roundMode = prevRound.qualityMode || config.qualityMode
+    const accountStates = readAccountStates(prevRound)
+    recoverMissingSessionIdsFromDisk(prevRound, accountStates)
+    for (const slot of prevRound.slots || []) {
+      const accountId = slot.accountId
+      if (!readyIds.has(accountId)) continue
+      const taskId = slot.currentTaskId
+      const task = (prevRound.tasks || []).find((item) => item.id === taskId)
+      if (!task?.cwd || !existsSync(task.cwd)) continue
+      const entry = prevRound.accounts?.[accountId]
+      const record = accountStates[accountId]?.tasks?.[taskId]
+      if (!record || !record.sessionId) continue
+      if (record.status === "done" && qualityGatePassed(record, roundMode)) continue
+      if (!isRecoverableLowQualityRecord(record, { qualityMode: roundMode })) continue
+      const sessionKey = `${record.sessionClient || "codex"}:${record.sessionId}`
+      if (seenSessions.has(sessionKey)) continue
+      const tracked = state.recoveredSessions?.[sessionKey]
+      if (tracked?.status === "done" || (tracked?.attempts || 0) >= maxRec) continue
+      seenSessions.add(sessionKey)
+      candidates.push({
+        sessionKey,
+        sessionId: record.sessionId,
+        sessionClient: record.sessionClient || "codex",
+        sourceRoundId: prevRound.roundId,
+        accountId,
+        task,
+        record,
+        sourceAccountEntry: entry,
+      })
+    }
+  }
+  return candidates
+}
+
+function prepareRecoveryRound({ state, config, now }) {
+  const ready = readyAccounts(state)
+  if (!ready.length) return null
+  const candidates = collectRecoverableSessionsFromPriorRounds({ state, config, ready })
+  if (!candidates.length) return null
+  const nowMs = now()
+  const recoverySeq = (state.recoveryRounds?.length || 0) + 1
+  const stamp = new Date(nowMs).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z")
+  const roundId = `recovery-${stamp}-r${recoverySeq}`
+  const roundDir = join(state.campaignDir, roundId)
+  mkdirSync(join(roundDir, "accounts"), { recursive: true })
+  const totalConcurrency = ready.reduce((sum, account) => sum + (Number(account.maxConcurrency) || 1), 0)
+  const taskOwners = {}
+  const slots = []
+  const tasks = []
+  const accounts = {}
+  state.recoveredSessions ||= {}
+  for (const cand of candidates) {
+    const { accountId, task, record, sourceAccountEntry, sessionKey } = cand
+    const prevTracked = state.recoveredSessions[sessionKey] || { attempts: 0 }
+    state.recoveredSessions[sessionKey] = {
+      ...prevTracked,
+      attempts: (prevTracked.attempts || 0) + 1,
+      lastAt: new Date(nowMs).toISOString(),
+      status: "recovering",
+      taskId: task.id,
+      accountId,
+      client: cand.sessionClient,
+    }
+    taskOwners[task.id] = accountId
+    tasks.push({ ...task })
+    const isUnresolved = record.status === "done"
+    slots.push({
+      slotId: slots.length + 1,
+      initialTaskId: task.id,
+      currentTaskId: task.id,
+      accountId,
+      status: "retry_wait",
+      replacements: 0,
+      history: [],
+      retries: { unresolved: 0, remote: 0, account: 0, worker: 0, recovery: 1 },
+      retry: isUnresolved
+        ? { kind: "unresolved", cause: "prior_round_recovery", nextAt: new Date(nowMs).toISOString() }
+        : { kind: "failed", cause: "prior_round_recovery", nextAt: new Date(nowMs).toISOString() },
+      failureReason: record.error || "prior session incomplete or below quality threshold",
+      recoverySessionKey: sessionKey,
+    })
+    if (!accounts[accountId]) {
+      const account = state.accounts[accountId]
+      const shard = accountShardId(account)
+      const accDir = join(roundDir, "accounts", shard)
+      mkdirSync(accDir, { recursive: true })
+      const sharedRoot = join(state.campaignDir, "accounts", shard)
+      const isolatedCodexHome = sourceAccountEntry?.isolatedCodexHome || join(sharedRoot, "isolated-codex-home")
+      mkdirSync(isolatedCodexHome, { recursive: true })
+      accounts[accountId] = {
+        accountId,
+        profile: account.profile || "",
+        authTokenFile: account.authTokenFile || "",
+        gatewayKeyFile: account.gatewayKeyFile || "",
+        expectedAccountSource: sourceAccountEntry?.expectedAccountSource || account.probe?.accountSource || "",
+        concurrency: Math.max(1, Number(account.maxConcurrency) || 1),
+        manifestPath: join(accDir, "tasks.json"),
+        // Point directly at the original round's statePath so task-runner resumes the exact sessionId & stage.
+        statePath: sourceAccountEntry?.statePath || join(accDir, "state.json"),
+        reportPath: join(accDir, "report.md"),
+        logPath: join(accDir, "runner.log"),
+        isolatedCodexHome,
+      }
+    }
+  }
+  const round = {
+    version: 1,
+    roundId,
+    isRecoveryRound: true,
+    qualityMode: config.qualityMode,
+    dir: roundDir,
+    startedAt: new Date(nowMs).toISOString(),
+    status: "running",
+    concurrency: totalConcurrency,
+    concurrencySource: "session-recovery-priority",
+    initialManifestTaskCount: tasks.length,
+    manifestTaskCount: tasks.length,
+    slots,
+    tasks,
+    taskOwners,
+    accounts,
+    replacements: [],
+    replacementErrors: [],
+    replacementLimitReached: false,
+    conclusiveFailures: [],
+    failuresRecorded: {},
+    inFlight: {},
+    stopFile: join(roundDir, "task-runner.stop"),
+    stop: null,
+    stopReason: "",
+    stopDecision: "",
+  }
+  writeRoundManifests(state, round)
+  writeRoundArtifacts(state, round, readAccountStates(round), roundSummary(round, {}))
+  addEvent(state, "recovery_round_started", now, {
+    roundId,
+    sessions: candidates.map((c) => ({ taskId: c.task.id, sessionId: c.sessionId, client: c.sessionClient })),
+  })
+  return round
+}
+
+async function runPriorClientSessionRepair({ state, config, env, deps, now }) {
+  if (!config.repairPriorSessions || state._priorClientRepairDone) return null
+  if (config.qualityMode === "lenient") {
+    state._priorClientRepairDone = true
+    return null
+  }
+  const ready = readyAccounts(state)
+  if (!ready.length) return null
+  state._priorClientRepairDone = true
+  const repairRunner = deps.runQualityRepair || (async ({ argv, env: repairEnv }) => {
+    let out = ""
+    const res = await runQualityRepairCli(argv, { stdout: (text) => { out += text } }, { env: repairEnv })
+    let parsed = null
+    try { parsed = JSON.parse(out) } catch {}
+    return { exitCode: res?.exitCode ?? 0, report: parsed, raw: out }
+  })
+  const repairedSummary = { totalRepaired: 0, byClient: {}, accountsChecked: 0, errors: [] }
+  for (const account of ready) {
+    const argv = [
+      "--apply",
+      "--json",
+      "--client", config.repairClients || "resumable",
+      "--model", config.model,
+      "--effort", config.effort,
+      "--state", join(state.campaignDir, "prior-repair-state.json"),
+    ]
+    if (account.authTokenFile) argv.push("--auth-token-file", account.authTokenFile)
+    else if (account.profile) argv.push("--browser-profile", account.profile)
+    if (config.pluginOptionsFile) argv.push("--plugin-options-file", config.pluginOptionsFile)
+    if (config.browserCreds) argv.push("--browser-creds")
+    else argv.push("--no-browser-creds")
+    repairedSummary.accountsChecked++
+    try {
+      const outcome = await repairRunner({ account, argv, config, env: accountEnvironment(config, env) })
+      const items = Array.isArray(outcome?.report?.results) ? outcome.report.results : []
+      for (const item of items) {
+        if (item?.status === "applied" || item?.status === "repaired" || item?.outcome === "applied" || item?.outcome === "repaired") {
+          repairedSummary.totalRepaired++
+          const client = String(item.client || "codex")
+          repairedSummary.byClient[client] = (repairedSummary.byClient[client] || 0) + 1
+        }
+      }
+    } catch (error) {
+      repairedSummary.errors.push(`${account.id}: ${sanitizeLogMessage(error)}`)
+    }
+  }
+  if (repairedSummary.totalRepaired > 0) {
+    state.summary ||= emptySummary()
+    state.summary.sessionsRecovered = (state.summary.sessionsRecovered || 0) + repairedSummary.totalRepaired
+    addEvent(state, "prior_client_sessions_repaired", now, repairedSummary)
+  } else if (repairedSummary.errors.length) {
+    addEvent(state, "prior_client_repair_warn", now, { errors: repairedSummary.errors })
+  }
+  return repairedSummary
+}
+
 async function advanceRound({ state, round, config, env, deps, now, lock = null }) {
   for (let guard = 0; guard < 2_000; guard++) {
     assertLockHeld(lock)
@@ -2484,6 +3225,10 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
     await refreshAccountGates({ state, config, env, deps, now })
     round.qualityMode ||= config.qualityMode
     const accountStates = readAccountStates(round)
+    const diskRecovered = recoverMissingSessionIdsFromDisk(round, accountStates, { env })
+    if (diskRecovered > 0) {
+      addEvent(state, "sessions_recovered_from_disk", now, { roundId: round.roundId, count: diskRecovered })
+    }
     const ready = readyAccounts(state)
     const batches = []
     const replacementNeeds = []
@@ -2642,9 +3387,12 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
             continue
           }
           slot.retries.unresolved = (slot.retries.unresolved || 0) + 1
+          const unresolvedDelayMs = config.retryBaseMs >= 10_000 && slot.retries.unresolved <= 2
+            ? Math.min(config.retryMaxMs, 5_000 * (2 ** (slot.retries.unresolved - 1)))
+            : computeBackoff(config, slot.retries.unresolved)
           slot.retry = {
             kind: "unresolved",
-            nextAt: new Date(nowMs + computeBackoff(config, slot.retries.unresolved)).toISOString(),
+            nextAt: new Date(nowMs + unresolvedDelayMs).toISOString(),
           }
           slot.status = "retry_wait"
           changed = true
@@ -2717,6 +3465,32 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
           round.failurePause = true
           round.failurePauseKind = "account_mismatch"
           round.failurePauseReason = message
+          changed = true
+          continue
+        }
+        const recoverableLowQuality = isRecoverableLowQualityRecord(record, { qualityMode: config.qualityMode })
+        const recoveryAttempts = slot.retries.recovery || 0
+        const taskForSlot = (round.tasks || []).find((item) => item.id === slot.currentTaskId)
+        if (recoverableLowQuality && recoveryAttempts < (config.maxSessionRecoveries ?? 2) &&
+            taskForSlot?.cwd && existsSync(taskForSlot.cwd)) {
+          slot.retries.recovery = recoveryAttempts + 1
+          addEvent(state, "session_recovery_scheduled", now, {
+            roundId: round.roundId,
+            accountId: account.id,
+            taskId: slot.currentTaskId,
+            sessionId: record.sessionId || null,
+            client: record.sessionClient || "codex",
+            attempt: slot.retries.recovery,
+            reason: String(record.error || record.remoteQuality?.record?.reasonCode || record.quality?.status || "low_quality").slice(0, 200),
+          })
+          if (account.gate) {
+            slot.status = "retry_wait"
+            slot.retry = { kind: "failed", cause: "session_recovery", nextAt: account.gate.retryAt }
+          } else {
+            slot.status = "running"
+            slot.retry = null
+            addBatch(batches, account.id, slot.currentTaskId, { retryFailed: true })
+          }
           changed = true
           continue
         }
@@ -2822,6 +3596,39 @@ async function finalizeRound({ state, round, config, now }) {
   }
   round.finishedAt = new Date(now()).toISOString()
   writeRoundArtifacts(state, round, accountStates, summary, { final: true })
+  if (round.isRecoveryRound) {
+    state.recoveryRounds ||= []
+    state.recoveredSessions ||= {}
+    let recoveredDone = 0
+    for (const slot of round.slots || []) {
+      const key = slot.recoverySessionKey
+      if (!key) continue
+      const entry = state.recoveredSessions[key] || { attempts: 1 }
+      if (slot.status === "done") {
+        entry.status = "done"
+        recoveredDone++
+      } else {
+        entry.status = "failed"
+      }
+      entry.finishedAt = new Date(now()).toISOString()
+      state.recoveredSessions[key] = entry
+    }
+    state.recoveryRounds.push({
+      roundId: round.roundId,
+      startedAt: round.startedAt,
+      finishedAt: round.finishedAt,
+      status: round.status,
+      recoveredDone,
+      total: (round.slots || []).length,
+      summary,
+    })
+    state.summary.sessionsRecovered = (state.summary.sessionsRecovered || 0) + recoveredDone
+    state.activeRound = null
+    addEvent(state, "recovery_round_finished", now, { roundId: round.roundId, status: round.status, recoveredDone })
+    state.status = "running"
+    state.statusReason = ""
+    return { kind: "completed" }
+  }
   state.rounds.push({
     roundId: round.roundId,
     qualityMode: round.qualityMode || config.qualityMode,
@@ -2841,6 +3648,19 @@ async function finalizeRound({ state, round, config, now }) {
   state.summary.roundsCompleted = state.rounds.length
   state.summary.tasksDone += summary.activeDone
   state.summary.tasksFailed += summary.activeFailed
+  state.summary.selfCorrections = (state.summary.selfCorrections || 0) + (summary.selfCorrectionCount || 0)
+  state.summary.sTierClosedLoops = (state.summary.sTierClosedLoops || 0) + (summary.sTierClosedLoopCount || 0)
+  state.rollingOutcomes ||= []
+  const settledAt = new Date(now()).toISOString()
+  for (const slot of round.slots || []) {
+    if (slot.status !== "done" && slot.status !== "failed") continue
+    const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
+    const passed = slot.status === "done" && qualityGatePassed(record, round.qualityMode || config.qualityMode)
+    const sTierClosedLoop = record?.quality?.engineeringDepth === "s_tier"
+      || Boolean(record?.quality?.hasClosedLoop && record?.selfCorrections?.length > 0)
+    state.rollingOutcomes.push({ pass: passed, sTierClosedLoop, at: settledAt })
+  }
+  updateRollingMetrics(state, config)
   state.activeRound = null
   runAutomaticCleanup(state, config, now)
   addEvent(state, "round_finished", now, { roundId: round.roundId, status: round.status })
@@ -3156,14 +3976,17 @@ async function runCampaignUnlocked({
         saveCampaignState(state.campaignDir, state, { now })
         return { state, outcome: "completed" }
       }
-      if (!await ensureSandboxReady({ state, config, env, deps, now })) {
+      const [sandboxReady] = await Promise.all([
+        ensureSandboxReady({ state, config, env, deps, now }),
+        refreshAccountGates({ state, config, env, deps, now }),
+      ])
+      if (!sandboxReady) {
         state.status = "waiting_gate"
         state.statusReason = describeGates(state)
         state.nextWakeAt = new Date(earliestWakeAt(state, config, nowMs)).toISOString()
         saveCampaignState(state.campaignDir, state, { now })
         return { state, outcome: "waiting", wakeAt: gateRetryMs(state.gates.sandbox) }
       }
-      await refreshAccountGates({ state, config, env, deps, now })
       if (!readyAccounts(state).length) {
         const wakeMs = earliestWakeAt(state, config, nowMs)
         state.status = "waiting_gate"
@@ -3172,32 +3995,42 @@ async function runCampaignUnlocked({
         saveCampaignState(state.campaignDir, state, { now })
         return { state, outcome: "waiting", wakeAt: wakeMs }
       }
-      const prepared = await prepareRound({ state, config, env, deps, now })
-      if (prepared.kind === "waiting") {
-        const wakeMs = earliestWakeAt(state, config, nowMs)
-        state.status = "waiting_gate"
-        state.statusReason = describeGates(state) || "waiting for available tasks"
-        state.nextWakeAt = new Date(wakeMs).toISOString()
+      // Priority 1: recover any unfinished or low-quality sessions from previous rounds BEFORE starting a new round.
+      const recoveryRound = prepareRecoveryRound({ state, config, now })
+      if (recoveryRound) {
+        state.activeRound = recoveryRound
         saveCampaignState(state.campaignDir, state, { now })
-        return { state, outcome: "waiting", wakeAt: wakeMs }
-      }
-      if (prepared.kind === "done") {
-        state.status = "completed"
-        state.statusReason = "queue exhausted"
-        state.finishedAt = new Date(now()).toISOString()
-        state.nextWakeAt = null
+      } else {
+        // Priority 2: when enabled, repair existing multi-client (Codex + Claude + OpenCode + Pi) low-quality sessions
+        // matched against Pirten's remote quality records before opening a fresh round.
+        await runPriorClientSessionRepair({ state, config, env, deps, now })
+        const prepared = await prepareRound({ state, config, env, deps, now })
+        if (prepared.kind === "waiting") {
+          const wakeMs = earliestWakeAt(state, config, nowMs)
+          state.status = "waiting_gate"
+          state.statusReason = describeGates(state) || "waiting for available tasks"
+          state.nextWakeAt = new Date(wakeMs).toISOString()
+          saveCampaignState(state.campaignDir, state, { now })
+          return { state, outcome: "waiting", wakeAt: wakeMs }
+        }
+        if (prepared.kind === "done") {
+          state.status = "completed"
+          state.statusReason = "queue exhausted"
+          state.finishedAt = new Date(now()).toISOString()
+          state.nextWakeAt = null
+          saveCampaignState(state.campaignDir, state, { now })
+          return { state, outcome: "completed" }
+        }
+        if (prepared.kind === "no_tasks") {
+          state.status = "failed"
+          state.statusReason = "no tasks available for the first round"
+          state.finishedAt = new Date(now()).toISOString()
+          saveCampaignState(state.campaignDir, state, { now })
+          return { state, outcome: "failed" }
+        }
+        state.activeRound = prepared.round
         saveCampaignState(state.campaignDir, state, { now })
-        return { state, outcome: "completed" }
       }
-      if (prepared.kind === "no_tasks") {
-        state.status = "failed"
-        state.statusReason = "no tasks available for the first round"
-        state.finishedAt = new Date(now()).toISOString()
-        saveCampaignState(state.campaignDir, state, { now })
-        return { state, outcome: "failed" }
-      }
-      state.activeRound = prepared.round
-      saveCampaignState(state.campaignDir, state, { now })
     }
     const result = await advanceRound({
       state,
@@ -3536,8 +4369,33 @@ export function acquireInstanceLock(campaignDir, {
   }
 }
 
-async function loadCliConfig(options) {
-  const campaignDir = resolve(options.campaign)
+function findGatewayKeyInDir(dir, accountId) {
+  if (!dir) return ""
+  const absDir = resolve(dir)
+  for (const name of [`${accountId}.key`, `${accountId}.txt`, `gateway-${accountId}.key`, `gateway-${accountId}.txt`, accountId]) {
+    const candidate = join(absDir, name)
+    if (existsSync(candidate)) return candidate
+  }
+  return ""
+}
+
+function resolveProfileEntryFromMap(requestedId, map) {
+  const id = normalizeAccountKeyId(requestedId, "--account")
+  if (Object.prototype.hasOwnProperty.call(map, id)) return { id, profile: map[id] }
+  const matched = Object.entries(map).filter(([key]) => key.endsWith(id) || id.endsWith(key))
+  if (matched.length === 1) return { id: matched[0][0], profile: matched[0][1] }
+  if (matched.length > 1) {
+    throw new Error(`account "${requestedId}" matched multiple mapped accounts: ${matched.map(([k]) => k).join(", ")}`)
+  }
+  return { id, profile: "" }
+}
+
+export function buildQuickStartConfig(options, {
+  env = process.env,
+  loadProfiles = loadAccountProfilesOption,
+} = {}) {
+  const campaignDir = resolve(options.campaign || resolveDefaultCampaignDir(options) || "")
+  if (!campaignDir) throw new Error("--campaign is required")
   let raw = {}
   let baseDir = process.cwd()
   if (options.config) {
@@ -3545,20 +4403,220 @@ async function loadCliConfig(options) {
     raw = readJson(configPath)
     baseDir = dirname(configPath)
   }
-  if (options.tasks) raw = { ...raw, source: { type: "manifest", manifest: resolve(options.tasks) } }
+  const hasQuickAccount = (Array.isArray(options.accounts) && options.accounts.length > 0) || Boolean(options.allAccounts)
+  const zeroConfigQuickStart = hasQuickAccount && !options.config
+  if (options.pluginOptionsFile) raw = { ...raw, pluginOptionsFile: resolve(options.pluginOptionsFile) }
+  if (options.tasks) {
+    raw = { ...raw, source: { type: "manifest", manifest: resolve(options.tasks) } }
+  } else if (options.githubSearch || (hasQuickAccount && !raw.source && !raw.tasks)) {
+    const existingSource = isObject(raw.source) && raw.source.type === "github-search" ? raw.source : {}
+    const allowVerify = options.allowGithubVerifyCmd || (zeroConfigQuickStart && existingSource.allowVerifyCmd === undefined)
+    raw = {
+      ...raw,
+      source: {
+        ...existingSource,
+        type: "github-search",
+        ...(options.keywordPreset ? { keywordPreset: options.keywordPreset } : {}),
+        ...(options.keywords?.length ? { keywords: options.keywords } : {}),
+        ...(options.language ? { language: options.language } : {}),
+        ...(options.sourceLimit !== null && options.sourceLimit !== undefined ? { limit: options.sourceLimit } : {}),
+        ...(allowVerify ? { allowVerifyCmd: true } : {}),
+      },
+    }
+  }
   if (options.accountsFile) raw = { ...raw, accountsFile: resolve(options.accountsFile) }
+  const effectiveQualityMode = options.qualityModeExplicit
+    ? options.qualityMode
+    : qualityModeOption(raw.qualityMode, "strict")
+  if (hasQuickAccount) {
+    const discovered = loadProfiles({
+      pluginOptionsFile: raw.pluginOptionsFile || options.pluginOptionsFile || "",
+      env,
+    }) || {}
+    if (options.allAccounts) {
+      const entries = Object.entries(discovered).map(([id, profile]) => ({
+        id,
+        profile,
+        ...(findGatewayKeyInDir(options.gatewayKeysDir, id)
+          ? { gatewayKeyFile: findGatewayKeyInDir(options.gatewayKeysDir, id) }
+          : {}),
+      }))
+      if (!entries.length && !options.accountsFile && !raw.accounts && !raw.accountProfiles) {
+        throw new Error(
+          'no mapped accounts found for --all-accounts; run "node scripts/pirten-quality.mjs --map-accounts" or pass --accounts-file',
+        )
+      }
+      if (entries.length) {
+        raw = { ...raw, accounts: entries }
+        delete raw.accountProfiles
+      }
+    } else {
+      const single = options.accounts.length === 1
+      const entries = options.accounts.map((rawId) => {
+        const resolved = resolveProfileEntryFromMap(rawId, discovered)
+        const profile = (single && options.browserProfile) ? options.browserProfile : resolved.profile
+        if (effectiveQualityMode !== "lenient" && !profile) {
+          throw new Error(
+            `account "${resolved.id}" has no mapped browser profile; pass --browser-profile <name>, configure accountProfiles, or run "node scripts/pirten-quality.mjs --map-accounts"`,
+          )
+        }
+        const gatewayKeyFile = (single && options.gatewayKeyFile)
+          ? resolve(options.gatewayKeyFile)
+          : findGatewayKeyInDir(options.gatewayKeysDir, resolved.id)
+        const authTokenFile = (single && options.authTokenFile) ? resolve(options.authTokenFile) : ""
+        return {
+          id: resolved.id,
+          profile,
+          ...(authTokenFile ? { authTokenFile } : {}),
+          ...(gatewayKeyFile ? { gatewayKeyFile } : {}),
+        }
+      })
+      raw = { ...raw, accounts: entries }
+      delete raw.accountProfiles
+    }
+  } else if (options.gatewayKeysDir && isObject(raw.accountProfiles)) {
+    raw = {
+      ...raw,
+      accounts: Object.entries(raw.accountProfiles).map(([id, profile]) => ({
+        id,
+        profile,
+        ...(findGatewayKeyInDir(options.gatewayKeysDir, id)
+          ? { gatewayKeyFile: findGatewayKeyInDir(options.gatewayKeysDir, id) }
+          : {}),
+      })),
+    }
+    delete raw.accountProfiles
+  }
   if (options.isolation) raw = { ...raw, isolation: options.isolation }
+  else if (zeroConfigQuickStart && !raw.isolation) raw = { ...raw, isolation: "host" }
   if (options.autoInstallSandbox) raw = { ...raw, autoInstallSandbox: true }
   if (options.browserCreds !== null) raw = { ...raw, browserCreds: options.browserCreds }
   if (options.rounds !== null) raw = { ...raw, maxRounds: options.rounds }
+  else if (zeroConfigQuickStart && (options.command === "supervise" || options.command === "daemon") && raw.maxRounds === undefined) {
+    raw = { ...raw, maxRounds: 0 }
+  }
   if (options.tasksPerRound !== null) raw = { ...raw, tasksPerRound: options.tasksPerRound }
+  if (options.concurrency !== null && options.concurrency !== undefined) {
+    raw = { ...raw, concurrency: options.concurrency }
+  } else if (zeroConfigQuickStart && raw.concurrency === undefined) {
+    raw = { ...raw, concurrency: 32 }
+  }
+  if (options.preset) raw = { ...raw, preset: options.preset }
+  if (options.model) raw = { ...raw, model: options.model }
+  if (options.effort) raw = { ...raw, effort: options.effort }
+  if (options.commitChanges !== null) raw = { ...raw, commitChanges: Boolean(options.commitChanges) }
+  else if (zeroConfigQuickStart && raw.commitChanges === undefined) raw = { ...raw, commitChanges: true }
+  if (options.repoCatalog) raw = { ...raw, repoCatalogFile: resolve(options.repoCatalog) }
+  else if (zeroConfigQuickStart && !raw.repoCatalogFile && !env?.PIRTEN_REPO_CATALOG_FILE) {
+    raw = { ...raw, repoCatalogFile: resolveDefaultRepoCatalogPath() }
+  }
+  if (options.refreshCatalog) raw = { ...raw, refreshCatalog: true }
+  if (options.catalogTtlMs !== null && options.catalogTtlMs !== undefined) {
+    raw = { ...raw, catalogTtlMs: options.catalogTtlMs }
+  }
   if (options.qualityModeExplicit) raw = { ...raw, qualityMode: options.qualityMode }
+  if (options.tierExplicit) {
+    raw = { ...raw, tier: options.tier }
+  } else if ((hasQuickAccount || options.githubSearch) && !options.config && !raw.tier) {
+    raw = { ...raw, tier: "s-tier" }
+  }
+  if (options.prefetchNextRound !== null) raw = { ...raw, prefetchNextRound: options.prefetchNextRound }
+  if (options.maxSessionRecoveries !== null && options.maxSessionRecoveries !== undefined) {
+    raw = { ...raw, maxSessionRecoveries: options.maxSessionRecoveries }
+  }
+  if (options.repairPriorSessions !== null) {
+    raw = { ...raw, repairPriorSessions: options.repairPriorSessions }
+  } else if (hasQuickAccount && !options.allAccounts && options.accounts.length === 1 && !options.config && effectiveQualityMode !== "lenient") {
+    raw = { ...raw, repairPriorSessions: true }
+  }
+  if (options.repairClients) raw = { ...raw, repairClients: options.repairClients }
   raw = { ...raw, campaignDir }
-  return normalizeCampaignConfig(raw, { campaignDir, baseDir })
+  return normalizeCampaignConfig(raw, { campaignDir, baseDir, env })
+}
+
+export function planCampaign({ config, env = process.env, deps = {} } = {}) {
+  const errors = []
+  let accounts = []
+  try {
+    accounts = resolveOrchestratorAccounts(config, {
+      env,
+      loadProfiles: deps.loadProfiles || loadAccountProfilesOption,
+    })
+  } catch (error) {
+    errors.push(sanitizeLogMessage(error))
+  }
+  if (accounts.length) {
+    try {
+      validateAccountIsolation({ config, accounts })
+    } catch (error) {
+      errors.push(sanitizeLogMessage(error))
+    }
+  }
+  let sandbox = null
+  if (config.isolation === "container") {
+    try {
+      const check = deps.checkSandbox || (() => defaultCheckSandbox(config, env))
+      sandbox = check()
+      if (!sandbox?.fullyReady && !config.autoInstallSandbox) {
+        errors.push("container isolation is not ready; run node scripts/setup-sandbox.mjs --check or switch to --isolation host")
+      }
+    } catch (error) {
+      errors.push(sanitizeLogMessage(error))
+    }
+  }
+  const catalogData = config.repoCatalogFile ? loadRepoCatalog(config.repoCatalogFile) : { repos: {} }
+  const catalogEntries = Object.values(catalogData.repos || {})
+  const catalogStats = {
+    file: config.repoCatalogFile,
+    total: catalogEntries.length,
+    ready: catalogEntries.filter((e) => e?.status === "ready").length,
+    candidate: catalogEntries.filter((e) => !e?.status || e.status === "candidate").length,
+    rejected: catalogEntries.filter((e) => e?.status === "rejected").length,
+  }
+  return {
+    ok: errors.length === 0,
+    mode: "plan",
+    campaignDir: config.campaignDir,
+    tier: config.tier,
+    qualityMode: config.qualityMode,
+    preset: config.preset,
+    model: config.model,
+    effort: config.effort,
+    isolation: config.isolation,
+    concurrency: config.concurrency,
+    maxConcurrency: config.maxConcurrency,
+    maxRounds: config.maxRounds,
+    tasksPerRound: config.tasksPerRound,
+    commitChanges: config.commitChanges,
+    browserCreds: config.browserCreds,
+    prefetchNextRound: config.prefetchNextRound,
+    maxSessionRecoveries: config.maxSessionRecoveries,
+    repairPriorSessions: config.repairPriorSessions,
+    repairClients: config.repairClients,
+    repoCatalogFile: config.repoCatalogFile,
+    catalog: catalogStats,
+    source: config.source,
+    accountCount: accounts.length,
+    accounts: accounts.map((a) => ({
+      id: a.id,
+      profile: a.profile || null,
+      hasAuthTokenFile: Boolean(a.authTokenFile),
+      hasGatewayKeyFile: Boolean(a.gatewayKeyFile),
+    })),
+    sandbox: sandbox ? { engine: sandbox.engine, ready: sandbox.ready, fullyReady: sandbox.fullyReady } : null,
+    errors,
+  }
+}
+
+async function loadCliConfig(options) {
+  return buildQuickStartConfig(options)
 }
 
 function printOrchestratorHelp() {
   process.stdout.write(`Usage:
+  node scripts/quality-orchestrator.mjs plan --campaign <dir> --account <key> [--isolation host] [--json]
+  node scripts/quality-orchestrator.mjs run --campaign <dir> --account <key> [--tier s-tier] [--concurrency 32] [--isolation host] [--commit-changes] [--allow-github-verify-cmd]
+  node scripts/quality-orchestrator.mjs supervise --campaign <dir> --all-accounts --gateway-keys-dir <dir> [--tier s-tier] [--concurrency 32] [--isolation host]
   node scripts/quality-orchestrator.mjs run --campaign <dir> --config <campaign.json> [--json]
   node scripts/quality-orchestrator.mjs daemon --campaign <dir> --config <campaign.json>
   node scripts/quality-orchestrator.mjs supervise --campaign <dir> --config <campaign.json>
@@ -3566,6 +4624,29 @@ function printOrchestratorHelp() {
   node scripts/quality-orchestrator.mjs stop --campaign <dir> [--reason "..."]
   node scripts/quality-orchestrator.mjs cleanup --campaign <dir> [--config <campaign.json>] [--json]
   node scripts/quality-orchestrator.mjs resume --campaign <dir> [--config <campaign.json>] [--json]
+
+Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tier):
+  --account, --key <id>       Target single or comma-separated account key(s) (e.g. 182b)
+  --all-accounts              Target all mapped accounts from accountProfiles / auto-binding cache
+  --browser-profile <name>    Explicit browser profile for single --account
+  --auth-token-file <file>    Explicit Pirten auth_token file for single --account
+  --gateway-key-file <file>   Explicit Magpie gateway key file for single --account
+  --gateway-keys-dir <dir>    Directory containing per-account <id>.key / <id>.txt gateway keys (multi-account)
+  --plugin-options-file <p>   Path to Magpie plugins.json or plugin options JSON
+  --github-search             Use GitHub OSS discovery source without a campaign.json
+  --preset <name>             Task preset: engineering | audit | tests | hygiene (s-tier defaults to engineering)
+  --concurrency <n>           Per-account concurrency target (1..${MAX_CONCURRENCY})
+  --model <ref>               Override Codex model
+  --effort <level>            Override reasoning effort (s-tier defaults to medium)
+  --commit-changes            Auto-commit verified fixes into original repos
+  --allow-github-verify-cmd   Allow auto-detected test commands inside cloned GitHub repos
+  --keyword-preset <name>     GitHub keyword preset (s-tier | general | systems | frontend | backend | devtools)
+  --keywords <a,b>            Explicit GitHub search keywords
+  --language <lang>           Optional GitHub language filter (Rust excluded)
+  --limit <n>                 Max total generated GitHub tasks across campaign
+  --repo-catalog <file>       Persistent GitHub repo candidate pool (reused across rounds/campaigns without re-searching GitHub)
+  --refresh-catalog           Force one fresh GitHub search to top up --repo-catalog
+  --catalog-ttl-ms <ms>       Catalog query freshness TTL (default: 7d; 0 = reuse until exhausted)
 
 Options:
   --campaign <dir>            Persistent campaign directory (required)
@@ -3575,6 +4656,8 @@ Options:
   --rounds <n>                Max rounds; 0 means unlimited
   --tasks-per-round <n>       Tasks selected for each round
   --quality-mode <mode>       strict | lenient (default: strict)
+  --tier <tier>               standard | s-tier (s-tier defaults to engineering, medium effort, self-correction loop, 48 peak concurrency)
+  --no-prefetch               Disable background GitHub repo prefetching between rounds
   --isolation <mode>          host | container | off (default: container on Windows, host elsewhere)
   --auto-install-sandbox      Explicitly pre-authorize container setup when missing
   --browser-creds / --no-browser-creds  Allow or forbid local browser token discovery (default: off)
@@ -3678,11 +4761,113 @@ async function runDaemon(options, { deps = {} } = {}) {
   }
 }
 
+export async function watchCampaign({
+  campaignDir,
+  intervalMs = DEFAULT_WATCH_INTERVAL_MS,
+  stallWarnMs = DEFAULT_STALL_WARN_MS,
+  untilDone = false,
+  compact = false,
+  json = false,
+  stdout = (text) => process.stdout.write(text),
+  sleepImpl = sleep,
+  now = Date.now,
+  maxTicks = 0,
+} = {}) {
+  const absDir = resolve(String(campaignDir || ""))
+  if (!absDir) throw new Error("campaignDir is required")
+  let lastDigest = ""
+  let ticks = 0
+  let lastState = null
+  for (;;) {
+    ticks++
+    const state = loadCampaignState(absDir)
+    lastState = state
+    const nowMs = now()
+    if (!state) {
+      const missingLine = json ? JSON.stringify({ status: "missing" }) : `[quality-orchestrator] waiting for state at ${absDir}`
+      if (missingLine !== lastDigest) {
+        stdout(`${missingLine}\n`)
+        lastDigest = missingLine
+      }
+      if (!untilDone || (maxTicks > 0 && ticks >= maxTicks)) {
+        return { status: "missing", exitCode: 1, ticks }
+      }
+      await sleepImpl(Math.max(50, intervalMs))
+      continue
+    }
+    const payload = compact
+      ? compactProgressSnapshot(state, { nowMs, stallWarnMs })
+      : progressSnapshot(state, { nowMs, stallWarnMs })
+    const line = json
+      ? (compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2))
+      : formatHumanProgressLine(progressSnapshot(state, { nowMs, stallWarnMs }))
+    const digest = JSON.stringify(compactProgressSnapshot(state, { nowMs, stallWarnMs }))
+    if (digest !== lastDigest) {
+      stdout(`${line}\n`)
+      lastDigest = digest
+    }
+    const status = state.status || "unknown"
+    if (TERMINAL_STATUSES.has(status) || (untilDone && status === "paused")) {
+      const ok = status === "completed" || status === "stopped_gracefully"
+      return { status, exitCode: ok ? 0 : 1, ticks, state: lastState }
+    }
+    if (!untilDone && maxTicks > 0 && ticks >= maxTicks) {
+      return { status, exitCode: 0, ticks, state: lastState }
+    }
+    if (maxTicks > 0 && ticks >= maxTicks) {
+      return { status, exitCode: 2, ticks, state: lastState }
+    }
+    await sleepImpl(Math.max(50, intervalMs))
+  }
+}
+
 async function main(argv = process.argv.slice(2)) {
   const options = parseOrchestratorCli(argv)
   if (options.help) {
     printOrchestratorHelp()
     return 0
+  }
+  if (options.command === "plan") {
+    const config = await loadCliConfig(options)
+    const report = planCampaign({ config, env: process.env })
+    if (options.json) {
+      if (options.compact) {
+        process.stdout.write(JSON.stringify({
+          ok: report.ok,
+          campaignDir: report.campaignDir,
+          tier: report.tier,
+          mode: report.qualityMode,
+          preset: report.preset,
+          isolation: report.isolation,
+          concurrency: report.concurrency,
+          accounts: report.accounts.map((a) => `${a.id}:${a.profile || "none"}`),
+          catalog: report.catalog ? `${report.catalog.ready}r/${report.catalog.candidate}c/${report.catalog.rejected}x` : null,
+          repairPrior: report.repairPriorSessions,
+          errors: report.errors,
+        }) + "\n")
+      } else {
+        process.stdout.write(JSON.stringify(report, null, 2) + "\n")
+      }
+    } else {
+      const accountList = report.accounts.map((a) => `${a.id}(${a.profile || "no-profile"})`).join(", ") || "none"
+      process.stdout.write(
+        `[quality-orchestrator] plan ok=${report.ok} tier=${report.tier} mode=${report.qualityMode} ` +
+        `preset=${report.preset} isolation=${report.isolation} concurrency=${report.concurrency}/${report.maxConcurrency} ` +
+        `accounts=[${accountList}]${report.errors.length ? ` errors=${report.errors.join("; ")}` : ""}\n`,
+      )
+    }
+    return report.ok ? 0 : 1
+  }
+  if (options.command === "watch") {
+    const watched = await watchCampaign({
+      campaignDir: options.campaign,
+      intervalMs: options.intervalMs,
+      stallWarnMs: options.stallWarnMs,
+      untilDone: options.untilDone,
+      compact: options.compact,
+      json: options.json,
+    })
+    return watched.exitCode
   }
   if (options.command === "status") {
     const state = loadCampaignState(options.campaign)
@@ -3691,10 +4876,15 @@ async function main(argv = process.argv.slice(2)) {
       else process.stdout.write(`[quality-orchestrator] no state at ${join(resolve(options.campaign), STATE_FILE)}\n`)
       return 1
     }
-    if (options.json) process.stdout.write(JSON.stringify(progressSnapshot(state), null, 2) + "\n")
-    else {
-      const snapshot = progressSnapshot(state)
-      process.stdout.write(`[quality-orchestrator] status=${snapshot.status} rounds=${snapshot.roundsCompleted} queue=${snapshot.queueRemaining} activeRound=${snapshot.activeRound || "none"} reason=${snapshot.statusReason || "-"}\n`)
+    if (options.json) {
+      if (options.compact) {
+        process.stdout.write(JSON.stringify(compactProgressSnapshot(state, { stallWarnMs: options.stallWarnMs })) + "\n")
+      } else {
+        process.stdout.write(JSON.stringify(progressSnapshot(state, { stallWarnMs: options.stallWarnMs }), null, 2) + "\n")
+      }
+    } else {
+      const snapshot = progressSnapshot(state, { stallWarnMs: options.stallWarnMs })
+      process.stdout.write(`${formatHumanProgressLine(snapshot)}\n`)
     }
     return 0
   }

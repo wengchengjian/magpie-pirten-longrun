@@ -343,10 +343,16 @@ function validateState(value) {
   for (const [key, row] of Object.entries(value.sessions)) {
     if (!/^[a-f0-9]{64}$/.test(key) || !isObject(row) || !/^[0-9a-f-]{36}$/i.test(row.alias)
       || !Number.isSafeInteger(row.count) || row.count < 0
+      || (row.lastRequestHash !== undefined && !/^[a-f0-9]{64}$/.test(row.lastRequestHash))
       || (row.handoff !== undefined && (!Number.isSafeInteger(row.handoff?.index) || row.handoff.index < 0
         || !/^[a-f0-9]{64}$/.test(row.handoff.hash)
         || (row.handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(row.handoff.summaryHash))))
-      || (row.pendingHandoff !== undefined && !/^[a-f0-9]{64}$/.test(row.pendingHandoff))) {
+      || (row.pendingHandoff !== undefined && !/^[a-f0-9]{64}$/.test(row.pendingHandoff))
+      || (row.compactTurns !== undefined && (!row.pendingHandoff
+        || !Number.isSafeInteger(row.compactTurns?.userTurns) || row.compactTurns.userTurns < 0
+        || !Number.isSafeInteger(row.compactTurns.assistantTurns) || row.compactTurns.assistantTurns < 0
+        || !Array.isArray(row.compactTurns.tailHashes)
+        || !row.compactTurns.tailHashes.every(hash => /^[a-f0-9]{64}$/.test(hash))))) {
       throw new Error("Pirten long-run session state is invalid")
     }
   }
@@ -556,22 +562,19 @@ export function createAliasStore({
         .filter(([, row]) => !row.lastSeen || row.lastSeen >= cutoff)
         .map(([accountKey, row]) => ({ accountKey, keyHint: row.keyHint || "", lastSeen: row.lastSeen || 0 }))
     },
-    rememberSummary(identity, alias, summaryHash) {
-      const row = state.sessions[sessionHash(identity)]
-      if (row?.alias !== alias || !row.handoff) return
-      row.handoff = { ...row.handoff, summaryHash }
-      save()
-    },
-    markPendingHandoff(identity, alias, summaryHash) {
+    markPendingHandoff(identity, alias, summaryHash, turns) {
       const row = state.sessions[sessionHash(identity)]
       if (row?.alias !== alias || !/^[a-f0-9]{64}$/.test(String(summaryHash || ""))) return
+      if (row.handoff) row.handoff = { ...row.handoff, summaryHash }
       row.pendingHandoff = summaryHash
+      row.compactTurns = turns
       save()
     },
     reserve(identity, {
       force = false,
       previousAlias = null,
       handoff,
+      requestHash,
       sessionIdentity = "",
       ownerIdentities = null,
       accountKey = "",
@@ -586,6 +589,7 @@ export function createAliasStore({
       const row = generated
         ? { alias: randomUUID(), count: 1, lastSeen: timestamp, handoff }
         : { ...old, count: old.count + 1, lastSeen: timestamp }
+      if (requestHash) row.lastRequestHash = requestHash
       const sessions = { ...state.sessions }
       delete sessions[key]
       sessions[key] = row

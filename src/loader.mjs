@@ -5,7 +5,7 @@ import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
-  compactedSummary, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isRealUserMessage, metadataObject,
+  compactedSummary, expandCompactionItems, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isRealUserMessage, metadataObject,
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
@@ -18,13 +18,15 @@ import {
 } from "./account-binding.mjs"
 import { keyDisplayHint, matchAccountProfile, normalizeOptions, parseCompactionModel } from "./options.mjs"
 import { readBrowserAuthToken } from "./browser-local-storage.mjs"
-import { createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
+import { countRealUserTurns, createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
 const MIN_CODEX_VERSION = [0, 178, 0]
+const WARN_AFTER_REQUESTS = 70
 const HANDOFF_AFTER_REQUESTS = 75
-const FINAL_TOOL_REQUEST = 80
+const TOOL_HANDOFF_DEADLINE = 90
+const MIN_HANDOFF_ASSISTANTS = 15
 const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
 const MAX_COMPACTION_RETRIES = 1
@@ -333,12 +335,37 @@ function matchingCompaction(input, summaryHash) {
   return [...input.slice(0, prefix.index).filter(isSessionInstruction), ...input.slice(prefix.index)]
 }
 
+// Start with the task summary and the last complete parallel tool group. The client
+// may append more groups later, so reconstruct only through the recorded output.
+function toolHandoff(input, items, index, options) {
+  const prefix = items.slice(0, index + 1)
+  const safe = []
+  if (!completeToolPairs(prefix, safe)) return null
+  const start = safe.lastIndexOf(true, index)
+  if (start <= 0 || start === index) return null
+  const history = prefix.slice(0, start)
+  if (!history.some(item => isRealUserMessage(item) || compactedSummary(item))) return null
+  const summary = buildCompactionSummary(history, options)
+  const from = input.indexOf(items[start])
+  const end = input.indexOf(items[index]) + 1
+  return {
+    boundary: { index, hash: sessionHash(JSON.stringify(prefix)) },
+    input: [
+      ...input.slice(0, from).filter(isSessionInstruction),
+      ...expandCompactionItems([{ type: "compaction_summary", summary }]),
+      ...stripVaultReferences(input.slice(from, end)),
+      ...input.slice(end),
+    ],
+  }
+}
+
 // Bind the new session to both the summary and the actual request, even for repeated "continue" prompts.
 function prepareHandoff(input, options, previous) {
   // Client instructions may be reinserted between turns, so count only conversation items.
   const items = input.filter(item => !isSessionInstruction(item))
   const index = previous?.index ?? items.length - 1
   const request = items[index]
+  if (isToolOutput(request)) return toolHandoff(input, items, index, options)
   if (!isRealUserMessage(request)) return null
   const history = items.slice(0, index)
   if (!completeToolPairs(history)) return null
@@ -361,7 +388,7 @@ function handoffInput(input, boundary, options) {
   return matchingCompaction(input, boundary.summaryHash)
 }
 
-function summaryHandoff(input, summaryHash) {
+function summaryHandoff(input, summaryHash, options) {
   if (!Array.isArray(input) || !summaryHash) return null
   const items = input.filter(item => !isSessionInstruction(item))
   const request = items.at(-1)
@@ -370,6 +397,8 @@ function summaryHandoff(input, summaryHash) {
   if (!prefix || handoffSummaryHash(prefix.summary) !== summaryHash) return null
   const prepared = matchingCompaction(input, summaryHash)
   if (!prepared) return null
+  // A deferred handoff can have new work after the summary. Archive it with the old segment.
+  if (prepared.filter(item => !isSessionInstruction(item)).length > 2) return prepareHandoff(input, options)
   return {
     input: prepared,
     boundary: {
@@ -742,10 +771,12 @@ export function createLoader({ store, options = {} } = {}) {
       }
   const emitQualityGuardEvent = (event) => {
     if (!isObject(event)) return
-    const { scope, accountKey, ...fields } = event
+    const { scope, accountKey, alias, previousAlias, ...fields } = event
     const record = { ...fields }
     if (scope) record.session = sessionHash(String(scope)).slice(0, 12)
     if (accountKey) record.account = String(accountKey).slice(0, 12)
+    if (alias) record.alias = sessionHash(alias).slice(0, 12)
+    if (previousAlias) record.previousAlias = sessionHash(previousAlias).slice(0, 12)
     try {
       writeQualityGuardLog(record)
     } catch {}
@@ -768,7 +799,7 @@ export function createLoader({ store, options = {} } = {}) {
       ? options.pickSilentFollowupPrompt
       : undefined,
     async dispatch({ scope, accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
-      const releaseSilentRequest = silentFollowup.beginRequest(scope)
+      const silentRequest = silentFollowup.beginRequest(scope)
       try {
       const latestAuth = await getAuth()
       if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) {
@@ -838,7 +869,7 @@ export function createLoader({ store, options = {} } = {}) {
       })
       return { ok: true, status: res.status }
       } finally {
-        releaseSilentRequest()
+        silentRequest.release()
       }
     },
   })
@@ -994,22 +1025,44 @@ export function createLoader({ store, options = {} } = {}) {
     }
   }
 
-  // Only restore native items from a matching summary produced for this account and alias.
-  function restoreHistory(input, alias) {
-    const saved = compacted.get(alias)
-    if (!saved || !Array.isArray(input) || saved.until < Date.now()) return input
-    const matched = matchingCompaction(input, saved.summaryHash)
-    if (!matched) return input
+  function countTurns(input, base) {
+    return {
+      userTurns: (base?.userTurns ?? 0) + countRealUserTurns(input),
+      assistantTurns: (base?.assistantTurns ?? 0) + countModelTurns(input),
+    }
+  }
+
+  function tailHash(alias, item) {
+    return sessionHash(JSON.stringify([alias, item]))
+  }
+
+  function retainedItem(item) {
+    if (item.role === "user") return isRealUserMessage(item)
+    return !isSessionInstruction(item) && item.type !== "reasoning"
+  }
+
+  // Count the archived prefix once, even if the client retained part of the restored tail.
+  function restoreHistory(input, session) {
+    const matched = Array.isArray(input) && matchingCompaction(input, session?.pendingHandoff)
+    if (!matched) return { input, turns: countTurns(input) }
     const index = matched.findIndex(item => !isSessionInstruction(item))
     const suffix = matched.slice(index + 1)
-    // A partial compaction can already contain the last few complete calls or replies.
-    const overlap = saved.items.findIndex((item, start) => {
-      if (item.role === "user" && start === saved.items.length - 1) return false
-      return isDeepStrictEqual(item, suffix[0]) && isDeepStrictEqual(saved.items.slice(start), suffix.slice(0, saved.items.length - start))
-    })
-    const missing = overlap < 0 ? saved.items : saved.items.slice(0, overlap)
+    const hashes = session.compactTurns?.tailHashes ?? []
+    const replay = suffix.filter(retainedItem).slice(0, hashes.length)
+    const clean = redactResponsesBody({ input: replay }, redactOptions).body
+    const incoming = stripVaultReferences(clean.input).map(item => tailHash(session.alias, item))
+    const overlap = hashes.findIndex((hash, start) =>
+      hash === incoming[0] && hashes.slice(start).every((value, i) => value === incoming[i]))
+    const repeated = overlap < 0 ? 0 : hashes.length - overlap
+    const end = repeated ? suffix.indexOf(replay[repeated - 1]) + 1 : 0
+    const turns = countTurns(suffix.slice(end), session.compactTurns)
+    const saved = compacted.get(session.alias)
+    if (!saved || saved.until < Date.now() || saved.summaryHash !== session.pendingHandoff) {
+      return { input: matched, turns }
+    }
+    const missing = saved.items.slice(0, saved.items.length - repeated)
     const restored = [...matched.slice(0, index + 1), ...missing, ...suffix]
-    return completeToolPairs(restored) ? restored : input
+    return { input: completeToolPairs(restored) ? restored : matched, turns }
   }
 
   function rememberHistory(original, scope, session, summary, summaryHash = handoffSummaryHash(summary)) {
@@ -1017,28 +1070,26 @@ export function createLoader({ store, options = {} } = {}) {
     const history = compactionHistoryInput(stripMediaBlocks(stripCompactionContext(original).input), compaction.prompt)
     const current = handoffInput(history, session.handoff, redactOptions)
     if (!current) return
-    if (session.handoff) store.rememberSummary(scope, session.alias, summaryHash)
     const clean = redactResponsesBody({ input: current }, redactOptions).body
-    const input = restoreHistory(clean.input, session.alias)
+    const { input, turns } = restoreHistory(clean.input, session)
+    const items = retainedHistory(input)
+    const tailHashes = items.map(item => tailHash(session.alias, item))
+    store.markPendingHandoff(scope, session.alias, summaryHash, { ...turns, tailHashes })
+    compacted.delete(session.alias)
+    if (!items.length) return
+    compacted.set(session.alias, { summaryHash, items, until: Date.now() + BUDGET_TTL_MS })
+    if (compacted.size > MAX_ARCHIVED_PREFIXES) compacted.delete(compacted.keys().next().value)
+  }
+
+  function retainedHistory(input) {
     const start = safeFoldCut(input, retainedTurns)
-    if (start === null) return
+    if (start === null) return []
     const exchanges = recentExchanges(input)
-    const items = input.filter((item, index) => {
-      if (index < start) return exchanges.has(index)
-      if (item.role === "user") return isRealUserMessage(item)
-      return !isSessionInstruction(item) && item.type !== "reasoning"
-    })
+    const items = input.filter((item, index) => index < start ? exchanges.has(index) : retainedItem(item))
     const cleaned = stripVaultReferences(items)
     const maxTokens = Math.min(48_000, maxInputTokens)
     const tail = enforceTokenBudget(cleaned, { maxTokens })
-    if (!tail.input.length || tail.tokens > maxTokens || !completeToolPairs(tail.input)) return
-    compacted.delete(session.alias)
-    compacted.set(session.alias, {
-      summaryHash,
-      items: tail.input,
-      until: Date.now() + BUDGET_TTL_MS,
-    })
-    if (compacted.size > MAX_ARCHIVED_PREFIXES) compacted.delete(compacted.keys().next().value)
+    return tail.tokens <= maxTokens && completeToolPairs(tail.input) ? tail.input : []
   }
 
   async function modelSummary(original, shape) {
@@ -1142,7 +1193,6 @@ export function createLoader({ store, options = {} } = {}) {
         : buildCompactionSummary(original.input, redactOptions)
       const summaryHash = handoffSummaryHash(summary)
       rememberHistory(original, scope, session, summary, summaryHash)
-      if (session) store.markPendingHandoff(scope, session.alias, summaryHash)
       return compactionSummaryResponse(original, summary, { source: generated ? "model" : "local" })
     }
 
@@ -1151,96 +1201,74 @@ export function createLoader({ store, options = {} } = {}) {
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
     const transcript = original.input
-    const releaseRequest = silentFollowup.beginRequest(scope)
+    const foreground = silentFollowup.beginRequest(scope)
     try {
       const session = store.current(scope)
-      // A compacted transcript can have far fewer turns than the session has requests.
+      const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
+      const currentInput = handoffInput(transcript, session?.handoff, redactOptions)
+      if (!currentInput) return boundaryResponse("turn_100")
+      const { input, turns } = restoreHistory(currentInput, session)
+      const request = items.findLast(item => !isSessionInstruction(item))
+      const newRequest = isRealUserMessage(request)
+      const requestHash = newRequest ? sessionHash(JSON.stringify([scope, turns, messageText(request)])) : undefined
+      // The incoming request only counts in the session that receives it.
+      const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
+      const boundary = { scope, accountKey, source, input, ...previousTurns }
+      const reserve = (previousAlias, handoff, reason) => {
+        const previous = store.current(scope)
+        const next = store.reserve(scope, {
+          force: Boolean(reason), previousAlias, handoff, requestHash,
+          sessionIdentity: identity, ownerIdentities: ownerIds, accountKey, keyHint,
+        })
+        if (reason && previous?.alias === previousAlias && next.alias !== previousAlias) {
+          silentFollowup.boundary({
+            ...boundary, action: "handoff", reason, previousAlias, alias: next.alias, requestCount: previous.count,
+          })
+          compacted.delete(previousAlias)
+          prefixes.delete(scope)
+        }
+        return next
+      }
+
       let initial
-      if (Array.isArray(transcript) && !session && compactionPrefix(transcript)) {
-        initial = prepareHandoff(transcript, redactOptions)
+      let reason
+      const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
+      if (!session && compactionPrefix(items)) {
+        initial = newRequest && prepareHandoff(items, redactOptions)
         if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
-      } else if (session?.count >= HANDOFF_AFTER_REQUESTS && !source.guardian) {
-        const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
-        initial = prepareHandoff(items, redactOptions)
+      } else if (!source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
+        const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
+        if (pending) reason = "compaction"
+        else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
+        else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
+        if (reason && session && !ready) {
+          silentFollowup.boundary({
+            ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
+          })
+        } else if (reason) {
+          initial = pending ?? prepareHandoff(items, redactOptions)
+        }
+      } else if (!source.guardian && session && isToolOutput(request)) {
+        // Leave room for a second question, but never depend on it to finish a tool loop.
+        const limit = ready ? HANDOFF_AFTER_REQUESTS : TOOL_HANDOFF_DEADLINE
+        if (session.count >= limit) {
+          reason = "tool_limit"
+          initial = prepareHandoff(items, redactOptions)
+        }
       }
       let handedOff = Boolean(session && initial)
-      const reservation = store.reserve(scope, {
-        force: handedOff,
-        previousAlias: handedOff ? session.alias : null,
-        handoff: initial?.boundary,
-        sessionIdentity: identity,
-        ownerIdentities: ownerIds,
-        accountKey,
-        keyHint,
-      })
-      let activeHandoff = initial?.boundary ?? reservation.handoff
+      const reservation = reserve(session?.alias, initial?.boundary, handedOff ? reason : undefined)
+      if (initial && reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("turn_100")
+      let activeHandoff = reservation.handoff
       let alias = reservation.alias
-      let clearTurnState = handedOff || reservation.rotated
+      let clearTurnState = reservation.rotated
       let reusedSession = !clearTurnState
-      let input = initial?.input
-      let handoffRotated = handedOff
-      if (handedOff) {
-        if (reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("turn_100")
-        compacted.delete(session.alias)
-        prefixes.delete(scope)
-      }
-      if (!input && !handedOff && reservation.pendingHandoff) {
-        const pending = summaryHandoff(transcript, reservation.pendingHandoff)
-        if (pending) {
-          const next = store.reserve(scope, {
-            force: true,
-            previousAlias: alias,
-            handoff: pending.boundary,
-            sessionIdentity: identity,
-            ownerIdentities: ownerIds,
-            accountKey,
-            keyHint,
-          })
-          if (next.handoff?.hash !== pending.boundary.hash) return boundaryResponse("turn_100")
-          compacted.delete(alias)
-          prefixes.delete(scope)
-          alias = next.alias
-          activeHandoff = next.handoff
-          input = pending.input
-          clearTurnState = true
-          reusedSession = false
-          handoffRotated = true
-        }
-      }
-      if (!input) input = handoffInput(transcript, activeHandoff, redactOptions)
-      if (!input) return boundaryResponse("turn_100")
-      input = restoreHistory(input, alias)
-      if (!handoffRotated && !source.guardian && Array.isArray(input) && Array.isArray(transcript) && countModelTurns(input) >= triggerTurns) {
-        const handoff = prepareHandoff(transcript, redactOptions)
-        if (handoff) {
-          const next = store.reserve(scope, {
-            force: true,
-            previousAlias: alias,
-            handoff: handoff.boundary,
-            sessionIdentity: identity,
-            ownerIdentities: ownerIds,
-            accountKey,
-            keyHint,
-          })
-          if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse("turn_100")
-          compacted.delete(alias)
-          prefixes.delete(scope)
-          alias = next.alias
-          activeHandoff = next.handoff
-          input = handoff.input
-          clearTurnState = true
-          reusedSession = false
-          handoffRotated = true
-        }
-      }
-      original.input = input
-      const closing = reusedSession && (session?.count || 0) + 1 >= FINAL_TOOL_REQUEST && !source.guardian
-        && Array.isArray(input) && isToolOutput(input.findLast(item => !isSessionInstruction(item)))
-      if (closing) {
-        original.tool_choice = "none"
-        original.instructions = [original.instructions,
-          "本会话接近调用上限。请依据已有工具结果收尾。若任务尚未完成，请明确说明已完成的工作、验证结果、未完成项和下一步，供用户继续。",
-        ].filter(Boolean).join("\n\n")
+      original.input = initial?.input ?? input
+      let guardTurns = initial ? countTurns(original.input) : turns
+      if (!initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
+        silentFollowup.boundary({
+          ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount: WARN_AFTER_REQUESTS,
+        })
       }
       const rawInput = original.input
       const restored = recoverPrefix(rawInput, alias)
@@ -1328,6 +1356,8 @@ export function createLoader({ store, options = {} } = {}) {
           if (response.ok) {
             const guardArgs = {
               scope,
+              alias,
+              turns: guardTurns,
               accountKey: activeAccountKey,
               source,
               input: rewritten.body.input,
@@ -1338,7 +1368,7 @@ export function createLoader({ store, options = {} } = {}) {
                   if (payload) silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: response.status })
                 }
               : undefined
-            if (!closing && silentFollowup.shouldObserve(guardArgs)) {
+            if (foreground.isCurrent() && store.current(scope)?.alias === alias && silentFollowup.shouldObserve(guardArgs)) {
               return silentFollowup.wrapResponse({
                 response: inspected.response,
                 contentType,
@@ -1392,24 +1422,15 @@ export function createLoader({ store, options = {} } = {}) {
                 rotated: sensitiveSessionRetries > 0,
               })
             }
-            const next = store.reserve(scope, {
-              force: true,
-              previousAlias: alias,
-              handoff: activeHandoff,
-              sessionIdentity: identity,
-              ownerIdentities: ownerIds,
-              accountKey,
-              keyHint,
-            })
+            const next = reserve(alias, activeHandoff, kind)
             if (next.alias === alias) {
               return sensitiveResponse(original, strongOptions, {
                 sessionBlocked: true,
                 rotated: sensitiveSessionRetries > 0,
               })
             }
-            compacted.delete(alias)
-            prefixes.delete(scope)
             alias = next.alias
+            guardTurns = countTurns(original.input)
             clearTurnState = true
             reusedSession = false
             sensitiveSessionRetries++
@@ -1424,26 +1445,18 @@ export function createLoader({ store, options = {} } = {}) {
             }
           }
         } else if (kind === "call_100" || kind === "turn_100") {
-          if (handedOff) return boundaryResponse(kind)
-          const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
+          if (handedOff || (source.guardian && isToolOutput(request))) return boundaryResponse(kind)
           const handoff = prepareHandoff(items, redactOptions)
           if (!handoff) return boundaryResponse(kind)
-          const next = store.reserve(scope, {
-            force: true,
-            previousAlias: alias,
-            handoff: handoff.boundary,
-            sessionIdentity: identity,
-            ownerIdentities: ownerIds,
-            accountKey,
-            keyHint,
-          })
+          const next = reserve(alias, handoff.boundary, kind)
           if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse(kind)
           original.input = Array.isArray(transcript) ? handoff.input : transcript
           recovery.omitBefore = 0
-          compacted.delete(alias)
-          prefixes.delete(scope)
+          activeHandoff = next.handoff
+          guardTurns = countTurns(original.input)
           alias = next.alias
           clearTurnState = true
+          reusedSession = false
           handedOff = true
         } else if (kind === "context_250k") {
           if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
@@ -1467,7 +1480,7 @@ export function createLoader({ store, options = {} } = {}) {
         }
       }
     } finally {
-      releaseRequest()
+      foreground.release()
     }
   }
 

@@ -54,10 +54,30 @@ const DEFAULT_PROVIDER = parsePirtenModel(DEFAULT_OPTIONS.qualityRepairModel).pr
 const DEFAULT_MAX_INPUT_TOKENS = 900_000
 const DEFAULT_MATCH_TOLERANCE_MS = 3 * 60 * 1000
 const DEFAULT_COMPLETION_TOLERANCE_MS = 1_000
-const DEFAULT_SCAN_MIN_ASSISTANTS = 15
+const DEFAULT_SCAN_MIN_ASSISTANTS = 1
+const SHORT_TRAJECTORY_THRESHOLD = 15
 const MAX_APPLY_PER_RUN = 10
 const STATE_VERSION = 1
+const SCAN_CACHE_VERSION = 1
+const SCAN_CACHE_MAX_ENTRIES = 8192
 const PLUGIN_OPTION_KEYS = new Set(Object.keys(DEFAULT_OPTIONS))
+export const REPAIRABLE_REASON_CODES = Object.freeze(new Set(["few_user_turns", "short_trajectory"]))
+export const DEFAULT_SHORT_TRAJECTORY_PROMPTS = Object.freeze([
+  "请结合刚才的改动或结论，进一步核查最容易漏测的 2 个边界分支与调用链上下文，运行或核对对应的最小验证命令并汇报具体文件与行号结论（不要提交或推送）。",
+  "请基于当前进展补充一轮深度复核：检查异常/并发/回退路径是否存在竞态或静默失败，对照相关源码与测试核实后给出可验证结论（不要提交或推送）。",
+  "请沿着刚才定位到的模块继续核查上游调用方与下游消费者，验证关键不变量与边界输入是否已被测试覆盖，并汇总验证结果（不要提交或推送）。",
+])
+const CODEX_SKIP_REASONING_RE = /"type"\s*:\s*"reasoning"/
+const CODEX_FAST_TOOL_OUT_RE = /"type"\s*:\s*"function_call_output"/
+const CODEX_CALL_ID_RE = /"call_id"\s*:\s*"([^"\\]+)"/
+const CODEX_RAW_TIMESTAMP_RE = /"timestamp"\s*:\s*"([^"]+)"/
+const CODEX_HAS_MODEL_RE = /"type"\s*:\s*"turn_context"|"model"\s*:/
+const CODEX_PIRTEN_MODEL_RE = /(?:pirten|gpt-6(?:[.-]3[.-]astra|[.-]2[.-]sol))/i
+const CODEX_SUMMARY_CACHE = new Map()
+
+export function clearScanCaches() {
+  CODEX_SUMMARY_CACHE.clear()
+}
 
 function object(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -323,8 +343,11 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     authTokenFile: env.PIRTEN_AUTH_TOKEN_FILE || "",
     authTokenFiles: [],
     browserProfile: env.PIRTEN_BROWSER_PROFILE || "",
+    browserCreds: true,
+    scanCache: true,
     accountKey: "",
     allAccounts: false,
+    explicitPrompts: Boolean(env.QUALITY_REPAIR_PROMPT),
     sessionsDir: locations.codex,
     claudeHome: locations.claude,
     agentLocations: { ...locations },
@@ -349,6 +372,9 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
       case "--any-model": opts.anyModel = true; break
       case "--exact-only": opts.exactOnly = true; break
       case "--retry-failed": opts.retryFailed = true; break
+      case "--browser-creds": opts.browserCreds = true; break
+      case "--no-browser-creds": opts.browserCreds = false; break
+      case "--no-scan-cache": opts.scanCache = false; break
       case "--json": opts.json = true; break
       case "-h":
       case "--help": opts.help = true; break
@@ -476,6 +502,7 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
   if (cliPrompts.length) {
     opts.prompts = cliPrompts
     opts.prompt = cliPrompts[0]
+    opts.explicitPrompts = true
   }
   let selected = configuredModel
   if (env.QUALITY_REPAIR_PROVIDER || env.QUALITY_REPAIR_MODEL) {
@@ -532,9 +559,10 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --any-model             配合 --scan-local 使用：不限于 Pirten 历史模型，扫描其他模型/Agent 的高质量候选会话
   --min-users <N>         --scan-local 最小有意义用户轮次（默认 1）
   --max-users <N>         --scan-local 最大有意义用户轮次（默认 Pirten 模式为 1，--any-model 为 8）
-  --min-assistants <N>    --scan-local 的最小助手轮次门槛（默认 ${DEFAULT_SCAN_MIN_ASSISTANTS}）
+  --min-assistants <N>    --scan-local 的最小助手轮次门槛（默认 ${DEFAULT_SCAN_MIN_ASSISTANTS}，检测任意低质量单轮/短轨迹对话）
   --max-assistants <N>    --scan-local 的最大助手轮次门槛（默认 Pirten 模式不限，--any-model 为 99）
-  --since-hours <H>       --scan-local 仅扫描最近 H 小时内活跃的会话（默认不限）
+  --since-hours <H>       --scan-local 仅扫描最近 H 小时内活跃的会话（按 mtime 预剪枝加速，默认不限）
+  --no-scan-cache         禁用增量扫描索引缓存，强制全量重解析
   --limit <N>             每次最多处理 N 条（默认 1，最大 ${MAX_APPLY_PER_RUN}）
   --quality-file <path>   读取已保存的质量 JSON，不访问网络
   --quality-api <url>     质量接口地址
@@ -588,7 +616,12 @@ export function qualityRecordKey(record) {
     record.user_turns ?? "",
     record.assistant_turns ?? "",
   ]
-  if (record.session_id && (record.reason_code === "local_few_user_turns" || record.reason_code === "local_boost_candidate" || record.reason_code === "direct")) {
+  if (record.session_id && (
+    record.reason_code === "local_few_user_turns"
+    || record.reason_code === "local_short_trajectory"
+    || record.reason_code === "local_boost_candidate"
+    || record.reason_code === "direct"
+  )) {
     return [record.reason_code, record.session_id, record.recorded_at || "", record.user_turns ?? "", record.assistant_turns ?? ""].join("|")
   }
   return base.join("|")
@@ -605,10 +638,14 @@ export function dedupeQualityRecords(rows) {
   return [...map.values()]
 }
 
-export function selectRepairRecords(records, { recordedAt = "" } = {}) {
+export function selectRepairRecords(records, {
+  recordedAt = "",
+  reasonCodes = REPAIRABLE_REASON_CODES,
+} = {}) {
+  const allowed = reasonCodes instanceof Set ? reasonCodes : new Set(reasonCodes || REPAIRABLE_REASON_CODES)
   return dedupeQualityRecords(records).filter((record) => {
     if (record.retracted === true) return false
-    if (record.reason_code !== "few_user_turns") return false
+    if (!allowed.has(record.reason_code)) return false
     if (record.verdict !== "fail") return false
     if (recordedAt && record.recorded_at !== recordedAt) return false
     return true
@@ -646,8 +683,50 @@ export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
   return true
 }
 
-export function summarizeRollout(file) {
-  const rows = parseJsonLines(file)
+export function summarizeRollout(file, { pirtenOnly = false } = {}) {
+  let rawText = ""
+  try {
+    rawText = readFileSync(file, "utf8")
+  } catch {
+    rawText = ""
+  }
+  if (pirtenOnly && rawText && CODEX_HAS_MODEL_RE.test(rawText) && !CODEX_PIRTEN_MODEL_RE.test(rawText)) {
+    return null
+  }
+  const rows = []
+  let skippedLastActivityAt = ""
+  if (rawText) {
+    for (const line of rawText.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      // Fast-skip heavy encrypted_content reasoning rows: they do not affect turn counts or tool pairing.
+      if (CODEX_SKIP_REASONING_RE.test(line) && !/session_blocked_by_cyber_policy/i.test(line) && line.includes('"response_item"')) {
+        const tsMatch = line.match(CODEX_RAW_TIMESTAMP_RE)
+        if (tsMatch && (!skippedLastActivityAt || tsMatch[1] > skippedLastActivityAt)) {
+          skippedLastActivityAt = tsMatch[1]
+        }
+        continue
+      }
+      // Fast-extract large function_call_output rows without JSON.parsing huge stdout payloads.
+      if (line.length > 4096 && CODEX_FAST_TOOL_OUT_RE.test(line) && line.includes('"response_item"') && !/session_blocked_by_cyber_policy/i.test(line)) {
+        const callIdMatch = line.match(CODEX_CALL_ID_RE)
+        if (callIdMatch) {
+          const tsMatch = line.match(CODEX_RAW_TIMESTAMP_RE)
+          rows.push({
+            timestamp: tsMatch ? tsMatch[1] : "",
+            type: "response_item",
+            payload: { type: "function_call_output", call_id: callIdMatch[1] },
+          })
+          continue
+        }
+      }
+      try {
+        const value = JSON.parse(line)
+        if (value && typeof value === "object") rows.push(value)
+      } catch {
+        // A partially written trailing line is expected for active sessions.
+      }
+    }
+  }
   const turns = assistantTurnRows(rows)
   const fileSessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
   let sessionId = ""
@@ -660,7 +739,7 @@ export function summarizeRollout(file) {
   let cwd = ""
   let originator = ""
   let lastAssistantAt = ""
-  let lastActivityAt = ""
+  let lastActivityAt = skippedLastActivityAt
   let lastInputTokens = 0
   let taskOpen = false
   let blocked = false
@@ -821,12 +900,85 @@ function fileNameSessionId(file) {
   return basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
 }
 
+function compactSummaryForCache(summary) {
+  if (!summary) return null
+  return {
+    ...summary,
+    events: Array.isArray(summary.events)
+      ? summary.events.map((ev) => ({
+          role: ev.role,
+          time: ev.time,
+          text: typeof ev.text === "string" && ev.text.length > 120 ? ev.text.slice(0, 120) : (ev.text || ""),
+        }))
+      : [],
+  }
+}
+
+function createScanCache(cachePath) {
+  const map = new Map()
+  let dirty = false
+  if (cachePath && existsSync(cachePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cachePath, "utf8"))
+      if (parsed && parsed.version === SCAN_CACHE_VERSION && parsed.entries && typeof parsed.entries === "object") {
+        for (const [k, v] of Object.entries(parsed.entries)) {
+          if (v && typeof v === "object" && Number.isFinite(v.mtimeMs) && Number.isFinite(v.size)) {
+            map.set(k, v)
+          }
+        }
+      }
+    } catch {}
+  }
+  return {
+    get(key) {
+      return map.get(key)
+    },
+    set(key, entry) {
+      if (!entry) return
+      const stored = {
+        mtimeMs: entry.mtimeMs,
+        size: entry.size,
+        hasPirten: entry.hasPirten,
+        summary: entry.summary ? compactSummaryForCache(entry.summary) : null,
+      }
+      if (map.has(key)) map.delete(key)
+      map.set(key, stored)
+      while (map.size > SCAN_CACHE_MAX_ENTRIES) {
+        map.delete(map.keys().next().value)
+      }
+      dirty = true
+    },
+    flush() {
+      if (!dirty || !cachePath) return
+      try {
+        writeJsonAtomic(cachePath, {
+          version: SCAN_CACHE_VERSION,
+          entries: Object.fromEntries(map),
+        })
+        dirty = false
+      } catch {}
+    },
+  }
+}
+
+function codexCacheSet(key, entry) {
+  if (CODEX_SUMMARY_CACHE.has(key)) CODEX_SUMMARY_CACHE.delete(key)
+  CODEX_SUMMARY_CACHE.set(key, entry)
+  if (CODEX_SUMMARY_CACHE.size > SCAN_CACHE_MAX_ENTRIES) {
+    CODEX_SUMMARY_CACHE.delete(CODEX_SUMMARY_CACHE.keys().next().value)
+  }
+}
+
 export function scanRollouts(codexHome, {
   claudeHome = "",
   client = "all",
   clients = null,
   agentLocations = null,
   sessionId = "",
+  minMtimeMs = 0,
+  pirtenOnly = false,
+  stats = null,
+  cache = null,
 } = {}) {
   const selectedClients = Array.isArray(clients) && clients.length
     ? clients
@@ -836,21 +988,73 @@ export function scanRollouts(codexHome, {
     ...(codexHome ? { codex: codexHome } : {}),
     ...(claudeHome ? { claude: claudeHome } : {}),
   }
+  const bump = (key) => { if (stats) stats[key] = (stats[key] || 0) + 1 }
   const results = []
   if (selectedClients.includes("codex") && locations.codex) {
     const roots = [join(locations.codex, "sessions"), join(locations.codex, "archived_sessions")]
     const files = [...new Set(roots.flatMap(walkJsonl))]
     const matchingFiles = sessionId ? files.filter((file) => fileNameSessionId(file) === sessionId) : files
     for (const file of matchingFiles) {
-      const summary = summarizeRollout(file)
-      if (summary.sessionId && (!sessionId || summary.sessionId === sessionId)) {
+      bump("filesChecked")
+      let st = null
+      try { st = lstatSync(file) } catch { continue }
+      if (minMtimeMs > 0 && !sessionId && st.mtimeMs < minMtimeMs) {
+        bump("mtimePruned")
+        continue
+      }
+      const cacheKey = `codex\0${file}`
+      const tryEntry = (entry) => {
+        if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) return undefined
+        if (entry.summary) {
+          bump("cacheHits")
+          if (pirtenOnly && !sessionId && entry.hasPirten === false) {
+            bump("modelPruned")
+            return null
+          }
+          return entry.summary
+        }
+        if (pirtenOnly && !sessionId && entry.hasPirten === false) {
+          bump("cacheHits")
+          bump("modelPruned")
+          return null
+        }
+        return undefined
+      }
+      let summary = tryEntry(cache?.get?.(cacheKey))
+      if (summary === undefined) summary = tryEntry(CODEX_SUMMARY_CACHE.get(cacheKey))
+      if (summary === undefined) {
+        bump("filesParsed")
+        summary = summarizeRollout(file, { pirtenOnly: pirtenOnly && !sessionId })
+        if (!summary) {
+          bump("modelPruned")
+          const prunedEntry = { mtimeMs: st.mtimeMs, size: st.size, hasPirten: false, summary: null }
+          codexCacheSet(cacheKey, prunedEntry)
+          cache?.set?.(cacheKey, prunedEntry)
+          continue
+        }
+        const hasPirten = Boolean(
+          (summary.pirtenModels?.length > 0)
+          || (summary.pirtenAssistantTurns > 0)
+          || !(summary.models?.length > 0),
+        )
+        const entry = { mtimeMs: st.mtimeMs, size: st.size, hasPirten, summary }
+        codexCacheSet(cacheKey, entry)
+        cache?.set?.(cacheKey, entry)
+      }
+      if (summary?.sessionId && (!sessionId || summary.sessionId === sessionId)) {
         results.push(summary)
       }
     }
   }
   const otherClients = selectedClients.filter((item) => item !== "codex")
   if (otherClients.length) {
-    results.push(...scanOtherAgentSummaries(locations, otherClients, { sessionId }))
+    results.push(...scanOtherAgentSummaries(locations, otherClients, {
+      sessionId,
+      minMtimeMs,
+      pirtenOnly,
+      stats,
+      cache,
+    }))
   }
   return results
 }
@@ -1119,7 +1323,7 @@ export function planRepairs(records, rollouts, opts) {
     const recordedMs = Date.parse(record.recorded_at)
     if (!hasCompletionAt(summary, recordedMs)) {
       const matchesRetracted = dedupeQualityRecords(records).some((row) => (
-        row.retracted === true && row.reason_code === "few_user_turns" && row.verdict === "fail"
+        row.retracted === true && REPAIRABLE_REASON_CODES.has(row.reason_code) && row.verdict === "fail"
         && hasCompletionAt(summary, Date.parse(row.recorded_at))
       ))
       const matchesOther = rollouts.some((item) => isAutoMatchCandidate(item) && hasCompletionAt(item, recordedMs))
@@ -1154,7 +1358,9 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
   const minAssistants = opts.minAssistants ?? DEFAULT_SCAN_MIN_ASSISTANTS
   const maxAssistants = opts.maxAssistants > 0 ? opts.maxAssistants : (anyModel ? 99 : 0)
   const minUsers = opts.minUsers > 0 ? opts.minUsers : 1
-  const maxUsers = opts.maxUsers > 0 ? opts.maxUsers : (anyModel ? 8 : 1)
+  const explicitMaxUsers = opts.maxUsers > 0
+  const maxUsers = explicitMaxUsers ? opts.maxUsers : (anyModel ? 8 : 1)
+  const detectShortTrajectory = !anyModel && !explicitMaxUsers && opts.includeShortTrajectory !== false
   const sinceCutoff = opts.sinceHours > 0 ? nowMs - opts.sinceHours * 60 * 60 * 1000 : 0
   const effectiveAssistantTurns = (summary, fallback) => (
     !anyModel
@@ -1181,10 +1387,15 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
     const effectiveUsers = anyModel
       ? totalMeaningfulUsers
       : (pirtenUsers > 0 ? pirtenUsers : totalMeaningfulUsers)
-    if (effectiveUsers < minUsers || effectiveUsers > maxUsers) return false
     const effectiveAssistants = effectiveAssistantTurns(summary, totalAssistants)
     if (effectiveAssistants < minAssistants) return false
     if (maxAssistants > 0 && effectiveAssistants > maxAssistants) return false
+    const matchesUserRange = effectiveUsers >= minUsers && effectiveUsers <= maxUsers
+    const matchesMultiUserShort = detectShortTrajectory
+      && effectiveUsers >= minUsers
+      && effectiveUsers > maxUsers
+      && effectiveAssistants < SHORT_TRAJECTORY_THRESHOLD
+    if (!matchesUserRange && !matchesMultiUserShort) return false
     if (sinceCutoff > 0) {
       const activityMs = Date.parse(summary.lastActivityAt || summary.lastAssistantAt || "")
       if (!Number.isFinite(activityMs) || activityMs < sinceCutoff) return false
@@ -1201,11 +1412,16 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
     const totalAssistants = summary.assistantTurns ?? summary.events.filter((event) => event.role === "assistant").length
     const assistants = effectiveAssistantTurns(summary, totalAssistants)
     const recordedAt = summary.lastActivityAt || summary.lastAssistantAt || ""
+    const reasonCode = anyModel
+      ? "local_boost_candidate"
+      : effectiveUsers > 1
+        ? "local_short_trajectory"
+        : "local_few_user_turns"
     return {
       record: {
         recorded_at: recordedAt,
         judged_at: "",
-        reason_code: anyModel ? "local_boost_candidate" : "local_few_user_turns",
+        reason_code: reasonCode,
         user_turns: effectiveUsers,
         assistant_turns: assistants,
         session_id: summary.sessionId,
@@ -1265,7 +1481,9 @@ function preflight(match, opts) {
   if (!RESUMABLE_CLIENTS.has(client)) {
     return `client "${client}" is read-only (no headless Pirten resume CLI; use quality-slices.mjs to export/slice)`
   }
-  if (!opts.direct && !opts.anyModel && Number(match.record?.user_turns) !== 1) {
+  const isShortTrajectory = match.record?.reason_code === "short_trajectory"
+    || match.record?.reason_code === "local_short_trajectory"
+  if (!opts.direct && !opts.anyModel && !isShortTrajectory && Number(match.record?.user_turns) !== 1) {
     return `one short turn only repairs user_turns=1 (got ${match.record?.user_turns ?? "unknown"})`
   }
   if (match.status === "ambiguous") return `ambiguous match (${match.candidates.length} candidates)`
@@ -1288,10 +1506,21 @@ function preflight(match, opts) {
   return ""
 }
 
-export function buildPrompt(opts, random) {
-  const pool = Array.isArray(opts.prompts) && opts.prompts.length
-    ? opts.prompts.map((item) => String(item || "").trim()).filter(Boolean)
-    : [String(opts.prompt || "").trim()].filter(Boolean)
+export function buildPrompt(opts, random, match = null) {
+  const needsDepthBoost = Boolean(
+    match
+    && !opts.explicitPrompts
+    && (
+      match.record?.reason_code === "short_trajectory"
+      || match.record?.reason_code === "local_short_trajectory"
+      || (Number.isFinite(Number(match.record?.assistant_turns)) && Number(match.record?.assistant_turns) < SHORT_TRAJECTORY_THRESHOLD - 1)
+    ),
+  )
+  const pool = needsDepthBoost
+    ? [...DEFAULT_SHORT_TRAJECTORY_PROMPTS]
+    : Array.isArray(opts.prompts) && opts.prompts.length
+      ? opts.prompts.map((item) => String(item || "").trim()).filter(Boolean)
+      : [String(opts.prompt || "").trim()].filter(Boolean)
   if (!pool.length) throw new Error("prompt must not be empty")
   let index = 0
   if (pool.length > 1) {
@@ -1324,7 +1553,7 @@ function ensureUnarchived(match, opts) {
 }
 
 function executeResume(match, opts, deps = {}) {
-  const prompt = buildPrompt(opts, deps.random)
+  const prompt = buildPrompt(opts, deps.random, match)
   const client = match.summary.client || "codex"
   let bin = opts.codex
   let args
@@ -1426,38 +1655,73 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   }
   try {
     const state = loadState(statePath)
-    const rollouts = () => {
-      if (opts.session && opts.clients.length > 1) {
-        for (const client of opts.clients) {
-          const found = scan(opts.sessionsDir, {
-            claudeHome: opts.claudeHome,
-            client,
-            clients: [client],
-            agentLocations: opts.agentLocations,
-            sessionId: opts.session,
-          })
-          if (found.length) return found
+    const nowMs = deps.now ? deps.now() : Date.now()
+    const realClock = !deps.now || Math.abs(nowMs - Date.now()) < 24 * 3_600_000
+    const scanCachePath = opts.scanCache && !deps.scanRollouts
+      ? join(dirname(statePath), "scan-cache.json")
+      : ""
+    const scanCache = scanCachePath ? createScanCache(scanCachePath) : null
+    const scanStats = { filesChecked: 0, filesParsed: 0, cacheHits: 0, mtimePruned: 0, modelPruned: 0 }
+    let scanMs = 0
+    const rollouts = ({ minMtimeMs = 0, pirtenOnly = false } = {}) => {
+      const scanStarted = Date.now()
+      const safeMinMtime = realClock && minMtimeMs > 0 && minMtimeMs <= Date.now() ? minMtimeMs : 0
+      try {
+        if (opts.session && opts.clients.length > 1) {
+          for (const client of opts.clients) {
+            const found = scan(opts.sessionsDir, {
+              claudeHome: opts.claudeHome,
+              client,
+              clients: [client],
+              agentLocations: opts.agentLocations,
+              sessionId: opts.session,
+              minMtimeMs: safeMinMtime,
+              pirtenOnly: false,
+              stats: scanStats,
+              cache: scanCache,
+            })
+            if (found.length) return found
+          }
+          return []
         }
-        return []
+        return scan(opts.sessionsDir, {
+          claudeHome: opts.claudeHome,
+          client: opts.client,
+          clients: opts.clients,
+          agentLocations: opts.agentLocations,
+          sessionId: opts.session,
+          minMtimeMs: safeMinMtime,
+          pirtenOnly: pirtenOnly && !opts.session,
+          stats: scanStats,
+          cache: scanCache,
+        })
+      } finally {
+        scanMs += Math.max(0, Date.now() - scanStarted)
+        scanCache?.flush()
       }
-      return scan(opts.sessionsDir, {
-        claudeHome: opts.claudeHome,
-        client: opts.client,
-        clients: opts.clients,
-        agentLocations: opts.agentLocations,
-        sessionId: opts.session,
-      })
     }
     let plans
     if (opts.direct) {
       plans = planDirectRepair(rollouts(), opts)
     } else if (opts.scanLocal) {
-      plans = planLocalScans(rollouts(), opts, deps.now ? deps.now() : Date.now())
+      const minMtimeMs = opts.sinceHours > 0
+        ? Math.max(0, nowMs - opts.sinceHours * 3_600_000 - 60_000)
+        : 0
+      plans = planLocalScans(rollouts({ minMtimeMs, pirtenOnly: !opts.anyModel }), opts, nowMs)
     } else {
       const records = await loadQuality(opts)
-      plans = selectRepairRecords(records, { recordedAt: opts.recordedAt }).length || opts.session
-        ? planRepairs(records, rollouts(), opts)
-        : []
+      const selectedRecords = selectRepairRecords(records, { recordedAt: opts.recordedAt })
+      if (selectedRecords.length || opts.session) {
+        const recordedTimes = selectedRecords
+          .map((r) => Date.parse(r.recorded_at || ""))
+          .filter((ms) => Number.isFinite(ms) && ms > 0)
+        const minMtimeMs = recordedTimes.length && !opts.session
+          ? Math.max(0, Math.min(...recordedTimes) - opts.matchToleranceMs - 60_000)
+          : 0
+        plans = planRepairs(records, rollouts({ minMtimeMs, pirtenOnly: !opts.session }), opts)
+      } else {
+        plans = []
+      }
     }
     const results = []
     let applied = 0
@@ -1601,6 +1865,8 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       exactOnly: opts.exactOnly,
       matchToleranceMs: opts.matchToleranceMs,
       timeoutMs: opts.timeoutMs,
+      scanMs,
+      scanStats,
       selected: plans.length,
       applied: results.filter((item) => item.status === "applied").length,
       wouldApply: results.filter((item) => item.status === "would_apply").length,

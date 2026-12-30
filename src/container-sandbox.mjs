@@ -354,6 +354,65 @@ export function buildContainerRunArgs({
   return args
 }
 
+export function buildContainerSessionStartArgs({
+  engine = "podman",
+  image = DEFAULT_SANDBOX_IMAGE,
+  name,
+  cwd,
+  codexHomeDir,
+  readOnly = false,
+  memory = DEFAULT_MEMORY,
+  cpus = DEFAULT_CPUS,
+  pidsLimit = DEFAULT_PIDS_LIMIT,
+  platform = process.platform,
+  env = process.env,
+  proxyEnv = null,
+} = {}) {
+  if (!name) throw new Error("container session name is required")
+  const base = buildContainerRunArgs({
+    engine,
+    image,
+    cwd,
+    codexHomeDir,
+    codexArgs: [],
+    readOnly,
+    memory,
+    cpus,
+    pidsLimit,
+    platform,
+    env,
+    proxyEnv,
+  })
+  // Insert `-d --name <name> --entrypoint /bin/sh` right after `run --rm`, and keep alive until rm -f.
+  const withoutImage = base.slice(0, -1)
+  const imageArg = base[base.length - 1]
+  return [
+    withoutImage[0],
+    "-d",
+    "--name", String(name),
+    "--entrypoint", "/bin/sh",
+    ...withoutImage.slice(1),
+    imageArg,
+    "-c",
+    "trap 'exit 0' TERM INT; while :; do sleep 3600; done",
+  ]
+}
+
+export function buildContainerExecArgs({
+  containerName,
+  codexArgs = [],
+  bin = "codex",
+  workdir = CONTAINER_WORKDIR,
+} = {}) {
+  if (!containerName) throw new Error("containerName is required")
+  return ["exec", "-w", workdir, String(containerName), bin, ...codexArgs]
+}
+
+export function buildContainerStopArgs({ containerName } = {}) {
+  if (!containerName) throw new Error("containerName is required")
+  return ["rm", "-f", String(containerName)]
+}
+
 function runQuick(cmd, args, { env = process.env, timeout = 8_000 } = {}) {
   try {
     const res = spawnSync(cmd, args, {
@@ -375,6 +434,13 @@ function runQuick(cmd, args, { env = process.env, timeout = 8_000 } = {}) {
   }
 }
 
+const RUNTIME_DETECT_CACHE = new Map()
+const RUNTIME_DETECT_TTL_MS = 30_000
+
+export function clearContainerRuntimeCache() {
+  RUNTIME_DETECT_CACHE.clear()
+}
+
 export function detectContainerRuntime({
   preferred = "auto",
   provider = "auto",
@@ -382,8 +448,17 @@ export function detectContainerRuntime({
   env = process.env,
   platform = process.platform,
   runner = runQuick,
+  cacheTtlMs = RUNTIME_DETECT_TTL_MS,
 } = {}) {
   const mode = normalizeContainerEngine(preferred, "auto")
+  const useCache = runner === runQuick && Number(cacheTtlMs) > 0
+  const cacheKey = useCache
+    ? `${platform}|${mode}|${provider}|${image}|${env?.CONTAINERS_MACHINE_PROVIDER || ""}`
+    : ""
+  if (useCache) {
+    const hit = RUNTIME_DETECT_CACHE.get(cacheKey)
+    if (hit && Date.now() - hit.at < cacheTtlMs) return { ...hit.value }
+  }
   const checkDocker = () => {
     const ver = runner("docker", ["--version"], { env })
     if (!ver.ok) return { installed: false, ready: false, version: "", imageExists: false, detail: ver.stderr || "docker not installed" }
@@ -393,14 +468,16 @@ export function detectContainerRuntime({
     return { installed: true, ready: true, version: ver.stdout, serverVersion: info.stdout, imageExists: img.ok, detail: "" }
   }
 
-  const hyperv = platform === "win32"
+  const needWinServiceProbe = platform === "win32" && mode !== "docker" &&
+    (!provider || provider === "auto") && !env?.CONTAINERS_MACHINE_PROVIDER
+  const hyperv = needWinServiceProbe
     ? runner("powershell.exe", [
         "-NoProfile",
         "-Command",
         "(Get-Service vmms -ErrorAction SilentlyContinue).Status",
       ], { env })
     : { ok: false, stdout: "" }
-  const wsl = platform === "win32"
+  const wsl = needWinServiceProbe
     ? runner("powershell.exe", [
         "-NoProfile",
         "-Command",
@@ -491,7 +568,7 @@ export function detectContainerRuntime({
     selectedInfo = docker
   }
 
-  return {
+  const result = {
     preferred: mode,
     image,
     engine: selected,
@@ -504,6 +581,8 @@ export function detectContainerRuntime({
     hypervRunning,
     wslDisabled,
   }
+  if (useCache) RUNTIME_DETECT_CACHE.set(cacheKey, { at: Date.now(), value: result })
+  return result
 }
 
 export function recommendedVmMemoryMb(freeBytes = freemem()) {

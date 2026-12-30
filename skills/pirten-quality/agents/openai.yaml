@@ -1,4 +1,4 @@
 interface:
-  display_name: "Pirten 会话质量优化"
-  short_description: "作为协调者分发 Codex 编程会话，等待全部收尾后做只读验收复审"
-  default_prompt: "用 $pirten-quality 作为协调者分发这批任务，按我指定的并发运行，监控到所有会话正常收尾，最后完成只读验收复审并汇总结果。"
+  display_name: "Pirten 账号质量提升编排"
+  short_description: "单账号/全账号 S 档质量提升编排、监控与只读验收复审"
+  default_prompt: "用 $pirten-quality 按 S 档标准为指定账号或全账号启动质量提升编排：先做零联网 plan 预检，通过后立即启动编排并监控到终态，最后完成只读验收复审并汇总通过率与闭环结果。"

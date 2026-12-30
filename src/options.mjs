@@ -33,7 +33,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   qualityRepairTimeoutMs: 120_000,
   silentFollowupMode: "off",
   silentFollowupIdleMs: 45_000,
-  silentFollowupMinAssistants: 14,
+  silentFollowupMinAssistants: 1,
   strictAccountBinding: true,
   accountProfiles: Object.freeze({}),
 })

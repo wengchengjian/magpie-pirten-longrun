@@ -5,7 +5,10 @@ import { join, parse } from "node:path"
 import test from "node:test"
 
 import {
+  buildContainerExecArgs,
   buildContainerRunArgs,
+  buildContainerSessionStartArgs,
+  buildContainerStopArgs,
   buildInstallPlan,
   deepSanitizeEnv,
   DEFAULT_SANDBOX_IMAGE,
@@ -504,6 +507,52 @@ test("container 隔离识别 --sandbox=read-only 并按只读判定规范参数"
     assert.ok(forced[0].args.some((arg) => arg.endsWith(":/workspace:ro")))
     assert.ok(forced[0].args.includes("read-only"))
     assert.ok(!forced[0].args.includes("workspace-write"))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("container 单任务复容器（run -d + exec + rm -f）避免多轮冷启动", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-container-reuse-"))
+  const repoDir = join(dir, "repo")
+  try {
+    await mkdir(repoDir, { recursive: true })
+    const startArgs = buildContainerSessionStartArgs({
+      engine: "docker",
+      name: "pirten-test-1",
+      cwd: repoDir,
+      codexHomeDir: join(dir, "codex"),
+      platform: "linux",
+    })
+    assert.ok(startArgs.includes("-d"))
+    assert.ok(startArgs.includes("--entrypoint"))
+    assert.deepEqual(buildContainerExecArgs({ containerName: "pirten-test-1", codexArgs: ["exec", "hi"] }), [
+      "exec", "-w", "/workspace", "pirten-test-1", "codex", "exec", "hi",
+    ])
+    assert.deepEqual(buildContainerStopArgs({ containerName: "pirten-test-1" }), ["rm", "-f", "pirten-test-1"])
+
+    const calls = []
+    const iso = createIsolatedExecRunner({
+      isolation: "container",
+      isolatedCodexHome: join(dir, "codex"),
+      readOnly: false,
+      reuseContainer: true,
+      detectRuntime: () => ({ engine: "docker", ready: true, imageExists: true, fullyReady: true }),
+      baseRunner: async (bin, args) => {
+        calls.push({ bin, args })
+        return { status: 0, stdout: "ok", stderr: "" }
+      },
+    })
+    await iso.execRunner("codex", ["exec", "turn1"], { cwd: repoDir, timeoutMs: 1000 })
+    await iso.execRunner("codex", ["exec", "resume", "sid", "turn2"], { cwd: repoDir, timeoutMs: 1000 })
+    await iso.cleanupTask(repoDir)
+
+    assert.equal(calls.length, 4, "expected 1 run -d + 2 exec + 1 rm -f")
+    assert.equal(calls[0].args[0], "run")
+    assert.ok(calls[0].args.includes("-d"))
+    assert.equal(calls[1].args[0], "exec")
+    assert.equal(calls[2].args[0], "exec")
+    assert.equal(calls[3].args[0], "rm")
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

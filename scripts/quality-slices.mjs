@@ -12,18 +12,22 @@
  */
 
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 
 import {
+  CLAUDE_FAMILY_CLIENTS,
   contentText,
   defaultAgentLocations,
   INJECTED_USER_PREFIXES,
   isMeaningfulUser,
   isRealUser,
+  normalizeClaudeLikeToCodexRows,
   parseClientList,
+  RESUMABLE_CLIENTS,
   scanOtherAgentNormalized,
+  scanOtherAgentSummaries,
   SUPPORTED_CLIENTS,
 } from "../src/agent-sessions.mjs"
 
@@ -357,50 +361,139 @@ function toolOutputState(output) {
   return { present, failed: false, succeeded: false, pending }
 }
 
+const EDIT_TOOL_NAMES = new Set([
+  "apply_patch",
+  "edit_file",
+  "write_file",
+  "patch_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "create_file",
+  "str_replace_editor",
+  "str_replace",
+  "Edit",
+  "Write",
+  "MultiEdit",
+])
+const TEST_CMD_RE = /\b(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|bun\s+test|node\s+--test|pytest|python(?:3)?\s+-m\s+(?:pytest|unittest)|go\s+test|vitest|jest|mocha|ava|tap|rspec|phpunit|cargo\s+test|mvn\s+test|gradle\s+test|dotnet\s+test|ctest|mix\s+test)\b/i
+const SHELL_EDIT_RE = /(?:^|[\s;&|])(?:apply_patch|patch\s|sed\s+-i|perl\s+-[a-z]*i|tee\s+|cat\s+<<[^>]*>\s*\S)/i
+
+function extractCommandText(call) {
+  if (!object(call)) return ""
+  const raw = call.arguments ?? call.input ?? ""
+  if (typeof raw === "string") {
+    const trimmed = raw.trim()
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (object(parsed)) {
+          return String(parsed.cmd ?? parsed.command ?? parsed.script ?? parsed.patch ?? trimmed)
+        }
+      } catch {}
+    }
+    return raw
+  }
+  if (object(raw)) return String(raw.cmd ?? raw.command ?? raw.script ?? raw.patch ?? "")
+  return ""
+}
+
 export function inspectSessionRows(rows) {
   const users = messagesOf(rows)
   const segments = segmentsOf(rows, users)
   const pairing = toolPairing(rows)
   const toolOutcomes = new Map()
   const toolCallsById = new Map()
+  const distinctToolNames = new Set()
+  const timeline = []
   let blankOutcomeSeq = 0
   for (const row of rows) {
     if (row.type !== "response_item" || !object(row.payload)) continue
     const payload = row.payload
     if (TOOL_CALLS.has(payload.type)) {
       const id = String(payload.call_id || "").trim()
-      if (id) toolCallsById.set(`${TOOL_CALLS.get(payload.type)}:${id}`, payload)
+      const name = String(payload.name || payload.type || "")
+      if (name) distinctToolNames.add(name)
+      const key = id ? `${TOOL_CALLS.get(payload.type)}:${id}` : `__call_${timeline.length}`
+      if (id) toolCallsById.set(key, payload)
+      timeline.push({ kind: "call", key, payload })
+      continue
+    }
+    if (payload.type === "web_search_call") {
+      distinctToolNames.add("web_search_call")
       continue
     }
     if (!TOOL_OUTPUTS.has(payload.type)) continue
     const id = String(payload.call_id || "").trim()
     const key = id ? `${payload.type}:${id}` : `__blank_${blankOutcomeSeq++}`
-    toolOutcomes.set(key, {
-      ...toolOutputState(payload.output),
-    })
+    const outcome = { ...toolOutputState(payload.output) }
+    toolOutcomes.set(key, outcome)
+    timeline.push({ kind: "output", key, outcome })
   }
   let toolErrors = 0
   let failedShellCalls = 0
   let successfulShellCalls = 0
   let pendingShellCalls = 0
   let successfulAlternativeCalls = 0
-  for (const [callId, outcome] of toolOutcomes) {
-    const { failed, succeeded, pending, present } = outcome
-    const call = toolCallsById.get(callId)
+  let codeEditCalls = 0
+  let testRunCalls = 0
+  let testRunPassed = 0
+  let testRunFailed = 0
+  let selfCorrectionCycles = 0
+  let sawFailureBeforeEdit = false
+  let sawEditAfterFailure = false
+  for (const event of timeline) {
+    if (event.kind === "call") {
+      const call = event.payload
+      const name = String(call?.name || "")
+      const isShell = name === "exec_command" || name === "shell" || name === "bash" || name === "write_stdin"
+      const cmdText = isShell ? extractCommandText(call) : ""
+      const isEdit = EDIT_TOOL_NAMES.has(name) || (isShell && SHELL_EDIT_RE.test(cmdText))
+      if (isEdit) {
+        codeEditCalls++
+        if (sawFailureBeforeEdit) sawEditAfterFailure = true
+      }
+      continue
+    }
+    const { failed, succeeded, pending, present } = event.outcome
+    const call = toolCallsById.get(event.key)
     const name = String(call?.name || "")
     const isShell = name === "exec_command" || name === "shell" || name === "bash" || name === "write_stdin"
     const isAlternative = name === "js" || name === "node_repl" || name === "ctx_execute"
+    const cmdText = isShell ? extractCommandText(call) : ""
+    const isTestRun = isShell && TEST_CMD_RE.test(cmdText)
+    if (isTestRun) testRunCalls++
     if (failed) {
       toolErrors++
       if (isShell) failedShellCalls++
+      if (isTestRun) testRunFailed++
+      sawFailureBeforeEdit = true
+      sawEditAfterFailure = false
     } else if (isShell && succeeded) {
       successfulShellCalls++
+      if (isTestRun) {
+        testRunPassed++
+        if (sawEditAfterFailure) {
+          selfCorrectionCycles++
+          sawFailureBeforeEdit = false
+          sawEditAfterFailure = false
+        }
+      }
     } else if (isShell && pending) {
       pendingShellCalls++
     } else if (present && !pending && isAlternative) {
       successfulAlternativeCalls++
     }
   }
+  const hasRootCauseAndFix = codeEditCalls > 0
+  const hasTestVerification = testRunPassed > 0
+  const hasSelfCorrection = selfCorrectionCycles > 0 || (hasRootCauseAndFix && testRunFailed > 0 && testRunPassed > 0)
+  const engineeringDepth = hasRootCauseAndFix && hasTestVerification && hasSelfCorrection
+    ? "s_tier"
+    : hasRootCauseAndFix && hasTestVerification
+      ? "a_tier"
+      : pairing.toolCalls > 0
+        ? "b_tier"
+        : "low"
   const summary = segments.map((segment) => ({
     start: segment.start,
     end: segment.end,
@@ -430,6 +523,15 @@ export function inspectSessionRows(rows) {
     successfulShellCalls,
     pendingShellCalls,
     successfulAlternativeCalls,
+    distinctToolNames: distinctToolNames.size,
+    codeEditCalls,
+    testRunCalls,
+    testRunPassed,
+    testRunFailed,
+    selfCorrectionCycles,
+    hasClosedLoop: hasRootCauseAndFix && hasTestVerification,
+    hasSelfCorrection,
+    engineeringDepth,
     status: incompleteSegments[0] ?? (summary.length ? "complete" : "empty"),
     segments: summary,
   }
@@ -809,11 +911,295 @@ export function codexRolloutFiles(codexHome) {
   return [...new Set(roots.flatMap(walkJsonl))].sort()
 }
 
+const STANDARD_ROLLOUT_UUID_RE = /^rollout-\d{4}-\d{2}-\d{2}T[0-9-]+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
+const SESSION_ID_CACHE_MAX = 4096
+const INSPECT_CACHE_MAX = 256
+const SESSION_ID_HEADER_CACHE = new Map()
+const SESSION_META_HEADER_CACHE = new Map()
+const INSPECT_FILE_CACHE = new Map()
+
+function cacheSetBounded(map, key, value, max) {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  if (map.size > max) {
+    const oldest = map.keys().next().value
+    map.delete(oldest)
+  }
+}
+
+export function clearSessionCaches() {
+  SESSION_ID_HEADER_CACHE.clear()
+  SESSION_META_HEADER_CACHE.clear()
+  INSPECT_FILE_CACHE.clear()
+}
+
+function normalizeCwdForMatch(value) {
+  const raw = String(value || "").trim()
+  if (!raw) return ""
+  try {
+    const resolved = resolve(raw).replace(/[\\/]+$/, "")
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved
+  } catch {
+    return raw.toLowerCase()
+  }
+}
+
+function readSessionMetaHeader(file, buffer, { minMtimeMs = 0 } = {}) {
+  let st = null
+  try { st = statSync(file) } catch { return null }
+  if (minMtimeMs > 0 && st.mtimeMs < minMtimeMs) return null
+  const cached = SESSION_META_HEADER_CACHE.get(file)
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.meta
+  }
+  let meta = null
+  try {
+    const descriptor = openSync(file, "r")
+    try {
+      const bytes = readSync(descriptor, buffer, 0, buffer.length, 0)
+      const head = buffer.subarray(0, bytes).toString("utf8")
+      for (const line of head.split(/\r?\n/)) {
+        if (!line.trim()) continue
+        try {
+          const row = JSON.parse(line)
+          if (row?.type === "session_meta" && object(row.payload)) {
+            meta = {
+              sessionId: String(row.payload.id || row.payload.session_id || "").trim(),
+              cwd: String(row.payload.cwd || "").trim(),
+              timestamp: String(row.payload.timestamp || row.timestamp || "").trim(),
+              threadSource: String(row.payload.thread_source || "user").trim(),
+              mtimeMs: st.mtimeMs,
+              file,
+            }
+            break
+          }
+        } catch {}
+      }
+    } finally {
+      closeSync(descriptor)
+    }
+  } catch {}
+  if (meta && !meta.sessionId) {
+    meta.sessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
+  }
+  cacheSetBounded(SESSION_META_HEADER_CACHE, file, { mtimeMs: st.mtimeMs, size: st.size, meta }, SESSION_ID_CACHE_MAX)
+  return meta
+}
+
+export function findLatestCodexSessionForCwd(codexHome, cwd, {
+  startedAfterMs = 0,
+  excludeIds = null,
+} = {}) {
+  if (!codexHome || !cwd) return null
+  const targetCwd = normalizeCwdForMatch(cwd)
+  if (!targetCwd) return null
+  const files = codexRolloutFiles(codexHome)
+  if (!files.length) return null
+  const excluded = excludeIds instanceof Set
+    ? excludeIds
+    : new Set(Array.isArray(excludeIds) ? excludeIds : [])
+  const minMs = Number.isFinite(Number(startedAfterMs)) && Number(startedAfterMs) > 0
+    ? Number(startedAfterMs) - 5_000
+    : 0
+  const mtimePruneMs = minMs > 0 && minMs <= Date.now() ? minMs : 0
+  const header = Buffer.alloc(32 * 1024)
+  let best = null
+  let bestScore = -1
+  for (const file of files) {
+    const meta = readSessionMetaHeader(file, header, { minMtimeMs: mtimePruneMs })
+    if (!meta || !meta.sessionId || meta.threadSource === "subagent") continue
+    if (excluded.has(meta.sessionId)) continue
+    if (normalizeCwdForMatch(meta.cwd) !== targetCwd) continue
+    const tsMs = Date.parse(meta.timestamp)
+    const effectiveMs = Math.max(Number.isFinite(tsMs) ? tsMs : 0, meta.mtimeMs || 0)
+    if (minMs > 0 && effectiveMs < minMs) continue
+    if (effectiveMs > bestScore) {
+      bestScore = effectiveMs
+      best = meta
+    }
+  }
+  return best
+}
+
+export function scanIncompleteCodexSessions(codexHome, {
+  minUsers = DEFAULTS.minUsers,
+  minAssistants = DEFAULTS.minAssistants,
+  minToolCalls = DEFAULTS.minToolCalls,
+  knownSessionIds = null,
+  minMtimeMs = 0,
+  sinceHours = 0,
+} = {}) {
+  if (!codexHome) return []
+  const files = codexRolloutFiles(codexHome)
+  if (!files.length) return []
+  const known = knownSessionIds instanceof Set
+    ? knownSessionIds
+    : new Set(Array.isArray(knownSessionIds) ? knownSessionIds : [])
+  const effectiveMinMtime = minMtimeMs > 0
+    ? minMtimeMs
+    : (sinceHours > 0 ? Date.now() - sinceHours * 3_600_000 : 0)
+  const header = Buffer.alloc(32 * 1024)
+  const out = []
+  for (const file of files) {
+    const meta = readSessionMetaHeader(file, header, { minMtimeMs: effectiveMinMtime })
+    if (!meta || !meta.sessionId || meta.threadSource === "subagent") continue
+    if (known.has(meta.sessionId)) continue
+    let inspected
+    try {
+      inspected = inspectCodexSessionFile(file)
+    } catch {
+      continue
+    }
+    const reasons = []
+    if (inspected.status !== "complete") reasons.push(`session status=${inspected.status}`)
+    if ((inspected.incompleteSegments || []).length) reasons.push(`incomplete segments: ${inspected.incompleteSegments.join(", ")}`)
+    if ((inspected.userTurns || 0) < minUsers) reasons.push(`user turns=${inspected.userTurns} < ${minUsers}`)
+    if ((inspected.assistantTurns || 0) < minAssistants) reasons.push(`assistant turns=${inspected.assistantTurns} < ${minAssistants}`)
+    if ((inspected.toolCalls || 0) < minToolCalls) reasons.push(`tool calls=${inspected.toolCalls} < ${minToolCalls}`)
+    if (reasons.length) {
+      out.push({
+        sessionId: meta.sessionId,
+        cwd: meta.cwd,
+        file,
+        timestamp: meta.timestamp,
+        mtimeMs: meta.mtimeMs,
+        status: inspected.status,
+        userTurns: inspected.userTurns,
+        assistantTurns: inspected.assistantTurns,
+        toolCalls: inspected.toolCalls,
+        reasons,
+      })
+    }
+  }
+  return out.sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0))
+}
+
+export function findLatestAgentSessionForCwd({
+  codexHome = "",
+  claudeHome = "",
+  agentLocations = null,
+  clients = null,
+  cwd = "",
+  startedAfterMs = 0,
+  excludeIds = null,
+} = {}) {
+  if (!cwd) return null
+  const targetCwd = normalizeCwdForMatch(cwd)
+  if (!targetCwd) return null
+  const selectedClients = Array.isArray(clients) && clients.length
+    ? clients
+    : [...RESUMABLE_CLIENTS]
+  const excluded = excludeIds instanceof Set
+    ? excludeIds
+    : new Set(Array.isArray(excludeIds) ? excludeIds : [])
+  const minMs = Number.isFinite(Number(startedAfterMs)) && Number(startedAfterMs) > 0
+    ? Number(startedAfterMs) - 5_000
+    : 0
+  let best = null
+  let bestScore = -1
+
+  if (selectedClients.includes("codex") && codexHome) {
+    const codexHit = findLatestCodexSessionForCwd(codexHome, cwd, { startedAfterMs, excludeIds: excluded })
+    if (codexHit?.sessionId) {
+      const tsMs = Date.parse(codexHit.timestamp)
+      const score = Math.max(Number.isFinite(tsMs) ? tsMs : 0, codexHit.mtimeMs || 0)
+      best = { client: "codex", ...codexHit }
+      bestScore = score
+    }
+  }
+
+  const otherClients = selectedClients.filter((c) => c !== "codex")
+  const locations = {
+    ...(agentLocations || {}),
+    ...(codexHome ? { codex: codexHome } : {}),
+    ...(claudeHome ? { claude: claudeHome } : {}),
+  }
+  const activeOther = otherClients.filter((c) => Boolean(locations[c]))
+  if (activeOther.length) {
+    const mtimePruneMs = minMs > 0 && minMs <= Date.now() ? minMs : 0
+    let summaries = []
+    try {
+      summaries = scanOtherAgentSummaries(locations, activeOther, { minMtimeMs: mtimePruneMs })
+    } catch {
+      summaries = []
+    }
+    for (const summary of summaries) {
+      if (!summary?.sessionId || summary.threadSource === "subagent") continue
+      if (excluded.has(summary.sessionId)) continue
+      if (normalizeCwdForMatch(summary.cwd) !== targetCwd) continue
+      const actMs = Date.parse(summary.lastActivityAt || summary.lastAssistantAt || summary.startedAt || "")
+      let mtimeMs = 0
+      if (summary.file) {
+        try { mtimeMs = statSync(summary.file).mtimeMs } catch {}
+      }
+      const score = Math.max(Number.isFinite(actMs) ? actMs : 0, mtimeMs)
+      if (minMs > 0 && score < minMs) continue
+      if (score > bestScore) {
+        bestScore = score
+        best = {
+          client: summary.client || "claude",
+          sessionId: summary.sessionId,
+          cwd: summary.cwd || "",
+          timestamp: summary.lastActivityAt || summary.startedAt || "",
+          threadSource: summary.threadSource || "user",
+          mtimeMs,
+          file: summary.file || "",
+        }
+      }
+    }
+  }
+  return best
+}
+
+export function inspectAgentSessionFile({ client = "codex", file = "" } = {}) {
+  if (!file || !existsSync(file)) return null
+  if (client === "codex") return inspectCodexSessionFile(file)
+  if (CLAUDE_FAMILY_CLIENTS.has(client)) {
+    const normalized = normalizeClaudeLikeToCodexRows(file, client)
+    return {
+      ...inspectSessionRows(normalized.rows || []),
+      client,
+      file,
+      sessionId: normalized.sessionId || "",
+      threadSource: normalized.threadSource || "user",
+      forkedFrom: "",
+      continuedPage: false,
+      badLines: 0,
+    }
+  }
+  return null
+}
+
+function readSessionIdCached(file, buffer) {
+  let st = null
+  try { st = statSync(file) } catch { return "" }
+  const cached = SESSION_ID_HEADER_CACHE.get(file)
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.sessionId
+  }
+  const sessionId = readSessionId(file, buffer)
+  cacheSetBounded(SESSION_ID_HEADER_CACHE, file, { mtimeMs: st.mtimeMs, size: st.size, sessionId }, SESSION_ID_CACHE_MAX)
+  return sessionId
+}
+
 export function findCodexSessionFiles(codexHome, sessionId) {
   if (!codexHome || !sessionId) return []
   const files = codexRolloutFiles(codexHome)
+  if (!files.length) return []
+  const targetLower = String(sessionId).toLowerCase()
   const header = Buffer.alloc(32 * 1024)
-  return files.filter((file) => readSessionId(file, header) === sessionId)
+  const matched = []
+  for (const file of files) {
+    const base = basename(file)
+    const stdMatch = STANDARD_ROLLOUT_UUID_RE.exec(base)
+    if (stdMatch) {
+      if (stdMatch[1].toLowerCase() !== targetLower) continue
+      if (readSessionIdCached(file, header) === sessionId) matched.push(file)
+      continue
+    }
+    if (readSessionIdCached(file, header) === sessionId) matched.push(file)
+  }
+  return matched
 }
 
 export function sessionIdFor(rows, file = "") {
@@ -880,13 +1266,21 @@ function parseTextLines(text) {
 }
 
 export function inspectCodexSessionFile(file) {
+  let st = null
+  try { st = statSync(file) } catch {}
+  if (st) {
+    const cached = INSPECT_FILE_CACHE.get(file)
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return { ...cached.result }
+    }
+  }
   const text = readFileSync(file, "utf8")
   const { rows, badLines } = parseTextLines(text)
   const sessionId = sessionIdFor(rows, file)
   const threadSource = threadSourceFor(rows, file)
   const fork = rows.find((row) => row.type === "session_meta" && row.payload?.forked_from_id)?.payload
   const historyBase = rows.find((row) => row.type === "session_meta" && row.payload?.history_base?.thread_id)?.payload.history_base || null
-  return {
+  const result = {
     file,
     sessionId,
     rows,
@@ -895,6 +1289,8 @@ export function inspectCodexSessionFile(file) {
     forkedFrom: fork?.forked_from_id ? String(fork.forked_from_id) : "",
     historyBase,
   }
+  if (st) cacheSetBounded(INSPECT_FILE_CACHE, file, { mtimeMs: st.mtimeMs, size: st.size, result }, INSPECT_CACHE_MAX)
+  return { ...result }
 }
 
 function hashText(text) {

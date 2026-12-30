@@ -8,13 +8,21 @@ import test from "node:test"
 
 import {
   acquireInstanceLock,
+  buildQuickStartConfig,
   cleanupIdleRepos,
+  compactProgressSnapshot,
+  defaultProbeAccount,
+  formatHumanProgressLine,
   normalizeCampaignConfig,
   parseOrchestratorCli,
+  planCampaign,
+  resolveDefaultCampaignDir,
+  resolveDefaultRepoCatalogPath,
   resumeCampaign,
   resolveOrchestratorAccounts,
   runCampaign,
   superviseCampaign,
+  watchCampaign,
 } from "../scripts/quality-orchestrator.mjs"
 import {
   createRemoteQualityInspector,
@@ -1936,4 +1944,647 @@ test("PIRTEN_QUALITY_STOP_FILE 停止文件被识别、归档且不派发任务"
   assert.equal(existsSync(external), false)
   const files = await readdir(fixture.root)
   assert.ok(files.some((name) => name.startsWith("external-stop.json.consumed-")))
+})
+
+test("S 档配置支持 48 并发上限、并行账号探测、近 50 次通过率追踪与后台仓库预取流水线", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-stier-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const campaignDir = join(root, "campaign")
+  const sConfig = normalizeCampaignConfig({
+    campaignDir,
+    tier: "s-tier",
+    concurrency: 48,
+    maxConcurrency: 48,
+    maxRounds: 2,
+    tasksPerRound: 2,
+    isolation: "host",
+    accounts: { a001: "Chrome/Profile 1", b002: "Chrome/Profile 2" },
+    source: { type: "github-search", limit: 4 },
+  }, { campaignDir })
+  assert.equal(sConfig.tier, "s-tier")
+  assert.equal(sConfig.preset, "engineering")
+  assert.equal(sConfig.effort, "medium")
+  assert.equal(sConfig.concurrency, 48)
+  assert.equal(sConfig.maxConcurrency, 48)
+  assert.equal(sConfig.maxContinuations, 2)
+  assert.equal(sConfig.maxSelfCorrections, 2)
+  assert.equal(sConfig.source.keywordPreset, "s-tier")
+  assert.equal(sConfig.source.minSizeKb, 50)
+
+  // Verify parallel account probing + background prefetch + rolling pass rate tracking
+  const keyA = join(root, "key-a.txt")
+  const keyB = join(root, "key-b.txt")
+  await writeFile(keyA, "gw-key-a\n")
+  await writeFile(keyB, "gw-key-b\n")
+  const reposRoot = join(campaignDir, "repos")
+  await mkdir(reposRoot, { recursive: true })
+  const makeRepoTask = async (idx) => {
+    const cwd = join(reposRoot, `org--repo-${idx}`)
+    await mkdir(cwd, { recursive: true })
+    return {
+      id: `repo-${idx}-engineering`,
+      cwd,
+      repoUrl: `https://github.com/org/repo-${idx}.git`,
+      prompt: `fix repo ${idx}`,
+      followUpPrompt: `verify repo ${idx}`,
+      verifyCmd: "npm test",
+      requireDiff: true,
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "medium",
+      timeoutMs: 300_000,
+      tier: "s-tier",
+    }
+  }
+  const pool = [await makeRepoTask(1), await makeRepoTask(2), await makeRepoTask(3), await makeRepoTask(4)]
+  let cursor = 0
+  let activeProbes = 0
+  let maxActiveProbes = 0
+  let prefetchRanDuringWorker = false
+  let workerRunning = false
+
+  const res = await runCampaign({
+    campaignDir,
+    config: {
+      campaignDir,
+      tier: "s-tier",
+      concurrency: 48,
+      maxConcurrency: 48,
+      maxRounds: 2,
+      tasksPerRound: 2,
+      isolation: "host",
+      prefetchNextRound: true,
+      accounts: [
+        { id: "a001", profile: "Chrome/Profile 1", gatewayKeyFile: keyA },
+        { id: "b002", profile: "Chrome/Profile 2", gatewayKeyFile: keyB },
+      ],
+      source: { type: "github-search", limit: 4 },
+    },
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: async ({ account }) => {
+        activeProbes++
+        maxActiveProbes = Math.max(maxActiveProbes, activeProbes)
+        await new Promise((r) => setTimeout(r, 20))
+        activeProbes--
+        return { ready: true, concurrency: 48, accountSource: `browser:${account.profile}` }
+      },
+      generateTasks: async ({ limit }) => {
+        if (workerRunning) prefetchRanDuringWorker = true
+        await new Promise((r) => setTimeout(r, 15))
+        const slice = pool.slice(cursor, cursor + limit)
+        cursor += slice.length
+        return { tasks: slice, exhausted: cursor >= pool.length }
+      },
+      spawnTaskRunner: async (invocation) => {
+        workerRunning = true
+        await new Promise((r) => setTimeout(r, 35))
+        workerRunning = false
+        return writeRunnerState(invocation, Object.fromEntries(
+          invocation.taskIds.map((id) => [id, (task, inv) => doneRecord(task, inv, {
+            selfCorrections: [{ attempt: 1, durationMs: 1000, status: 0 }],
+            quality: { ok: true, userTurns: 3, meaningfulUserTurns: 3, assistantTurns: 18, toolCalls: 10, engineeringDepth: "s_tier", hasClosedLoop: true, status: "complete", finishedAt: FINISHED_AT, reasons: [] },
+          })]),
+        ))
+      },
+    },
+  })
+  assert.equal(res.state.status, "completed")
+  assert.equal(res.state.rounds.length, 2)
+  assert.equal(maxActiveProbes, 2, "expected accounts to be probed in parallel")
+  assert.equal(prefetchRanDuringWorker, true, "expected round 2 tasks to prefetch concurrently while round 1 ran")
+  assert.equal(res.state.summary.rollingSampleCount, 4)
+  assert.equal(res.state.summary.rollingPassRatePct, 100)
+  assert.equal(res.state.summary.sTierTargetMet, true)
+  assert.equal(res.state.summary.sTierClosedLoops, 4)
+  assert.equal(res.state.summary.selfCorrections, 4)
+})
+
+test("零配置直启支持单账号 --account、全账号 --all-accounts 与 plan 零联网预检", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-quickstart-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const campaignDir = join(root, "campaign-single")
+  const keysDir = join(root, "gateway-keys")
+  await mkdir(keysDir, { recursive: true })
+  await writeFile(join(keysDir, "182b.key"), "gw-key-182b\n")
+  await writeFile(join(keysDir, "99aa.key"), "gw-key-99aa\n")
+
+  const fakeProfiles = () => ({ "182b": "Chrome/Profile 1", "99aa": "Chrome/Profile 2" })
+
+  // 1. Single account quick-start defaults to S-tier + github-search
+  const singleCli = parseOrchestratorCli([
+    "plan",
+    "--campaign", campaignDir,
+    "--account", "182b",
+    "--isolation", "host",
+    "--concurrency", "32",
+    "--commit-changes",
+    "--allow-github-verify-cmd",
+    "--json",
+  ])
+  assert.equal(singleCli.command, "plan")
+  assert.deepEqual(singleCli.accounts, ["182b"])
+  const singleConfig = buildQuickStartConfig(singleCli, { env: {}, loadProfiles: fakeProfiles })
+  assert.equal(singleConfig.tier, "s-tier")
+  assert.equal(singleConfig.preset, "engineering")
+  assert.equal(singleConfig.effort, "medium")
+  assert.equal(singleConfig.concurrency, 32)
+  assert.equal(singleConfig.commitChanges, true)
+  assert.equal(singleConfig.source.type, "github-search")
+  assert.equal(singleConfig.source.allowVerifyCmd, true)
+  const singlePlan = planCampaign({ config: singleConfig, env: {}, deps: { loadProfiles: fakeProfiles } })
+  assert.equal(singlePlan.ok, true)
+  assert.equal(singlePlan.accountCount, 1)
+  assert.equal(singlePlan.accounts[0].id, "182b")
+  assert.equal(singlePlan.accounts[0].profile, "Chrome/Profile 1")
+
+  // 2. All accounts quick-start auto-wires gateway keys from --gateway-keys-dir
+  const allCli = parseOrchestratorCli([
+    "supervise",
+    "--campaign", join(root, "campaign-all"),
+    "--all-accounts",
+    "--gateway-keys-dir", keysDir,
+    "--isolation", "host",
+    "--concurrency", "48",
+    "--rounds", "0",
+  ])
+  const allConfig = buildQuickStartConfig(allCli, { env: {}, loadProfiles: fakeProfiles })
+  assert.equal(allConfig.tier, "s-tier")
+  assert.equal(allConfig.maxRounds, 0)
+  assert.equal(allConfig.concurrency, 48)
+  const allPlan = planCampaign({ config: allConfig, env: {}, deps: { loadProfiles: fakeProfiles } })
+  assert.equal(allPlan.ok, true, allPlan.errors.join("; "))
+  assert.equal(allPlan.accountCount, 2)
+  assert.ok(allPlan.accounts.every((a) => a.hasGatewayKeyFile))
+
+  // 3. Multi-account without gateway keys fails cleanly in plan preflight (zero network)
+  const missingKeysCli = parseOrchestratorCli([
+    "plan",
+    "--campaign", join(root, "campaign-nokeys"),
+    "--all-accounts",
+    "--isolation", "host",
+  ])
+  const missingKeysConfig = buildQuickStartConfig(missingKeysCli, { env: {}, loadProfiles: fakeProfiles })
+  const missingPlan = planCampaign({ config: missingKeysConfig, env: {}, deps: { loadProfiles: fakeProfiles } })
+  assert.equal(missingPlan.ok, false)
+  assert.match(missingPlan.errors[0], /gatewayKeyFile/i)
+
+  // 4. Rejects conflicting --account and --all-accounts
+  assert.throws(
+    () => parseOrchestratorCli(["run", "--campaign", campaignDir, "--account", "182b", "--all-accounts"]),
+    /cannot be combined/,
+  )
+
+  // 5. Persistent repo catalog path & stats in planCampaign
+  const catalogPath = join(root, "shared-repo-catalog.json")
+  await writeJson(catalogPath, {
+    version: 1,
+    queries: {},
+    repos: {
+      "remote:github.com/org/r1": { repoKey: "remote:github.com/org/r1", fullName: "org/r1", repoUrl: "https://github.com/org/r1.git", status: "ready" },
+      "remote:github.com/org/r2": { repoKey: "remote:github.com/org/r2", fullName: "org/r2", repoUrl: "https://github.com/org/r2.git", status: "candidate" },
+      "remote:github.com/org/r3": { repoKey: "remote:github.com/org/r3", fullName: "org/r3", repoUrl: "https://github.com/org/r3.git", status: "rejected" },
+    },
+  })
+  const catCli = parseOrchestratorCli([
+    "plan",
+    "--campaign", campaignDir,
+    "--account", "182b",
+    "--repo-catalog", catalogPath,
+    "--isolation", "host",
+  ])
+  const catConfig = buildQuickStartConfig(catCli, { env: {}, loadProfiles: fakeProfiles })
+  assert.equal(catConfig.repoCatalogFile, catalogPath)
+  const catPlan = planCampaign({ config: catConfig, env: {}, deps: { loadProfiles: fakeProfiles } })
+  assert.equal(catPlan.ok, true)
+  assert.equal(catPlan.catalog.total, 3)
+  assert.equal(catPlan.catalog.ready, 1)
+  assert.equal(catPlan.catalog.candidate, 1)
+  assert.equal(catPlan.catalog.rejected, 1)
+})
+
+test("冷启动提速：单页账号探测、容器与账号并行预检、首波 1x 并发快速拉起", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-ttfa-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+
+  // 1. defaultProbeAccount passes maxPages: 1 to fetchQuality (avoids fetching 10+ history pages)
+  let capturedMaxPages = null
+  const probeRes = await defaultProbeAccount({
+    account: { id: "a001", profile: "Chrome/Profile 1" },
+    config: normalizeCampaignConfig({
+      campaignDir: join(root, "probe-camp"),
+      accounts: [{ id: "a001", profile: "Chrome/Profile 1" }],
+      concurrency: 32,
+      isolation: "host",
+      source: { type: "github-search" },
+    }),
+    resolveAuth: () => ({ token: "tok", source: "browser:Chrome/Profile 1", expiresAt: null }),
+    fetchQuality: async (opts) => {
+      capturedMaxPages = opts.maxPages
+      return { summary: { concurrency: 32 } }
+    },
+  })
+  assert.equal(probeRes.ready, true)
+  assert.equal(probeRes.concurrency, 32)
+  assert.equal(capturedMaxPages, 1)
+
+  // 2. Parallel ensureSandboxReady + refreshAccountGates AND 1x first-wave cold-start sizing
+  const campaignDir = join(root, "fast-start-camp")
+  let sandboxActive = false
+  let overlappedProbeAndSandbox = false
+  const requestedLimits = []
+  let seq = 0
+  const makeTask = async () => {
+    const id = `fast-task-${++seq}`
+    const cwd = join(root, "repos", id)
+    await mkdir(cwd, { recursive: true })
+    return {
+      id,
+      cwd,
+      repoUrl: `https://github.com/org/${id}.git`,
+      prompt: `fix ${id}`,
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "medium",
+      timeoutMs: 60_000,
+    }
+  }
+  const runRes = await runCampaign({
+    campaignDir,
+    config: {
+      campaignDir,
+      tier: "s-tier",
+      concurrency: 4,
+      maxConcurrency: 48,
+      maxRounds: 1,
+      tasksPerRound: 0,
+      isolation: "container",
+      prefetchNextRound: true,
+      accounts: [{ id: "a001", profile: "Chrome/Profile 1" }],
+      source: { type: "github-search", limit: 8 },
+    },
+    env: {},
+    deps: {
+      now: () => NOW,
+      checkSandbox: async () => {
+        sandboxActive = true
+        await new Promise((r) => setTimeout(r, 30))
+        sandboxActive = false
+        return { fullyReady: true, ready: true, imageExists: true, engine: "docker" }
+      },
+      probeAccount: async () => {
+        if (sandboxActive) overlappedProbeAndSandbox = true
+        await new Promise((r) => setTimeout(r, 30))
+        return { ready: true, concurrency: 4, accountSource: "browser:Chrome/Profile 1" }
+      },
+      generateTasks: async ({ limit }) => {
+        requestedLimits.push(limit)
+        const tasks = []
+        for (let i = 0; i < limit; i++) tasks.push(await makeTask())
+        return { tasks, exhausted: false }
+      },
+      spawnTaskRunner: async (invocation) => writeRunnerState(invocation, Object.fromEntries(
+        invocation.taskIds.map((id) => [id, doneRecord]),
+      )),
+    },
+  })
+  assert.equal(runRes.state.status, "completed")
+  assert.equal(overlappedProbeAndSandbox, true, "expected sandbox check and account probe to run in parallel")
+  assert.equal(requestedLimits[0], 4, "expected cold-start round 1 to fetch 1x concurrency (4) instead of 2x (8)")
+})
+
+test("中断与低质量会话优先续跑：轮内原位恢复、历史轮优先恢复轮与多客户端（Codex+Claude）先修后开下一轮", async (context) => {
+  // 1. In-round low-quality session (short_trajectory) resumes in-place instead of being replaced
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-lowq", "task-next"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 2, maxReplacementsPerSlot: 3, maxSessionRecoveries: 2 },
+  })
+  let lowqAttempts = 0
+  const seenCalls = []
+  const resInRound = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        seenCalls.push({ taskIds: invocation.taskIds, retryFailed: invocation.retryFailed })
+        if (invocation.taskIds.includes("task-lowq")) {
+          lowqAttempts++
+          if (lowqAttempts === 1) {
+            return writeRunnerState(invocation, {
+              "task-lowq": (task, inv) => ({
+                ...doneRecord(task, inv),
+                status: "failed",
+                stage: "followup_done",
+                sessionClient: "codex",
+                error: "remote quality check failed: remote verdict=fail (short_trajectory)",
+                quality: { ok: false, status: "complete", assistantTurns: 9, toolCalls: 2, finishedAt: FINISHED_AT, reasons: ["assistant turns=9 < 15"] },
+                remoteQuality: { ok: false, applicable: true, status: "fail", record: { verdict: "fail", reasonCode: "short_trajectory", assistantTurns: 9 } },
+              }),
+            })
+          }
+          return writeRunnerState(invocation, { "task-lowq": doneRecord })
+        }
+        return writeRunnerState(invocation, { "task-next": doneRecord })
+      },
+    },
+  })
+  assert.equal(resInRound.state.status, "completed")
+  assert.equal(resInRound.state.rounds.length, 2)
+  assert.equal(resInRound.state.rounds[0].replacements.length, 0, "recoverable low-quality session should NOT be replaced")
+  assert.deepEqual(seenCalls[0], { taskIds: ["task-lowq"], retryFailed: false })
+  assert.deepEqual(seenCalls[1], { taskIds: ["task-lowq"], retryFailed: true })
+  assert.deepEqual(seenCalls[2], { taskIds: ["task-next"], retryFailed: false })
+
+  // 2. Prior round left a low-quality session + multi-client host repair (Codex & Claude) runs BEFORE next new round
+  const fixture2 = await makeFixture(context, {
+    taskIds: ["task-prior-lowq", "task-brand-new"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: {
+      tasksPerRound: 1,
+      maxRounds: 2,
+      maxSessionRecoveries: 2,
+      repairPriorSessions: true,
+      repairClients: "codex,claude",
+    },
+  })
+  // Simulate a prior round in orchestrator-state.json whose task-prior-lowq failed with few_user_turns
+  const priorRoundDir = join(fixture2.campaignDir, "round-prior-r1")
+  const priorAccDir = join(priorRoundDir, "accounts", "a001")
+  const priorStatePath = join(priorAccDir, "state.json")
+  const priorCodexHome = join(fixture2.campaignDir, "accounts", "a001", "isolated-codex-home")
+  await mkdir(priorCodexHome, { recursive: true })
+  await writeJson(priorStatePath, {
+    version: 1,
+    tasks: {
+      "task-prior-lowq": {
+        id: "task-prior-lowq",
+        cwd: fixture2.tasks[0].cwd,
+        model: fixture2.tasks[0].model,
+        status: "failed",
+        stage: "followup_done",
+        sessionId: "01a2c0d0-dddd-7b50-bc49-7a5d9227f825",
+        sessionClient: "claude",
+        error: "remote quality check failed: few_user_turns",
+        remoteQuality: { ok: false, applicable: true, status: "fail", record: { verdict: "fail", reasonCode: "few_user_turns" } },
+      },
+    },
+  })
+  await writeJson(join(fixture2.campaignDir, "orchestrator-state.json"), {
+    version: 1,
+    campaignDir: fixture2.campaignDir,
+    qualityMode: "strict",
+    createdAt: FINISHED_AT,
+    updatedAt: FINISHED_AT,
+    status: "stopped_gracefully",
+    statusReason: "interrupted",
+    config: fixture2.config,
+    accounts: {
+      a001: {
+        id: "a001",
+        shardId: "a001",
+        profile: "Chrome/Profile 1",
+        isolatedCodexHome: priorCodexHome,
+        gate: null,
+        probe: null,
+        demandConcurrency: 1,
+        maxConcurrency: 1,
+      },
+    },
+    queue: [fixture2.tasks[1]],
+    queueInitialized: true,
+    usedRepoKeys: [],
+    usedTaskIds: ["task-prior-lowq"],
+    source: { type: "manifest", exhausted: false, generatedCount: 0 },
+    gates: { sandbox: null, source: null, failure: null },
+    activeRound: null,
+    rounds: [{
+      roundId: "round-prior-r1",
+      qualityMode: "strict",
+      startedAt: FINISHED_AT,
+      finishedAt: FINISHED_AT,
+      status: "completed",
+      tasks: [fixture2.tasks[0]],
+      accounts: {
+        a001: {
+          accountId: "a001",
+          profile: "Chrome/Profile 1",
+          expectedAccountSource: "browser:Chrome/Profile 1",
+          statePath: priorStatePath,
+          isolatedCodexHome: priorCodexHome,
+        },
+      },
+      slots: [{ slotId: 1, initialTaskId: "task-prior-lowq", currentTaskId: "task-prior-lowq", accountId: "a001", status: "failed", history: [] }],
+      replacements: [],
+      replacementErrors: [],
+      summary: { activeDone: 0, activeFailed: 1 },
+    }],
+    recoveryRounds: [],
+    recoveredSessions: {},
+    roundSequence: 1,
+    summary: { roundsCompleted: 1, tasksDone: 0, tasksFailed: 1, replacements: 0, workerCrashes: 0, sessionsRecovered: 0 },
+    events: [],
+  })
+
+  const executionOrder = []
+  const resCross = await runCampaign({
+    campaignDir: fixture2.campaignDir,
+    config: fixture2.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      runQualityRepair: async ({ argv }) => {
+        executionOrder.push({ phase: "prior_client_repair", clients: argv[argv.indexOf("--client") + 1] })
+        return {
+          exitCode: 0,
+          report: {
+            results: [
+              { status: "repaired", client: "claude", sessionId: "claude-old-1" },
+              { status: "repaired", client: "codex", sessionId: "codex-old-1" },
+            ],
+          },
+        }
+      },
+      spawnTaskRunner: async (invocation) => {
+        executionOrder.push({ phase: "task_runner", roundId: invocation.roundId, taskIds: invocation.taskIds, retryFailed: invocation.retryFailed })
+        return writeRunnerState(invocation, Object.fromEntries(invocation.taskIds.map((id) => [id, doneRecord])))
+      },
+    },
+  })
+  assert.equal(resCross.state.status, "completed")
+  assert.equal(resCross.state.recoveryRounds.length, 1)
+  assert.equal(resCross.state.rounds.length, 2)
+  // Order MUST be: 1) prior round recovery -> 2) multi-client (codex+claude) repair -> 3) new round!
+  assert.equal(executionOrder[0].phase, "task_runner")
+  assert.deepEqual(executionOrder[0].taskIds, ["task-prior-lowq"])
+  assert.equal(executionOrder[0].retryFailed, true)
+  assert.equal(executionOrder[1].phase, "prior_client_repair")
+  assert.equal(executionOrder[1].clients, "codex,claude")
+  assert.equal(executionOrder[2].phase, "task_runner")
+  assert.deepEqual(executionOrder[2].taskIds, ["task-brand-new"])
+  assert.equal(resCross.state.summary.sessionsRecovered, 3, "1 campaign recovery + 2 multi-client (claude+codex) repairs")
+})
+
+test("高并发自适应熔断：前置 baseline 失败不误触发质量熔断，且 progress.json 含实时 liveRound 进度", async (context) => {
+  // 5 tasks in round 1: 4 fail on pre-Codex baseline (sessionId=null, baselineExitCode=1), then all replaced cleanly without pausing!
+  const taskIds = Array.from({ length: 9 }, (_, i) => `t-${i + 1}`)
+  const fixture = await makeFixture(context, {
+    taskIds,
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 5, maxRounds: 1, maxReplacementsPerSlot: 2, pauseAfterFailures: undefined },
+  })
+  // Remove explicit pauseAfterFailures so adaptive 25% + baseline separation applies
+  delete fixture.config.pauseAfterFailures
+  fixture.config.pauseAfterFailuresExplicit = false
+  fixture.config.pauseAfterFailures = 4
+
+  let observedLiveRound = null
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        const res = await writeRunnerState(invocation, Object.fromEntries(invocation.taskIds.map((id) => {
+          if (["t-1", "t-2", "t-3", "t-4"].includes(id)) {
+            return [id, (task) => ({
+              id: task.id,
+              cwd: task.cwd,
+              model: task.model,
+              status: "failed",
+              sessionId: null,
+              baselineExitCode: 1,
+              error: "verifyCmd baseline failed (exit=1): missing node_modules",
+              finishedAt: FINISHED_AT,
+            })]
+          }
+          return [id, doneRecord]
+        })))
+        if (!observedLiveRound) {
+          const prog = JSON.parse(await readFile(join(fixture.campaignDir, "progress.json"), "utf8"))
+          observedLiveRound = prog.liveRound
+        }
+        return res
+      },
+    },
+  })
+  assert.equal(result.state.status, "completed")
+  assert.equal(result.state.rounds[0].status, "completed_with_replacements")
+  assert.equal(result.state.rounds[0].replacements.length, 4)
+  assert.ok(observedLiveRound && observedLiveRound.total === 5, "expected progress.json to include liveRound counts")
+})
+
+test("1 条命令极速直启、--compact 精简状态、静默卡死检测与 watch --until-done 零 Token 增量监控", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-ux-watch-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const fakeProfiles = () => ({ "182b": "Chrome/Profile 1" })
+
+  // 1. 1-command zero-config quick-start: omits --campaign, --repo-catalog, --isolation, --concurrency, --commit-changes, --allow-github-verify-cmd
+  const oneCmd = parseOrchestratorCli(["supervise", "--account", "182b", "--browser-creds"])
+  assert.ok(oneCmd.campaign.endsWith(join("pirten-quality-campaigns", "acct-182b")))
+  assert.equal(resolveDefaultCampaignDir({ allAccounts: true }, root), join(root, "pirten-quality-campaigns", "all-accounts"))
+  assert.equal(resolveDefaultRepoCatalogPath(root), join(root, "pirten-quality-campaigns", "repo-catalog.json"))
+  const cfg = buildQuickStartConfig(oneCmd, { env: {}, loadProfiles: fakeProfiles })
+  assert.equal(cfg.tier, "s-tier")
+  assert.equal(cfg.isolation, "host")
+  assert.equal(cfg.concurrency, 32)
+  assert.equal(cfg.commitChanges, true)
+  assert.equal(cfg.source.allowVerifyCmd, true)
+  assert.equal(cfg.maxRounds, 0)
+  assert.ok(cfg.repoCatalogFile.endsWith("repo-catalog.json"))
+
+  // 2. Stall detector + compactProgressSnapshot + formatHumanProgressLine
+  const campaignDir = join(root, "watch-camp")
+  const accStatePath = join(campaignDir, "round-1", "accounts", "a001", "state.json")
+  await writeJson(accStatePath, {
+    version: 1,
+    tasks: {
+      "task-stalled": {
+        id: "task-stalled",
+        status: "running",
+        startedAt: new Date(NOW - 240_000).toISOString(),
+        sessionId: "01a2c0d0-eeee-7b50-bc49-7a5d9227f825",
+      },
+      "task-done": {
+        id: "task-done",
+        status: "done",
+      },
+    },
+  })
+  const sampleState = {
+    version: 1,
+    campaignDir,
+    config: { tier: "s-tier", qualityMode: "strict" },
+    status: "running",
+    statusReason: "",
+    updatedAt: FINISHED_AT,
+    accounts: { a001: { id: "a001", profile: "Chrome/Profile 1", gate: null } },
+    queue: [],
+    source: { exhausted: false },
+    gates: { sandbox: null, source: null, failure: null },
+    rounds: [],
+    recoveryRounds: [],
+    summary: { rollingPassRatePct: 96, rollingSampleCount: 50, sTierTargetMet: true, sessionsRecovered: 2 },
+    activeRound: {
+      roundId: "round-1",
+      status: "running",
+      startedAt: new Date(NOW - 240_000).toISOString(),
+      accounts: { a001: { statePath: accStatePath, isolatedCodexHome: join(campaignDir, "empty-codex") } },
+      slots: [
+        { slotId: 1, currentTaskId: "task-stalled", accountId: "a001", status: "running" },
+        { slotId: 2, currentTaskId: "task-done", accountId: "a001", status: "done" },
+      ],
+    },
+  }
+  const compact = compactProgressSnapshot(sampleState, { nowMs: NOW, stallWarnMs: 180_000 })
+  assert.equal(compact.live.done, 1)
+  assert.equal(compact.live.run, 1)
+  assert.equal(compact.live.stalled, 1)
+  assert.equal(compact.stalled[0].taskId, "task-stalled")
+  assert.equal(compact.nextAction, "check_stalled")
+  const humanLine = formatHumanProgressLine({
+    ...sampleState,
+    roundsCompleted: 0,
+    queueRemaining: 0,
+    liveRound: { done: 1, total: 2, running: 1, failed: 0, stalledTasks: compact.stalled },
+  })
+  assert.match(humanLine, /1 STALLED/)
+  assert.match(humanLine, /pass=96% \(50\/50\) S-OK/)
+
+  // 3. watchCampaign emits delta-only lines and exits cleanly on --until-done
+  await writeJson(join(campaignDir, "orchestrator-state.json"), sampleState)
+  const emitted = []
+  let tick = 0
+  const watched = await watchCampaign({
+    campaignDir,
+    intervalMs: 50,
+    stallWarnMs: 180_000,
+    untilDone: true,
+    compact: true,
+    json: true,
+    now: () => NOW,
+    stdout: (line) => emitted.push(line.trim()),
+    sleepImpl: async () => {
+      tick++
+      if (tick === 2) {
+        // Tick 1 had identical state (must NOT duplicate output); Tick 2 transitions to completed!
+        await writeJson(join(campaignDir, "orchestrator-state.json"), {
+          ...sampleState,
+          status: "completed",
+          activeRound: null,
+          rounds: [{ roundId: "round-1" }],
+        })
+      }
+    },
+  })
+  assert.equal(watched.status, "completed")
+  assert.equal(watched.exitCode, 0)
+  assert.equal(emitted.length, 2, "delta-only watch should emit exactly 2 lines (running + completed), skipping unchanged tick")
+  assert.equal(JSON.parse(emitted[0]).status, "running")
+  assert.equal(JSON.parse(emitted[1]).status, "completed")
 })

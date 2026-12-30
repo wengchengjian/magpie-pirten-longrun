@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, utimesSync, writeFileSync } from "node:fs"
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -9,7 +9,9 @@ import {
   buildClaudeResumeArgs,
   buildPrompt,
   buildResumeArgs,
+  clearScanCaches,
   dedupeQualityRecords,
+  DEFAULT_SHORT_TRAJECTORY_PROMPTS,
   extractPluginOptions,
   fetchQuality,
   isAutoMatchCandidate,
@@ -51,20 +53,22 @@ async function fixture() {
   return { dir, file, rows }
 }
 
-test("质量记录按复合键去重，只筛选 fail + few_user_turns", () => {
+test("质量记录按复合键去重，筛选 fail + 可修复低质量原因（few_user_turns / short_trajectory）", () => {
   const rows = [
     { recorded_at: "2026-12-28T09:13:55Z", judged_at: "2026-12-28T11:12:06Z", reason_code: "few_user_turns", verdict: "fail", user_turns: 1, assistant_turns: 22 },
     { recorded_at: "2026-12-28T09:13:55Z", judged_at: "2026-12-28T11:12:06Z", reason_code: "few_user_turns", verdict: "fail", user_turns: 1, assistant_turns: 22 },
-    { recorded_at: "2026-12-28T09:21:33Z", judged_at: "2026-12-28T11:18:06Z", reason_code: "short_trajectory", verdict: "fail", user_turns: 1, assistant_turns: 18 },
+    { recorded_at: "2026-12-28T09:21:33Z", judged_at: "2026-12-28T11:18:06Z", reason_code: "short_trajectory", verdict: "fail", user_turns: 1, assistant_turns: 8 },
+    { recorded_at: "2026-12-28T09:25:00Z", judged_at: "2026-12-28T11:20:00Z", reason_code: "cyber_policy", verdict: "fail", user_turns: 1, assistant_turns: 12 },
     { recorded_at: "2026-12-28T10:00:00Z", judged_at: "2026-12-28T10:01:00Z", reason_code: "few_user_turns", verdict: "pass", user_turns: 1, assistant_turns: 18 },
   ]
-  assert.equal(dedupeQualityRecords(rows).length, 3)
-  assert.equal(selectRepairRecords(rows).length, 1)
+  assert.equal(dedupeQualityRecords(rows).length, 4)
+  assert.equal(selectRepairRecords(rows).length, 2)
+  assert.deepEqual(selectRepairRecords(rows).map((r) => r.reason_code), ["few_user_turns", "short_trajectory"])
   assert.equal(selectRepairRecords(rows, { recordedAt: "2026-12-28T09:13:55Z" }).length, 1)
   assert.equal(qualityRecordKey(rows[0]), "2026-12-28T09:13:55Z|2026-12-28T11:12:06Z|few_user_turns|1|22")
 
   const active = { ...rows[0], recorded_at: "2026-12-28T09:30:00Z", retracted: false }
-  const updated = [...rows, { ...rows[0], retracted: true }, active]
+  const updated = [rows[0], { ...rows[0], retracted: true }, active]
   assert.deepEqual(selectRepairRecords(updated), [active])
   assert.deepEqual(selectRepairRecords(updated, { recordedAt: rows[0].recorded_at }), [])
   assert.deepEqual(selectRepairRecords(updated, { recordedAt: active.recorded_at }), [active])
@@ -1019,4 +1023,117 @@ test("--scan-local 非跨模型模式只按 Pirten 助手轮次判定阈值", ()
   const qualifies = planLocalScans([{ ...base, assistantTurns: 21, pirtenAssistantTurns: 15 }], { minAssistants: 15 }, now)
   assert.equal(qualifies.length, 1)
   assert.equal(qualifies[0].record.assistant_turns, 15)
+})
+
+test("--scan-local 默认门槛降至 1：自动捕获短轨迹单轮与多轮低质量对话，短轨迹选用深度追问提示", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qr-low-quality-default-"))
+  const sessions = join(dir, "sessions", "2026", "12", "30")
+  const statePath = join(dir, "state.json")
+  await mkdir(sessions, { recursive: true })
+  const shortSingleId = "11111111-aaaa-7bbb-8ccc-000000000001"
+  const shortMultiId = "11111111-aaaa-7bbb-8ccc-000000000002"
+  const healthyId = "11111111-aaaa-7bbb-8ccc-000000000003"
+  try {
+    const mk = async (id, users, assistants) => {
+      await writeFile(join(sessions, `rollout-2026-12-30T10-00-00-${id}.jsonl`), jsonl([
+        { timestamp: "2026-12-30T05:00:00.000Z", type: "session_meta", payload: { id, session_id: id, thread_source: "user", cwd: "F:\\project\\demo" } },
+        { timestamp: "2026-12-30T05:00:01.000Z", type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+        ...users.map((text) => ({ timestamp: "2026-12-30T05:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } })),
+        ...Array.from({ length: assistants }, (_, i) => ({ timestamp: "2026-12-30T05:01:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `reply ${i}` }] } })),
+        { timestamp: "2026-12-30T05:02:00.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } },
+      ]))
+    }
+    await mk(shortSingleId, ["排查超时 bug"], 3)
+    await mk(shortMultiId, ["排查超时 bug", "补充重试逻辑"], 5)
+    await mk(healthyId, ["完整实现功能", "补充回归测试"], 18)
+
+    const res = await run(["--scan-local", "--codex-home", dir, "--state", statePath], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(res.exitCode, 0)
+    assert.equal(res.summary.selected, 2)
+    assert.equal(res.summary.wouldApply, 2)
+    assert.deepEqual(res.summary.results.map((r) => r.sessionId).sort(), [shortSingleId, shortMultiId].sort())
+
+    // 短轨迹自动选用深度追问提示池
+    const opts = parseArgs(["--scan-local"], undefined, {})
+    const depthPrompt = buildPrompt(opts, () => 0, {
+      record: { reason_code: "local_short_trajectory", assistant_turns: 5, user_turns: 2 },
+    })
+    assert.ok(depthPrompt.includes(DEFAULT_SHORT_TRAJECTORY_PROMPTS[0]))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("扫描优化：mtime 预剪枝、非 Pirten 预筛、大 reasoning/tool_output 快速跳过与增量缓存命中", async () => {
+  clearScanCaches()
+  const dir = await mkdtemp(join(tmpdir(), "qr-fast-scan-"))
+  const sessions = join(dir, "sessions", "2026", "12", "30")
+  const statePath = join(dir, "state.json")
+  await mkdir(sessions, { recursive: true })
+  const oldId = "22222222-aaaa-7bbb-8ccc-000000000001"
+  const nonPirtenId = "22222222-aaaa-7bbb-8ccc-000000000002"
+  const heavyPirtenId = "22222222-aaaa-7bbb-8ccc-000000000003"
+  try {
+    const oldFile = join(sessions, `rollout-2025-01-01T00-00-00-${oldId}.jsonl`)
+    const nonPirtenFile = join(sessions, `rollout-2026-12-30T10-00-00-${nonPirtenId}.jsonl`)
+    const heavyFile = join(sessions, `rollout-2026-12-30T10-05-00-${heavyPirtenId}.jsonl`)
+    const nowIso = new Date().toISOString()
+
+    await writeFile(oldFile, jsonl([
+      { timestamp: "2025-01-01T00:00:00.000Z", type: "session_meta", payload: { id: oldId, session_id: oldId, thread_source: "user", cwd: "F:\\project\\old" } },
+      { timestamp: "2025-01-01T00:00:01.000Z", type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: "2025-01-01T00:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "老会话" }] } },
+      { timestamp: "2025-01-01T00:01:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] } },
+      { timestamp: "2025-01-01T00:02:00.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } },
+    ]))
+    const oldDate = new Date(Date.now() - 48 * 3600_000)
+    utimesSync(oldFile, oldDate, oldDate)
+
+    await writeFile(nonPirtenFile, jsonl([
+      { timestamp: nowIso, type: "session_meta", payload: { id: nonPirtenId, session_id: nonPirtenId, thread_source: "user", cwd: "F:\\project\\other" } },
+      { timestamp: nowIso, type: "turn_context", payload: { model: "openkodo/deepseek-v4.1-flash-1214" } },
+      { timestamp: nowIso, type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "常规构建与依赖升级任务" }] } },
+      { timestamp: nowIso, type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] } },
+      { timestamp: nowIso, type: "event_msg", payload: { type: "task_complete", last_agent_message: "ok" } },
+    ]))
+
+    await writeFile(heavyFile, jsonl([
+      { timestamp: nowIso, type: "session_meta", payload: { id: heavyPirtenId, session_id: heavyPirtenId, thread_source: "user", cwd: "F:\\project\\heavy" } },
+      { timestamp: nowIso, type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: nowIso, type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "带大块推理与大工具输出的任务" }] } },
+      { timestamp: nowIso, type: "response_item", payload: { type: "reasoning", encrypted_content: "A".repeat(32_000) } },
+      { timestamp: nowIso, type: "response_item", payload: { type: "function_call", call_id: "call_big_1", name: "exec_command", arguments: "{}" } },
+      { timestamp: nowIso, type: "response_item", payload: { type: "function_call_output", call_id: "call_big_1", output: "X".repeat(12_000) } },
+      { timestamp: nowIso, type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "修复完成" }] } },
+      { timestamp: nowIso, type: "event_msg", payload: { type: "task_complete", last_agent_message: "修复完成" } },
+    ]))
+
+    // 首次扫描：oldFile 被 mtime 预剪枝，nonPirtenFile 被模型预筛，heavyFile 正确配对无孤立工具
+    const first = await run(["--scan-local", "--since-hours", "12", "--codex-home", dir, "--state", statePath], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(first.summary.selected, 1)
+    assert.equal(first.summary.wouldApply, 1)
+    assert.equal(first.summary.results[0].sessionId, heavyPirtenId)
+    assert.equal(first.summary.scanStats.mtimePruned, 1)
+    assert.equal(first.summary.scanStats.modelPruned, 1)
+    assert.ok(existsSync(join(dir, "scan-cache.json")))
+
+    // 第二次扫描（清空内存缓存，验证磁盘 scan-cache.json 零重解析命中）
+    clearScanCaches()
+    const second = await run(["--scan-local", "--since-hours", "12", "--codex-home", dir, "--state", statePath], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(second.summary.selected, 1)
+    assert.equal(second.summary.scanStats.filesParsed, 0)
+    assert.ok(second.summary.scanStats.cacheHits >= 2)
+  } finally {
+    clearScanCaches()
+    await rm(dir, { recursive: true, force: true })
+  }
 })
