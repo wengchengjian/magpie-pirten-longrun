@@ -16,15 +16,15 @@
 ## 二、当前状态（2026-12-30）
 
 ```text
-分支        fix/issue-15-sensitive-session-v0.1.16
-版本        0.1.16
-本批新增    issue #15 会话级敏感拦截 400 识别与有上限轮换恢复 · 多账号严格绑定（strictAccountBinding / accountProfiles） · 全仓代码/脚本/文档审查与性能/功能缺陷修复（Zstd 真实帧解析、LevelDB 索引跳块与断尾恢复、大流 SSE 终结事件保护、Windows `.cmd` 去 DEP0190 改写、切片 DP 预计算与单遍解析、task-runner 结算耗时与删文件摘要修复、quality-repair 干跑防越锁写盘与锁重试、release/check/privacy-scan 与文档同步）
+分支        feat/task-runner-isolation-v0.1.17
+版本        0.1.17
+本批新增    task-runner 双档执行隔离（--isolation host|container|off）、src/container-sandbox.mjs、docker/pirten-sandbox.Dockerfile、带用户同意与授权门禁的 scripts/setup-sandbox.mjs、全链路自动代理识别与回环改写、以及 pirten-quality 质量提升技能隔离规范同步
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 13 个 |
-| `tests/` | 14 个 / 404 条（`node --test` 全过） |
+| `src/` 模块 | 14 个 |
+| `tests/` | 15 个 / 413 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 47 条 |
 

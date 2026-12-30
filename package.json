@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "description": "Magpie provider plugin for continuing Pirten Responses conversations past its 100-call, 100-turn, and 250K-context limits.",
   "type": "module",
   "main": "./index.mjs",
@@ -9,10 +9,13 @@
     "index.mjs",
     "panel",
     "src",
+    "docker/pirten-sandbox.Dockerfile",
+    "skills/pirten-quality",
     "README.md",
     "scripts/quality-repair.mjs",
     "scripts/quality-slices.mjs",
     "scripts/pirten-quality.mjs",
+    "scripts/setup-sandbox.mjs",
     "scripts/task-runner.mjs",
     "LICENSE",
     "NOTICE.md",
@@ -86,6 +89,7 @@
     "publish:npm": "node scripts/publish-npm.mjs",
     "quality-slices": "node scripts/quality-slices.mjs",
     "pirten-quality": "node scripts/pirten-quality.mjs",
+    "setup-sandbox": "node scripts/setup-sandbox.mjs",
     "task-runner": "node scripts/task-runner.mjs"
   }
 }

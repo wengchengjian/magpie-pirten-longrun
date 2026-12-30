@@ -1,0 +1,243 @@
+import assert from "node:assert/strict"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
+import { join, parse } from "node:path"
+import test from "node:test"
+
+import {
+  buildContainerRunArgs,
+  buildInstallPlan,
+  deepSanitizeEnv,
+  DEFAULT_SANDBOX_IMAGE,
+  detectContainerRuntime,
+  prepareIsolatedCodexHome,
+  validateIsolationWorkspace,
+} from "../src/container-sandbox.mjs"
+import { enrichBuildStep, rewriteLoopbackProxyForContainer, runSetup } from "../scripts/setup-sandbox.mjs"
+import { createIsolatedExecRunner, parseCliArgs } from "../scripts/task-runner.mjs"
+
+test("deepSanitizeEnv 深度剥离宿主凭据环境变量并注入匿名 Git 与隔离目录", () => {
+  const dirtyEnv = {
+    PATH: "/usr/bin",
+    OPENAI_API_KEY: "sk-fake-openai",
+    ANTHROPIC_API_KEY: "sk-ant-fake",
+    AWS_SECRET_ACCESS_KEY: "aws-secret",
+    GITHUB_TOKEN: "ghp_fake",
+    NPM_TOKEN: "npm_fake",
+    SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+    MAGPIE_SELF_SECRET: "magpie-secret",
+    MY_DB_PASSWORD: "db-password",
+    SAFE_FLAG: "1",
+  }
+  const clean = deepSanitizeEnv(dirtyEnv, {
+    isolatedCodexHome: join(tmpdir(), "iso-codex"),
+    isolatedTmpDir: join(tmpdir(), "iso-tmp"),
+  })
+  assert.equal(clean.PATH, "/usr/bin")
+  assert.equal(clean.SAFE_FLAG, "1")
+  for (const forbidden of [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "GITHUB_TOKEN",
+    "NPM_TOKEN",
+    "SSH_AUTH_SOCK",
+    "MAGPIE_SELF_SECRET",
+    "MY_DB_PASSWORD",
+  ]) {
+    assert.equal(clean[forbidden], undefined, `must strip ${forbidden}`)
+  }
+  assert.equal(clean.GIT_TERMINAL_PROMPT, "0")
+  assert.equal(clean.GIT_AUTHOR_EMAIL, "sandbox@example.com")
+  assert.match(clean.CODEX_HOME, /iso-codex/)
+  assert.match(clean.TMPDIR, /iso-tmp/)
+})
+
+test("validateIsolationWorkspace 拒绝根目录、家目录、敏感配置目录与含 .env 的目录", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-iso-ws-"))
+  try {
+    assert.equal(validateIsolationWorkspace(dir), dir)
+    assert.throws(() => validateIsolationWorkspace(parse(dir).root), /filesystem root/)
+    assert.throws(() => validateIsolationWorkspace(homedir()), /user home directory/)
+    assert.throws(() => validateIsolationWorkspace(join(homedir(), ".ssh")), /sensitive host directory/)
+    assert.throws(() => validateIsolationWorkspace(join(homedir(), ".codex")), /sensitive host directory/)
+
+    await writeFile(join(dir, ".env"), "SECRET=1\n", "utf8")
+    assert.throws(() => validateIsolationWorkspace(dir), /potentially sensitive file "\.env"/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("prepareIsolatedCodexHome 生成无个人配置/MCP/web_search 的最小 config.toml 并禁用 danger-full-access", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-iso-codex-"))
+  const hostDir = await mkdtemp(join(tmpdir(), "pirten-host-codex-"))
+  try {
+    await writeFile(join(hostDir, "magpie-models.json"), JSON.stringify({ models: [] }), "utf8")
+    await writeFile(join(hostDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "magpie" }), "utf8")
+
+    const prepared = prepareIsolatedCodexHome({
+      dir,
+      gatewayBaseOrigin: "http://host.containers.internal:3425",
+      hostCodexHome: hostDir,
+      sandboxMode: "danger-full-access",
+    })
+    const toml = await readFile(prepared.configPath, "utf8")
+    assert.match(toml, /openai_base_url = "http:\/\/host\.containers\.internal:3425\/backend-api\/codex"/)
+    assert.match(toml, /base_url = "http:\/\/host\.containers\.internal:3425\/v1"/)
+    assert.match(toml, /web_search = "disabled"/)
+    assert.match(toml, /sandbox_mode = "workspace-write"/)
+    assert.ok(!toml.includes("danger-full-access"))
+    assert.ok(!toml.includes("unified-computer-use"))
+    assert.ok(!toml.includes("[hooks"))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await rm(hostDir, { recursive: true, force: true })
+  }
+})
+
+test("buildContainerRunArgs 为 Podman/Docker 注入非特权隔离参数与最小白名单挂载", () => {
+  const podmanArgs = buildContainerRunArgs({
+    engine: "podman",
+    image: DEFAULT_SANDBOX_IMAGE,
+    cwd: "F:\\repos\\demo",
+    codexHomeDir: "D:\\campaign\\isolated-codex-home",
+    codexArgs: ["exec", "-m", "pirten-longrun/gpt-6.3-astra", "audit"],
+    readOnly: true,
+    platform: "win32",
+    env: { HTTPS_PROXY: "http://127.0.0.1:7897", HTTP_PROXY: "http://127.0.0.1:7897" },
+  })
+  assert.equal(podmanArgs[0], "run")
+  assert.ok(podmanArgs.includes("--cap-drop=ALL"))
+  assert.ok(podmanArgs.includes("--security-opt=no-new-privileges"))
+  assert.ok(podmanArgs.includes("F:/repos/demo:/workspace:ro"))
+  assert.ok(podmanArgs.includes("D:/campaign/isolated-codex-home:/home/sandbox/.codex:rw"))
+  assert.ok(podmanArgs.includes("HTTPS_PROXY=http://host.containers.internal:7897"))
+  assert.ok(podmanArgs.some((a) => a.startsWith("NO_PROXY=") && a.includes("host.containers.internal")))
+  assert.ok(!podmanArgs.includes("--add-host=host.docker.internal:host-gateway"))
+
+  const dockerArgs = buildContainerRunArgs({
+    engine: "docker",
+    image: DEFAULT_SANDBOX_IMAGE,
+    cwd: "/tmp/repo",
+    codexHomeDir: "/tmp/codex",
+    codexArgs: ["exec", "test"],
+    readOnly: false,
+    platform: "linux",
+  })
+  assert.ok(dockerArgs.includes("--add-host=host.docker.internal:host-gateway"))
+  assert.ok(dockerArgs.includes("/tmp/repo:/workspace:rw"))
+})
+
+test("setup-sandbox 未获得用户同意与授权时严格中止（0 系统变更），获授权后按序执行并改写回环代理", async () => {
+  const fakeDetect = () => detectContainerRuntime({
+    preferred: "auto",
+    image: DEFAULT_SANDBOX_IMAGE,
+    platform: "win32",
+    runner: (cmd, args) => {
+      if (cmd === "docker") return { ok: false, stderr: "not found" }
+      if (cmd === "podman" && args[0] === "--version") return { ok: true, stdout: "podman version 5.8.3" }
+      if (cmd === "podman" && args[0] === "machine") return { ok: true, stdout: "[]" }
+      if (cmd === "podman" && args[0] === "info") return { ok: false, stderr: "no machine" }
+      if (cmd === "powershell.exe" && args[2].includes("vmms")) return { ok: true, stdout: "Running" }
+      if (cmd === "powershell.exe" && args[2].includes("WslService")) return { ok: true, stdout: "Disabled" }
+      return { ok: false, stdout: "" }
+    },
+  })
+
+  // 1. Check mode is strictly read-only
+  const checkOut = []
+  const checkRes = await runSetup(["--check", "--json"], {
+    stdout: (s) => checkOut.push(s),
+    stderr: () => {},
+    detect: fakeDetect,
+  })
+  assert.equal(checkRes.exitCode, 1)
+  assert.equal(checkRes.plan.engine, "podman")
+  assert.equal(checkRes.plan.provider, "hyperv")
+  assert.deepEqual(checkRes.plan.steps.map((s) => s.id), [
+    "podman_machine_init",
+    "podman_machine_start",
+    "build_sandbox_image",
+  ])
+
+  // 2. Without consent -> MUST abort with exitCode=2 and 0 executed steps
+  const executedNoConsent = []
+  const abortRes = await runSetup([], {
+    stdout: () => {},
+    stderr: () => {},
+    detect: fakeDetect,
+    confirm: async () => false,
+    execStep: (step) => { executedNoConsent.push(step.id); return { status: 0 } },
+  })
+  assert.equal(abortRes.exitCode, 2)
+  assert.equal(abortRes.aborted, true)
+  assert.equal(executedNoConsent.length, 0)
+
+  // 3. With explicit authorization -> runs all planned steps cleanly
+  const executedAuthed = []
+  let detectCount = 0
+  const okRes = await runSetup(["--authorized"], {
+    stdout: () => {},
+    stderr: () => {},
+    detect: () => {
+      detectCount++
+      if (detectCount === 1) return fakeDetect()
+      return { engine: "podman", ready: true, imageExists: true, fullyReady: true }
+    },
+    execStep: (step) => { executedAuthed.push(step.id); return { status: 0 } },
+  })
+  assert.equal(okRes.exitCode, 0)
+  assert.deepEqual(executedAuthed, ["podman_machine_init", "podman_machine_start", "build_sandbox_image"])
+
+  // 4. Loopback proxy rewrite for container build
+  assert.equal(
+    rewriteLoopbackProxyForContainer("http://127.0.0.1:7897", "podman"),
+    "http://host.containers.internal:7897",
+  )
+  const enriched = enrichBuildStep(
+    { id: "build_sandbox_image", command: "podman", args: ["build", "-t", DEFAULT_SANDBOX_IMAGE, "-f", "Dockerfile", "."] },
+    { engine: "podman", env: { HTTPS_PROXY: "http://127.0.0.1:7897" } },
+  )
+  assert.ok(enriched.args.includes("HTTPS_PROXY=http://host.containers.internal:7897"))
+})
+
+test("task-runner --isolation container 未就绪时拒绝裸跑，就绪时以非特权容器运行 Codex", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-tr-iso-"))
+  const repoDir = join(dir, "public-repo")
+  const codexDir = join(dir, "isolated-codex-home")
+  try {
+    await import("node:fs/promises").then((fs) => fs.mkdir(repoDir, { recursive: true }))
+    const parsed = parseCliArgs(["--isolation", "container", "--container-engine", "podman", "--container-memory", "2g"])
+    assert.equal(parsed.isolation, "container")
+    assert.equal(parsed.containerEngine, "podman")
+    assert.equal(parsed.containerMemory, "2g")
+
+    // Not ready -> throws instead of silently falling back to host
+    assert.throws(() => createIsolatedExecRunner({
+      isolation: "container",
+      isolatedCodexHome: codexDir,
+      detectRuntime: () => ({ engine: "podman", ready: false, imageExists: false, fullyReady: false }),
+    }), /已拒绝在宿主机裸跑/)
+
+    // Ready -> wraps codex invocation into podman run
+    const calls = []
+    const iso = createIsolatedExecRunner({
+      isolation: "container",
+      isolatedCodexHome: codexDir,
+      readOnly: true,
+      detectRuntime: () => ({ engine: "podman", ready: true, imageExists: true, fullyReady: true }),
+      baseRunner: async (bin, args, opts) => {
+        calls.push({ bin, args, opts })
+        return { status: 0, stdout: "ok", stderr: "" }
+      },
+    })
+    await iso.execRunner("codex", ["exec", "--sandbox", "read-only", "audit"], { cwd: repoDir, timeoutMs: 5000 })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].bin, "podman")
+    assert.ok(calls[0].args.includes("--cap-drop=ALL"))
+    assert.ok(calls[0].args.some((a) => a.endsWith(":/workspace:ro")))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

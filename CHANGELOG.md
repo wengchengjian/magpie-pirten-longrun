@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.1.17 — 2026-12-30
+
+- 新增 `task-runner` 双档执行隔离（`--isolation host|container|off`）及 `src/container-sandbox.mjs`、`docker/pirten-sandbox.Dockerfile` 与交互式授权安装脚本 `scripts/setup-sandbox.mjs`：
+  - **高并发原生隔离（`--isolation host`）**：自动生成最小匿名 `CODEX_HOME`（仅保留 Magpie 网关配置与模型目录，禁用 `web_search` 与 `danger-full-access`，彻底剥离个人 `AGENTS.md` / MCP / 插件 / hooks / 历史记忆），深度清洗宿主机凭据环境变量（`*_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` / `AWS_*` / `SSH_*` / `MAGPIE_*` 等），使用匿名 Git 身份与独立临时目录，拒绝在 `$HOME`、磁盘根目录或含 `.env`/私钥的目录运行，并自动继承宿主机环境变量及 Windows 系统代理。
+  - **容器 OS 硬隔离（`--isolation container`）**：支持 Podman / Docker 非 root 容器（`--cap-drop=ALL`、`--security-opt=no-new-privileges`、内存/CPU/PID 限额，仅挂载单个开源仓库与隔离 `CODEX_HOME`，`audit` 只读挂载 `:ro`），自动识别并将回环代理改写为 `host.containers.internal` / `host.docker.internal` 且保护 `NO_PROXY` 直连 Magpie 网关；`setup-sandbox.mjs` 强制要求先只读体检（`--check`）并征得用户明确同意与授权后才执行安装/VM 初始化/构建，内置 Windows Hyper-V VHDX 目录自动去 NTFS 压缩与 `WslService` 诊断提示；未就绪时拒绝静默降级裸跑。
+- 将 `skills/pirten-quality` 技能纳入仓库与发布包，并同步更新为高并发默认 `--isolation host` + 低并发按需 `--isolation container` 及多账号隔离验收流程。
+
 ## 0.1.16 — 2026-12-30
 
 - 修复 Pirten 新会话级敏感拦截 400（“本会话已检测到疑似密钥或登录凭据，后续请求已自动中止；请清理后新开会话继续（账号未受影响）”）未被 `sensitive_blocked` 识别的问题（#15）：在结构化错误字段上区分请求级与会话级敏感拦截并透传流式/非流式 `sessionBlocked` 信号；遇到会话级冻结时先执行强脱敏并省略历史工具输出，仅在正文有变化、原会话为复用会话或此前已脱敏时轮换新上游会话重试最多 1 次，避免新建空会话盲换与无限轮换，仍失败时输出会话级诊断与可执行建议。

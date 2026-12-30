@@ -25,6 +25,18 @@ import { fileURLToPath } from "node:url"
 
 import { DEFAULT_OPTIONS } from "../src/options.mjs"
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
+import {
+  buildContainerRunArgs,
+  deepSanitizeEnv,
+  DEFAULT_SANDBOX_IMAGE,
+  detectContainerRuntime,
+  gatewayHostForEngine,
+  normalizeContainerEngine,
+  normalizeIsolationMode,
+  prepareIsolatedCodexHome,
+  resolveGatewayPort,
+  validateIsolationWorkspace,
+} from "../src/container-sandbox.mjs"
 import { isSafetyPolicyBlock } from "../src/continuity.mjs"
 import { proxyEnvFor, resolveProxyEnv } from "../src/proxy.mjs"
 import {
@@ -2866,6 +2878,11 @@ export function parseCliArgs(argv) {
     model: null,
     effort: null,
     sandbox: null,
+    isolation: "off",
+    containerEngine: "auto",
+    containerImage: DEFAULT_SANDBOX_IMAGE,
+    containerMemory: "4g",
+    containerCpus: "2",
     timeoutMs: null,
     cooldownMs: DEFAULT_COOLDOWN_MS,
     maxRetries: DEFAULT_MAX_RETRIES,
@@ -2934,6 +2951,11 @@ export function parseCliArgs(argv) {
     else if (arg === "--model") opts.model = next()
     else if (arg === "--effort") opts.effort = next()
     else if (arg === "--sandbox") opts.sandbox = next()
+    else if (arg === "--isolation") opts.isolation = normalizeIsolationMode(next(), "off")
+    else if (arg === "--container-engine") opts.containerEngine = normalizeContainerEngine(next(), "auto")
+    else if (arg === "--container-image") opts.containerImage = next().trim()
+    else if (arg === "--container-memory") opts.containerMemory = next().trim()
+    else if (arg === "--container-cpus") opts.containerCpus = next().trim()
     else if (arg === "--timeout-ms") opts.timeoutMs = nextInteger(1_000)
     else if (arg === "--cooldown-ms") opts.cooldownMs = nextInteger()
     else if (arg === "--max-retries") opts.maxRetries = nextInteger()
@@ -3003,6 +3025,11 @@ Options:
   --model <ref>         Override default Codex model (default: ${DEFAULT_OPTIONS.qualityRepairModel})
   --effort <level>      Override reasoning effort (default: ${DEFAULT_EFFORT}; e.g. low, high)
   --sandbox <mode>      Optional Codex sandbox mode (read-only | workspace-write | danger-full-access)
+  --isolation <mode>    Execution isolation: container (Podman/Docker OS sandbox) | host (isolated CODEX_HOME + deep env scrub) | off (default: off)
+  --container-engine <e>  With --isolation container: auto | podman | docker (default: auto)
+  --container-image <img > With --isolation container: image tag (default: ${DEFAULT_SANDBOX_IMAGE})
+  --container-memory <m>  Container memory limit (default: 4g)
+  --container-cpus <n>    Container CPU limit (default: 2)
   --timeout-ms <ms>     Per-stage timeout, capped by remaining task budget (default: ${DEFAULT_QUALITY_TIME_BUDGET_MS / 60_000}m for --github-search, ${DEFAULT_TIMEOUT_MS / 60_000}m otherwise)
   --cooldown-ms <ms>    Initial backoff on 429/rate-limit (default: ${DEFAULT_COOLDOWN_MS})
   --max-retries <N>     Retries on 429/rate-limit (default: ${DEFAULT_MAX_RETRIES})
@@ -3047,6 +3074,92 @@ function generatedManifest(tasks, cliDefaults) {
       ...(requireDiff ? { requireDiff: true, requireDiffFiles } : {}),
       commitChanges: Boolean(commitChanges),
     })),
+  }
+}
+
+export function createIsolatedExecRunner({
+  isolation = "off",
+  containerEngine = "auto",
+  containerImage = DEFAULT_SANDBOX_IMAGE,
+  containerMemory = "4g",
+  containerCpus = "2",
+  isolatedCodexHome = "",
+  readOnly = false,
+  env = process.env,
+  detectRuntime = detectContainerRuntime,
+  baseRunner = runProcessAsync,
+} = {}) {
+  const mode = normalizeIsolationMode(isolation, "off")
+  if (mode === "off") return { execRunner: baseRunner, codexHome: null, engine: null, mode }
+  if (!isolatedCodexHome) throw new Error("--isolation requires an isolatedCodexHome directory")
+
+  const gatewayPort = resolveGatewayPort(env)
+  if (mode === "host") {
+    const prepared = prepareIsolatedCodexHome({
+      dir: isolatedCodexHome,
+      gatewayBaseOrigin: `http://127.0.0.1:${gatewayPort}`,
+      sandboxMode: readOnly ? "read-only" : "workspace-write",
+    })
+    const hostTmp = join(prepared.codexHome, "tmp")
+    mkdirSync(hostTmp, { recursive: true })
+    const scrubbedEnv = deepSanitizeEnv(env, {
+      isolatedCodexHome: prepared.codexHome,
+      isolatedTmpDir: hostTmp,
+    })
+    return {
+      mode,
+      engine: null,
+      codexHome: prepared.codexHome,
+      execRunner: (bin, args, opts = {}) => {
+        validateIsolationWorkspace(opts.cwd)
+        return baseRunner(bin, args, { ...opts, env: scrubbedEnv })
+      },
+    }
+  }
+
+  const runtime = detectRuntime({ preferred: containerEngine, image: containerImage, env })
+  if (!runtime.fullyReady) {
+    const reason = !runtime.ready
+      ? `容器引擎 (${runtime.engine || containerEngine}) 未就绪`
+      : `隔离镜像 "${containerImage}" 尚未构建`
+    throw new Error(
+      `[isolation=container] ${reason}，已拒绝在宿主机裸跑。` +
+      `请先运行 "node scripts/setup-sandbox.mjs --check" 查看安装计划，征得用户同意与授权后运行 "node scripts/setup-sandbox.mjs" 完成环境初始化。`,
+    )
+  }
+
+  const engine = runtime.engine
+  const gatewayHost = gatewayHostForEngine(engine)
+  const engineEnv = engine === "podman" && !env?.CONTAINERS_MACHINE_PROVIDER
+    && (runtime.podman?.provider || (runtime.hypervRunning && runtime.wslDisabled ? "hyperv" : ""))
+    ? { ...env, CONTAINERS_MACHINE_PROVIDER: runtime.podman?.provider || "hyperv" }
+    : env
+  const prepared = prepareIsolatedCodexHome({
+    dir: isolatedCodexHome,
+    gatewayBaseOrigin: `http://${gatewayHost}:${gatewayPort}`,
+    sandboxMode: readOnly ? "read-only" : "workspace-write",
+  })
+
+  return {
+    mode,
+    engine,
+    codexHome: prepared.codexHome,
+    execRunner: (_codexBin, codexArgs, opts = {}) => {
+      const safeCwd = validateIsolationWorkspace(opts.cwd)
+      const isReadOnly = readOnly || (Array.isArray(codexArgs) && codexArgs.includes("read-only"))
+      const runArgs = buildContainerRunArgs({
+        engine,
+        image: containerImage,
+        cwd: safeCwd,
+        codexHomeDir: prepared.codexHome,
+        codexArgs,
+        readOnly: isReadOnly,
+        memory: containerMemory,
+        cpus: containerCpus,
+        env: engineEnv,
+      })
+      return baseRunner(engine, runArgs, { cwd: safeCwd, timeoutMs: opts.timeoutMs, env: engineEnv })
+    },
   }
 }
 
@@ -3201,7 +3314,25 @@ async function main() {
   const reportFile = resolve(opts.report || runFiles.reportFile)
   const repoLedgerFile = resolve(opts.repoLedger || runFiles.repoLedgerFile)
   const shouldVerifySession = opts.verifySession ?? (opts.githubSearch || tasks.some(task => task.requireDiff))
-  const codexHome = resolve(opts.codexHome || process.env.CODEX_HOME || join(homedir(), ".codex"))
+  const isolationMode = normalizeIsolationMode(opts.isolation, "off")
+  const defaultIsolatedHome = join(dirname(stateFile), "isolated-codex-home")
+  let codexHome = resolve(opts.codexHome || (isolationMode !== "off" ? defaultIsolatedHome : (process.env.CODEX_HOME || join(homedir(), ".codex"))))
+  let isolatedExecRunner = runProcessAsync
+  if (opts.apply && isolationMode !== "off") {
+    const isolated = createIsolatedExecRunner({
+      isolation: isolationMode,
+      containerEngine: opts.containerEngine,
+      containerImage: opts.containerImage,
+      containerMemory: opts.containerMemory,
+      containerCpus: opts.containerCpus,
+      isolatedCodexHome: codexHome,
+      readOnly: opts.preset === "audit" && !tasks.some((t) => t.requireDiff),
+      env: process.env,
+    })
+    isolatedExecRunner = isolated.execRunner
+    if (isolated.codexHome) codexHome = isolated.codexHome
+    log(`[task-runner] isolation=${isolated.mode}${isolated.engine ? ` engine=${isolated.engine} image=${opts.containerImage}` : ""} codexHome=${codexHome}`)
+  }
   const minQualityAssistants = opts.githubMinAssistants
   const maxQualityAssistants = opts.githubMaxAssistants
   const maxQualityContinuations = opts.githubMaxContinuations
@@ -3255,6 +3386,7 @@ async function main() {
       stopFile: opts.stopFile ? resolve(opts.stopFile) : null,
       stopController,
       codexBin: opts.codex,
+      execRunner: isolatedExecRunner,
       sessionInspector,
       remoteQualityInspector,
       maxQualityContinuations,
