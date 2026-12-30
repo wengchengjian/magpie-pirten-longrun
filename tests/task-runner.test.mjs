@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import test from "node:test"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import {
   GITHUB_KEYWORD_PRESETS,
@@ -27,6 +28,7 @@ import {
   parseManifest,
   parseSessionId,
   renderMarkdownReport,
+  resolveIsolationReadOnly,
   resolveDefaultRunFiles,
   resolveRepoIdentity,
   resolveProxyEnv,
@@ -282,6 +284,16 @@ test("CLI 参数构建、session id 解析与失败分类", () => {
     "--effort", "low",
     "review diff",
   ])
+  const resumeWithSandbox = buildCodexResumeArgs({
+    sessionId: "01a2c0d0-47bf-7b50-bc49-7a5d9227f823",
+    prompt: "review diff",
+    model: "pirten-longrun/gpt-6.3-astra",
+    effort: "low",
+    sandbox: "read-only",
+  })
+  assert.deepEqual(resumeWithSandbox, resumeArgs)
+  assert.ok(!resumeWithSandbox.includes("--sandbox"))
+  assert.ok(!resumeWithSandbox.some((arg) => arg.startsWith("--sandbox=")))
   assert.equal(
     parseSessionId("provider: magpie\nsession id: 01a2c0d0-47bf-7b50-bc49-7a5d9227f823\n--------"),
     "01a2c0d0-47bf-7b50-bc49-7a5d9227f823",
@@ -3437,7 +3449,7 @@ test("CLI 支持 GitHub 发现与默认开启会话质量校验", () => {
   assert.equal(parseCliArgs(["--github-quality-time-budget-ms", "5000"]).githubQualityTimeBudgetMs, 5000)
   assert.throws(() => parseCliArgs(["--remote-quality-timeout-ms", "-1"]), /non-negative integer/)
   assert.throws(() => parseCliArgs(["--github-quality-time-budget-ms", "999"]), /at least 1000/)
-  assert.throws(() => parseCliArgs(["--limit", "abc"]), /positive integer/)
+  assert.throws(() => parseCliArgs(["--limit", "abc"]), /non-negative integer/)
   assert.throws(() => parseCliArgs(["--github-min-stars", "nope"]), /non-negative integer/)
   assert.throws(() => parseCliArgs(["--github-updated-days", "-5"]), /non-negative integer/)
   assert.throws(() => parseCliArgs(["--github-max-size-kb", "NaN"]), /non-negative integer/)
@@ -3453,4 +3465,58 @@ test("CLI 支持 GitHub 发现与默认开启会话质量校验", () => {
   assert.equal(multiCli.allAccounts, true)
   assert.equal(multiCli.browserProfile, "Profile 2")
   assert.deepEqual(multiCli.authTokenFiles, ["t1.txt", "t2.txt"])
+})
+
+test("隔离只读判定：--tasks tests 清单可写、audit 保持只读、仅全部显式 read-only 才只读", () => {
+  const repo = { name: "demo", cwd: process.cwd(), stack: "node", verifyCmd: "npm test" }
+  const testsTasks = buildPresetTasks([repo], { preset: "tests" })
+  assert.equal(resolveIsolationReadOnly({ manifestMode: true, tasks: testsTasks }), false)
+  const auditTasks = buildPresetTasks([repo], { preset: "audit" })
+  assert.equal(resolveIsolationReadOnly({ manifestMode: false, preset: "audit", tasks: auditTasks }), true)
+  assert.equal(resolveIsolationReadOnly({ manifestMode: false, preset: "tests", tasks: testsTasks }), false)
+  const explicitScanReadOnly = buildPresetTasks([repo], { preset: "tests", cliDefaults: { sandbox: "read-only" } })
+  assert.equal(resolveIsolationReadOnly({ manifestMode: false, preset: "tests", tasks: explicitScanReadOnly }), true)
+  assert.equal(resolveIsolationReadOnly({ manifestMode: true, tasks: auditTasks }), false)
+
+  const explicitReadOnly = parseManifest({
+    tasks: [{ id: "ro", cwd: process.cwd(), prompt: "审查", sandbox: "read-only" }],
+  }).tasks
+  assert.equal(resolveIsolationReadOnly({ manifestMode: true, tasks: explicitReadOnly }), true)
+  const mixed = parseManifest({
+    tasks: [
+      { id: "ro", cwd: process.cwd(), prompt: "审查", sandbox: "read-only" },
+      { id: "rw", cwd: process.cwd(), prompt: "审查", sandbox: "workspace-write" },
+    ],
+  }).tasks
+  assert.equal(resolveIsolationReadOnly({ manifestMode: true, tasks: mixed }), false)
+})
+
+test("--limit 0 在帮助中表示不限，解析与 scan-repos 发现路径均接受", async () => {
+  assert.equal(parseCliArgs(["--github-search", "--limit", "0"]).limit, 0)
+
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-limit-"))
+  const repo = join(dir, "demo-repo")
+  const out = join(dir, "tasks.json")
+  try {
+    await mkdir(repo, { recursive: true })
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "task-runner")
+    git(repo, "config", "user.email", "test@example.com")
+    await writeFile(join(repo, "package.json"), JSON.stringify({ name: "demo", scripts: { test: "node --test" } }))
+    git(repo, "add", "package.json")
+    git(repo, "commit", "-q", "-m", "init")
+
+    const res = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("../scripts/task-runner.mjs", import.meta.url)),
+        "--scan-repos", dir, "--preset", "tests", "--limit", "0", "--out", out],
+      { cwd: process.cwd(), encoding: "utf8" },
+    )
+    assert.equal(res.status, 0, res.stdout + res.stderr)
+    const manifest = JSON.parse(await readFile(out, "utf8"))
+    assert.equal(manifest.tasks.length, 1)
+    assert.equal(manifest.tasks[0].id, "demo-repo-tests")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

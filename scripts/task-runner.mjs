@@ -734,6 +734,36 @@ export function buildCodexResumeArgs({ sessionId, prompt, model, effort, extraAr
   return args
 }
 
+function rewriteSandboxArgs(args, transform) {
+  if (!Array.isArray(args)) return args
+  let out = args
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === "--sandbox" && i + 1 < args.length) {
+      const next = transform(args[i + 1])
+      if (next !== args[i + 1]) {
+        if (out === args) out = args.slice()
+        out[i + 1] = next
+      }
+      i++
+    } else if (typeof arg === "string" && arg.startsWith("--sandbox=")) {
+      const value = arg.slice("--sandbox=".length)
+      const next = transform(value)
+      if (next !== value) {
+        if (out === args) out = args.slice()
+        out[i] = `--sandbox=${next}`
+      }
+    }
+  }
+  return out
+}
+
+function hasSandboxArgValue(args, value) {
+  if (!Array.isArray(args)) return false
+  return args.some((arg, index) =>
+    (arg === "--sandbox" && args[index + 1] === value) || arg === `--sandbox=${value}`)
+}
+
 export function buildQualityContinuationPrompt(index = 0, remainingAssistants = 2) {
   const raw = Math.floor(Number(index))
   const safeIndex = Number.isFinite(raw) && raw >= 0 ? raw : 0
@@ -2939,7 +2969,7 @@ export function parseCliArgs(argv) {
     else if (arg === "--exclude") opts.exclude.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
     else if (arg === "--clean-only") opts.cleanOnly = true
     else if (arg === "--max-depth") opts.maxDepth = nextInteger(0)
-    else if (arg === "--limit") opts.limit = nextInteger(1)
+    else if (arg === "--limit") opts.limit = nextInteger(0)
     else if (arg === "--out") opts.out = next()
     else if (arg === "--init-sample") opts.initSample = next()
     else if (arg === "--state") opts.state = next()
@@ -3085,6 +3115,7 @@ export function createIsolatedExecRunner({
   containerCpus = "2",
   isolatedCodexHome = "",
   readOnly = false,
+  platform = process.platform,
   env = process.env,
   detectRuntime = detectContainerRuntime,
   baseRunner = runProcessAsync,
@@ -3095,7 +3126,7 @@ export function createIsolatedExecRunner({
 
   const gatewayPort = resolveGatewayPort(env)
   if (mode === "host") {
-    const isHostWindows = process.platform === "win32"
+    const isHostWindows = platform === "win32"
     const prepared = prepareIsolatedCodexHome({
       dir: isolatedCodexHome,
       gatewayBaseOrigin: `http://127.0.0.1:${gatewayPort}`,
@@ -3114,15 +3145,11 @@ export function createIsolatedExecRunner({
       codexHome: prepared.codexHome,
       execRunner: (bin, args, opts = {}) => {
         validateIsolationWorkspace(opts.cwd)
-        let effectiveArgs = args
-        if (isHostWindows && !readOnly && Array.isArray(args)) {
-          effectiveArgs = args.slice()
-          for (let i = 0; i < effectiveArgs.length - 1; i++) {
-            if (effectiveArgs[i] === "--sandbox" && effectiveArgs[i + 1] === "workspace-write") {
-              effectiveArgs[i + 1] = "danger-full-access"
-            }
-          }
-        }
+        const effectiveArgs = rewriteSandboxArgs(args, (value) => {
+          if (readOnly) return "read-only"
+          if (isHostWindows && value === "workspace-write") return "danger-full-access"
+          return value
+        })
         return baseRunner(bin, effectiveArgs, { ...opts, env: scrubbedEnv })
       },
     }
@@ -3157,13 +3184,16 @@ export function createIsolatedExecRunner({
     codexHome: prepared.codexHome,
     execRunner: (_codexBin, codexArgs, opts = {}) => {
       const safeCwd = validateIsolationWorkspace(opts.cwd)
-      const isReadOnly = readOnly || (Array.isArray(codexArgs) && codexArgs.includes("read-only"))
+      const effectiveCodexArgs = readOnly
+        ? rewriteSandboxArgs(codexArgs, () => "read-only")
+        : codexArgs
+      const isReadOnly = readOnly || hasSandboxArgValue(effectiveCodexArgs, "read-only")
       const runArgs = buildContainerRunArgs({
         engine,
         image: containerImage,
         cwd: safeCwd,
         codexHomeDir: prepared.codexHome,
-        codexArgs,
+        codexArgs: effectiveCodexArgs,
         readOnly: isReadOnly,
         memory: containerMemory,
         cpus: containerCpus,
@@ -3172,6 +3202,16 @@ export function createIsolatedExecRunner({
       return baseRunner(engine, runArgs, { cwd: safeCwd, timeoutMs: opts.timeoutMs, env: engineEnv })
     },
   }
+}
+
+export function resolveIsolationReadOnly({ manifestMode = false, preset = "audit", tasks = [] } = {}) {
+  const list = Array.isArray(tasks) ? tasks : []
+  if (list.length > 0 &&
+      list.every((task) => String(task?.sandbox || "").trim().toLowerCase() === "read-only")) {
+    return true
+  }
+  if (manifestMode) return false
+  return preset === "audit" && !list.some((task) => task?.requireDiff)
 }
 
 async function main() {
@@ -3337,7 +3377,7 @@ async function main() {
       containerMemory: opts.containerMemory,
       containerCpus: opts.containerCpus,
       isolatedCodexHome: codexHome,
-      readOnly: opts.preset === "audit" && !tasks.some((t) => t.requireDiff),
+      readOnly: resolveIsolationReadOnly({ manifestMode: Boolean(opts.tasks), preset: opts.preset, tasks }),
       env: process.env,
     })
     isolatedExecRunner = isolated.execRunner

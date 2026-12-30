@@ -1156,6 +1156,13 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
   const minUsers = opts.minUsers > 0 ? opts.minUsers : 1
   const maxUsers = opts.maxUsers > 0 ? opts.maxUsers : (anyModel ? 8 : 1)
   const sinceCutoff = opts.sinceHours > 0 ? nowMs - opts.sinceHours * 60 * 60 * 1000 : 0
+  const effectiveAssistantTurns = (summary, fallback) => (
+    !anyModel
+    && typeof summary.pirtenAssistantTurns === "number"
+    && (summary.pirtenAssistantTurns > 0 || (Array.isArray(summary.models) && summary.models.length > 0))
+      ? summary.pirtenAssistantTurns
+      : fallback
+  )
   const candidates = (rollouts || []).filter((summary) => {
     if (!isAutoMatchCandidate(summary, { anyModel })) return false
     if (opts.session && summary.sessionId !== opts.session) return false
@@ -1175,8 +1182,9 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
       ? totalMeaningfulUsers
       : (pirtenUsers > 0 ? pirtenUsers : totalMeaningfulUsers)
     if (effectiveUsers < minUsers || effectiveUsers > maxUsers) return false
-    if (totalAssistants < minAssistants) return false
-    if (maxAssistants > 0 && totalAssistants > maxAssistants) return false
+    const effectiveAssistants = effectiveAssistantTurns(summary, totalAssistants)
+    if (effectiveAssistants < minAssistants) return false
+    if (maxAssistants > 0 && effectiveAssistants > maxAssistants) return false
     if (sinceCutoff > 0) {
       const activityMs = Date.parse(summary.lastActivityAt || summary.lastAssistantAt || "")
       if (!Number.isFinite(activityMs) || activityMs < sinceCutoff) return false
@@ -1190,7 +1198,8 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
       ? summary.pirtenMeaningfulUserTurns
       : totalMeaningfulUsers
     const effectiveUsers = anyModel ? totalMeaningfulUsers : pirtenUsers
-    const assistants = summary.assistantTurns ?? summary.events.filter((event) => event.role === "assistant").length
+    const totalAssistants = summary.assistantTurns ?? summary.events.filter((event) => event.role === "assistant").length
+    const assistants = effectiveAssistantTurns(summary, totalAssistants)
     const recordedAt = summary.lastActivityAt || summary.lastAssistantAt || ""
     return {
       record: {

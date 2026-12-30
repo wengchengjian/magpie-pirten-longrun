@@ -86,16 +86,18 @@ export function loadAccountProfilesOption({ pluginOptionsFile = "", stateDir = "
   }
   const data = runMagpieSync(["data"], { env, timeout: 5_000 })
   if (data.status === 0 && data.stdout) {
-    for (const line of String(data.stdout).split(/\r?\n/)) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      const candidate = trimmed.endsWith("plugins.json") ? trimmed : join(trimmed, "plugins.json")
-      if (!existsSync(candidate)) continue
-      try {
-        const parsed = JSON.parse(readFileSync(candidate, "utf8"))
-        manualProfiles = normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
-        break
-      } catch {}
+    const filesDir = String(data.stdout)
+      .split(/\r?\n/)
+      .map((line) => /^\s*files:\s*(.+)$/.exec(line)?.[1]?.trim())
+      .find(Boolean)
+    if (filesDir) {
+      const candidate = join(filesDir, "plugins.json")
+      if (existsSync(candidate)) {
+        try {
+          const parsed = JSON.parse(readFileSync(candidate, "utf8"))
+          manualProfiles = normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
+        } catch {}
+      }
     }
   }
   return mergeEffectiveProfiles(autoProfiles, manualProfiles)
@@ -201,8 +203,10 @@ export function correlateAccountsFromUsage({ accounts = [], usageCsv = "", recor
       }
     } catch {}
   }
-  for (const keyId of reqsByKey.keys()) {
-    if (!configuredKeys.length) configuredKeys.push({ keyId, label: `API key …${keyId}`, active: false, on: true })
+  if (!configuredKeys.length) {
+    for (const keyId of reqsByKey.keys()) {
+      configuredKeys.push({ keyId, label: `API key …${keyId}`, active: false, on: true })
+    }
   }
   const mappings = []
   const suggested = {}

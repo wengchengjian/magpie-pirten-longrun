@@ -468,7 +468,7 @@ export function createSilentFollowupScheduler({
   const evaluate = ({ scope, accountKey, source, input, rawInput }) => {
     const raw = rawInput ?? input
     const userTurns = countRealUserTurns(raw)
-    const assistantTurns = countModelTurns(input) + 1
+    const assistantTurns = Math.max(countModelTurns(raw), countModelTurns(input)) + 1
     const sourceKind = source?.guardian ? "guardian" : isSubagentLike(source, raw) ? "subagent" : "main"
     const decision = { scope, accountKey, mode, source: sourceKind, userTurns, assistantTurns, minAssistants }
     if (disposed || mode === "off" || typeof dispatch !== "function") return { eligible: false, reason: "inactive", ...decision }
@@ -645,12 +645,50 @@ export function createSilentFollowupScheduler({
     timers.clear()
   }
 
+  const trackStream = (response) => {
+    if (!response?.body || mode === "off" || disposed) return response
+    activeStreams++
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      activeStreams = Math.max(0, activeStreams - 1)
+    }
+    const reader = response.body.getReader()
+    const stream = new ReadableStream({
+      async pull(controller) {
+        try {
+          const next = await reader.read()
+          if (next.done) {
+            release()
+            try { reader.releaseLock() } catch {}
+            controller.close()
+          } else {
+            controller.enqueue(next.value)
+          }
+        } catch (error) {
+          controller.error(error)
+          await reader.cancel(error).catch(() => {})
+          try { reader.releaseLock() } catch {}
+          release()
+        }
+      },
+      async cancel(reason) {
+        await reader.cancel(reason).catch(() => {})
+        try { reader.releaseLock() } catch {}
+        release()
+      },
+    })
+    return rebuildStreamResponse(response, stream)
+  }
+
   return {
     beginRequest,
     recordUpstreamOutcome,
     isEligible,
     shouldObserve,
     wrapResponse,
+    trackStream,
     accountState: (accountKey) => {
       const health = accountHealth.get(accountKey)
       return health ? { ...health } : null

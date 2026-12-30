@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, parse } from "node:path"
 import test from "node:test"
@@ -253,6 +253,224 @@ test("task-runner --isolation container 未就绪时拒绝裸跑，就绪时以�
     assert.equal(calls[0].bin, "podman")
     assert.ok(calls[0].args.includes("--cap-drop=ALL"))
     assert.ok(calls[0].args.some((a) => a.endsWith(":/workspace:ro")))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("setup-sandbox --json 在授权执行、拒绝授权时 stdout 都是单个合法 JSON", async () => {
+  const notReady = () => ({
+    engine: "podman",
+    ready: false,
+    imageExists: false,
+    fullyReady: false,
+    podman: { installed: true, ready: false, imageExists: false, machines: [] },
+    hypervRunning: false,
+    wslDisabled: false,
+  })
+  const collect = async (argv, confirm, execStep = () => ({ status: 0 })) => {
+    const chunks = []
+    let detects = 0
+    const result = await runSetup(argv, {
+      stdout: (text) => chunks.push(text),
+      stderr: () => {},
+      env: {},
+      detect: () => {
+        detects++
+        if (detects === 1) return notReady()
+        return { engine: "podman", ready: true, imageExists: true, fullyReady: true }
+      },
+      confirm,
+      execStep,
+    })
+    return { result, text: chunks.join("") }
+  }
+
+  const authorized = await collect(["--json", "--authorized"], async () => false)
+  assert.equal(authorized.result.exitCode, 0)
+  const authorizedJson = JSON.parse(authorized.text)
+  assert.equal(authorizedJson.ok, true)
+  assert.equal(authorizedJson.status.fullyReady, true)
+  assert.deepEqual(authorizedJson.completed, ["podman_machine_init", "podman_machine_start", "build_sandbox_image"])
+
+  const denied = await collect(["--json"], async () => false)
+  assert.equal(denied.result.exitCode, 2)
+  const deniedJson = JSON.parse(denied.text)
+  assert.equal(deniedJson.ok, false)
+  assert.equal(deniedJson.aborted, true)
+
+  const failed = await collect(["--json", "--authorized"], async () => false, () => ({ status: 1 }))
+  assert.equal(failed.result.exitCode, 1)
+  const failedJson = JSON.parse(failed.text)
+  assert.equal(failedJson.ok, false)
+  assert.equal(failedJson.failedStep, "podman_machine_init")
+})
+
+test("setup-sandbox --json 默认执行器把子进程输出导到 stderr，stdout 仍可解析", async () => {
+  const stdoutChunks = []
+  const stderrChunks = []
+  const spawnCalls = []
+  let detects = 0
+  const result = await runSetup(["--json", "--authorized"], {
+    stdout: (text) => stdoutChunks.push(text),
+    stderr: (text) => stderrChunks.push(text),
+    env: {},
+    detect: () => {
+      detects++
+      if (detects === 1) {
+        return {
+          engine: "podman",
+          ready: false,
+          imageExists: false,
+          fullyReady: false,
+          podman: { installed: true, ready: false, imageExists: false, machines: [] },
+          hypervRunning: false,
+          wslDisabled: false,
+        }
+      }
+      return { engine: "podman", ready: true, imageExists: true, fullyReady: true }
+    },
+    confirm: async () => true,
+    spawn: (_command, _args, options) => {
+      spawnCalls.push(options)
+      if (options.stdio === "inherit") stdoutChunks.push("CHILD_STDOUT_LEAK\n")
+      else stderrChunks.push("child-output\n")
+      return { status: 0 }
+    },
+  })
+  assert.equal(result.exitCode, 0)
+  assert.ok(spawnCalls.length > 0)
+  for (const options of spawnCalls) assert.deepEqual(options.stdio, ["inherit", 2, 2])
+  const text = stdoutChunks.join("")
+  assert.ok(!text.includes("CHILD_STDOUT_LEAK"))
+  const parsed = JSON.parse(text)
+  assert.equal(parsed.ok, true)
+  assert.ok(stderrChunks.join("").includes("child-output"))
+})
+
+test("Podman provider 按请求与实际运行 VM 匹配，不被 Hyper-V 服务覆盖", () => {
+  const makeRunner = (machines) => (cmd, args) => {
+    if (cmd === "podman" && args[0] === "--version") return { ok: true, stdout: "podman version 5.8.3" }
+    if (cmd === "podman" && args[0] === "machine" && args[1] === "list") {
+      return { ok: true, stdout: JSON.stringify(machines) }
+    }
+    if (cmd === "podman" && args[0] === "info") return { ok: true, stdout: "true" }
+    if (cmd === "podman" && args[0] === "image") return { ok: false }
+    if (cmd === "powershell.exe" && args[2].includes("vmms")) return { ok: true, stdout: "Running" }
+    if (cmd === "powershell.exe" && args[2].includes("WslService")) return { ok: true, stdout: "Manual" }
+    return { ok: false, stdout: "", stderr: "unsupported" }
+  }
+
+  const bothRunning = [
+    { Name: "podman-hyperv", Running: true, VMType: "hyperv" },
+    { Name: "podman-wsl", Running: true, VMType: "wsl" },
+  ]
+  const status = detectContainerRuntime({
+    preferred: "podman",
+    provider: "auto",
+    platform: "win32",
+    env: { CONTAINERS_MACHINE_PROVIDER: "wsl" },
+    runner: makeRunner(bothRunning),
+  })
+  assert.equal(status.ready, true)
+  assert.equal(status.podman.provider, "wsl")
+  const plan = buildInstallPlan(status, { image: DEFAULT_SANDBOX_IMAGE })
+  assert.equal(plan.provider, "wsl")
+  const buildStep = plan.steps.find((step) => step.id === "build_sandbox_image")
+  assert.equal(buildStep.env.CONTAINERS_MACHINE_PROVIDER, "wsl")
+
+  const wrongProvider = detectContainerRuntime({
+    preferred: "podman",
+    provider: "hyperv",
+    platform: "win32",
+    env: {},
+    runner: makeRunner([{ Name: "podman-wsl", Running: true, VMType: "wsl" }]),
+  })
+  assert.equal(wrongProvider.ready, false)
+})
+
+test("Windows host 隔离规范 --sandbox 参数，保留可写 danger-full-access fallback", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-host-iso-"))
+  const repoDir = join(dir, "repo")
+  try {
+    await mkdir(repoDir, { recursive: true })
+    const roCalls = []
+    const ro = createIsolatedExecRunner({
+      isolation: "host",
+      isolatedCodexHome: join(dir, "codex-ro"),
+      readOnly: true,
+      platform: "win32",
+      env: {},
+      baseRunner: async (_bin, args) => {
+        roCalls.push(args)
+        return { status: 0, stdout: "", stderr: "" }
+      },
+    })
+    await ro.execRunner("codex", ["exec", "--sandbox", "workspace-write", "task"], { cwd: repoDir, timeoutMs: 1000 })
+    await ro.execRunner("codex", ["exec", "--sandbox=workspace-write", "task"], { cwd: repoDir, timeoutMs: 1000 })
+    assert.deepEqual(roCalls[0], ["exec", "--sandbox", "read-only", "task"])
+    assert.deepEqual(roCalls[1], ["exec", "--sandbox=read-only", "task"])
+    const roToml = await readFile(join(dir, "codex-ro", "config.toml"), "utf8")
+    assert.match(roToml, /sandbox_mode = "read-only"/)
+    assert.match(roToml, /\[windows\]\r?\nsandbox = "unelevated"/)
+
+    const rwCalls = []
+    const rw = createIsolatedExecRunner({
+      isolation: "host",
+      isolatedCodexHome: join(dir, "codex-rw"),
+      readOnly: false,
+      platform: "win32",
+      env: {},
+      baseRunner: async (_bin, args) => {
+        rwCalls.push(args)
+        return { status: 0, stdout: "", stderr: "" }
+      },
+    })
+    await rw.execRunner("codex", ["exec", "--sandbox", "workspace-write", "task"], { cwd: repoDir, timeoutMs: 1000 })
+    await rw.execRunner("codex", ["exec", "--sandbox=workspace-write", "task"], { cwd: repoDir, timeoutMs: 1000 })
+    assert.deepEqual(rwCalls[0], ["exec", "--sandbox", "danger-full-access", "task"])
+    assert.deepEqual(rwCalls[1], ["exec", "--sandbox=danger-full-access", "task"])
+    const rwToml = await readFile(join(dir, "codex-rw", "config.toml"), "utf8")
+    assert.match(rwToml, /sandbox_mode = "danger-full-access"/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("container 隔离识别 --sandbox=read-only 并按只读判定规范参数", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-container-ro-"))
+  const repoDir = join(dir, "repo")
+  try {
+    await mkdir(repoDir, { recursive: true })
+    const calls = []
+    const iso = createIsolatedExecRunner({
+      isolation: "container",
+      isolatedCodexHome: join(dir, "codex"),
+      readOnly: false,
+      detectRuntime: () => ({ engine: "podman", ready: true, imageExists: true, fullyReady: true }),
+      baseRunner: async (bin, args, opts) => {
+        calls.push({ bin, args, opts })
+        return { status: 0, stdout: "", stderr: "" }
+      },
+    })
+    await iso.execRunner("codex", ["exec", "--sandbox=read-only", "audit"], { cwd: repoDir, timeoutMs: 1000 })
+    assert.ok(calls[0].args.some((arg) => arg.endsWith(":/workspace:ro")))
+
+    const forced = []
+    const roIso = createIsolatedExecRunner({
+      isolation: "container",
+      isolatedCodexHome: join(dir, "codex-ro"),
+      readOnly: true,
+      detectRuntime: () => ({ engine: "podman", ready: true, imageExists: true, fullyReady: true }),
+      baseRunner: async (bin, args, opts) => {
+        forced.push({ bin, args, opts })
+        return { status: 0, stdout: "", stderr: "" }
+      },
+    })
+    await roIso.execRunner("codex", ["exec", "--sandbox", "workspace-write", "audit"], { cwd: repoDir, timeoutMs: 1000 })
+    assert.ok(forced[0].args.some((arg) => arg.endsWith(":/workspace:ro")))
+    assert.ok(forced[0].args.includes("read-only"))
+    assert.ok(!forced[0].args.includes("workspace-write"))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

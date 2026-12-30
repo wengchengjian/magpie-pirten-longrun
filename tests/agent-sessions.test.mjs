@@ -24,6 +24,7 @@ import {
 import {
   buildOpenCodeResumeArgs,
   buildPiResumeArgs,
+  matchRecordToRollouts,
   run as runRepair,
 } from "../scripts/quality-repair.mjs"
 import {
@@ -674,6 +675,142 @@ test("DSH 中断轮次清空挂起工具调用，不影响后续正常轮次闭�
     const completes = parsed.normalized.rows.filter((r) => r.type === "event_msg" && r.payload?.type === "task_complete")
     assert.equal(completes.length, 1)
     assert.equal(completes[0].payload.last_agent_message, "已完成修复。")
+  } finally {
+    cleanup()
+  }
+})
+
+test("Antigravity 文本回复只记录一次完成并可按时间唯一匹配", () => {
+  const { dir, cleanup } = makeTempDir("agent-antigravity-complete-")
+  try {
+    const file = join(dir, "transcript_full.jsonl")
+    writeFileSync(file, jsonl([
+      { step_index: 0, type: "USER_INPUT", created_at: "2026-12-28T13:00:00.000Z", content: "核对缓存" },
+      { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-28T13:00:05.000Z", model: "pirten-longrun/gpt-6.3-astra", content: "核对完成", tool_calls: [] },
+    ]))
+    const parsed = readAntigravityRollout(file)
+    assert.equal(parsed.summary.taskCompletes.length, 1)
+    assert.equal(parsed.summary.taskCompletes[0].time, Date.parse("2026-12-28T13:00:05.000Z"))
+    const match = matchRecordToRollouts({
+      recorded_at: "2026-12-28T13:00:05.000Z",
+      user_turns: 1,
+      assistant_turns: 1,
+      verdict: "fail",
+      reason_code: "few_user_turns",
+    }, [parsed.summary])
+    assert.equal(match.status, "matched")
+  } finally {
+    cleanup()
+  }
+})
+
+test("Gemini 仅最终无工具调用步骤记录完成，多轮使用助手完成时间", () => {
+  const { dir, cleanup } = makeTempDir("agent-gemini-complete-")
+  try {
+    const singleFile = join(dir, "session-gemini-single.json")
+    writeFileSync(singleFile, JSON.stringify({
+      sessionId: "gemini-single",
+      startTime: "2026-12-28T14:00:00.000Z",
+      lastUpdated: "2026-12-28T14:00:05.600Z",
+      messages: [
+        { type: "user", timestamp: "2026-12-28T14:00:00.000Z", content: "先查工具再给结论" },
+        {
+          type: "gemini",
+          timestamp: "2026-12-28T14:00:05.000Z",
+          model: "pirten-longrun/gpt-6.3-astra",
+          content: "先调用工具",
+          toolCalls: [{ id: "c1", name: "read", args: { path: "a.mjs" }, result: "ok", status: "success" }],
+        },
+        { type: "gemini", timestamp: "2026-12-28T14:00:05.600Z", model: "pirten-longrun/gpt-6.3-astra", content: "最终结论", toolCalls: [] },
+      ],
+    }))
+    const single = readGeminiSession(singleFile)
+    assert.deepEqual(single.summary.taskCompletes.map((item) => item.time), [
+      Date.parse("2026-12-28T14:00:05.600Z"),
+    ])
+    const match = matchRecordToRollouts({
+      recorded_at: "2026-12-28T14:00:05.600Z",
+      user_turns: 1,
+      assistant_turns: 2,
+      verdict: "fail",
+      reason_code: "few_user_turns",
+    }, [single.summary])
+    assert.equal(match.status, "matched")
+
+    const file = join(dir, "session-gemini-complete.json")
+    writeFileSync(file, JSON.stringify({
+      sessionId: "gemini-complete",
+      startTime: "2026-12-28T14:00:00.000Z",
+      lastUpdated: "2026-12-28T14:05:10.000Z",
+      messages: [
+        { type: "user", timestamp: "2026-12-28T14:00:00.000Z", content: "先查工具再给结论" },
+        {
+          type: "gemini",
+          timestamp: "2026-12-28T14:00:05.000Z",
+          model: "pirten-longrun/gpt-6.3-astra",
+          content: "先调用工具",
+          toolCalls: [{ id: "c1", name: "read", args: { path: "a.mjs" }, result: "ok", status: "success" }],
+        },
+        { type: "gemini", timestamp: "2026-12-28T14:00:05.600Z", model: "pirten-longrun/gpt-6.3-astra", content: "最终结论", toolCalls: [] },
+        { type: "user", timestamp: "2026-12-28T14:05:00.000Z", content: "补充第二轮" },
+        { type: "gemini", timestamp: "2026-12-28T14:05:10.000Z", model: "pirten-longrun/gpt-6.3-astra", content: "第二轮结论", toolCalls: [] },
+      ],
+    }))
+    const parsed = readGeminiSession(file)
+    assert.deepEqual(parsed.summary.taskCompletes.map((item) => item.time), [
+      Date.parse("2026-12-28T14:00:05.600Z"),
+      Date.parse("2026-12-28T14:05:10.000Z"),
+    ])
+    const completes = parsed.normalized.rows.filter((row) => row.type === "event_msg" && row.payload?.type === "task_complete")
+    assert.deepEqual(completes.map((row) => row.timestamp), [
+      "2026-12-28T14:00:05.600Z",
+      "2026-12-28T14:05:10.000Z",
+    ])
+  } finally {
+    cleanup()
+  }
+})
+
+test("Claude 注入用户消息不进入 events，真实用户快照仍可唯一匹配", () => {
+  const { dir, cleanup } = makeTempDir("agent-claude-injected-")
+  try {
+    const file = join(dir, "claude-injected.jsonl")
+    writeFileSync(file, jsonl([
+      { type: "user", timestamp: "2026-12-28T12:00:00.000Z", sessionId: "claude-injected", isSidechain: false, message: { role: "user", content: "检查异步竞态" } },
+      {
+        type: "assistant",
+        timestamp: "2026-12-28T12:00:05.000Z",
+        sessionId: "claude-injected",
+        isSidechain: false,
+        message: {
+          id: "m1",
+          role: "assistant",
+          model: "pirten-longrun/gpt-6.3-astra",
+          stop_reason: "tool_use",
+          content: [{ type: "text", text: "先读文件" }, { type: "tool_use", id: "t1", name: "Read", input: { path: "a.mjs" } }],
+        },
+      },
+      { type: "user", timestamp: "2026-12-28T12:00:06.000Z", sessionId: "claude-injected", isSidechain: false, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } },
+      { type: "user", timestamp: "2026-12-28T12:00:06.500Z", sessionId: "claude-injected", isSidechain: false, message: { role: "user", content: "<skills_instructions>injected</skills_instructions>" } },
+      {
+        type: "assistant",
+        timestamp: "2026-12-28T12:00:07.000Z",
+        sessionId: "claude-injected",
+        isSidechain: false,
+        message: { id: "m2", role: "assistant", model: "pirten-longrun/gpt-6.3-astra", stop_reason: "end_turn", content: [{ type: "text", text: "检查完成" }] },
+      },
+    ]))
+    const summary = summarizeClaudeLikeRollout(file)
+    assert.equal(summary.realUserTurns, 1)
+    assert.equal(summary.events.filter((event) => event.role === "user").length, 1)
+    const match = matchRecordToRollouts({
+      recorded_at: "2026-12-28T12:00:07.000Z",
+      user_turns: 1,
+      assistant_turns: 2,
+      verdict: "fail",
+      reason_code: "few_user_turns",
+    }, [summary])
+    assert.equal(match.status, "matched")
   } finally {
     cleanup()
   }

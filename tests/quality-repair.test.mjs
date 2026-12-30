@@ -981,3 +981,42 @@ test("干跑 --retry-failed 不会改写状态文件，且 summary 统计 deferr
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("--scan-local 非跨模型模式只按 Pirten 助手轮次判定阈值", () => {
+  const base = {
+    client: "codex",
+    resumable: true,
+    sessionId: "mixed-session",
+    metaSessionId: "mixed-session",
+    threadSource: "user",
+    historyBase: "",
+    forkedFrom: "",
+    models: ["pirten-longrun/gpt-6.3-astra", "openkodo/deepseek-v4.1-flash-1214"],
+    pirtenModels: ["pirten-longrun/gpt-6.3-astra"],
+    lastModel: "openkodo/deepseek-v4.1-flash-1214",
+    switchedModels: true,
+    meaningfulUserTurns: 2,
+    pirtenMeaningfulUserTurns: 1,
+    assistantTurns: 16,
+    pirtenAssistantTurns: 10,
+    events: [
+      { role: "user", text: "Pirten 首轮", time: Date.parse("2026-12-30T00:00:00Z") },
+      { role: "assistant", text: "Pirten 回复", time: Date.parse("2026-12-30T00:00:10Z") },
+      { role: "user", text: "其他模型追问", time: Date.parse("2026-12-30T00:01:00Z") },
+      { role: "assistant", text: "其他模型回复", time: Date.parse("2026-12-30T00:01:10Z") },
+    ],
+    taskCompletes: [{ time: Date.parse("2026-12-30T00:00:10Z"), lastAgentLength: 10 }],
+    lastActivityAt: "2026-12-30T00:01:10.000Z",
+    lastAssistantAt: "2026-12-30T00:01:10.000Z",
+    lastInputTokens: 100,
+    unmatchedToolCalls: 0,
+    taskOpen: false,
+    blocked: false,
+  }
+  const now = Date.parse("2026-12-30T01:00:00Z")
+  assert.equal(planLocalScans([base], { minAssistants: 15 }, now).length, 0)
+
+  const qualifies = planLocalScans([{ ...base, assistantTurns: 21, pirtenAssistantTurns: 15 }], { minAssistants: 15 }, now)
+  assert.equal(qualifies.length, 1)
+  assert.equal(qualifies[0].record.assistant_turns, 15)
+})

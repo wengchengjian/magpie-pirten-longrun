@@ -504,19 +504,23 @@ function cleanCompactionTurn(meta) {
 
 function stripCompactionMetadata(body) {
   for (const key of ["client_metadata", "metadata"]) {
-    const meta = body[key]
-    if (!isObject(meta)) continue
+    const value = body[key]
+    const asString = typeof value === "string"
+    const meta = asString ? metadataObject(value) : isObject(value) ? value : null
+    if (!meta) continue
     const raw = meta["x-codex-turn-metadata"]
+    let next = null
     if (typeof raw === "string") {
       try {
         const turn = JSON.parse(raw)
         const cleaned = cleanCompactionTurn(turn)
-        if (cleaned !== turn) body[key] = { ...meta, "x-codex-turn-metadata": JSON.stringify(cleaned) }
+        if (cleaned !== turn) next = { ...meta, "x-codex-turn-metadata": JSON.stringify(cleaned) }
       } catch {}
     } else if (isObject(raw)) {
       const cleaned = cleanCompactionTurn(raw)
-      if (cleaned !== raw) body[key] = { ...meta, "x-codex-turn-metadata": cleaned }
+      if (cleaned !== raw) next = { ...meta, "x-codex-turn-metadata": cleaned }
     }
+    if (next) body[key] = asString ? JSON.stringify(next) : next
   }
 }
 
@@ -750,21 +754,14 @@ export function createLoader({ store, options = {} } = {}) {
         return { ok: false, error: "account_changed" }
       }
       const redacted = redactResponsesBody(body, redactOptions).body
-      const rewritten = rewriteRequestForAlias({
-        headers,
-        body: redacted,
-        alias,
-        clearTurnState: false,
-      })
-      stripCompactionMetadataHeaders(rewritten.headers)
-      const outHeaders = cleanHeaders(rewritten.headers, latestAuth.key, { json: true })
+      const outHeaders = cleanHeaders(headers, latestAuth.key, { json: true })
       const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
       let res
       try {
         res = await globalThis.fetch(url, {
           method: "POST",
           headers: outHeaders,
-          body: JSON.stringify(rewritten.body),
+          body: JSON.stringify(redacted),
           redirect: "manual",
           signal,
         })
@@ -778,6 +775,7 @@ export function createLoader({ store, options = {} } = {}) {
         try {
           const inspected = await probeNonStream(res)
           errorText = inspected.errorText ?? ""
+          retryAfter = inspected.response?.headers?.get?.("retry-after") ?? retryAfter
           if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
         } catch {
           if (res?.body) await res.body.cancel().catch(() => {})
@@ -1228,7 +1226,7 @@ export function createLoader({ store, options = {} } = {}) {
           if (!deferredSseRecovery) {
             silentFollowup.recordUpstreamOutcome(activeAccountKey, {
               status: response.status,
-              retryAfter: response.headers.get("retry-after"),
+              retryAfter: inspected.response?.headers?.get("retry-after") ?? response.headers.get("retry-after"),
               errorText: inspected.errorText ?? "",
             })
           }
@@ -1253,7 +1251,7 @@ export function createLoader({ store, options = {} } = {}) {
                 accountKey: activeAccountKey,
                 alias,
                 url: shape.url,
-                headers: shape.headers,
+                headers: rewritten.headers,
                 body: rewritten.body,
                 getAuth,
                 args: guardArgs,
@@ -1261,7 +1259,10 @@ export function createLoader({ store, options = {} } = {}) {
               })
             }
             if (deferredSseRecovery) {
-              return observeSseCompletion(inspected.response, { onFinish: onComplete })
+              return silentFollowup.trackStream(observeSseCompletion(inspected.response, { onFinish: onComplete }))
+            }
+            if (contentType.includes("text/event-stream")) {
+              return silentFollowup.trackStream(inspected.response)
             }
           }
           return inspected.response
