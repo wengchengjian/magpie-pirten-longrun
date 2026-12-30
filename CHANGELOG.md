@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.18 — 2026-12-30
+
+- 修复 Windows `--isolation host` 全新隔离 `CODEX_HOME` 中 `exec_command` 被 Codex 0.180 拒绝的问题：只读模式（`read-only`）自动写入 `[windows] sandbox = "unelevated"` 以启用原生 Restricted Token 只读沙箱并恢复只读 shell 命令执行；Windows 宿主机可写模式避开 Codex `unelevated` 沙箱在 git 仓库上的 `split writable root sets` 限制，同时保留独立匿名 `CODEX_HOME`、零个人 `AGENTS.md`/MCP/插件/hooks/`web_search`、深度凭据环境变量清洗与匿名 Git 隔离（容器与 POSIX 主机仍严格维持 `workspace-write`/`read-only`）。
+
 ## 0.1.17 — 2026-12-30
 
 - 新增 `task-runner` 双档执行隔离（`--isolation host|container|off`）及 `src/container-sandbox.mjs`、`docker/pirten-sandbox.Dockerfile` 与交互式授权安装脚本 `scripts/setup-sandbox.mjs`：

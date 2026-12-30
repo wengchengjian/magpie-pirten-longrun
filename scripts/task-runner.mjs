@@ -3095,10 +3095,12 @@ export function createIsolatedExecRunner({
 
   const gatewayPort = resolveGatewayPort(env)
   if (mode === "host") {
+    const isHostWindows = process.platform === "win32"
     const prepared = prepareIsolatedCodexHome({
       dir: isolatedCodexHome,
       gatewayBaseOrigin: `http://127.0.0.1:${gatewayPort}`,
       sandboxMode: readOnly ? "read-only" : "workspace-write",
+      hostWindows: isHostWindows,
     })
     const hostTmp = join(prepared.codexHome, "tmp")
     mkdirSync(hostTmp, { recursive: true })
@@ -3112,7 +3114,16 @@ export function createIsolatedExecRunner({
       codexHome: prepared.codexHome,
       execRunner: (bin, args, opts = {}) => {
         validateIsolationWorkspace(opts.cwd)
-        return baseRunner(bin, args, { ...opts, env: scrubbedEnv })
+        let effectiveArgs = args
+        if (isHostWindows && !readOnly && Array.isArray(args)) {
+          effectiveArgs = args.slice()
+          for (let i = 0; i < effectiveArgs.length - 1; i++) {
+            if (effectiveArgs[i] === "--sandbox" && effectiveArgs[i + 1] === "workspace-write") {
+              effectiveArgs[i + 1] = "danger-full-access"
+            }
+          }
+        }
+        return baseRunner(bin, effectiveArgs, { ...opts, env: scrubbedEnv })
       },
     }
   }
