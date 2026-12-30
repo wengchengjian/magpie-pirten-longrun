@@ -127,7 +127,8 @@ jobs:
           fi
 
   npm:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_npm
+    # 推 v* tag 自动发布 npm；手动重跑已有 tag 时用 publish_npm 控制是否补发
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_npm)
     runs-on: ubuntu-latest
     needs: release
     steps:
