@@ -670,6 +670,9 @@ function extractErrorCandidates(buffer, { status } = {}) {
   try {
     const parsed = JSON.parse(text)
     if (!isObject(parsed)) return []
+    // An error can accompany output already produced by the model. Never replay it.
+    if (Array.isArray(parsed.output) && parsed.output.length) return []
+    if (Array.isArray(parsed.response?.output) && parsed.response.output.length) return []
     const candidates = []
     const collect = (value, depth) => {
       if (!isObject(value) || depth > 2) return

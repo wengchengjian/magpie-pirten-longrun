@@ -771,7 +771,7 @@ test("100 次上限在新请求交接，后续完整历史沿用同一摘要和�
   })
 })
 
-test("连续 100 次调用后，干净用户边界交接首包和重启后的增量都排除旧会话历史", async () => {
+test("累计 75 次调用后，干净用户边界交接首包和重启后的增量都排除旧会话历史", async () => {
   const key = "handoff-test-account"
   await withPlugin(async ({ dir, loader }) => {
     const headers = { "x-magpie-session": "one-client-thread" }
@@ -781,9 +781,9 @@ test("连续 100 次调用后，干净用户边界交接首包和重启后的增
       return Response.json({ status: "completed", output: [] })
     }
     const history = [...conversation(1), { role: "user", content: "first phase" }]
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 75; i++) {
       assert.equal((await send(loader, history, headers)).status, 200)
-      if (i === 99) break
+      if (i === 74) break
       history.push(
         { type: "function_call", call_id: `job-${i}`, name: "read", arguments: "{}" },
         { type: "function_call_output", call_id: `job-${i}`, output: `result-${i}` },
@@ -791,13 +791,13 @@ test("连续 100 次调用后，干净用户边界交接首包和重启后的增
     }
     history.push({ role: "assistant", content: "phase one done" }, { role: "user", content: "start phase two" })
     assert.equal((await send(loader, history, headers)).status, 200)
-    assert.equal(requests.length, 101)
-    assert.equal(new Set(requests.slice(0, 100).map(body => body.prompt_cache_key)).size, 1)
-    const first = requests[100]
+    assert.equal(requests.length, 76)
+    assert.equal(new Set(requests.slice(0, 75).map(body => body.prompt_cache_key)).size, 1)
+    const first = requests[75]
     assert.notEqual(first.prompt_cache_key, requests[0].prompt_cache_key)
     assert.deepEqual(first.input.map(item => item.role), ["user"])
     assert.match(first.input[0].content, /phase one done.*start phase two/s)
-    assert.doesNotMatch(await readFile(join(dir, "sessions.json"), "utf8"), /first phase|phase two|job-98/)
+    assert.doesNotMatch(await readFile(join(dir, "sessions.json"), "utf8"), /first phase|phase two|job-73/)
 
     const restarted = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
     const resumed = await restarted.auth.loader(async () => ({ type: "api", key }))
@@ -808,7 +808,7 @@ test("连续 100 次调用后，干净用户边界交接首包和重启后的增
     const altered = history.slice()
     altered[0] = { role: "user", content: "different task" }
     assert.equal((await send(resumed, [...altered, ...next], headers)).status, 400)
-    assert.equal(requests.length, 102)
+    assert.equal(requests.length, 77)
   }, {}, key)
 })
 
@@ -943,7 +943,212 @@ test("交接后的压缩只接受当前会话生成的摘要，旧摘要不能�
   }, {}, key)
 })
 
-test("工具执行中触及调用或轮数边界时提示交接，不在空会话续发工具结果", async () => {
+test("工具回传达到 75 次请求时交接，续问后的长任务无需等下一次提问", async () => {
+  await withPlugin(async ({ loader }) => {
+    const counts = new Map()
+    const input = [...conversation(6), { role: "user", content: "first phase" }]
+    const tools = heavyHistory(100, 8).slice(1, -1)
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      const alias = body.prompt_cache_key
+      counts.set(alias, (counts.get(alias) ?? 0) + 1)
+      if (counts.size === 2 && counts.get(alias) === 1) {
+        assert.match(JSON.stringify(body.input), /first phase.*second phase/s)
+        assert.deepEqual(body.input.slice(-2), input.slice(-2))
+      }
+      return Response.json({ status: "completed", output: [] })
+    }
+    for (let i = 0; i < 102; i++) {
+      if (i === 57) input.push({ role: "assistant", content: "done" }, { role: "user", content: "second phase" })
+      else if (i) input.push(...tools.splice(0, 2))
+      assert.equal((await send(loader, input)).status, 200)
+    }
+    assert.deepEqual([...counts.values()], [75, 27])
+  })
+})
+
+test("一条提问连续执行 205 次请求，工具回传主动交接，重启后只追加本段增量", async () => {
+  const key = "long-tool-test"
+  await withPlugin(async ({ loader, dir }) => {
+    const counts = new Map()
+    const history = heavyHistory(204, 8).slice(0, -1)
+    let sent
+    globalThis.fetch = async (_url, init) => {
+      sent = parseBody(init)
+      const alias = sent.prompt_cache_key
+      counts.set(alias, (counts.get(alias) ?? 0) + 1)
+      return counts.get(alias) > 100 ? jsonError(CALL_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    for (let i = 0; i < 205; i++) {
+      const input = history.slice(0, 1 + 2 * i)
+      const response = await send(loader, input, {}, { tool_choice: "auto" })
+      assert.equal(response.status, 200, await response.text())
+      assert.equal(sent.tool_choice, "auto")
+      assert.deepEqual(sent.input.slice(-2), input.slice(-2))
+      assertToolPairs(sent.input)
+      if (counts.size > 1 && counts.get(sent.prompt_cache_key) === 1) {
+        assert.match(JSON.stringify(sent.input), /RULE keep/)
+        assert.equal(countRealUserTurns(sent.input), 0)
+        assert.equal(countModelTurns(sent.input), 1)
+        const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+        loader = await plugin.auth.loader(async () => ({ type: "api", key }))
+      }
+    }
+    assert.deepEqual([...counts.values()], [90, 90, 25])
+    assert.doesNotMatch(await readFile(join(dir, "sessions.json"), "utf8"), /RULE keep|OUT-|read_file/)
+  }, {}, key)
+})
+
+test("Shell 和补丁工具与函数并行时交接整组，拒绝孤立结果", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(CALL_LIMIT) : Response.json({ output: [] })
+    }
+    const group = [
+      { type: "shell_call", call_id: "s", action: { commands: ["pwd"] } },
+      { type: "apply_patch_call", call_id: "p", operation: { type: "delete_file", path: "example.txt" } },
+      { type: "function_call", call_id: "f", name: "read", arguments: "{}" },
+      { type: "shell_call_output", call_id: "s", output: [] },
+      { type: "apply_patch_call_output", call_id: "p", status: "completed" },
+      { type: "function_call_output", call_id: "f", output: "ok" },
+    ]
+    const task = { role: "user", content: "Check the result" }
+    assert.equal((await send(loader, [task, ...group])).status, 200)
+    assert.deepEqual(sent[1].input.slice(1), group)
+    assert.equal((await send(loader, [task, group[3]], { "x-magpie-session": "unpaired" })).status, 400)
+    assert.equal(sent.length, 2)
+  })
+})
+
+test("工具搜索交接保留嵌套参数结构并移除不透明引用", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ output: [] })
+    }
+    let parameters = { type: "string" }
+    for (let i = 0; i < 4; i++) parameters = { type: "object", properties: { value: parameters } }
+    const tools = [{ type: "function", name: "lookup", parameters }]
+    const input = [
+      { role: "user", content: "Find the lookup tool" },
+      { type: "tool_search_call", call_id: "search", arguments: { query: "lookup" } },
+      { type: "tool_search_output", call_id: "search", tools, encrypted_content: "opaque" },
+    ]
+    assert.equal((await send(loader, input)).status, 200)
+    assert.deepEqual(sent[1].input.at(-1), { type: "tool_search_output", call_id: "search", tools })
+  })
+})
+
+test("自动审批工具回传触限时在独立会话交接一次", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).prompt_cache_key)
+      return sent.length === 2 ? jsonError(TURN_LIMIT) : Response.json({ output: [] })
+    }
+    const input = heavyHistory(1, 5).slice(0, -1)
+    assert.equal((await send(loader, input)).status, 200)
+    assert.equal((await send(loader, input, { "x-codex-guardian": "reviewer" })).status, 200)
+    assert.equal(new Set(sent).size, 3)
+    assert.equal((await send(loader, input)).status, 200)
+    assert.equal(sent[3], sent[0])
+  })
+})
+
+test("并行工具触限时只重试一次，交接包含原任务和完整结果，后续校验交接指纹", async () => {
+  for (const limit of [CALL_LIMIT, TURN_LIMIT]) {
+    await withPlugin(async ({ loader }) => {
+      const sent = []
+      globalThis.fetch = async (_url, init) => {
+        sent.push({ body: parseBody(init), headers: new Headers(init.headers) })
+        return sent.length === 1 ? jsonError(limit) : Response.json({ status: "completed", output: [] })
+      }
+      const rules = { role: "developer", content: "Keep the project constraints" }
+      const pair = [
+        { type: "function_call", call_id: "a", name: "read", arguments: "{}" },
+        { type: "custom_tool_call", call_id: "b", name: "edit", input: "patch" },
+        rules,
+        { type: "custom_tool_call_output", call_id: "b", output: "patch applied" },
+        { type: "function_call_output", call_id: "a", output: "current contents" },
+      ]
+      const input = [...heavyHistory(18, 20).slice(0, -1),
+        { type: "reasoning", summary: [], encrypted_content: "private-reference" }, ...pair, rules]
+      const response = await send(loader, input, { "x-codex-turn-state": "old" })
+      assert.equal(response.status, 200)
+      assert.equal(sent.length, 2)
+      const first = sent[1].body
+      assert.notEqual(first.prompt_cache_key, sent[0].body.prompt_cache_key)
+      assert.equal(sent[1].headers.has("x-codex-turn-state"), false)
+      assert.match(JSON.stringify(first.input), /RULE keep.*OUT-17/s)
+      assert.doesNotMatch(JSON.stringify(first.input), /private-reference/)
+      assert.deepEqual(first.input.slice(1), [...pair, rules])
+      assert.equal(countRealUserTurns(first.input), 0)
+      const more = heavyHistory(1, 10).slice(1, -1).map(item => ({ ...item, call_id: "next" }))
+      assert.equal((await send(loader, [...input, ...more])).status, 200)
+      assert.equal(sent[2].body.prompt_cache_key, first.prompt_cache_key)
+      assert.deepEqual(sent[2].body.input, [...first.input, ...more])
+      input.at(-2).output = "changed"
+      assert.equal((await send(loader, [...input, ...more])).status, 400)
+      assert.equal(sent.length, 3)
+    })
+  }
+})
+
+test("压缩后的工具回传遇到 SSE 首帧上限可交接一次，再次压缩后仍复用新会话", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      if (sent.length === 2 || sent.length >= 5) {
+        return new Response(event("response.failed", { response: { error: { message: CALL_LIMIT } } }), {
+          headers: { "content-type": "text/event-stream" },
+        })
+      }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const compact = async input => {
+      const response = await send(loader, [...input, { type: "compaction_trigger" }], {}, { tools: [], stream: false })
+      return { type: "compaction_summary", summary: (await response.json()).output[0].content[0].text }
+    }
+    const history = conversation(16)
+    await send(loader, history)
+    const tools = heavyHistory(3, 8).slice(1, -1)
+    const input = [await compact(history), ...tools.slice(0, 2)]
+    assert.equal((await send(loader, input)).status, 200)
+    assert.notEqual(sent[2].prompt_cache_key, sent[1].prompt_cache_key)
+    assert.match(JSON.stringify(sent[2].input), /question 0/)
+    assert.deepEqual(sent[2].input.slice(-2), tools.slice(0, 2))
+    const next = [await compact(input), ...tools.slice(2, 4)]
+    assert.equal((await send(loader, next)).status, 200)
+    assert.equal(sent[3].prompt_cache_key, sent[2].prompt_cache_key)
+    assert.deepEqual(sent[3].input.slice(-2), tools.slice(2, 4))
+    assert.equal((await send(loader, [...next, ...tools.slice(4)])).status, 400)
+    assert.equal(sent.length, 6)
+    assert.notEqual(sent[5].prompt_cache_key, sent[4].prompt_cache_key)
+  })
+})
+
+test("工具回传缺少任务和压缩摘要时触限只返回错误", async () => {
+  await withPlugin(async ({ loader }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return jsonError(CALL_LIMIT)
+    }
+    const tools = heavyHistory(2, 8).slice(1, -1)
+    for (const input of [tools, [{ type: "compaction_summary", summary: "" }, ...tools]]) {
+      const result = await send(loader, input)
+      assert.equal(result.status, 400)
+      assert.match((await result.json()).error.message, /新会话/)
+    }
+    assert.equal(calls, 2)
+  })
+})
+
+test("上限发生在环境通知或摘要末尾时不把它当成用户请求或工具结果", async () => {
   for (const limit of [CALL_LIMIT, TURN_LIMIT]) {
     await withPlugin(async ({ loader }) => {
       const sent = []

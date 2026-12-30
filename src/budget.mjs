@@ -1,14 +1,9 @@
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, historyRanges, recentExchanges, redactRefs, safeFoldCut } from "./continuation.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, historyRanges, isModelItem, isPairedToolCall, recentExchanges, redactRefs, safeFoldCut } from "./continuation.mjs"
 
 const MAX_ARCHIVE_DEPTH = 6
 const TOOL_HEAD = 250
 const TOOL_TAIL = 250
 const MEDIA_TYPES = new Set(["input_image", "input_file", "input_audio", "input_video"])
-const MODEL_TYPES = new Set([
-  "reasoning", "function_call", "custom_tool_call", "local_shell_call",
-  "web_search_call", "file_search_call", "mcp_call", "image_generation_call",
-  "code_interpreter_call", "tool_search_call",
-])
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
 
@@ -26,10 +21,6 @@ function isCheckpoint(item) {
   const first = item.content[0]
   return isObject(first) && first.type === "input_text" && typeof first.text === "string"
     && first.text.startsWith(CHECKPOINT_HEADER) && first.text.endsWith(CHECKPOINT_FOOTER)
-}
-
-function isModel(item) {
-  return isObject(item) && ((item.role === "assistant" && (!item.type || item.type === "message")) || MODEL_TYPES.has(item.type))
 }
 
 function isToolOutput(item) {
@@ -150,7 +141,7 @@ function crossInstructionRanges(input) {
     const item = input[index]
     if (!isObject(item)) continue
     const id = item?.call_id || item?.id
-    const isCall = ["function_call", "custom_tool_call", "local_shell_call", "tool_search_call"].includes(item.type)
+    const isCall = isPairedToolCall(item)
     const isOutput = isToolOutput(item)
     if (isCall && !pending.size) {
       groupStart = index
@@ -430,13 +421,13 @@ function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns) {
     itemTokens[index] = estimateTokens([item])
     const compact = compactTailItem(item)
     compactItemTokens[index] = compact === item ? itemTokens[index] : Math.min(itemTokens[index], estimateTokens([compact]))
-    if (!pending.size && isModel(item) && (index === archiveEnd || !isModel(flat[index - 1]))) {
+    if (!pending.size && isModelItem(item) && (index === archiveEnd || !isModelItem(flat[index - 1]))) {
       runStarts.push(index)
     }
     const id = item?.call_id || item?.id
     if (!id) continue
     if (isToolOutput(item)) pending.delete(id)
-    else if (["function_call", "custom_tool_call", "local_shell_call", "tool_search_call"].includes(item.type)) pending.add(id)
+    else if (isPairedToolCall(item)) pending.add(id)
   }
   for (let index = n - 1; index >= archiveEnd; index--) {
     suffixItems[index] = suffixItems[index + 1] + itemTokens[index]

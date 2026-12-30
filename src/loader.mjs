@@ -5,7 +5,7 @@ import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
-  compactedSummary, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isRealUserMessage, metadataObject,
+  compactedSummary, expandCompactionItems, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
@@ -25,6 +25,7 @@ export const CODEX_UA = "codex_cli_rs/0.178.0"
 const MIN_CODEX_VERSION = [0, 178, 0]
 const WARN_AFTER_REQUESTS = 70
 const HANDOFF_AFTER_REQUESTS = 75
+const TOOL_HANDOFF_DEADLINE = 90
 const MIN_HANDOFF_ASSISTANTS = 15
 const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
@@ -334,12 +335,37 @@ function matchingCompaction(input, summaryHash) {
   return [...input.slice(0, prefix.index).filter(isSessionInstruction), ...input.slice(prefix.index)]
 }
 
+// Start with the task summary and the last complete parallel tool group. The client
+// may append more groups later, so reconstruct only through the recorded output.
+function toolHandoff(input, items, index, options) {
+  const prefix = items.slice(0, index + 1)
+  const safe = []
+  if (!completeToolPairs(prefix, safe)) return null
+  const start = safe.lastIndexOf(true, index)
+  if (start <= 0 || start === index) return null
+  const history = prefix.slice(0, start)
+  if (!history.some(item => isRealUserMessage(item) || compactedSummary(item))) return null
+  const summary = buildCompactionSummary(history, options)
+  const from = input.indexOf(items[start])
+  const end = input.indexOf(items[index]) + 1
+  return {
+    boundary: { index, hash: sessionHash(JSON.stringify(prefix)) },
+    input: [
+      ...input.slice(0, from).filter(isSessionInstruction),
+      ...expandCompactionItems([{ type: "compaction_summary", summary }]),
+      ...stripVaultReferences(input.slice(from, end)),
+      ...input.slice(end),
+    ],
+  }
+}
+
 // Bind the new session to both the summary and the actual request, even for repeated "continue" prompts.
 function prepareHandoff(input, options, previous) {
   // Client instructions may be reinserted between turns, so count only conversation items.
   const items = input.filter(item => !isSessionInstruction(item))
   const index = previous?.index ?? items.length - 1
   const request = items[index]
+  if (isPairedToolOutput(request)) return toolHandoff(input, items, index, options)
   if (!isRealUserMessage(request)) return null
   const history = items.slice(0, index)
   if (!completeToolPairs(history)) return null
@@ -1206,20 +1232,28 @@ export function createLoader({ store, options = {} } = {}) {
 
       let initial
       let reason
+      const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
       if (!session && compactionPrefix(items)) {
-        initial = prepareHandoff(items, redactOptions)
+        initial = newRequest && prepareHandoff(items, redactOptions)
         if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
       } else if (!source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
         const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
         if (pending) reason = "compaction"
         else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
         else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
-        if (reason && session && (previousTurns.userTurns < 2 || previousTurns.assistantTurns < MIN_HANDOFF_ASSISTANTS)) {
+        if (reason && session && !ready) {
           silentFollowup.boundary({
             ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
           })
         } else if (reason) {
           initial = pending ?? prepareHandoff(items, redactOptions)
+        }
+      } else if (!source.guardian && session && isPairedToolOutput(request)) {
+        // Leave room for a second question, but never depend on it to finish a tool loop.
+        const limit = ready ? HANDOFF_AFTER_REQUESTS : TOOL_HANDOFF_DEADLINE
+        if (session.count >= limit) {
+          reason = "tool_limit"
+          initial = prepareHandoff(items, redactOptions)
         }
       }
       let handedOff = Boolean(session && initial)
