@@ -1187,6 +1187,37 @@ test("编排器重写清单时保留任务自定义质量门槛", async (context
   }, { minAssistants: 20, maxAssistants: 60, minToolCalls: 3 })
 })
 
+test("编排器未显式配置任务工具门槛时保留 CLI 配置优先级", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { qualityMode: "lenient", tasksPerRound: 1, maxRounds: 1, minSessionToolCalls: 4 },
+  })
+  let writtenManifest = null
+  let invocationArgs = null
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      spawnTaskRunner: async (invocation) => {
+        invocationArgs = invocation.args
+        writtenManifest = JSON.parse(await readFile(invocation.manifestPath, "utf8"))
+        return writeRunnerState(invocation, {
+          "task-a": (task, inv) => doneRecord(task, inv, {
+            qualityMode: "lenient",
+            remoteQuality: { ok: false, applicable: false, status: "skipped", verdict: null, record: null, reasons: [] },
+          }),
+        })
+      },
+    },
+  })
+  assert.equal(result.state.status, "completed")
+  assert.equal(Object.hasOwn(writtenManifest.tasks[0], "minToolCalls"), false)
+  assert.equal(invocationArgs[invocationArgs.indexOf("--min-session-tool-calls") + 1], "4")
+})
+
 test("活动轮次的质量模式在启动时固定，重载配置只影响后续轮次", async (context) => {
   const fixture = await makeFixture(context, {
     taskIds: ["task-a"],

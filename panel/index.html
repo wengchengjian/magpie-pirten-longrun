@@ -7,30 +7,72 @@
   <script src="_magpie/bridge.js"></script>
   <script src="settings.js" defer></script>
   <style>
-    body { padding: 4px 0; }
-    fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
-    .row { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); }
-    label { display: grid; gap: 4px; min-width: 0; }
-    input, select, textarea { min-width: 0; width: 100%; box-sizing: border-box; }
-    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; resize: vertical; }
-    [hidden] { display: none; }
-    :disabled { opacity: .65; }
-    p { margin: 5px 0 12px; color: var(--magpie-muted); font-size: 12px; }
-    footer { display: flex; gap: 10px; align-items: center; }
-    button { flex: none; }
-    output { overflow-wrap: anywhere; }
+    body {
+      --divider: 1px solid var(--magpie-border, color-mix(in srgb, currentColor 14%, transparent));
+      margin: 0;
+      padding: clamp(12px, 3.5vw, 20px);
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+    fieldset { border: 0; padding: 0; margin: 0; min-width: 0; container-type: inline-size; }
+    section, .fields { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+    section, details .fields { padding-bottom: 18px; }
+    section + section, details, footer { border-top: var(--divider); }
+    section + section, footer { padding-top: 16px; }
+    header, footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+    header { justify-content: space-between; }
+    h2, summary { margin: 0; font-size: 14px; font-weight: 600; }
+    p, header span, summary span, small { margin: 0; color: var(--magpie-muted); font-size: 12px; font-weight: 400; }
+    p { line-height: 1.6; text-wrap: pretty; }
+    summary {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      gap: 12px;
+      align-items: center;
+      padding: 14px 3px 14px 0;
+      cursor: pointer;
+    }
+    summary span { text-align: right; }
+    summary::after {
+      content: "";
+      grid-column: 3;
+      width: 6px;
+      height: 6px;
+      border: solid var(--magpie-muted);
+      border-width: 0 1.5px 1.5px 0;
+      transform: rotate(45deg);
+    }
+    details[open] summary::after { transform: rotate(225deg); }
+    details[open] summary span, [hidden], label:has(> [hidden]),
+    section:has(option[value="local"]:checked) .model-only,
+    section:has(option[value="off"]:checked) .followup-only { display: none; }
+    label { display: grid; gap: 6px; min-width: 0; }
+    .thresholds { display: grid; gap: 12px 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9em), 1fr)); }
+    @container (min-width: 31em) {
+      label:not(.profiles) { grid-template-columns: 7em minmax(0, 1fr); align-items: center; gap: 12px; }
+    }
+    input, select, textarea { min-width: 0; width: 100%; box-sizing: border-box; min-height: 34px; }
+    select { text-overflow: ellipsis; }
+    textarea { font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; }
+    :is(input, select, textarea, button):disabled { opacity: .65; }
+    :focus-visible { outline: 2px solid var(--magpie-accent, Highlight); outline-offset: 2px; }
+    output { min-width: 0; }
   </style>
 </head>
 <body>
   <fieldset disabled>
-    <div class="row">
-      <label>压缩方式
+    <section aria-labelledby="handoffTitle">
+      <header>
+        <h2 id="handoffTitle">交接摘要</h2>
+        <span id="compressionStatus" role="status">自动保存</span>
+      </header>
+      <label>摘要方式
         <select name="compactionMode">
-          <option value="local">本地压缩</option>
-          <option value="model">模型压缩</option>
+          <option value="local">本地交接摘要</option>
+          <option value="model">模型交接摘要</option>
         </select>
       </label>
-      <label>压缩模型
+      <label class="model-only">交接模型
         <select name="compactionModel">
           <option value="openkodo/deepseek-v4.1-flash-1214">OpenKodo · DeepSeek V4.1 Flash 1214</option>
           <option value="openkodo/kimi-k3.2-flash">OpenKodo · Kimi K3.2 Flash</option>
@@ -49,71 +91,82 @@
           <option value="">自定义模型…</option>
         </select>
       </label>
-    </div>
-    <input name="customModel" aria-label="自定义压缩模型" placeholder="供应商 ID/模型 ID" spellcheck="false" hidden disabled required>
-    <div id="routingSettings" hidden>
-      <div class="row">
+      <label class="model-only">自定义模型
+        <input name="customModel" aria-label="自定义交接模型" placeholder="供应商 ID/模型 ID" spellcheck="false" hidden disabled required>
+      </label>
+      <div id="routingSettings" class="fields" hidden>
         <label>路由组 ID
           <input name="routingModel" aria-describedby="routingHint" placeholder="group/summary 或 auto/model" spellcheck="false" disabled>
         </label>
         <label id="routingChoices" hidden>从列表选择
           <select name="routingChoice" disabled></select>
         </label>
+        <p id="routingHint">填写完整 ID，或粘贴 <code>magpie groups</code> 的输出再选择。如果组内包含 Pirten provider，摘要也会发送给该成员。请只选择确认不含 Pirten 的组。</p>
       </div>
-      <p id="routingHint">填写 Magpie 路由页显示的完整 ID，或在 ID 框内粘贴 <code>magpie groups</code> 的输出再选择。成员由 Magpie 路由组决定；如果组内包含 Pirten provider，摘要也会发送给该成员，请只选择确认不含 Pirten 的组。</p>
-    </div>
-    <p><strong id="compressionStatus" role="status">压缩设置自动保存。</strong> 模型压缩会将上下文发给所选模型或路由组成员，调用失败时使用本地压缩。</p>
-    <div class="row">
-      <label>质量守卫 · 空闲追问
+      <p class="model-only">上下文会发送给所选模型或路由组成员。失败时改用本地摘要。</p>
+    </section>
+    <section aria-labelledby="guardTitle">
+      <h2 id="guardTitle">质量守卫</h2>
+      <label>空闲追问
         <select name="silentFollowupMode">
           <option value="off">关闭</option>
           <option value="subagent">仅子代理和 T3 子线程</option>
           <option value="all">所有会话</option>
         </select>
       </label>
-      <label>空闲时间（秒）
-        <input name="silentFollowupIdleMs" type="number" min="0.01" max="600" step="0.001" value="45" required>
-      </label>
-      <label>触发所需的助手消息数
-        <input name="silentFollowupMinAssistants" type="number" min="1" max="98" value="14" required>
-      </label>
-    </div>
-    <p>符合条件的单轮会话空闲后，使用原会话模型自动追问一次，会额外消耗额度。</p>
-    <div class="row">
-      <label>质量补全模型
-        <select name="qualityRepairModel">
-          <option value="pirten-longrun/gpt-6.3-astra">LongRun / GPT-6.3 Astra</option>
-          <option value="pirten-longrun/gpt-6.2-sol">LongRun / GPT-6.2 Sol</option>
-          <option value="pirten/gpt-6.3-astra">Pirten / GPT-6.3 Astra</option>
-          <option value="pirten/gpt-6.2-sol">Pirten / GPT-6.2 Sol</option>
-          <option value="pirten-2/gpt-6.3-astra">Pirten 2 / GPT-6.3 Astra</option>
-          <option value="pirten-2/gpt-6.2-sol">Pirten 2 / GPT-6.2 Sol</option>
-        </select>
-      </label>
-      <label>补全思考强度
-        <select name="qualityRepairEffort">
-          <option value="low">low</option>
-          <option value="medium">medium</option>
-          <option value="high">high</option>
-          <option value="xhigh">xhigh</option>
-          <option value="max">max</option>
-          <option value="persistent">persistent</option>
-        </select>
-      </label>
-    </div>
-    <p>这两项用于单独运行的 quality-repair 脚本。保存后 Magpie 会重新加载插件。</p>
-    <div class="row">
-      <label>多账号严格绑定
-        <select name="strictAccountBinding">
-          <option value="true">开启（推荐：禁止跨 key 传播，多 key 必须绑定 Profile）</option>
-          <option value="false">关闭</option>
-        </select>
-      </label>
-    </div>
-    <label>账号 key ↔ 浏览器 Profile 严格映射（每行一条：<code>末4位=Chrome/Profile N</code>）
-      <textarea name="accountProfiles" rows="4" spellcheck="false" placeholder="d124=Chrome/Default&#10;dfee=Chrome/Profile 2&#10;182b=Chrome/Profile 3&#10;3552=Chrome/Profile 4"></textarea>
-    </label>
-    <p>配置多个 Pirten API key 时，每把 key 必须 1 对 1 映射到已登录 <code>free.pirten.com</code> 的独立浏览器 Profile，否则绝不路由；只填末 4 位（切勿填写完整 sk- 密钥）。可运行 <code>npm run pirten-quality -- --map-accounts</code> 自动生成映射。</p>
+      <div class="thresholds followup-only">
+        <label>空闲时间（秒）
+          <input name="silentFollowupIdleMs" type="number" min="0.01" max="600" step="0.001" value="45" required>
+        </label>
+        <label>最少助手消息数
+          <input name="silentFollowupMinAssistants" type="number" min="1" max="98" value="14" required>
+        </label>
+      </div>
+      <p class="followup-only">符合条件的单轮会话将用原模型追问一次，额外消耗额度。</p>
+    </section>
+    <details>
+      <summary>质量补全<span id="repairSummary"></span></summary>
+      <div class="fields">
+        <label>质量补全模型
+          <select name="qualityRepairModel">
+            <option value="pirten-longrun/gpt-6.3-astra">LongRun / GPT-6.3 Astra</option>
+            <option value="pirten-longrun/gpt-6.2-sol">LongRun / GPT-6.2 Sol</option>
+            <option value="pirten/gpt-6.3-astra">Pirten / GPT-6.3 Astra</option>
+            <option value="pirten/gpt-6.2-sol">Pirten / GPT-6.2 Sol</option>
+            <option value="pirten-2/gpt-6.3-astra">Pirten 2 / GPT-6.3 Astra</option>
+            <option value="pirten-2/gpt-6.2-sol">Pirten 2 / GPT-6.2 Sol</option>
+          </select>
+        </label>
+        <label>思考强度
+          <select name="qualityRepairEffort">
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
+            <option value="persistent">persistent</option>
+          </select>
+        </label>
+        <p>仅用于 <code>quality-repair</code> 脚本。保存后 Magpie 会重新加载插件。</p>
+      </div>
+    </details>
+    <details id="bindingSettings">
+      <summary>多账号绑定<span id="bindingSummary"></span></summary>
+      <div class="fields">
+        <label>严格绑定
+          <select name="strictAccountBinding">
+            <option value="true">开启（推荐）</option>
+            <option value="false">关闭</option>
+          </select>
+        </label>
+        <p>开启后禁止跨 key 传播。使用多个 key 时，每个 key 都要绑定一个已登录 <code>free.pirten.com</code> 的独立浏览器 Profile，否则无法路由。</p>
+        <label class="profiles">
+          <span>账号映射 <small>每行一条，格式为 <code>末4位=Chrome/Profile N</code></small></span>
+          <textarea name="accountProfiles" rows="4" spellcheck="false" placeholder="d124=Chrome/Default&#10;dfee=Chrome/Profile 2&#10;182b=Chrome/Profile 3&#10;3552=Chrome/Profile 4"></textarea>
+        </label>
+        <p>只填 key 末 4 位，切勿填写完整密钥。可运行 <code>npm run pirten-quality -- --map-accounts</code> 自动生成映射。</p>
+      </div>
+    </details>
   </fieldset>
   <footer>
     <button type="button" disabled>保存 LongRun 设置</button>

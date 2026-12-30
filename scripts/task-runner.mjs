@@ -944,7 +944,7 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
       throw new Error(`Task "${id}" minAssistants must be at least ${DEFAULT_GITHUB_MIN_ASSISTANTS}`)
     }
     const baseMaxAssistants = optionalThreshold(rawMaxAssistants, "maxAssistants") ?? DEFAULT_GITHUB_MAX_ASSISTANTS
-    const baseMinToolCalls = optionalThreshold(rawMinToolCalls, "minToolCalls") ?? 1
+    const baseMinToolCalls = optionalThreshold(rawMinToolCalls, "minToolCalls")
     resolveQualityThresholds({
       qualityMode: qualityMode || "strict",
       expectFollowUp: Boolean(followUpPrompt),

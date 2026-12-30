@@ -9,7 +9,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.24` |
+| 当前版本 | `0.1.25` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,15 +17,15 @@
 
 ```text
 分支        t3/quality-boost-no-remote-api
-版本        0.1.24
-本机热修    0.1.23-local.1 已热重载。可见历史 75 轮折叠，当前会话累计 75 次请求后在用户续问时交接，第 80 次起回传工具结果时要求文字收尾。
-本批新增    多轮无人值守编排器、持久状态与门禁恢复、进程守护、paused 活动轮与 resume、远端待核复检、多账号独立网关 Key 隔离与 fail-closed 校验、锁丢失中止与回收目录所有权、空闲仓库与临时副本清理；补充 task-runner 待核重试与账号来源/会话 owner 校验
+版本        0.1.25
+本机热修    尚未安装；待分支 PR 合并后发布。
+本批新增    双质量门 strict/lenient；75 轮可见历史折叠与交接、累计 75 次请求主动交接、第 80 次工具结果文字收尾；合并 main 的压缩摘要 alias 轮换与设置面板布局。
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 14 个 |
-| `tests/` | 19 个 / 480 条（`node --test` 全过） |
+| `tests/` | 19 个 / 490 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 51 条 |
 

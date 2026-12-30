@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.24",
+  "version": "0.1.25",
   "description": "Magpie provider plugin for continuing Pirten Responses conversations past its 100-call, 100-turn, and 250K-context limits.",
   "type": "module",
   "main": "./index.mjs",
@@ -52,7 +52,7 @@
     "maxConcurrency": 4,
     "name": "Magpie Pirten 长程 LongRun",
     "panels": [
-      { "slot": "provider", "title": "LongRun · 上下文压缩与质量守卫", "file": "panel/index.html" }
+      { "slot": "provider", "title": "LongRun 设置", "file": "panel/index.html" }
     ],
     "options": {
       "compactionMode": "local",

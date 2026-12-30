@@ -176,6 +176,7 @@ async function mountSettings(options) {
     })
     fields.push(fields[name])
   }
+  fields.qualityRepairModel.selectedOptions = [{ text: "LongRun / GPT-6.3 Astra" }]
   fields.qualityRepairEffort.querySelector = () => ({})
   fields.routingChoice.replaceChildren = (...items) => { fields.routingChoice.options = items }
   fields.routingChoice.add = option => fields.routingChoice.options.push(option)
@@ -186,7 +187,11 @@ async function mountSettings(options) {
   const button = new EventTarget()
   const output = {}
   const status = {}
+  const repairSummary = {}
+  const bindingSummary = {}
+  const bindingSettings = { open: false }
   const elements = { fieldset: panel, button, output, "#compressionStatus": status,
+    "#repairSummary": repairSummary, "#bindingSummary": bindingSummary, "#bindingSettings": bindingSettings,
     "#routingSettings": { hidden: true }, "#routingChoices": { hidden: true } }
   const document = { querySelector: selector => elements[selector] }
   const waits = []
@@ -205,12 +210,30 @@ async function mountSettings(options) {
     event.clipboardData = { getData: () => text }
     return fields.routingModel.dispatchEvent(event)
   }
-  return { fields, button, panel, output, status, waits, paste, routingChoices: elements["#routingChoices"],
+  return { fields, button, panel, output, status, waits, paste, repairSummary, bindingSummary, bindingSettings,
+    routingChoices: elements["#routingChoices"],
     change: (name, value) => edit(name, value, "change"),
     input: (name, value) => edit(name, value, "input"),
     blur: name => fields[name].dispatchEvent(new Event("blur")),
   }
 }
+
+test("折叠分组显示当前选项，保存无效映射时展开账号设置", async () => {
+  const editor = await mountSettings({ get: async () => ({ strictAccountBinding: false }) })
+  assert.match(editor.repairSummary.textContent, /GPT-6.3 Astra.*low/)
+  assert.match(editor.bindingSummary.textContent, /关闭/)
+  editor.change("qualityRepairEffort", "persistent")
+  assert.match(editor.repairSummary.textContent, /persistent/)
+  editor.fields.qualityRepairModel.selectedOptions = [{ text: "LongRun / GPT-6.2 Sol" }]
+  editor.change("qualityRepairModel", "pirten-longrun/gpt-6.2-sol")
+  assert.match(editor.repairSummary.textContent, /GPT-6.2 Sol.*low/)
+  editor.change("strictAccountBinding", "true")
+  assert.match(editor.bindingSummary.textContent, /开启/)
+  editor.input("accountProfiles", "missing-profile")
+  editor.button.dispatchEvent(new Event("click"))
+  assert.equal(editor.bindingSettings.open, true)
+  assert.match(editor.output.textContent, /映射行格式无效/)
+})
 
 test("路由组列表只提取完整引用，选定后才自动保存，重开和切换本地压缩保留该组", async () => {
   let stored = { maxInputTokens: 150000 }

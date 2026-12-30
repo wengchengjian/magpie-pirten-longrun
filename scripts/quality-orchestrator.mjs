@@ -1160,9 +1160,9 @@ function sanitizedTask(task) {
     effort: task.effort,
     timeoutMs: task.timeoutMs,
     commitChanges: Boolean(task.commitChanges),
-    ...(thresholds.baseMinAssistants !== undefined ? { minAssistants: thresholds.baseMinAssistants } : {}),
-    ...(thresholds.maxAssistants !== undefined ? { maxAssistants: thresholds.maxAssistants } : {}),
-    ...(thresholds.baseMinToolCalls !== undefined ? { minToolCalls: thresholds.baseMinToolCalls } : {}),
+    ...(thresholds.baseMinAssistants != null ? { minAssistants: thresholds.baseMinAssistants } : {}),
+    ...(thresholds.maxAssistants != null ? { maxAssistants: thresholds.maxAssistants } : {}),
+    ...(thresholds.baseMinToolCalls != null ? { minToolCalls: thresholds.baseMinToolCalls } : {}),
   }
 }
 
