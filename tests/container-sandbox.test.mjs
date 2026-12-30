@@ -11,6 +11,7 @@ import {
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
   prepareIsolatedCodexHome,
+  recommendedVmMemoryMb,
   validateIsolationWorkspace,
 } from "../src/container-sandbox.mjs"
 import { enrichBuildStep, rewriteLoopbackProxyForContainer, runSetup } from "../scripts/setup-sandbox.mjs"
@@ -160,6 +161,9 @@ test("setup-sandbox 未获得用户同意与授权时严格中止（0 系统变�
     "podman_machine_start",
     "build_sandbox_image",
   ])
+  assert.equal(recommendedVmMemoryMb(1.5 * 1024 ** 3), 1024)
+  assert.equal(recommendedVmMemoryMb(4 * 1024 ** 3), 2048)
+  assert.equal(recommendedVmMemoryMb(8 * 1024 ** 3), 4096)
 
   // 2. Without consent -> MUST abort with exitCode=2 and 0 executed steps
   const executedNoConsent = []

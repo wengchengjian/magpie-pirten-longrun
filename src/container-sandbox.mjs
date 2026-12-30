@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process"
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { freemem, homedir } from "node:os"
 import { dirname, join, parse, resolve } from "node:path"
 import { resolveProxyEnv } from "./proxy.mjs"
 
@@ -366,6 +366,7 @@ function runQuick(cmd, args, { env = process.env, timeout = 8_000 } = {}) {
 
 export function detectContainerRuntime({
   preferred = "auto",
+  provider = "auto",
   image = DEFAULT_SANDBOX_IMAGE,
   env = process.env,
   platform = process.platform,
@@ -397,8 +398,11 @@ export function detectContainerRuntime({
     : { ok: false, stdout: "" }
   const hypervRunning = /^Running$/i.test(hyperv.stdout)
   const wslDisabled = /^Disabled$/i.test(wsl.stdout)
-  const podmanEnv = platform === "win32" && !env?.CONTAINERS_MACHINE_PROVIDER && hypervRunning && wslDisabled
-    ? { ...env, CONTAINERS_MACHINE_PROVIDER: "hyperv" }
+  const requestedProvider = provider && provider !== "auto"
+    ? provider
+    : (env?.CONTAINERS_MACHINE_PROVIDER || (platform === "win32" && hypervRunning && wslDisabled ? "hyperv" : ""))
+  const podmanEnv = platform === "win32" && requestedProvider
+    ? { ...env, CONTAINERS_MACHINE_PROVIDER: requestedProvider }
     : env
 
   const checkPodman = () => {
@@ -487,10 +491,18 @@ export function detectContainerRuntime({
   }
 }
 
+export function recommendedVmMemoryMb(freeBytes = freemem()) {
+  const freeMb = Math.floor(Number(freeBytes || 0) / (1024 * 1024))
+  if (freeMb >= 6144) return 4096
+  if (freeMb >= 3072) return 2048
+  return 1024
+}
+
 export function buildInstallPlan(status, {
   engine = "auto",
   provider = "auto",
   image = DEFAULT_SANDBOX_IMAGE,
+  vmMemoryMb = null,
   dockerfile = resolve(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "docker", "pirten-sandbox.Dockerfile"),
 } = {}) {
   const chosenEngine = engine !== "auto"
@@ -499,6 +511,7 @@ export function buildInstallPlan(status, {
   const chosenProvider = provider !== "auto"
     ? provider
     : (status.hypervRunning ? "hyperv" : "wsl")
+  const memMb = Number.isSafeInteger(vmMemoryMb) && vmMemoryMb >= 512 ? vmMemoryMb : recommendedVmMemoryMb()
   const steps = []
 
   if (chosenEngine === "podman") {
@@ -512,15 +525,16 @@ export function buildInstallPlan(status, {
       })
     }
     const machines = status.podman?.machines || []
+    const matchingMachines = machines.filter((m) => !m?.VMType || String(m.VMType).toLowerCase() === chosenProvider)
     if (!status.podman?.ready) {
-      if (!machines.length) {
+      if (!matchingMachines.length) {
         steps.push({
           id: "podman_machine_init",
-          title: `Initialize Podman VM (${chosenProvider} backend, 4GB RAM, 2 CPUs)`,
+          title: `Initialize Podman VM (${chosenProvider} backend, ${memMb}MB RAM, 2 CPUs)`,
           requiresAdmin: chosenProvider === "hyperv",
           env: { CONTAINERS_MACHINE_PROVIDER: chosenProvider },
           command: "podman",
-          args: ["machine", "init", "--cpus", "2", "--memory", "4096", "--disk-size", "25"],
+          args: ["machine", "init", "--cpus", "2", "--memory", String(memMb), "--disk-size", "25"],
         })
       }
       steps.push({

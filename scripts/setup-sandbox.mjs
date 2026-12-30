@@ -148,7 +148,7 @@ export async function runSetup(argv = process.argv.slice(2), {
     printHelp(stdout)
     return { exitCode: 0 }
   }
-  const status = detect({ preferred: opts.engine, image: opts.image, env })
+  const status = detect({ preferred: opts.engine, provider: opts.provider, image: opts.image, env })
   const rawPlan = buildInstallPlan(status, {
     engine: opts.engine,
     provider: opts.provider,
@@ -227,7 +227,7 @@ export async function runSetup(argv = process.argv.slice(2), {
     completed.push(step.id)
   }
 
-  const after = detect({ preferred: plan.engine, image: opts.image, env })
+  const after = detect({ preferred: plan.engine, provider: plan.provider, image: opts.image, env })
   if (opts.json) {
     stdout(JSON.stringify({ ok: after.fullyReady, completed, status: after }, null, 2) + "\n")
   } else {
