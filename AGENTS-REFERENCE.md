@@ -150,7 +150,7 @@ GITHUB_TOKEN=$(gh auth token) node scripts/check-actions.mjs
 #   模板自带 scripts/publish-npm.mjs（PUBLISH_AS = magpie-plugin-scaffold）；
 #   派生仓库由 create.mjs 生成自己的 PUBLISH_AS。
 #   release.mjs 会自动检测：有它就用它，没有就退回 npm publish。
-#   CI 的 release.yml 必须配 NPM_TOKEN；没配会显式失败（不是 exit 0 假绿）。
+#   CI 的 release.yml 必须配 NPM_TOKEN；推 v* tag 自动发布 npm，没配会显式失败（不是 exit 0 假绿）。
 npm run publish:npm
 
 # 受控发布：只在 PR 合并后运行；脚本不推 main，只推 tag
