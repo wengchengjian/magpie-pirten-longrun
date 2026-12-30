@@ -999,6 +999,65 @@ test("一条提问连续执行 205 次请求，工具回传主动交接，重启
   }, {}, key)
 })
 
+test("Shell 和补丁工具与函数并行时交接整组，拒绝孤立结果", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(CALL_LIMIT) : Response.json({ output: [] })
+    }
+    const group = [
+      { type: "shell_call", call_id: "s", action: { commands: ["pwd"] } },
+      { type: "apply_patch_call", call_id: "p", operation: { type: "delete_file", path: "example.txt" } },
+      { type: "function_call", call_id: "f", name: "read", arguments: "{}" },
+      { type: "shell_call_output", call_id: "s", output: [] },
+      { type: "apply_patch_call_output", call_id: "p", status: "completed" },
+      { type: "function_call_output", call_id: "f", output: "ok" },
+    ]
+    const task = { role: "user", content: "Check the result" }
+    assert.equal((await send(loader, [task, ...group])).status, 200)
+    assert.deepEqual(sent[1].input.slice(1), group)
+    assert.equal((await send(loader, [task, group[3]], { "x-magpie-session": "unpaired" })).status, 400)
+    assert.equal(sent.length, 2)
+  })
+})
+
+test("工具搜索交接保留嵌套参数结构并移除不透明引用", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ output: [] })
+    }
+    let parameters = { type: "string" }
+    for (let i = 0; i < 4; i++) parameters = { type: "object", properties: { value: parameters } }
+    const tools = [{ type: "function", name: "lookup", parameters }]
+    const input = [
+      { role: "user", content: "Find the lookup tool" },
+      { type: "tool_search_call", call_id: "search", arguments: { query: "lookup" } },
+      { type: "tool_search_output", call_id: "search", tools, encrypted_content: "opaque" },
+    ]
+    assert.equal((await send(loader, input)).status, 200)
+    assert.deepEqual(sent[1].input.at(-1), { type: "tool_search_output", call_id: "search", tools })
+  })
+})
+
+test("自动审批工具回传触限时在独立会话交接一次", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init).prompt_cache_key)
+      return sent.length === 2 ? jsonError(TURN_LIMIT) : Response.json({ output: [] })
+    }
+    const input = heavyHistory(1, 5).slice(0, -1)
+    assert.equal((await send(loader, input)).status, 200)
+    assert.equal((await send(loader, input, { "x-codex-guardian": "reviewer" })).status, 200)
+    assert.equal(new Set(sent).size, 3)
+    assert.equal((await send(loader, input)).status, 200)
+    assert.equal(sent[3], sent[0])
+  })
+})
+
 test("并行工具触限时只重试一次，交接包含原任务和完整结果，后续校验交接指纹", async () => {
   for (const limit of [CALL_LIMIT, TURN_LIMIT]) {
     await withPlugin(async ({ loader }) => {
@@ -1079,10 +1138,13 @@ test("工具回传缺少任务和压缩摘要时触限只返回错误", async ()
       calls++
       return jsonError(CALL_LIMIT)
     }
-    const result = await send(loader, heavyHistory(2, 8).slice(1, -1))
-    assert.equal(result.status, 400)
-    assert.match((await result.json()).error.message, /新会话/)
-    assert.equal(calls, 1)
+    const tools = heavyHistory(2, 8).slice(1, -1)
+    for (const input of [tools, [{ type: "compaction_summary", summary: "" }, ...tools]]) {
+      const result = await send(loader, input)
+      assert.equal(result.status, 400)
+      assert.match((await result.json()).error.message, /新会话/)
+    }
+    assert.equal(calls, 2)
   })
 })
 

@@ -159,6 +159,173 @@ function readyProbe({ account }) {
   }
 }
 
+test("多轮共用并发槽位，慢任务未结束时连续补位，按轮独立汇总", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["slow", "fast", "third", "fourth", "fifth", "sixth", "unused"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 2, maxRounds: 3, concurrency: 3, maxConcurrency: 3 },
+  })
+  const slow = Promise.withResolvers()
+  const timeout = setTimeout(slow.resolve, 2_000)
+  context.after(() => clearTimeout(timeout))
+  const events = []
+  const paths = new Set()
+  const logs = new Set()
+  const homes = new Map()
+  let peak = 0
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir, config: fixture.config, env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: (args) => ({ ...readyProbe(args), concurrency: 2 }),
+      spawnTaskRunner: async (invocation) => {
+        const [id] = invocation.taskIds
+        events.push("start:" + id)
+        homes.set(id, invocation.isolatedCodexHome)
+        logs.add(invocation.logPath)
+        paths.add(invocation.statePath)
+        peak = Math.max(peak, paths.size)
+        if (id === "slow") await slow.promise
+        if (id === "sixth") slow.resolve()
+        const output = await writeRunnerState(invocation, { [id]: doneRecord })
+        paths.delete(invocation.statePath)
+        events.push("end:" + id)
+        return output
+      },
+    },
+  })
+  assert.equal(peak, 2)
+  assert.equal(logs.size, 6)
+  for (const [id, home] of homes) {
+    if (id !== "slow") assert.notEqual(home, homes.get("slow"))
+  }
+  assert.ok(events.indexOf("start:sixth") < events.indexOf("end:slow"), events.join(" "))
+  assert.deepEqual(events.filter((event) => event.startsWith("start:")), [
+    "start:slow", "start:fast", "start:third", "start:fourth", "start:fifth", "start:sixth",
+  ])
+  assert.equal(result.state.summary.tasksDone, 6)
+  assert.deepEqual(result.state.queue.map((task) => task.id), ["unused"])
+  assert.deepEqual(result.state.rounds.map((round) => round.summary.activeDone), [2, 2, 2])
+  for (const round of result.state.rounds) {
+    const saved = JSON.parse(await readFile(join(fixture.campaignDir, round.roundId, "state.json"), "utf8"))
+    assert.deepEqual(Object.keys(saved.tasks).sort(), round.tasks.map((task) => task.id).sort())
+  }
+})
+
+test("空闲账号接手未启动的普通任务，指定账号的任务留在原账号", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["slow", "fast", "movable", "pinned"],
+    config: { tasksPerRound: 4, maxConcurrency: 2 },
+  })
+  fixture.tasks[3].accountId = "a001"
+  await writeJson(fixture.manifestPath, { tasks: fixture.tasks })
+  const slow = Promise.withResolvers()
+  const timeout = setTimeout(slow.resolve, 2_000)
+  context.after(() => clearTimeout(timeout))
+  const order = []
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir, config: fixture.config, env: {},
+    deps: {
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        const [id] = invocation.taskIds
+        order.push(id + "/" + invocation.accountId)
+        if (id === "slow") await slow.promise
+        if (id === "movable") slow.resolve()
+        return writeRunnerState(invocation, { [id]: doneRecord })
+      },
+    },
+  })
+  assert.deepEqual(order, ["slow/a001", "fast/b002", "movable/b002", "pinned/a001"])
+  const round = result.state.rounds[0]
+  const saved = JSON.parse(await readFile(join(fixture.campaignDir, round.roundId, "state.json"), "utf8"))
+  assert.equal(saved.tasks.movable.accountId, "b002")
+  assert.equal(saved.tasks.pinned.accountId, "a001")
+  assert.equal(saved.orchestrator.summary.activeDone, 4)
+})
+
+test("全局并发低于账号数时，空闲额度可交给有指定任务的账号", async (context) => {
+  const fixture = await makeFixture(context, { config: { maxConcurrency: 1 } })
+  fixture.tasks[0].accountId = "a001"
+  fixture.tasks[1].accountId = "b002"
+  await writeJson(fixture.manifestPath, { tasks: fixture.tasks })
+  const order = []
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir, config: fixture.config, env: {},
+    deps: {
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        order.push("start:" + invocation.accountId)
+        const result = await writeRunnerState(invocation, { [invocation.taskIds[0]]: doneRecord })
+        order.push("end:" + invocation.accountId)
+        return result
+      },
+    },
+  })
+  assert.deepEqual(order, ["start:a001", "end:a001", "start:b002", "end:b002"])
+  assert.equal(result.state.summary.tasksDone, 2)
+  assert.equal(result.state.rounds[0].concurrency, 1)
+})
+
+test("跨轮停止等待所有在途任务，恢复时复检待核槽位并跳过已通过任务", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["pending", "passed", "queued"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 3, concurrency: 2, retryBaseMs: 0 },
+  })
+  const order = []
+  const deps = {
+    probeAccount: (args) => ({ ...readyProbe(args), concurrency: 2 }),
+    spawnTaskRunner: async (invocation) => {
+      const [id] = invocation.taskIds
+      order.push(invocation.retryUnresolved ? "retry:" + id : id)
+      if (id === "passed") await writeJson(join(fixture.campaignDir, "stop.request"), { reason: "pause" })
+      if (order.length <= 2) {
+        for (let i = 0; i < 200 && !existsSync(invocation.stopFile); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5))
+        }
+        if (!existsSync(invocation.stopFile)) order.push("missing-stop")
+      }
+      return writeRunnerState(invocation, {
+        [id]: id === "pending" && !invocation.retryUnresolved
+          ? (task, inv) => doneRecord(task, inv, { remoteQuality: { ok: false, applicable: true, status: "pending" } })
+          : doneRecord,
+      })
+    },
+  }
+  const stopped = await runCampaign({ campaignDir: fixture.campaignDir, config: fixture.config, env: {}, deps })
+  assert.equal(stopped.outcome, "stopped")
+  assert.deepEqual(stopped.state.summary.startedTaskIds, ["pending", "passed"])
+  assert.deepEqual(order, ["pending", "passed"])
+  const resumed = await runCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(resumed.outcome, "completed")
+  assert.equal(resumed.state.summary.tasksDone, 3)
+  assert.deepEqual(order, ["pending", "passed", "retry:pending", "queued"])
+})
+
+test("账号探针和 task-runner 实际参数可执行，调度器向每个子进程只派一个任务", async (context) => {
+  const fixture = await makeFixture(context, { accounts: { a001: "Chrome/Profile 1" } })
+  const invocations = []
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir, config: fixture.config, env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: (args) => defaultProbeAccount({
+        ...args,
+        resolveAuth: () => ({ source: "browser:Chrome/Profile 1" }),
+        fetchQuality: async () => ({ summary: { concurrency: 1 } }),
+      }),
+      spawnTaskRunner: async (invocation) => {
+        invocations.push(parseTaskRunnerCli(invocation.args.slice(1)))
+        return writeRunnerState(invocation, { "task-a": doneRecord, "task-b": doneRecord })
+      },
+    },
+  })
+  assert.equal(result.outcome, "completed", result.state.statusReason)
+  assert.equal(invocations.length, 2)
+  assert.ok(invocations.every((options) => options.apply && options.concurrency === 1))
+})
+
 test("多账号按独立 CODEX_HOME、状态目录和单账号 Profile 运行，且清除全局 token 覆盖", async (context) => {
   const fixture = await makeFixture(context)
   const invocations = []
@@ -354,6 +521,53 @@ test("失败任务自动替换并在同轮补位，随后继续下一轮", async
   assert.equal(result.state.rounds[1].summary.activeDone, 1)
 })
 
+test("换库和待核暂停跨轮生效，恢复时复用替换任务的槽位和会话目录", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["slow", "failed", "replacement", "next"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 3, concurrency: 2, maxUnresolvedRetries: 0 },
+  })
+  const slow = Promise.withResolvers()
+  const timeout = setTimeout(slow.resolve, 2_000)
+  context.after(() => clearTimeout(timeout))
+  const calls = []
+  let slowFinished = false
+  const deps = {
+    probeAccount: (args) => ({ ...readyProbe(args), concurrency: 2 }),
+    spawnTaskRunner: async (invocation) => {
+      const [id] = invocation.taskIds
+      calls.push({ id, slowFinished, ...invocation })
+      if (id === "slow") {
+        await slow.promise
+        slowFinished = true
+      }
+      const result = await writeRunnerState(invocation, {
+        slow: doneRecord,
+        failed: (task, inv) => doneRecord(task, inv, { status: "failed", error: "baseline failed" }),
+        replacement: (task, inv) => doneRecord(task, inv, inv.retryUnresolved ? {} : {
+          remoteQuality: { ok: false, applicable: true, status: "pending" },
+        }),
+        next: doneRecord,
+      })
+      if (id === "replacement") slow.resolve()
+      return result
+    },
+  }
+  const paused = await runCampaign({ campaignDir: fixture.campaignDir, config: fixture.config, env: {}, deps })
+  assert.equal(paused.outcome, "paused")
+  assert.deepEqual(calls.map((call) => call.id), ["slow", "failed", "replacement"])
+  assert.equal(calls[2].slowFinished, false)
+  assert.equal(calls[1].roundId, calls[2].roundId)
+  const resumed = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(resumed.outcome, "completed")
+  assert.deepEqual(calls.slice(3).map((call) => call.id), ["replacement", "next"])
+  assert.equal(calls[3].retryUnresolved, true)
+  assert.equal(calls[3].isolatedCodexHome, calls[2].isolatedCodexHome)
+  assert.equal(calls[3].statePath, calls[2].statePath)
+  assert.equal(resumed.state.summary.tasksDone, 3)
+  assert.equal(resumed.state.summary.replacements, 1)
+})
+
 test("全部账号门禁阻塞时持久化等待，凭据恢复后自动继续", async (context) => {
   const fixture = await makeFixture(context, {
     taskIds: ["task-a"],
@@ -537,6 +751,82 @@ test("子进程崩溃后保留活动轮次，重启时从持久状态续跑而�
   assert.equal(calls, 2)
 })
 
+test("单槽位崩溃到达上限后，resume 在原账号重试并保留其他轮的结果", async (context) => {
+  const fixture = await makeFixture(context, {
+    config: { tasksPerRound: 1, maxRounds: 2, maxWorkerCrashes: 1 },
+  })
+  const calls = []
+  const deps = {
+    probeAccount: readyProbe,
+    spawnTaskRunner: async (invocation) => {
+      const [id] = invocation.taskIds
+      calls.push(id + "/" + invocation.accountId)
+      if (calls.length === 1) return { exitCode: 1, error: "crashed" }
+      return writeRunnerState(invocation, { [id]: doneRecord })
+    },
+  }
+  const paused = await runCampaign({ campaignDir: fixture.campaignDir, config: fixture.config, env: {}, deps })
+  assert.equal(paused.outcome, "paused")
+  assert.equal(paused.state.gates.failure.kind, "worker_crash_limit")
+  const resumed = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(resumed.outcome, "completed")
+  assert.deepEqual(calls, ["task-a/a001", "task-b/b002", "task-a/a001"])
+  assert.equal(resumed.state.summary.tasksDone, 2)
+  assert.equal(resumed.state.summary.tasksFailed, 0)
+})
+
+test("达到失败阈值时，即使没有换库额度也会暂停后续轮次", async (context) => {
+  const fixture = await makeFixture(context, {
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 2, pauseAfterFailures: 1, maxReplacementsPerSlot: 0 },
+  })
+  const calls = []
+  const deps = {
+    probeAccount: readyProbe,
+    spawnTaskRunner: async (invocation) => {
+      calls.push(...invocation.taskIds)
+      return writeRunnerState(invocation, {
+        "task-a": (task, inv) => doneRecord(task, inv, { status: "failed", error: "baseline failed" }),
+        "task-b": doneRecord,
+      })
+    },
+  }
+  const paused = await runCampaign({ campaignDir: fixture.campaignDir, config: fixture.config, env: {}, deps })
+  assert.equal(paused.outcome, "paused")
+  assert.deepEqual(calls, ["task-a"])
+  const resumed = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(resumed.outcome, "completed")
+  assert.equal(resumed.state.summary.tasksFailed, 1)
+  assert.deepEqual(calls, ["task-a", "task-b"])
+})
+
+test("生成清单期间停止，保留候选队列且不开新轮或换库", async (context) => {
+  for (const replacing of [false, true]) {
+    const fixture = await makeFixture(context, {
+      accounts: { a001: "Chrome/Profile 1" },
+      config: { source: { type: "github-search" }, tasksPerRound: 1 },
+    })
+    const result = await runCampaign({
+      campaignDir: fixture.campaignDir, config: fixture.config, env: {},
+      deps: {
+        probeAccount: readyProbe,
+        generateTasks: async ({ state }) => {
+          if (replacing && !state.roundSequence) return [fixture.tasks[0]]
+          await writeJson(join(fixture.campaignDir, "stop.request"), { reason: "stop during generation" })
+          return [fixture.tasks[1]]
+        },
+        spawnTaskRunner: (invocation) => writeRunnerState(invocation, {
+          "task-a": (task, inv) => doneRecord(task, inv, { status: "failed", error: "baseline failed" }),
+        }),
+      },
+    })
+    assert.equal(result.outcome, "stopped")
+    assert.equal(result.state.roundSequence, replacing ? 1 : 0)
+    assert.equal(result.state.summary.replacements, 0)
+    assert.deepEqual(result.state.queue.map((task) => task.id), ["task-b"])
+  }
+})
+
 test("停止请求传播到 task-runner，保留已开始/未开始统计并归档 stop.request", async (context) => {
   const fixture = await makeFixture(context, {
     taskIds: ["task-a", "task-b"],
@@ -545,6 +835,7 @@ test("停止请求传播到 task-runner，保留已开始/未开始统计并归�
   })
   const stopPath = join(fixture.campaignDir, "stop.request")
   let stopPropagated = false
+  let liveStatus
   const result = await runCampaign({
     campaignDir: fixture.campaignDir,
     config: fixture.config,
@@ -558,12 +849,14 @@ test("停止请求传播到 task-runner，保留已开始/未开始统计并归�
           await new Promise((resolve) => setTimeout(resolve, 5))
         }
         stopPropagated = existsSync(invocation.stopFile)
+        liveStatus = JSON.parse(await readFile(join(fixture.campaignDir, "progress.json"), "utf8")).status
         return writeRunnerState(invocation, { "task-a": doneRecord })
       },
     },
   })
 
   assert.equal(stopPropagated, true)
+  assert.equal(liveStatus, "stopping")
   assert.equal(result.state.status, "stopped_gracefully")
   assert.equal(result.state.stopReason, "operator stop")
   assert.equal(result.state.stopDecision, "stopped_gracefully")
@@ -581,7 +874,6 @@ test("远端结算账号来源与分配账号不一致时 fail-closed 暂停，�
     config: { tasksPerRound: 1, maxRounds: 1, retryBaseMs: 1_000 },
   })
   let calls = 0
-  let mismatch = true
   const invocations = []
   const deps = {
     now: () => NOW,
@@ -590,7 +882,7 @@ test("远端结算账号来源与分配账号不一致时 fail-closed 暂停，�
       calls++
       invocations.push(invocation)
       return writeRunnerState(invocation, {
-        "task-a": (task, inv) => doneRecord(task, inv, mismatch
+        "task-a": (task, inv) => doneRecord(task, inv, calls <= 2
           ? {
               remoteQuality: {
                 ok: true,
@@ -606,7 +898,9 @@ test("远端结算账号来源与分配账号不一致时 fail-closed 暂停，�
                 reasons: [],
               },
             }
-          : {}),
+          : calls === 3 ? {
+              status: "failed", error: "remote quality check failed: account mismatch", remoteQuality: null,
+            } : {}),
       })
     },
   }
@@ -625,6 +919,9 @@ test("远端结算账号来源与分配账号不一致时 fail-closed 暂停，�
   assert.equal(result.state.summary.tasksDone, 0)
   assert.ok(result.state.activeRound)
   assert.equal(result.state.activeRound.status, "paused_account_mismatch")
+  assert.deepEqual(result.state.activeRound.summary.remoteCounts, { account_mismatch: 1 })
+  assert.equal(result.state.activeRound.summary.pirtenPassed, 0)
+  assert.equal(result.state.activeRound.summary.within5mPassed, 0)
   assert.equal(result.state.activeRound.slots[0].status, "retry_wait")
   const repeated = await runCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
   assert.equal(repeated.state.status, "paused")
@@ -635,14 +932,43 @@ test("远端结算账号来源与分配账号不一致时 fail-closed 暂停，�
   assert.equal(calls, 2)
   assert.equal(invocations[1].retryUnresolved, true)
   assert.ok(invocations[1].args.includes("--retry-unresolved"))
-  mismatch = false
+  const errorOnly = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
+  assert.equal(errorOnly.state.gates.failure.kind, "account_mismatch")
   const fixed = await resumeCampaign({ campaignDir: fixture.campaignDir, env: {}, deps })
   assert.equal(fixed.state.status, "completed")
   assert.equal(fixed.state.rounds.length, 1)
   assert.equal(fixed.state.summary.roundsCompleted, 1)
   assert.equal(fixed.state.summary.tasksDone, 1)
   assert.equal(fixed.state.activeRound, null)
-  assert.equal(calls, 3)
+  assert.equal(calls, 4)
+  assert.equal(invocations[3].retryUnresolved, true)
+  assert.equal(invocations[3].statePath, invocations[0].statePath)
+})
+
+test("同轮账号错配和结算待核同时暂停，resume 一次复检两个原槽位", async (context) => {
+  const fixture = await makeFixture(context, { config: { maxUnresolvedRetries: 0 } })
+  const calls = []
+  const deps = {
+    probeAccount: readyProbe,
+    spawnTaskRunner: async (invocation) => {
+      const [id] = invocation.taskIds
+      calls.push([id, invocation.retryUnresolved])
+      if (invocation.retryUnresolved) return writeRunnerState(invocation, { [id]: doneRecord })
+      return writeRunnerState(invocation, {
+        "task-a": (task, inv) => doneRecord(task, inv, { status: "failed", error: "account mismatch", remoteQuality: null }),
+        "task-b": (task, inv) => doneRecord(task, inv, { remoteQuality: { ok: false, applicable: true, status: "pending" } }),
+      })
+    },
+  }
+  const options = { campaignDir: fixture.campaignDir, env: {}, deps }
+  const stopped = await runCampaign({
+    ...options, config: fixture.config, deps: { ...deps, shouldStop: () => calls.length === 2 },
+  })
+  assert.equal(stopped.outcome, "stopped")
+  assert.equal((await runCampaign(options)).outcome, "paused")
+  const resumed = await resumeCampaign(options)
+  assert.equal(resumed.outcome, "completed")
+  assert.deepEqual(calls.slice(2), [["task-a", true], ["task-b", true]])
 })
 
 test("supervisor 在 worker 异常退出后重启，并在终态停止", async () => {
@@ -840,6 +1166,136 @@ test("task-runner 支持 retry-unresolved 与 expected-account-source 参数和�
   assert.equal(throwingOwner.ok, false)
   assert.equal(throwingOwner.status, "account_mismatch")
   assert.match(throwingOwner.reasons[0], /could not be verified/i)
+})
+
+test("其他账号的 short_trajectory 不触发续审，纠正账号后只复检原会话", async (context) => {
+  const fixture = await makeFixture(context, { taskIds: ["single"] })
+  const stateFile = join(fixture.campaignDir, "state.json")
+  const expectedAccountSource = "browser:Chrome/Profile 1"
+  let executions = 0
+  let corrected = false
+  const remoteQualityInspector = createRemoteQualityInspector({
+    env: {}, expectedAccountSource,
+    resolveSessionProfile: () => ({ profile: "Chrome/Profile 1" }),
+    resolveAuth: () => ({ token: "test", source: expectedAccountSource }),
+    check: async () => corrected
+      ? { ok: true, applicable: true, status: "pass", verdict: "pass", record: { verdict: "pass", accountSource: expectedAccountSource } }
+      : { ok: false, applicable: true, status: "fail",
+          record: { accountSource: "browser:Chrome/Profile 2", reasonCode: "short_trajectory" } },
+  })
+  const run = (options = {}) => runTasks({
+    tasks: fixture.tasks, stateFile, apply: true, retryUnresolved: corrected,
+    expectedAccountSource, remoteQualityInspector, repoLedgerFile: fixture.config.repoLedgerFile,
+    maxQualityContinuations: 1, diffReader: () => "",
+    sessionInspector: async () => ({ ok: true, finishedAt: FINISHED_AT }),
+    execRunner: async () => {
+      executions++
+      return { status: 0, stdout: "session id: 01a2c0d0-3333-7b50-bc49-7a5d9227f820", stderr: "" }
+    },
+    ...options,
+  })
+  assert.equal((await run()).failed, 1)
+  assert.equal(executions, 1)
+  const { tasks } = JSON.parse(await readFile(stateFile, "utf8"))
+  assert.equal(tasks.single.remoteQuality.status, "account_mismatch")
+  corrected = true
+  assert.equal((await run()).done, 1)
+  assert.equal(executions, 1)
+
+  // A stored pass can also be rejected by the orchestrator after the runner exited.
+  const saved = JSON.parse(await readFile(stateFile, "utf8"))
+  saved.tasks.single.remoteQuality.record.accountSource = "browser:Chrome/Profile 2"
+  await writeJson(stateFile, saved)
+  for (const options of [{ remoteQualityInspector: null }, { sessionInspector: null }]) {
+    const skipped = await run(options)
+    assert.match(skipped.skipped[0].reason, /--verify-session/)
+    assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")), saved)
+  }
+  const rechecked = await run()
+  assert.equal(rechecked.done, 1, JSON.stringify(rechecked.skipped))
+  const verified = JSON.parse(await readFile(stateFile, "utf8"))
+  assert.equal(verified.tasks.single.remoteQuality.record.accountSource, expectedAccountSource)
+  assert.equal(executions, 1)
+  assert.equal((await run()).done, 0)
+})
+
+test("同账号慢验收期间的重叠结算先判待核，避免提前通过、换库或续审", async (context) => {
+  const fixture = await makeFixture(context, { taskIds: ["slow", "pass", "fail", "short"] })
+  const verifying = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let executions = 0
+  const run = async (task) => {
+    const stateFile = join(fixture.campaignDir, task.id, "state.json")
+    await runTasks({
+      tasks: [task], stateFile, apply: true, maxQualityContinuations: 1,
+      expectedAccountSource: "browser:Chrome/Profile 1", repoLedgerFile: fixture.config.repoLedgerFile,
+      execRunner: async () => ({ status: 0, stdout: "session id: 01a2c0d0-3333-7b50-bc49-7a5d9227f82" + executions++, stderr: "" }),
+      shellRunner: async () => {
+        verifying.resolve()
+        await release.promise
+        return { status: 0 }
+      },
+      diffReader: () => "",
+      sessionInspector: async () => ({ ok: true, finishedAt: FINISHED_AT }),
+      remoteQualityInspector: async () => {
+        const ok = task.id === "slow" || task.id === "pass"
+        return {
+          ok, applicable: true, status: ok ? "pass" : "fail",
+          record: { recordedAt: FINISHED_AT, reasonCode: task.id === "short" ? "short_trajectory" : "" },
+        }
+      },
+    })
+    return JSON.parse(await readFile(stateFile, "utf8")).tasks[task.id]
+  }
+  const [slow, ...fast] = fixture.tasks
+  const pending = run({ ...slow, verifyCmd: "slow verification" })
+  await verifying.promise
+  const records = []
+  try {
+    for (const task of fast) records.push(await run(task))
+  } finally {
+    release.resolve()
+    records.push(await pending)
+  }
+  assert.deepEqual(records.map((record) => record.remoteQuality.status), Array(4).fill("ambiguous"))
+  assert.ok(records.every((record) => record.status === "done"))
+  assert.equal(executions, 4)
+  const ledger = JSON.parse(await readFile(fixture.config.repoLedgerFile, "utf8"))
+  assert.ok(Object.values(ledger.repos).every((entry) => entry.status === "unresolved"))
+})
+
+test("独立槽位通过共享台账识别同账号结算歧义，待核任务可在原槽位复检", async (context) => {
+  const fixture = await makeFixture(context, { taskIds: ["first", "second", "other"] })
+  const checked = Promise.withResolvers()
+  const checking = new Set()
+  let executions = 0
+  const run = async (task, retryUnresolved = false) => {
+    const stateFile = join(fixture.campaignDir, task.id, "state.json")
+    const result = await runTasks({
+      tasks: [task], stateFile, apply: true, retryUnresolved,
+      expectedAccountSource: task.id === "other" ? "browser:Chrome/Profile 2" : "browser:Chrome/Profile 1",
+      repoLedgerFile: fixture.config.repoLedgerFile,
+      execRunner: async () => ({ status: 0, stdout: "session id: 01a2c0d0-3333-7b50-bc49-7a5d9227f82" + executions++, stderr: "" }),
+      diffReader: () => "",
+      sessionInspector: async () => ({ ok: true, finishedAt: FINISHED_AT }),
+      remoteQualityInspector: async () => {
+        checking.add(task.id)
+        if (checking.size === 3) checked.resolve()
+        await checked.promise
+        return { ok: true, applicable: true, status: "pass", verdict: "pass", record: { recordedAt: FINISHED_AT, verdict: "pass", accountSource: task.id === "other" ? "browser:Chrome/Profile 2" : "browser:Chrome/Profile 1" } }
+      },
+    })
+    assert.equal(result.done, 1, JSON.stringify(result.skipped))
+    return JSON.parse(await readFile(stateFile, "utf8")).tasks[task.id]
+  }
+  const [first, second, other] = await Promise.all(fixture.tasks.map((task) => run(task)))
+  assert.equal(first.remoteQuality.status, "ambiguous")
+  assert.equal(second.remoteQuality.status, "ambiguous")
+  assert.equal(other.remoteQuality.status, "pass")
+  const retried = await run(fixture.tasks[0], true)
+  assert.equal(retried.attempts, 2)
+  assert.equal(retried.remoteQuality.status, "ambiguous")
+  assert.equal(executions, 3)
 })
 
 test("task-runner retry-unresolved 只复检原会话，不重新执行任务", async () => {
@@ -1604,6 +2060,34 @@ test("task-runner 启动前先持久化 inFlight，并在 spawn 后回写 PID", 
   assert.equal(observedPid, process.pid)
 })
 
+test("PID 回写异常时等待已启动的子进程退出，保留其完成结果", async (context) => {
+  const fixture = await makeFixture(context, { taskIds: ["first"] })
+  const progress = join(fixture.campaignDir, "progress.json")
+  let finished = false
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir, config: fixture.config, env: {},
+    deps: {
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => {
+        await rm(progress)
+        await mkdir(progress)
+        try {
+          invocation.onSpawn(process.pid)
+        } finally {
+          await rm(progress, { recursive: true })
+        }
+        const output = await writeRunnerState(invocation, { first: doneRecord })
+        finished = true
+        return output
+      },
+    },
+  })
+  assert.equal(finished, true)
+  assert.equal(result.state.summary.workerCrashes, 0)
+  assert.equal(result.state.summary.tasksDone, 1)
+  assert.ok(result.state.events.some((event) => event.type === "worker_pid_save_failed"))
+})
+
 test("停止请求保留前几轮的累计统计，只追加本轮 started/notStarted 信息", async (context) => {
   const fixture = await makeFixture(context, {
     taskIds: ["task-a", "task-b"],
@@ -1708,6 +2192,7 @@ test("远端待核达到上限后转为明确 paused，不再永久等待", asyn
   assert.equal(calls, 2)
   assert.equal(result.state.status, "paused")
   assert.equal(result.state.gates.failure.kind, "remote_quality_unresolved")
+  assert.equal(result.state.summary.workerCrashes, 0)
 })
 
 test("paused 轮保留为活动轮，resume 清除门禁后继续同一轮并正确计入完成统计", async (context) => {

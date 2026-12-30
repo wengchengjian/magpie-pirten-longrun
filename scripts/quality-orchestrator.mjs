@@ -68,8 +68,10 @@ import {
   qualityGatePassed,
   normalizeQualityMode,
   normalizeQualityTier,
+  isAccountMismatch,
   normalizeRepoIdentity,
   parseManifest,
+  renderMarkdownReport,
 } from "./task-runner.mjs"
 import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
 import { run as runQualityRepairCli } from "./quality-repair.mjs"
@@ -886,6 +888,7 @@ function createCampaignState({ campaignDir, config, accounts, now }) {
       failure: null,
     },
     activeRound: null,
+    overlappingRounds: [],
     rounds: [],
     recoveryRounds: [],
     recoveredSessions: {},
@@ -903,30 +906,10 @@ function createCampaignState({ campaignDir, config, accounts, now }) {
 }
 
 function rebalanceAccountConcurrency(state, config) {
-  const ready = Object.values(state.accounts || {}).filter((account) => !account.gate)
-  const wants = new Map(ready.map((account) => {
-    const demand = Math.max(1, Number(account.demandConcurrency) || 1)
-    return [account.id, demand]
-  }))
-  const allocated = new Map(ready.map((account) => [account.id, 0]))
-  let budget = Math.max(1, Number(config.maxConcurrency) || MAX_CONCURRENCY)
-  let progressed = true
-  while (budget > 0 && progressed) {
-    progressed = false
-    for (const account of ready) {
-      if (budget <= 0) break
-      if ((allocated.get(account.id) || 0) >= (wants.get(account.id) || 0)) continue
-      allocated.set(account.id, (allocated.get(account.id) || 0) + 1)
-      budget--
-      progressed = true
-    }
-  }
-  for (const account of Object.values(state.accounts || {})) {
-    if (account.gate) {
-      account.maxConcurrency = 0
-    } else {
-      account.maxConcurrency = allocated.get(account.id) || 0
-    }
+  // The campaign cap applies to live workers. Reserving it per account can
+  // strand pinned work when there are fewer slots than accounts.
+  for (const account of Object.values(state.accounts)) {
+    account.maxConcurrency = account.gate ? 0 : Math.min(account.demandConcurrency, config.concurrency)
   }
 }
 
@@ -1071,6 +1054,10 @@ export function formatHumanProgressLine(snapshot) {
   return `[quality-orchestrator] status=${snapshot.status} rounds=${snapshot.roundsCompleted} queue=${snapshot.queueRemaining}${livePart}${tierPart}${recPart}${prPart}${reasonPart}`
 }
 
+function activeRounds(state) {
+  return state.activeRound ? [state.activeRound, ...(state.overlappingRounds || [])] : []
+}
+
 function progressSnapshot(state, { nowMs = Date.now(), stallWarnMs = DEFAULT_STALL_WARN_MS } = {}) {
   const blockedAccounts = Object.values(state.accounts)
     .filter((account) => account.gate)
@@ -1087,6 +1074,11 @@ function progressSnapshot(state, { nowMs = Date.now(), stallWarnMs = DEFAULT_STA
     activeRound: state.activeRound?.roundId || null,
     activeRoundStatus: state.activeRound?.status || null,
     liveRound: liveActiveRoundProgress(state.activeRound, { nowMs, stallWarnMs }),
+    activeRounds: activeRounds(state).map((round) => ({
+      roundId: round.roundId,
+      status: round.status,
+      inFlightTaskIds: Object.values(round.inFlight || {}).flatMap((worker) => worker.taskIds || []),
+    })),
     roundsCompleted: state.rounds.length,
     recoveryRoundsCompleted: (state.recoveryRounds || []).length,
     queueRemaining: state.queue.length,
@@ -1147,8 +1139,8 @@ function allUsedRepoKeys(state, config) {
   for (const round of state.rounds || []) {
     for (const task of round.tasks || []) keys.add(task.repoKey || taskRepoKey(task))
   }
-  if (state.activeRound) {
-    for (const task of state.activeRound.tasks || []) keys.add(task.repoKey || taskRepoKey(task))
+  for (const round of activeRounds(state)) {
+    for (const task of round.tasks || []) keys.add(task.repoKey || taskRepoKey(task))
   }
   return keys
 }
@@ -1268,10 +1260,11 @@ export function cleanupIdleRepos({ state, config = state?.config, now = Date.now
     protectedKeys.add(task.repoKey || taskRepoKey(task))
   }
   for (const task of state.queue || []) protectTask(task)
-  const roundsForCleanup = [...(state.rounds || []), ...(state.activeRound ? [state.activeRound] : [])]
+  const active = activeRounds(state)
+  const roundsForCleanup = [...(state.rounds || []), ...active]
   for (const round of roundsForCleanup) {
     const roundStatus = String(round.status || "")
-    const unsettled = round === state.activeRound
+    const unsettled = active.includes(round)
       || roundStatus.startsWith("paused_")
       || roundStatus === "stopped_gracefully"
       || (round.slots || []).some((slot) => slot.status !== "done" && slot.status !== "failed")
@@ -1570,7 +1563,6 @@ function ensureRoundAccount(state, round, accountId) {
     manifestPath: join(shardDir, "tasks.json"),
     statePath: join(shardDir, "state.json"),
     reportPath: join(shardDir, "report.md"),
-    logPath: join(shardDir, "task-runner.log"),
   }
   round.accounts[accountId] = entry
   mkdirSync(shardDir, { recursive: true })
@@ -1714,6 +1706,11 @@ function readAccountStates(round) {
     try {
       const state = readJsonIfExists(entry.statePath)
       out[accountId] = isObject(state) ? state : { version: 1, tasks: {} }
+      for (const record of Object.values(out[accountId].tasks || {})) {
+        if (isAccountMismatch(record, entry.expectedAccountSource)) {
+          record.remoteQuality = { ...record.remoteQuality, applicable: true, ok: false, status: "account_mismatch", verdict: null }
+        }
+      }
     } catch {
       out[accountId] = { version: 1, tasks: {} }
     }
@@ -1805,7 +1802,6 @@ function writeRoundArtifacts(state, round, accountStates, summary, { final = fal
       manifestPath: entry.manifestPath,
       statePath: entry.statePath,
       reportPath: entry.reportPath,
-      logPath: entry.logPath,
       isolatedCodexHome: entry.isolatedCodexHome,
     }])),
     slots: round.slots,
@@ -1826,9 +1822,15 @@ function writeRoundArtifacts(state, round, accountStates, summary, { final = fal
   }
   writeJsonAtomic(join(round.dir, "round.json"), persistedRound)
   writeRoundManifests(state, round)
-  if (final) {
+  if (report) {
     const tasks = {}
     for (const [accountId, accountState] of Object.entries(accountStates)) {
+      const entry = round.accounts[accountId]
+      writeFileSync(entry.reportPath, renderMarkdownReport({
+        manifestPath: entry.manifestPath, state: accountState,
+        tasks: round.tasks.filter((task) => round.taskOwners[task.id] === accountId),
+        startedAt: round.startedAt, finishedAt: round.finishedAt || round.pausedAt,
+      }), "utf8")
       for (const [taskId, record] of Object.entries(accountState.tasks || {})) {
         tasks[taskId] = {
           ...record,
@@ -1886,15 +1888,6 @@ function remoteAccountSource(record) {
   return record?.remoteQuality?.record?.accountSource || ""
 }
 
-function isAccountMismatch(record, expectedAccountSource) {
-  if (!expectedAccountSource) return false
-  const remote = record?.remoteQuality
-  if (remote?.status === "account_mismatch") return true
-  if (!remote?.ok || remote.applicable === false) return false
-  const actual = remoteAccountSource(record)
-  return actual !== expectedAccountSource
-}
-
 function isUnresolvedRecord(record, config = {}, task = {}) {
   if (config.qualityMode === "lenient") return false
   const remote = record?.remoteQuality
@@ -1907,10 +1900,6 @@ function isUnresolvedRecord(record, config = {}, task = {}) {
 
 function failureClassification(record, config = {}) {
   const error = String(record?.error || "")
-  const remoteStatus = record?.remoteQuality?.status || ""
-  if (remoteStatus === "account_mismatch" || /account.*(?:mismatch|does not match expected)/i.test(error)) {
-    return { kind: "account_mismatch" }
-  }
   if (/safety policy|安全策略|请求存在安全风险|该会话已被安全策略屏蔽/i.test(error)) {
     return { kind: "task_failure" }
   }
@@ -2113,7 +2102,7 @@ async function refreshAccountGates({ state, config, env, deps, now }) {
   })
   const probed = await Promise.all(dueAccounts.map(async (account) => {
     try {
-      const result = await probe({ account, config, env, now: nowMs })
+      const result = await probe({ account, config, env, now })
       return { account, result }
     } catch (error) {
       return { account, result: accountProbeError(sanitizeLogMessage(error)) }
@@ -2144,7 +2133,7 @@ async function refreshAccountGates({ state, config, env, deps, now }) {
       }
     } else {
       const gateInfo = result?.gate || { kind: "account_probe", message: "account probe failed" }
-      const attempts = (gate?.attempts || 0) + 1
+      const attempts = (account.gate?.attempts || 0) + 1
       const retryAtMs = parseRetryAt(gateInfo.retryAt, nowMs + computeBackoff(config, attempts))
       account.gate = makeGate(gateInfo.kind || "account_probe", gateInfo.message || "account unavailable", {
         nowMs,
@@ -2169,7 +2158,7 @@ function readyAccounts(state) {
   return Object.values(state.accounts).filter((account) => !account.gate && account.maxConcurrency > 0)
 }
 
-function earliestWakeAt(state, config, nowMs) {
+function earliestWakeAt(state, config, nowMs, running = false) {
   const times = []
   for (const account of Object.values(state.accounts)) {
     if (account.gate) times.push(gateRetryMs(account.gate))
@@ -2177,14 +2166,14 @@ function earliestWakeAt(state, config, nowMs) {
   for (const gate of Object.values(state.gates)) {
     if (gate && typeof gate === "object" && gate.retryAt) times.push(gateRetryMs(gate))
   }
-  if (state.activeRound) {
-    for (const slot of state.activeRound.slots || []) {
+  for (const round of activeRounds(state)) {
+    for (const slot of round.slots || []) {
       if (slot.retry?.nextAt) times.push(parseRetryAt(slot.retry.nextAt, 0))
       else if (slot.retry?.retryAt) times.push(parseRetryAt(slot.retry.retryAt, 0))
     }
   }
   const future = times.filter((item) => Number.isFinite(item) && item > nowMs)
-  if (!future.length) return nowMs + computeBackoff(config, 1)
+  if (!future.length) return running ? Infinity : nowMs + computeBackoff(config, 1)
   return Math.min(...future)
 }
 
@@ -2426,14 +2415,14 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
   return { tasks: parsed, exhausted: false }
 }
 
-async function prepareRound({ state, config, env, deps, now }) {
+async function prepareRound({ state, config, env, deps, now, shouldStop }) {
   const ready = readyAccounts(state)
   if (!ready.length) return { kind: "waiting" }
   if (state.gates.source && gateRetryMs(state.gates.source) > now()) return { kind: "waiting" }
-  const totalConcurrency = ready.reduce((sum, account) => sum + (Number(account.maxConcurrency) || 1), 0)
+  const totalConcurrency = Math.min(config.maxConcurrency, ready.reduce((sum, account) => sum + (Number(account.maxConcurrency) || 1), 0))
   // Cold-start TTFA optimization: when auto-sizing a GitHub search round with background prefetching
   // enabled and an empty queue, prepare 1x concurrency for the first wave so agents launch twice as fast
-  // while runAccountBatches prefetches the next wave in parallel.
+  // while the streaming scheduler opens the next wave in parallel.
   const coldStartSingleWave = config.tasksPerRound === 0
     && config.source.type === "github-search"
     && config.prefetchNextRound !== false
@@ -2450,7 +2439,7 @@ async function prepareRound({ state, config, env, deps, now }) {
       limit: Math.max(1, desired - state.queue.length),
       now,
     })
-    if (state.gates.source) return { kind: "waiting" }
+    if (shouldStop() || state.gates.source) return { kind: "waiting" }
   }
   const selected = consumeQueueTasks(state, config, ready, desired, now)
   if (!selected.length) {
@@ -2493,6 +2482,7 @@ async function prepareRound({ state, config, env, deps, now }) {
   }
   const round = {
     version: 1,
+    sequence: roundSequence,
     roundId,
     qualityMode: config.qualityMode,
     dir: roundDir,
@@ -2523,7 +2513,6 @@ async function prepareRound({ state, config, env, deps, now }) {
   for (const account of ready) {
     if (loads[account.id]) ensureRoundAccount(state, round, account.id)
   }
-  writeRoundManifests(state, round)
   writeRoundArtifacts(state, round, readAccountStates(round), roundSummary(round, {}))
   addEvent(state, "round_started", now, { roundId, tasks: round.manifestTaskCount })
   return { kind: "round", round }
@@ -2532,29 +2521,38 @@ async function prepareRound({ state, config, env, deps, now }) {
 function buildAccountInvocation({
   state,
   round,
-  accountId,
-  taskIds,
+  slot,
   retryFailed,
   retryUnresolved,
   env,
   onSpawn,
 }) {
   const config = configForRound(state.config, round)
+  const { accountId, currentTaskId: taskId } = slot
   const account = state.accounts[accountId]
   const entry = ensureRoundAccount(state, round, accountId)
-  const tasks = round.tasks.filter((task) => round.taskOwners[task.id] === accountId)
-  writeJsonAtomic(entry.manifestPath, manifestForTasks(config, tasks))
+  const recovery = Boolean(round.isRecoveryRound)
+  // task-runner holds its state lock until settlement. Each slot needs its own writer.
+  const slotDir = join(dirname(entry.statePath), "slots", recovery ? `recovery-${slot.slotId}` : String(slot.slotId))
+  // Each runner prepares its own sandbox config. Retries must find the same session.
+  const isolatedCodexHome = recovery
+    ? entry.isolatedCodexHome
+    : join(entry.isolatedCodexHome, "r" + round.sequence, String(slot.slotId))
+  const statePath = recovery ? entry.statePath : join(slotDir, "state.json")
+  const reportPath = join(slotDir, "report.md")
+  const manifestPath = recovery ? entry.manifestPath : join(slotDir, "tasks.json")
+  if (!recovery) writeJsonAtomic(manifestPath, manifestForTasks(config, [round.tasks.find((task) => task.id === taskId)]))
   const args = [
     TASK_RUNNER_PATH,
-    "--tasks", entry.manifestPath,
-    "--state", entry.statePath,
-    "--report", entry.reportPath,
+    "--apply",
+    "--tasks", manifestPath,
+    "--state", statePath,
+    "--report", reportPath,
     "--repo-ledger", config.repoLedgerFile,
     ...(config.repoCatalogFile ? ["--repo-catalog", config.repoCatalogFile] : []),
     "--isolation", config.isolation,
-    "--codex-home", entry.isolatedCodexHome,
-    "--concurrency", String(Math.max(1, Math.min(entry.concurrency, taskIds.length))),
-    "--only", taskIds.join(","),
+    "--codex-home", isolatedCodexHome,
+    "--concurrency", "1",
     "--stop-file", round.stopFile,
     "--timeout-ms", String(config.timeoutMs),
     "--github-quality-time-budget-ms", String(config.qualityTimeBudgetMs),
@@ -2597,19 +2595,20 @@ function buildAccountInvocation({
   }
   if (retryFailed) args.push("--retry-failed")
   if (retryUnresolved) args.push("--retry-unresolved")
+  if (recovery) args.push("--only", taskId)
   if (config.sandbox) args.push("--sandbox", config.sandbox)
   return {
     accountId,
     account,
     roundId: round.roundId,
-    taskIds,
+    taskIds: [taskId],
     retryFailed,
     retryUnresolved,
-    manifestPath: entry.manifestPath,
-    statePath: entry.statePath,
-    reportPath: entry.reportPath,
-    logPath: entry.logPath,
-    isolatedCodexHome: entry.isolatedCodexHome,
+    manifestPath,
+    statePath,
+    reportPath,
+    logPath: join(slotDir, "task-runner.log"),
+    isolatedCodexHome,
     expectedAccountSource: entry.expectedAccountSource,
     stopFile: round.stopFile,
     args,
@@ -2682,32 +2681,22 @@ function writeRoundStopFile(round, request) {
   })
 }
 
-function startStopWatcher({ campaignDir, round, config, env, deps, signal = null }) {
-  let stopTimer = null
-  let triggered = false
+function startStopWatcher({ state, env, deps, lock, onStop }) {
+  let request = null
   const check = () => {
-    const request = readStopRequest(campaignDir, env)
-    if (request || signal?.aborted || deps.shouldStop?.()) {
-      const info = request || {
-        reason: signal?.aborted
-          ? (signal.reason?.message || "campaign lock lost")
-          : "stop requested by coordinator",
-        requestedAt: new Date().toISOString(),
-      }
-      writeRoundStopFile(round, info)
-      triggered = true
+    if (request) return request
+    request = readStopRequest(state.campaignDir, env)
+    if (!request && (lock?.signal.aborted || deps.shouldStop?.())) {
+      request = { reason: lock?.signal.reason?.message || "stop requested by coordinator", requestedAt: null }
     }
+    if (request) {
+      for (const round of activeRounds(state)) writeRoundStopFile(round, request)
+      onStop()
+    }
+    return request
   }
-  check()
-  stopTimer = setInterval(check, Math.max(5, config.stopPollMs))
-  return {
-    check,
-    stop() {
-      if (stopTimer) clearInterval(stopTimer)
-      stopTimer = null
-    },
-    get triggered() { return triggered },
-  }
+  const timer = setInterval(check, state.config.stopPollMs)
+  return { check, stop: () => clearInterval(timer) }
 }
 
 function markWorkerCrash({ state, round, accountId, taskIds, reason, now, accountStates = null }) {
@@ -2729,16 +2718,15 @@ function markWorkerCrash({ state, round, accountId, taskIds, reason, now, accoun
   account.maxConcurrency = 0
   for (const slot of activeSlots) {
     slot.retries.worker = (slot.retries.worker || 0) + 1
+    slot.status = "retry_wait"
+    slot.retry = { kind: "worker", nextAt: account.gate.retryAt }
     if (config.maxWorkerCrashes > 0 && slot.retries.worker >= config.maxWorkerCrashes) {
-      slotTerminalFailed(slot, `worker crash limit reached: ${reason}`)
       round.failurePause = true
       round.failurePauseKind = "worker_crash_limit"
       round.failurePauseReason = `worker crash limit reached for task ${slot.currentTaskId}`
       continue
     }
     needsRetry = true
-    slot.status = "retry_wait"
-    slot.retry = { kind: "worker", nextAt: account.gate.retryAt }
   }
   if (!needsRetry) {
     account.gate = makeGate("worker_crash_limit", round.failurePauseReason || reason, {
@@ -2750,171 +2738,63 @@ function markWorkerCrash({ state, round, accountId, taskIds, reason, now, accoun
   return needsRetry
 }
 
-async function runAccountBatches({ state, round, batches, env, deps, now, lock = null }) {
-  if (!batches.length) return []
-  const runner = deps.spawnTaskRunner || spawnTaskRunnerProcess
-  const signal = lock?.signal || null
-  const watcher = startStopWatcher({ campaignDir: state.campaignDir, round, config: state.config, env, deps, signal })
-  const prepared = batches.map((batch) => {
-    const accountState = readJsonIfExists(round.accounts[batch.accountId].statePath)
-    const before = {}
-    for (const taskId of batch.taskIds) {
-      before[taskId] = JSON.stringify(accountState?.tasks?.[taskId] ?? null)
-    }
-    const invocation = buildAccountInvocation({
-      state,
-      round,
-      accountId: batch.accountId,
-      taskIds: batch.taskIds,
-      retryFailed: batch.retryFailed,
-      retryUnresolved: batch.retryUnresolved,
-      env,
-      onSpawn: (pid) => {
-        const info = round.inFlight[batch.accountId]
-        if (info && info.pid !== pid) {
-          info.pid = pid
-          saveCampaignState(state.campaignDir, state, { now })
-        }
-      },
-    })
-    round.inFlight[batch.accountId] = {
-      startedAt: new Date(now()).toISOString(),
-      taskIds: batch.taskIds,
-      pid: null,
-      token: randomUUID(),
-    }
-    return { batch, invocation, before }
+function startWorker({ state, round, slot, env, deps, now, lock, retryFailed = false, retryUnresolved = false }) {
+  const { accountId, currentTaskId: taskId } = slot
+  const key = round.inFlight[accountId] ? accountId + ":" + slot.slotId : accountId
+  const invocation = buildAccountInvocation({
+    state, round, slot, env, retryFailed, retryUnresolved,
+    onSpawn(pid) {
+      info.pid = pid
+      try {
+        assertLockHeld(lock)
+        saveCampaignState(state.campaignDir, state, { now })
+      } catch (error) {
+        // The process is already live. Keep it in the pool until it exits.
+        addEvent(state, "worker_pid_save_failed", now, { accountId, taskId, pid, message: sanitizeLogMessage(error) })
+      }
+    },
   })
+  const info = {
+    accountId, taskIds: [taskId], statePath: invocation.statePath,
+    startedAt: nowIso(now), pid: null,
+  }
+  round.inFlight[key] = info
+  slot.status = "running"
+  slot.retry = null
   saveCampaignState(state.campaignDir, state, { now })
-  // Pipeline optimization: prefetch the next wave of GitHub repositories in parallel
-  // while the current batch of Codex workers executes, eliminating inter-round clone stalls.
-  let prefetchPromise = null
-  const activeConfig = configForRound(state.config, round)
-  const shouldPrefetch = activeConfig.source.type === "github-search"
-    && activeConfig.prefetchNextRound !== false
-    && !state.source.exhausted
-    && !state.gates.source
-    && (activeConfig.maxRounds === 0 || state.rounds.length + 1 < activeConfig.maxRounds)
-  if (shouldPrefetch) {
-    const targetNextWave = activeConfig.tasksPerRound > 0
-      ? activeConfig.tasksPerRound
-      : Math.max(1, 2 * Math.max(1, Number(round.concurrency) || 1))
-    const deficit = targetNextWave - (state.queue?.length || 0)
-    if (deficit > 0) {
-      let effectiveLimit = deficit
-      if (activeConfig.source.limit !== null && activeConfig.source.limit !== undefined) {
-        const remaining = Number(activeConfig.source.limit) - (Number(state.source.generatedCount) || 0)
-        effectiveLimit = Math.min(effectiveLimit, Math.max(0, remaining))
-      }
-      if (effectiveLimit > 0) {
-        const generator = deps.generateTasks || ((args) => defaultGenerateTasks(args))
-        prefetchPromise = Promise.resolve()
-          .then(() => generator({ limit: effectiveLimit, config: activeConfig, state, env, deps }))
-          .catch(() => null)
-      }
-    }
-  }
-  const results = await Promise.all(prepared.map(async (item) => {
-    let result
+  const run = async () => {
     try {
-      result = await runner(item.invocation)
+      return await (deps.spawnTaskRunner || spawnTaskRunnerProcess)(invocation)
     } catch (error) {
-      result = { exitCode: -1, signal: null, error: sanitizeLogMessage(error) }
-    }
-    delete round.inFlight[item.batch.accountId]
-    return { ...item, result }
-  }))
-  if (prefetchPromise) {
-    const prefetched = await prefetchPromise
-    if (prefetched && !signal?.aborted && !readStopRequest(state.campaignDir, env)) {
-      const tasks = Array.isArray(prefetched)
-        ? prefetched
-        : Array.isArray(prefetched?.tasks) ? prefetched.tasks : []
-      if (prefetched?.exhausted) state.source.exhausted = true
-      if (tasks.length) {
-        try {
-          validateAccountReferences(tasks, state.accounts)
-          const knownKeys = allUsedRepoKeys(state, activeConfig)
-          for (const queued of state.queue || []) knownKeys.add(taskRepoKey(queued))
-          const freshTasks = []
-          for (const task of tasks) {
-            const key = taskRepoKey(task)
-            if (knownKeys.has(key)) continue
-            knownKeys.add(key)
-            freshTasks.push({ ...task })
-          }
-          if (freshTasks.length) {
-            state.queue.push(...freshTasks)
-            registerManagedRepos(state, freshTasks, now)
-            state.source.generatedCount += freshTasks.length
-            if (activeConfig.source.limit !== null && activeConfig.source.limit !== undefined &&
-                state.source.generatedCount >= Number(activeConfig.source.limit)) {
-              state.source.exhausted = true
-            }
-            addEvent(state, "tasks_prefetched", now, { count: freshTasks.length })
-          }
-        } catch {}
-      }
+      return { exitCode: -1, error: sanitizeLogMessage(error) }
     }
   }
-  watcher.stop()
-  if (signal?.aborted) {
-    saveCampaignState(state.campaignDir, state, { now })
-    return results
-  }
-  const stopNow = readStopRequest(state.campaignDir, env)
-  if (stopNow) {
-    saveCampaignState(state.campaignDir, state, { now })
-    return results
-  }
-  for (const item of results) {
-    const accountState = readJsonIfExists(round.accounts[item.batch.accountId].statePath)
-    let progressed = false
-    for (const taskId of item.batch.taskIds) {
-      const current = JSON.stringify(accountState?.tasks?.[taskId] ?? null)
-      if (current !== item.before[taskId] || (current !== "null" && item.before[taskId] === "null")) {
-        progressed = true
-        break
-      }
-    }
-    const processFailed = item.result?.exitCode !== 0 && item.result?.exitCode !== 1
-    if (!progressed || processFailed || item.result?.error) {
-      markWorkerCrash({
-        state,
-        round,
-        accountId: item.batch.accountId,
-        taskIds: item.batch.taskIds,
-        reason: item.result?.error || `task-runner exited ${item.result?.exitCode} without persisting task state`,
-        now,
-        accountStates: { [item.batch.accountId]: accountState },
-      })
-      continue
-    }
-    const missingIds = item.batch.taskIds.filter((taskId) => !accountState?.tasks?.[taskId])
-    if (missingIds.length) {
-      markWorkerCrash({
-        state,
-        round,
-        accountId: item.batch.accountId,
-        taskIds: missingIds,
-        reason: `task-runner did not persist task state for ${missingIds.join(",")}`,
-        now,
-        accountStates: { [item.batch.accountId]: accountState },
-      })
-    }
-  }
-  return results
+  return { info, promise: run() }
 }
 
-function addBatch(batches, accountId, taskId, { retryFailed = false, retryUnresolved = false } = {}) {
-  let batch = batches.find((item) => item.accountId === accountId)
-  if (!batch) {
-    batch = { accountId, taskIds: [], retryFailed: false, retryUnresolved: false }
-    batches.push(batch)
+function finishWorker({ state, round, key, info, result, stopping, now }) {
+  const { accountId = key, taskIds } = info
+  const entry = round.accounts[accountId]
+  const accountState = readJsonIfExists(entry.statePath) || { version: 1, tasks: {} }
+  const workerState = readJsonIfExists(info.statePath || entry.statePath)
+  const incomplete = []
+  for (const id of taskIds) {
+    const record = workerState?.tasks?.[id]
+    const previous = accountState.tasks[id]
+    if (record) accountState.tasks[id] = record
+    const stale = result?.exitCode !== 0 && result && previous && previous.attempts === record?.attempts
+    if (!record || !["done", "failed"].includes(record.status) || stale) incomplete.push(id)
   }
-  if (!batch.taskIds.includes(taskId)) batch.taskIds.push(taskId)
-  if (retryFailed) batch.retryFailed = true
-  if (retryUnresolved) batch.retryUnresolved = true
+  writeJsonAtomic(entry.statePath, accountState)
+  delete round.inFlight[key]
+  if (!stopping && incomplete.length) {
+    markWorkerCrash({
+      state, round, accountId, taskIds: incomplete, now,
+      reason: result?.error || (result
+        ? `task-runner exited ${result.exitCode} without persisting task state`
+        : "orchestrator recovered an interrupted task-runner"),
+    })
+  }
 }
 
 function effectivePauseThreshold(round, config) {
@@ -2931,7 +2811,7 @@ function isPreCodexBaselineFailure(record) {
     || /verifyCmd baseline failed/i.test(String(record.error || ""))
 }
 
-function updateFailureState(state, round, slot, record, accountStates, now) {
+function updateFailureState(round, slot, record, now) {
   const recordKey = `${slot.accountId}:${slot.currentTaskId}:${record?.attempts || 0}:${record?.finishedAt || ""}`
   if (round.failuresRecorded[recordKey]) return
   round.failuresRecorded[recordKey] = true
@@ -2958,11 +2838,12 @@ function updateFailureState(state, round, slot, record, accountStates, now) {
   })
 }
 
-async function takeReplacementTask({ state, round, config, env, deps, ready, now }) {
+async function takeReplacementTask({ state, config, env, deps, ready, now, shouldStop }) {
   const selected = consumeQueueTasks(state, config, ready, 1, now)
   if (selected.length) return selected[0]
   if (config.source.type === "github-search" && !state.source.exhausted) {
     await refillQueueFromSource({ state, config, env, deps, limit: 1, now })
+    if (shouldStop()) return { stopped: true }
     if (state.gates.source) return { error: state.gates.source.message }
     const retried = consumeQueueTasks(state, config, ready, 1, now)
     if (retried.length) return retried[0]
@@ -2976,8 +2857,13 @@ function slotTerminalFailed(slot, reason) {
   slot.retry = null
 }
 
-async function applyReplacement({ state, round, config, env, deps, ready, slot, record, now }) {
+async function applyReplacement({ state, round, config, env, deps, ready, slot, record, now, shouldStop }) {
   const failureReason = record?.error || "task failed"
+  const pauseLimit = effectivePauseThreshold(round, config)
+  if (pauseLimit > 0 && round.conclusiveFailures.length >= pauseLimit) {
+    slotTerminalFailed(slot, `failure pause threshold reached: ${failureReason}`)
+    return { terminal: true, pause: true }
+  }
   if (!ready.length) {
     const next = earliestWakeAt(state, config, now())
     slot.status = "retry_wait"
@@ -2990,12 +2876,8 @@ async function applyReplacement({ state, round, config, env, deps, ready, slot, 
     round.replacementErrors.push(`slot ${slot.slotId} replacement limit reached: ${failureReason}`)
     return { terminal: true }
   }
-  const pauseLimit = effectivePauseThreshold(round, config)
-  if (pauseLimit > 0 && round.conclusiveFailures.length >= pauseLimit) {
-    slotTerminalFailed(slot, `failure pause threshold reached: ${failureReason}`)
-    return { terminal: true, pause: true }
-  }
-  const candidate = await takeReplacementTask({ state, round, config, env, deps, ready, now })
+  const candidate = await takeReplacementTask({ state, config, env, deps, ready, now, shouldStop })
+  if (candidate?.stopped) return candidate
   if (candidate?.error) {
     slot.retry = { kind: "replacement", nextAt: state.gates.source?.retryAt || new Date(now() + computeBackoff(config, 1)).toISOString() }
     return { waiting: true }
@@ -3317,131 +3199,34 @@ async function runPriorClientSessionRepair({ state, config, env, deps, now }) {
   return repairedSummary
 }
 
-async function advanceRound({ state, round, config, env, deps, now, lock = null }) {
-  for (let guard = 0; guard < 2_000; guard++) {
-    assertLockHeld(lock)
-    const nowMs = now()
-    const stop = readStopRequest(state.campaignDir, env)
-    if (stop || deps.shouldStop?.()) {
-      const stopInfo = stop || { reason: "coordinator stop", requestedAt: null }
-      if (Object.keys(round.inFlight || {}).length) {
-        writeRoundStopFile(round, stopInfo)
-        if (Object.values(round.inFlight).some((item) => isProcessAlive(Number(item.pid)))) {
-          state.status = "stopping"
-          state.statusReason = stopInfo.reason || "stop requested"
-          const wakeMs = nowMs + Math.max(250, config.stopPollMs)
-          state.nextWakeAt = new Date(wakeMs).toISOString()
-          return { kind: "waiting", stopping: true, wakeAt: wakeMs }
-        }
-        round.inFlight = {}
-      }
-      return await finalizeRoundStop({ state, round, config, stop: stopInfo, now })
-    }
-    if (round.inFlight && Object.keys(round.inFlight).length) {
-      if (Object.values(round.inFlight).some((item) => isProcessAlive(Number(item.pid)))) {
-        state.status = "waiting_gate"
-        state.nextWakeAt = new Date(nowMs + Math.max(1_000, config.probeTtlMs || 5_000)).toISOString()
-        return { kind: "waiting" }
-      }
-      const recoveredStates = readAccountStates(round)
-      for (const [accountId, info] of Object.entries(round.inFlight)) {
-        const active = (info.taskIds || []).filter((taskId) => {
-          const slot = round.slots.find((item) => item.accountId === accountId && item.currentTaskId === taskId)
-          if (!slot) return false
-          const record = recoveredStates[accountId]?.tasks?.[taskId]
-          return !record || (record.status !== "done" && record.status !== "failed")
-        })
-        if (active.length) {
-          markWorkerCrash({
-            state,
-            round,
-            accountId,
-            taskIds: active,
-            reason: "orchestrator recovered an interrupted task-runner",
-            now,
-            accountStates: recoveredStates,
-          })
-        }
-      }
-      round.inFlight = {}
-    }
-    if (existsSync(round.stopFile)) rmSync(round.stopFile, { force: true })
-    if (config.isolation === "container" && !(await ensureSandboxReady({ state, config, env, deps, now }))) {
-      return { kind: "waiting" }
-    }
-    await refreshAccountGates({ state, config, env, deps, now })
-    round.qualityMode ||= config.qualityMode
-    const accountStates = readAccountStates(round)
-    const diskRecovered = recoverMissingSessionIdsFromDisk(round, accountStates, { env })
-    if (diskRecovered > 0) {
-      addEvent(state, "sessions_recovered_from_disk", now, { roundId: round.roundId, count: diskRecovered })
-    }
-    const ready = readyAccounts(state)
-    const batches = []
-    const replacementNeeds = []
-    let changed = false
-    if (round.failurePause) return await finalizeRound({ state, round, config, now })
-    for (const slot of round.slots) {
-      if (slot.status === "done" || slot.status === "failed") continue
-      const account = state.accounts[slot.accountId]
-      const entry = round.accounts[slot.accountId]
-      const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
-      if (config.qualityMode !== "lenient" && isAccountMismatch(record, entry.expectedAccountSource)) {
-        if (slot.retry?.kind === "unresolved" && slot.retry.cause === "account_mismatch_resume") {
-          if (account.gate) {
-            slot.status = "retry_wait"
-            slot.retry.nextAt = account.gate.retryAt
-            continue
-          }
-          if (parseRetryAt(slot.retry.nextAt, 0) > nowMs) {
-            slot.status = "retry_wait"
-            continue
-          }
-          slot.status = "running"
-          slot.retry = null
-          addBatch(batches, account.id, slot.currentTaskId, { retryUnresolved: true })
-          changed = true
-          continue
-        }
-        const existingGate = account.gate?.kind === "account_mismatch" ? account.gate : null
-        const attempts = (existingGate?.attempts || 0) + 1
-        const message = `remote quality record account ${remoteAccountSource(record) || "unknown"} does not match expected ${entry.expectedAccountSource}`
-        account.gate = makeGate(
-          "account_mismatch",
-          message,
-          { nowMs, config, attempts, requiresHuman: true },
-        )
-        account.maxConcurrency = 0
-        rebalanceAccountConcurrency(state, config)
-        slot.status = "retry_wait"
-        slot.retry = { kind: "unresolved", nextAt: account.gate.retryAt }
-        slot.retries.unresolved = (slot.retries.unresolved || 0) + 1
-        round.failurePause = true
-        round.failurePauseKind = "account_mismatch"
-        round.failurePauseReason = message
-        addEvent(state, "account_mismatch", now, {
-          accountId: account.id,
-          taskId: slot.currentTaskId,
-          expected: entry.expectedAccountSource,
-          actual: remoteAccountSource(record),
-        })
-        changed = true
-        continue
-      }
-      if (slot.retry?.kind === "replacement") {
-        if (state.gates.source && gateRetryMs(state.gates.source) > nowMs) {
-          slot.status = "retry_wait"
-          slot.retry.nextAt = state.gates.source.retryAt
-          continue
-        }
-        if (parseRetryAt(slot.retry.nextAt, 0) > nowMs) {
-          slot.status = "retry_wait"
-          continue
-        }
-        replacementNeeds.push({ slot, record: record || { error: slot.failureReason || "previous task failed" } })
-        continue
-      }
-      if (slot.retry?.kind === "worker") {
+function markSlotDone(slot, record) {
+  slot.status = "done"
+  slot.retry = null
+  slot.history.push({
+    taskId: slot.currentTaskId,
+    accountId: slot.accountId,
+    status: "done",
+    attempts: record.attempts || 1,
+    finishedAt: record.finishedAt || null,
+  })
+}
+
+function collectRoundWork({ state, round, config, env = process.env, now, jobs, replacementNeeds }) {
+  const nowMs = now()
+  const accountStates = readAccountStates(round)
+  round.qualityMode ||= round.qualityMode || config.qualityMode
+  const diskRecovered = recoverMissingSessionIdsFromDisk(round, accountStates, { env })
+  if (diskRecovered > 0) {
+    addEvent(state, "sessions_recovered_from_disk", now, { roundId: round.roundId, count: diskRecovered })
+  }
+  const running = new Set(Object.values(round.inFlight).flatMap((worker) => worker.taskIds))
+  for (const slot of round.slots) {
+    if (slot.status === "done" || slot.status === "failed" || running.has(slot.currentTaskId)) continue
+    const account = state.accounts[slot.accountId]
+    const entry = round.accounts[slot.accountId]
+    const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
+    if (config.qualityMode !== "lenient" && isAccountMismatch(record, entry.expectedAccountSource)) {
+      if (slot.retry?.kind === "unresolved") {
         if (account.gate) {
           slot.status = "retry_wait"
           slot.retry.nextAt = account.gate.retryAt
@@ -3451,244 +3236,222 @@ async function advanceRound({ state, round, config, env, deps, now, lock = null 
           slot.status = "retry_wait"
           continue
         }
-        if (!record || record.status === "running") {
-          slot.status = "running"
-          slot.retry = null
-          addBatch(batches, slot.accountId, slot.currentTaskId)
-          continue
-        }
-        slot.retry = null
-      }
-      if (!record) {
-        slot.status = "pending"
-        if (account.gate) {
-          slot.status = "retry_wait"
-          slot.retry = { kind: "account", nextAt: account.gate.retryAt }
-        } else {
-          slot.status = "running"
-          addBatch(batches, slot.accountId, slot.currentTaskId)
-        }
+        jobs.push({ round, slot, retryUnresolved: true })
         continue
       }
-      if (record.status === "running") {
-        if (account.gate) {
-          slot.status = "retry_wait"
-          slot.retry = { kind: "worker", nextAt: account.gate.retryAt }
-          continue
-        }
-        markWorkerCrash({
-          state,
-          round,
-          accountId: slot.accountId,
-          taskIds: [slot.currentTaskId],
-          reason: `task ${slot.currentTaskId} remained running after worker exit`,
-          now,
-          accountStates,
-        })
-        changed = true
-        continue
-      }
-      if (record.status === "done") {
-        const task = (round.tasks || []).find((item) => item.id === slot.currentTaskId) || {}
-        if (config.qualityMode !== "lenient" && isUnresolvedRecord(record, config, task)) {
-          const pauseGate = state.gates.remote_quality
-          if (pauseGate?.requiresHuman && pauseGate.taskId === slot.currentTaskId) {
-            slot.status = "retry_wait"
-            slot.retry = { kind: "unresolved", nextAt: pauseGate.retryAt }
-            round.failurePause = true
-            round.failurePauseKind = "remote_quality_unresolved"
-            round.failurePauseReason = pauseGate.message
-            changed = true
-            continue
-          }
-          if (account.gate) {
-            slot.status = "retry_wait"
-            slot.retry = { kind: "unresolved", nextAt: account.gate.retryAt }
-            continue
-          }
-          const retry = slot.retry?.kind === "unresolved" ? slot.retry : null
-          if (retry) {
-            if (parseRetryAt(retry.nextAt, 0) > nowMs) {
-              slot.status = "retry_wait"
-              continue
-            }
-            slot.status = "running"
-            slot.retry = null
-            addBatch(batches, account.id, slot.currentTaskId, { retryUnresolved: true })
-            continue
-          }
-          if (slot.retries.unresolved >= config.maxUnresolvedRetries) {
-            const gate = makeGate(
-              "remote_quality_unresolved",
-              `task ${slot.currentTaskId} unresolved after ${slot.retries.unresolved} retries`,
-              { nowMs, config, attempts: slot.retries.unresolved + 1, requiresHuman: true },
-            )
-            gate.taskId = slot.currentTaskId
-            state.gates.remote_quality = gate
-            slot.status = "retry_wait"
-            slot.retry = { kind: "unresolved", nextAt: gate.retryAt }
-            round.failurePause = true
-            round.failurePauseKind = "remote_quality_unresolved"
-            round.failurePauseReason = gate.message
-            changed = true
-            continue
-          }
-          slot.retries.unresolved = (slot.retries.unresolved || 0) + 1
-          const unresolvedDelayMs = config.retryBaseMs >= 10_000 && slot.retries.unresolved <= 2
-            ? Math.min(config.retryMaxMs, 5_000 * (2 ** (slot.retries.unresolved - 1)))
-            : computeBackoff(config, slot.retries.unresolved)
-          slot.retry = {
-            kind: "unresolved",
-            nextAt: new Date(nowMs + unresolvedDelayMs).toISOString(),
-          }
-          slot.status = "retry_wait"
-          changed = true
-          continue
-        }
-        if (state.gates.remote_quality?.taskId === slot.currentTaskId) delete state.gates.remote_quality
-        slot.status = "done"
-        slot.retry = null
-        if (!slot.history.some((item) => item.taskId === slot.currentTaskId && item.status === "done")) {
-          slot.history.push({
-            taskId: slot.currentTaskId,
-            accountId: slot.accountId,
-            status: "done",
-            attempts: record.attempts || 1,
-            finishedAt: record.finishedAt || null,
-          })
-        }
-        continue
-      }
-      if (record.status === "failed") {
-        const classification = failureClassification(record, config)
-        if (slot.retry?.kind === "failed") {
-          if (account.gate || parseRetryAt(slot.retry.nextAt, 0) > nowMs) {
-            slot.status = "retry_wait"
-            if (account.gate) slot.retry.nextAt = account.gate.retryAt
-            continue
-          }
-          slot.status = "running"
-          slot.retry = null
-          addBatch(batches, account.id, slot.currentTaskId, { retryFailed: true })
-          continue
-        }
-        if (classification.kind === "account_auth" || classification.kind === "account_rate_limit") {
-          if (!account.gate) {
-            const attempts = (slot.retries.account || 0) + 1
-            account.gate = makeGate(classification.kind, record.error || "account gate", {
-              nowMs, config, attempts, requiresHuman: classification.kind === "account_auth",
-            })
-            account.maxConcurrency = 0
-            slot.retries.account = attempts
-            rebalanceAccountConcurrency(state, config)
-          }
-          slot.status = "retry_wait"
-          slot.retry = { kind: "failed", cause: classification.kind, nextAt: account.gate.retryAt }
-          changed = true
-          continue
-        }
-        if (classification.kind === "sandbox_required") {
-          state.gates.sandbox = makeGate(
-            "sandbox_runtime_error",
-            record.error || "sandbox runtime unavailable",
-            { nowMs, config, attempts: (slot.retries.account || 0) + 1 },
-          )
-          slot.status = "retry_wait"
-          slot.retry = { kind: "failed", cause: "sandbox", nextAt: state.gates.sandbox.retryAt }
-          changed = true
-          continue
-        }
-        if (config.qualityMode !== "lenient" && classification.kind === "account_mismatch") {
-          const attempts = (slot.retries.unresolved || 0) + 1
-          const message = record.error || "account mismatch"
-          account.gate = makeGate("account_mismatch", record.error || "account mismatch", {
-            nowMs, config, attempts, requiresHuman: true,
-          })
-          account.maxConcurrency = 0
-          rebalanceAccountConcurrency(state, config)
-          slot.status = "retry_wait"
-          slot.retry = { kind: "unresolved", nextAt: account.gate.retryAt }
-          slot.retries.unresolved = attempts
-          round.failurePause = true
-          round.failurePauseKind = "account_mismatch"
-          round.failurePauseReason = message
-          changed = true
-          continue
-        }
-        const recoverableLowQuality = isRecoverableLowQualityRecord(record, { qualityMode: config.qualityMode })
-        const recoveryAttempts = slot.retries.recovery || 0
-        const taskForSlot = (round.tasks || []).find((item) => item.id === slot.currentTaskId)
-        if (recoverableLowQuality && recoveryAttempts < (config.maxSessionRecoveries ?? 2) &&
-            taskForSlot?.cwd && existsSync(taskForSlot.cwd)) {
-          slot.retries.recovery = recoveryAttempts + 1
-          addEvent(state, "session_recovery_scheduled", now, {
-            roundId: round.roundId,
-            accountId: account.id,
-            taskId: slot.currentTaskId,
-            sessionId: record.sessionId || null,
-            client: record.sessionClient || "codex",
-            attempt: slot.retries.recovery,
-            reason: String(record.error || record.remoteQuality?.record?.reasonCode || record.quality?.status || "low_quality").slice(0, 200),
-          })
-          if (account.gate) {
-            slot.status = "retry_wait"
-            slot.retry = { kind: "failed", cause: "session_recovery", nextAt: account.gate.retryAt }
-          } else {
-            slot.status = "running"
-            slot.retry = null
-            addBatch(batches, account.id, slot.currentTaskId, { retryFailed: true })
-          }
-          changed = true
-          continue
-        }
-        replacementNeeds.push({ slot, record })
-      }
-    }
-    for (const need of replacementNeeds) {
-      updateFailureState(state, round, need.slot, need.record, accountStates, now)
-      const replacement = await applyReplacement({
-        state,
-        round,
-        config,
-        env,
-        deps,
-        ready,
-        slot: need.slot,
-        record: need.record,
-        now,
+
+      const existingGate = account.gate?.kind === "account_mismatch" ? account.gate : null
+      const attempts = (existingGate?.attempts || 0) + 1
+      const message = record.error || `remote quality record account ${remoteAccountSource(record) || "unknown"} does not match expected ${entry.expectedAccountSource}`
+      account.gate = makeGate(
+        "account_mismatch",
+        message,
+        { nowMs, config, attempts, requiresHuman: true },
+      )
+      account.maxConcurrency = 0
+      rebalanceAccountConcurrency(state, config)
+      slot.status = "retry_wait"
+      slot.retry = { kind: "unresolved", nextAt: account.gate.retryAt }
+      slot.retries.unresolved = (slot.retries.unresolved || 0) + 1
+      round.failurePause = true
+      round.failurePauseKind = "account_mismatch"
+      round.failurePauseReason = message
+      addEvent(state, "account_mismatch", now, {
+        accountId: account.id,
+        taskId: slot.currentTaskId,
+        expected: entry.expectedAccountSource,
+        actual: remoteAccountSource(record),
       })
-      if (replacement.pause) round.failurePause = true
-      if (replacement.terminal || replacement.waiting || replacement.replaced) changed = true
-    }
-    if (round.failurePause) {
-      return await finalizeRound({ state, round, config, now })
-    }
-    if (batches.length) {
-      for (const slot of round.slots) {
-        if (batches.some((batch) => batch.accountId === slot.accountId && batch.taskIds.includes(slot.currentTaskId))) {
-          slot.status = "running"
-          slot.retry = null
-        }
-      }
-      state.status = "running"
-      saveCampaignState(state.campaignDir, state, { now })
-      await runAccountBatches({ state, round, batches, env, deps, now, lock })
-      assertLockHeld(lock)
-      saveCampaignState(state.campaignDir, state, { now })
       continue
     }
-    if (changed) continue
-    const allTerminal = round.slots.every((slot) => slot.status === "done" || slot.status === "failed")
-    if (allTerminal) {
-      return await finalizeRound({ state, round, config, now })
+    if (slot.retry?.kind === "replacement") {
+      if (state.gates.source && gateRetryMs(state.gates.source) > nowMs) {
+        slot.status = "retry_wait"
+        slot.retry.nextAt = state.gates.source.retryAt
+        continue
+      }
+      if (parseRetryAt(slot.retry.nextAt, 0) > nowMs) {
+        slot.status = "retry_wait"
+        continue
+      }
+      replacementNeeds.push({ round, slot, record: record || { error: slot.failureReason || "previous task failed" } })
+      continue
     }
-    const wakeMs = earliestWakeAt(state, config, nowMs)
-    state.status = "waiting_gate"
-    state.nextWakeAt = new Date(wakeMs).toISOString()
-    state.statusReason = describeGates(state)
-    return { kind: "waiting", wakeAt: wakeMs }
+    if (slot.retry?.kind === "worker") {
+      if (account.gate) {
+        slot.status = "retry_wait"
+        slot.retry.nextAt = account.gate.retryAt
+        continue
+      }
+      if (parseRetryAt(slot.retry.nextAt, 0) > nowMs) {
+        slot.status = "retry_wait"
+        continue
+      }
+      if (!record || record.status === "running") {
+        jobs.push({ round, slot })
+        continue
+      }
+      slot.retry = null
+    }
+    if (!record) {
+      slot.status = "pending"
+      const task = round.tasks.find((item) => item.id === slot.currentTaskId)
+      if (account.gate && (task.accountId || slot.started)) {
+        slot.status = "retry_wait"
+        slot.retry = { kind: "account", nextAt: account.gate.retryAt }
+      } else {
+        jobs.push({ round, slot, movable: !task.accountId && !slot.started })
+      }
+      continue
+    }
+    if (record.status === "running") {
+      if (account.gate) {
+        slot.status = "retry_wait"
+        slot.retry = { kind: "worker", nextAt: account.gate.retryAt }
+        continue
+      }
+      markWorkerCrash({
+        state,
+        round,
+        accountId: slot.accountId,
+        taskIds: [slot.currentTaskId],
+        reason: `task ${slot.currentTaskId} remained running after worker exit`,
+        now,
+        accountStates,
+      })
+      continue
+    }
+    if (record.status === "done") {
+      const task = (round.tasks || []).find((item) => item.id === slot.currentTaskId) || {}
+      if (config.qualityMode !== "lenient" && isUnresolvedRecord(record, config, task)) {
+        const pauseGate = state.gates.remote_quality
+        if (pauseGate?.requiresHuman && pauseGate.taskId === slot.currentTaskId) {
+          slot.status = "retry_wait"
+          slot.retry = { kind: "unresolved", nextAt: pauseGate.retryAt }
+          round.failurePause = true
+          round.failurePauseKind = "remote_quality_unresolved"
+          round.failurePauseReason = pauseGate.message
+          continue
+        }
+        if (account.gate) {
+          slot.status = "retry_wait"
+          slot.retry = { kind: "unresolved", nextAt: account.gate.retryAt }
+          continue
+        }
+        const retry = slot.retry?.kind === "unresolved" ? slot.retry : null
+        if (retry) {
+          if (parseRetryAt(retry.nextAt, 0) > nowMs) {
+            slot.status = "retry_wait"
+            continue
+          }
+          jobs.push({ round, slot, retryUnresolved: true })
+          continue
+        }
+        if (slot.retries.unresolved >= config.maxUnresolvedRetries) {
+          const gate = makeGate(
+            "remote_quality_unresolved",
+            `task ${slot.currentTaskId} unresolved after ${slot.retries.unresolved} retries`,
+            { nowMs, config, attempts: slot.retries.unresolved + 1, requiresHuman: true },
+          )
+          gate.taskId = slot.currentTaskId
+          state.gates.remote_quality = gate
+          slot.status = "retry_wait"
+          slot.retry = { kind: "unresolved", nextAt: gate.retryAt }
+          round.failurePause = true
+          round.failurePauseKind = "remote_quality_unresolved"
+          round.failurePauseReason = gate.message
+          continue
+        }
+        slot.retries.unresolved = (slot.retries.unresolved || 0) + 1
+        slot.retry = {
+          kind: "unresolved",
+          nextAt: new Date(nowMs + computeBackoff(config, slot.retries.unresolved)).toISOString(),
+        }
+        slot.status = "retry_wait"
+        if (parseRetryAt(slot.retry.nextAt, 0) <= nowMs) jobs.push({ round, slot, retryUnresolved: true })
+        continue
+      }
+      if (state.gates.remote_quality?.taskId === slot.currentTaskId) delete state.gates.remote_quality
+      markSlotDone(slot, record)
+      continue
+    }
+    if (record.status === "failed") {
+      const classification = failureClassification(record, config)
+      if (slot.retry?.kind === "failed") {
+        if (account.gate || parseRetryAt(slot.retry.nextAt, 0) > nowMs) {
+          slot.status = "retry_wait"
+          if (account.gate) slot.retry.nextAt = account.gate.retryAt
+          continue
+        }
+        jobs.push({ round, slot, retryFailed: true })
+        continue
+      }
+      if (classification.kind === "account_auth" || classification.kind === "account_rate_limit") {
+        if (!account.gate) {
+          const attempts = (slot.retries.account || 0) + 1
+          account.gate = makeGate(classification.kind, record.error || "account gate", {
+            nowMs, config, attempts, requiresHuman: classification.kind === "account_auth",
+          })
+          account.maxConcurrency = 0
+          slot.retries.account = attempts
+          rebalanceAccountConcurrency(state, config)
+        }
+        slot.status = "retry_wait"
+        slot.retry = { kind: "failed", cause: classification.kind, nextAt: account.gate.retryAt }
+        continue
+      }
+      if (classification.kind === "sandbox_required") {
+        state.gates.sandbox = makeGate(
+          "sandbox_runtime_error",
+          record.error || "sandbox runtime unavailable",
+          { nowMs, config, attempts: (slot.retries.account || 0) + 1 },
+        )
+        slot.status = "retry_wait"
+        slot.retry = { kind: "failed", cause: "sandbox", nextAt: state.gates.sandbox.retryAt }
+        continue
+      }
+      if (config.qualityMode !== "lenient" && classification.kind === "account_mismatch") {
+        const attempts = (slot.retries.unresolved || 0) + 1
+        const message = record.error || "account mismatch"
+        account.gate = makeGate("account_mismatch", record.error || "account mismatch", {
+          nowMs, config, attempts, requiresHuman: true,
+        })
+        account.maxConcurrency = 0
+        rebalanceAccountConcurrency(state, config)
+        slot.status = "retry_wait"
+        slot.retry = { kind: "unresolved", nextAt: account.gate.retryAt }
+        slot.retries.unresolved = attempts
+        round.failurePause = true
+        round.failurePauseKind = "account_mismatch"
+        round.failurePauseReason = message
+        continue
+      }
+      const recoverableLowQuality = isRecoverableLowQualityRecord(record, { qualityMode: config.qualityMode })
+      const recoveryAttempts = slot.retries.recovery || 0
+      const taskForSlot = (round.tasks || []).find((item) => item.id === slot.currentTaskId)
+      if (recoverableLowQuality && recoveryAttempts < (config.maxSessionRecoveries ?? 2) &&
+          taskForSlot?.cwd && existsSync(taskForSlot.cwd)) {
+        slot.retries.recovery = recoveryAttempts + 1
+        addEvent(state, "session_recovery_scheduled", now, {
+          roundId: round.roundId,
+          accountId: account.id,
+          taskId: slot.currentTaskId,
+          sessionId: record.sessionId || null,
+          client: record.sessionClient || "codex",
+          attempt: slot.retries.recovery,
+          reason: String(record.error || record.remoteQuality?.record?.reasonCode || record.quality?.status || "low_quality").slice(0, 200),
+        })
+        if (account.gate) {
+          slot.status = "retry_wait"
+          slot.retry = { kind: "failed", cause: "session_recovery", nextAt: account.gate.retryAt }
+        } else {
+          jobs.push({ round, slot, retryFailed: true })
+        }
+        continue
+      }
+      replacementNeeds.push({ round, slot, record })
+    }
   }
-  throw new Error("round state machine exceeded iteration guard")
 }
 
 function describeGates(state) {
@@ -3700,7 +3463,7 @@ function describeGates(state) {
   for (const account of Object.values(state.accounts)) {
     if (account.gate) parts.push(`account:${account.id}=${account.gate.kind}`)
   }
-  const retry = state.activeRound?.slots?.find((slot) => slot.retry)
+  const retry = activeRounds(state).flatMap((round) => round.slots).find((slot) => slot.retry)
   if (retry?.retry) parts.push(`slot:${retry.slotId}=${retry.retry.kind}`)
   return parts.join("; ")
 }
@@ -3770,13 +3533,16 @@ async function finalizeRound({ state, round, config, now }) {
       summary,
     })
     state.summary.sessionsRecovered = (state.summary.sessionsRecovered || 0) + recoveredDone
-    state.activeRound = null
+    const remaining = activeRounds(state).filter((item) => item !== round)
+    state.activeRound = remaining.shift() || null
+    state.overlappingRounds = remaining
     addEvent(state, "recovery_round_finished", now, { roundId: round.roundId, status: round.status, recoveredDone })
     state.status = "running"
     state.statusReason = ""
     return { kind: "completed" }
   }
   state.rounds.push({
+    sequence: round.sequence,
     roundId: round.roundId,
     qualityMode: round.qualityMode || config.qualityMode,
     startedAt: round.startedAt,
@@ -3792,6 +3558,7 @@ async function finalizeRound({ state, round, config, now }) {
     replacementLimitReached: Boolean(round.replacementLimitReached),
     summary,
   })
+  state.rounds.sort((a, b) => a.sequence - b.sequence)
   state.summary.roundsCompleted = state.rounds.length
   state.summary.tasksDone += summary.activeDone
   state.summary.tasksFailed += summary.activeFailed
@@ -3813,7 +3580,9 @@ async function finalizeRound({ state, round, config, now }) {
     state.rollingOutcomes.push({ pass: passed, sTierClosedLoop, at: settledAt })
   }
   updateRollingMetrics(state, config)
-  state.activeRound = null
+  const remaining = activeRounds(state).filter((item) => item !== round)
+  state.activeRound = remaining.shift() || null
+  state.overlappingRounds = remaining
   runAutomaticCleanup(state, config, now)
   addEvent(state, "round_finished", now, { roundId: round.roundId, status: round.status })
   state.status = "running"
@@ -3821,40 +3590,23 @@ async function finalizeRound({ state, round, config, now }) {
   return { kind: "completed" }
 }
 
-async function finalizeRoundStop({
-  state,
-  round,
-  config,
-  stop,
-  now,
-  stopReason = null,
-  stopDecision = "stopped_gracefully",
-}) {
+function finalizeRoundStop({ state, round, stop, now }) {
+  const config = configForRound(state.config, round)
+  const stopDecision = "stopped_gracefully"
   const accountStates = readAccountStates(round)
   const startedTaskIds = []
   const notStartedTaskIds = []
   for (const slot of round.slots) {
     const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
     if (slot.status === "done" || slot.status === "failed") {
-      if (slot.status === "done" || slot.started) startedTaskIds.push(slot.currentTaskId)
+      if (slot.status === "done" || slot.started || record) startedTaskIds.push(slot.currentTaskId)
       continue
     }
     if (slot.started || record) {
       startedTaskIds.push(slot.currentTaskId)
-      if (record?.status === "done") {
-        slot.status = "done"
-        slot.retry = null
-        if (!slot.history.some((item) => item.taskId === slot.currentTaskId && item.status === "done")) {
-          slot.history.push({
-            taskId: slot.currentTaskId,
-            accountId: slot.accountId,
-            status: "done",
-            attempts: record.attempts || 1,
-            finishedAt: record.finishedAt || null,
-          })
-        }
-      } else if (record?.status === "failed") {
-        slotTerminalFailed(slot, record.error || "task failed before stop")
+      const task = round.tasks.find((task) => task.id === slot.currentTaskId)
+      if (record?.status === "done" && (config.qualityMode === "lenient" || !isUnresolvedRecord(record, config, task))) {
+        markSlotDone(slot, record)
       } else {
         slot.status = "retry_wait"
       }
@@ -3873,7 +3625,7 @@ async function finalizeRoundStop({
     notStartedTaskIds,
     startedTaskIds,
   }
-  const reason = stopReason || stop?.reason || "stop requested"
+  const reason = stop.reason || "stop requested"
   round.status = "stopped_gracefully"
   round.stopReason = reason
   round.stopDecision = stopDecision
@@ -3887,31 +3639,30 @@ async function finalizeRoundStop({
   }
   round.finishedAt = new Date(now()).toISOString()
   writeRoundArtifacts(state, round, accountStates, stopSummary, { final: true })
-  state.status = "stopped_gracefully"
-  state.statusReason = reason
-  state.stop = round.stop
-  state.stopReason = reason
-  state.stopDecision = stopDecision
-  state.summary = {
-    ...(state.summary || emptySummary()),
-    startedTaskCount: startedTaskIds.length,
-    notStartedTaskCount: notStartedTaskIds.length,
-    notStartedTaskIds,
-    startedTaskIds,
+  addEvent(state, "round_stopped", now, { roundId: round.roundId, ...round.stop })
+  return stopSummary
+}
+
+function finishStop({ state, config, stop, now }) {
+  const summaries = activeRounds(state).map((round) => finalizeRoundStop({ state, round, stop, now }))
+  const startedTaskIds = summaries.flatMap((summary) => summary.startedTaskIds)
+  const notStartedTaskIds = summaries.flatMap((summary) => summary.notStartedTaskIds)
+  const counts = {
+    startedTaskCount: startedTaskIds.length, notStartedTaskCount: notStartedTaskIds.length,
+    startedTaskIds, notStartedTaskIds,
   }
-  state.lastRoundSummary = stopSummary
+  state.status = "stopped_gracefully"
+  state.statusReason = stop.reason || "stop requested"
+  state.stopReason = state.statusReason
+  state.stopDecision = state.status
+  state.stop = { reason: state.stopReason, requestedAt: stop.requestedAt, decision: state.status, ...counts }
+  Object.assign(state.summary, counts)
+  state.lastRoundSummary = summaries.at(-1) || null
   state.nextWakeAt = null
   runAutomaticCleanup(state, config, now)
   saveCampaignState(state.campaignDir, state, { now })
-  const archived = archiveStopRequest(state.campaignDir, stop, now)
-  addEvent(state, "round_stopped", now, {
-    roundId: round.roundId,
-    reason,
-    startedTaskCount: startedTaskIds.length,
-    notStartedTaskCount: notStartedTaskIds.length,
-    archivedStopRequest: archived || null,
-  })
-  return { kind: "stopped" }
+  archiveStopRequest(state.campaignDir, stop, now)
+  return { state, outcome: "stopped" }
 }
 
 function resetPausedStateForResume(state, nowMs) {
@@ -3924,10 +3675,7 @@ function resetPausedStateForResume(state, nowMs) {
       account.gate = null
     }
   }
-  const round = state.activeRound
-  if (round) {
-    const pausedKind = round.failurePauseKind
-      || (String(round.status || "").startsWith("paused_") ? String(round.status).slice("paused_".length) : "")
+  for (const round of activeRounds(state)) {
     round.failurePause = false
     round.failurePauseKind = ""
     round.failurePauseReason = ""
@@ -3941,13 +3689,7 @@ function resetPausedStateForResume(state, nowMs) {
     for (const slot of round.slots || []) {
       if (!slot.retry) continue
       slot.retry.nextAt = nowIso
-      if (slot.retry.kind === "unresolved") {
-        slot.retries.unresolved = 0
-        if (pausedKind === "account_mismatch") {
-          slot.status = "retry_wait"
-          slot.retry = { kind: "unresolved", cause: "account_mismatch_resume", nextAt: nowIso }
-        }
-      }
+      if (slot.retry.kind === "unresolved") slot.retries.unresolved = 0
       if (slot.retry.kind === "worker") slot.retries.worker = 0
       if (slot.retry.kind === "failed") slot.retries.account = 0
     }
@@ -3999,6 +3741,7 @@ function prepareStateForRun({ state, config, accounts, now, deps }) {
     state.queueInitialized = true
     state.usedRepoKeys = [...new Set([...(state.usedRepoKeys || []), ...repoKeysFromLedger(config.repoLedgerFile)])]
   }
+  state.overlappingRounds ||= []
   if (state.usedRepoKeys?.length === undefined) state.usedRepoKeys = []
   if (state.usedTaskIds === undefined) state.usedTaskIds = []
   state.managedRepos ||= {}
@@ -4082,137 +3825,198 @@ async function runCampaignUnlocked({
     delete state.summary?.startedTaskIds
     delete state.lastRoundSummary
     if (state.status === "paused") resetPausedStateForResume(state, now())
-    if (state.activeRound?.status === "stopped_gracefully") {
-      state.activeRound.status = "running"
-      state.activeRound.stop = null
-      state.activeRound.stopReason = ""
-      state.activeRound.stopDecision = ""
-      state.activeRound.finishedAt = null
-      state.activeRound.inFlight = {}
+    for (const round of activeRounds(state)) {
+      if (round.status !== "stopped_gracefully") continue
+      round.status = "running"
+      round.stop = null
+      round.stopReason = ""
+      round.stopDecision = ""
+      round.finishedAt = null
     }
   }
   state.status = "running"
   state.lastError = null
   saveCampaignState(state.campaignDir, state, { now })
-  for (;;) {
-    assertLockHeld(lock)
-    const nowMs = now()
-    const stop = readStopRequest(resolvedCampaignDir, env)
-    if ((stop || deps.shouldStop?.()) && !state.activeRound) {
-      const stopInfo = stop || { reason: "stop requested by coordinator", requestedAt: null }
-      state.status = "stopped_gracefully"
-      state.statusReason = stopInfo.reason || "stop requested"
-      state.stopReason = state.statusReason
-      state.stopDecision = "stopped_gracefully"
-      state.stop = { reason: state.statusReason, requestedAt: stopInfo.requestedAt || null, decision: "stopped_gracefully" }
-      state.summary = {
-        ...(state.summary || emptySummary()),
-        startedTaskCount: 0,
-        notStartedTaskCount: 0,
-        notStartedTaskIds: [],
+  for (const round of activeRounds(state)) {
+    if (!Object.keys(round.inFlight).length) rmSync(round.stopFile, { force: true })
+  }
+  const workers = new Map()
+  let wake
+  const watcher = startStopWatcher({ state, env, deps, lock, onStop: () => wake?.() })
+  const context = { state, config, env, deps, now, lock, shouldStop: watcher.check }
+  const canOpenRound = () => (!config.maxRounds || state.roundSequence < config.maxRounds) &&
+    (!config.roundPauseMs || !state.activeRound)
+  let dispatched
+  const dispatch = (jobs, loads) => {
+    let total = Object.values(loads).reduce((sum, count) => sum + count, 0)
+    const ready = readyAccounts(state)
+    const hasCapacity = (account) => (loads[account.id] || 0) < account.maxConcurrency
+    while (total < config.maxConcurrency && jobs.length && !watcher.check()) {
+      const idle = ready.filter(hasCapacity)
+      if (!idle.length) break
+      // Keep local work on its owner. Steal only when the owner has no slot.
+      let index = jobs.findIndex(({ slot }) => hasCapacity(state.accounts[slot.accountId]))
+      if (index < 0) index = jobs.findIndex((job) => job.movable)
+      if (index < 0) break
+      assertLockHeld(lock)
+      const [job] = jobs.splice(index, 1)
+      const { round, slot } = job
+      if (!hasCapacity(state.accounts[slot.accountId])) {
+        slot.accountId = chooseAccountForTask({}, idle, loads).id
+        round.taskOwners[slot.currentTaskId] = slot.accountId
+        ensureRoundAccount(state, round, slot.accountId)
       }
-      saveCampaignState(resolvedCampaignDir, state, { now })
-      if (stop) archiveStopRequest(resolvedCampaignDir, stopInfo, now)
-      return { state, outcome: "stopped" }
+      const worker = startWorker({ ...context, ...job })
+      dispatched = true
+      workers.set(worker.info, worker)
+      worker.promise.then((result) => {
+        worker.result = result
+        worker.finished = true
+        wake?.()
+      })
+      loads[slot.accountId] = (loads[slot.accountId] || 0) + 1
+      total++
     }
-    if (!state.activeRound) {
-      if (config.maxRounds > 0 && state.rounds.length >= config.maxRounds) {
-        state.status = "completed"
-        state.statusReason = "maxRounds reached"
-        state.finishedAt = new Date(nowMs).toISOString()
-        state.nextWakeAt = null
-        state.summary = {
-          ...(state.summary || emptySummary()),
-          roundsCompleted: state.rounds.length,
+    return total < config.maxConcurrency && ready.some((account) => hasCapacity(account) &&
+      (state.queue.some((task) => !task.accountId || task.accountId === account.id) ||
+       (config.source.type === "github-search" && !state.source.exhausted)))
+  }
+  try {
+    for (;;) {
+      assertLockHeld(lock)
+      const stop = watcher.check()
+      dispatched = false
+      const loads = {}
+      let recoveredLive = false
+      for (const round of activeRounds(state)) {
+        for (const [key, info] of Object.entries(round.inFlight)) {
+          const worker = workers.get(info)
+          if (worker ? worker.finished : !isProcessAlive(Number(info.pid))) {
+            finishWorker({ ...context, round, key, info, result: worker?.result, stopping: Boolean(stop) })
+            workers.delete(info)
+          } else {
+            if (!worker) recoveredLive = true
+            const id = info.accountId || key
+            loads[id] = (loads[id] || 0) + info.taskIds.length
+          }
         }
-        saveCampaignState(state.campaignDir, state, { now })
-        return { state, outcome: "completed" }
       }
-      const [sandboxReady] = await Promise.all([
-        ensureSandboxReady({ state, config, env, deps, now }),
-        refreshAccountGates({ state, config, env, deps, now }),
-      ])
-      if (!sandboxReady) {
-        state.status = "waiting_gate"
-        state.statusReason = describeGates(state)
-        state.nextWakeAt = new Date(earliestWakeAt(state, config, nowMs)).toISOString()
-        saveCampaignState(state.campaignDir, state, { now })
-        return { state, outcome: "waiting", wakeAt: gateRetryMs(state.gates.sandbox) }
-      }
-      if (!readyAccounts(state).length) {
-        const wakeMs = earliestWakeAt(state, config, nowMs)
-        state.status = "waiting_gate"
-        state.statusReason = describeGates(state)
-        state.nextWakeAt = new Date(wakeMs).toISOString()
-        saveCampaignState(state.campaignDir, state, { now })
-        return { state, outcome: "waiting", wakeAt: wakeMs }
-      }
-      // Priority 1: recover any unfinished or low-quality sessions from previous rounds BEFORE starting a new round.
-      const recoveryRound = prepareRecoveryRound({ state, config, now })
-      if (recoveryRound) {
-        state.activeRound = recoveryRound
-        saveCampaignState(state.campaignDir, state, { now })
-      } else {
-        // Priority 2: when enabled, repair existing multi-client (Codex + Claude + OpenCode + Pi) low-quality sessions
-        // matched against Pirten's remote quality records before opening a fresh round.
-        await runPriorClientSessionRepair({ state, config, env, deps, now })
-        const prepared = await prepareRound({ state, config, env, deps, now })
-        if (prepared.kind === "waiting") {
-          const wakeMs = earliestWakeAt(state, config, nowMs)
-          state.status = "waiting_gate"
-          state.statusReason = describeGates(state) || "waiting for available tasks"
-          state.nextWakeAt = new Date(wakeMs).toISOString()
-          saveCampaignState(state.campaignDir, state, { now })
-          return { state, outcome: "waiting", wakeAt: wakeMs }
+      let paused = activeRounds(state).find((round) => round.failurePause)
+      if (stop) {
+        if (!workers.size && !recoveredLive) return finishStop({ ...context, stop })
+        state.status = "stopping"
+        state.statusReason = stop.reason
+      } else if (!paused) {
+        const jobs = []
+        const replacementNeeds = []
+        const [sandboxReady] = await Promise.all([
+          ensureSandboxReady(context),
+          refreshAccountGates({ ...context, config: configForRound(context.config, paused) }),
+        ])
+        assertLockHeld(lock)
+        if (watcher.check()) continue
+        for (const round of activeRounds(state)) {
+          collectRoundWork({ ...context, round, config: configForRound(context.config, round), jobs, replacementNeeds })
         }
-        if (prepared.kind === "done") {
-          state.status = "completed"
-          state.statusReason = "queue exhausted"
-          state.finishedAt = new Date(now()).toISOString()
+        paused = activeRounds(state).find((round) => round.failurePause)
+        if (!paused && sandboxReady && !state.gates.sandbox) {
+          for (const need of replacementNeeds) {
+            if (watcher.check()) break
+            const { round, slot, record } = need
+            updateFailureState(round, slot, record, now)
+            const result = await applyReplacement({ ...context, ...need, ready: readyAccounts(state) })
+            assertLockHeld(lock)
+            if (result.pause) {
+              round.failurePause = true
+              paused = round
+              break
+            }
+            if (result.replaced) {
+              const replacement = round.tasks.at(-1)
+              jobs.unshift({ round, slot, movable: !replacement.accountId })
+            }
+          }
+        }
+        if (watcher.check()) continue
+        for (const round of activeRounds(state)) {
+          if (round.failurePause || !round.slots.every((slot) => ["done", "failed"].includes(slot.status))) continue
+          await finalizeRound({ ...context, round })
+          if (config.roundPauseMs > 0 && canOpenRound() && !watcher.check()) {
+            saveCampaignState(state.campaignDir, state, { now })
+            await waitWhileRunning({
+              campaignDir: state.campaignDir, wakeAt: now() + config.roundPauseMs,
+              pollMs: config.stopPollMs, env, deps, now, signal: lock?.signal,
+            })
+            assertLockHeld(lock)
+          }
+        }
+        if (!paused && sandboxReady && !state.gates.sandbox) {
+          if (activeRounds(state).length === 0) {
+            const recoveryRound = prepareRecoveryRound({ state, config, now })
+            if (recoveryRound) {
+              state.activeRound = recoveryRound
+              collectRoundWork({
+                ...context, round: recoveryRound, config: configForRound(context.config, recoveryRound),
+                jobs, replacementNeeds,
+              })
+            } else {
+              await runPriorClientSessionRepair({ state, config, env, deps, now })
+              assertLockHeld(lock)
+            }
+          }
+          while (dispatch(jobs, loads) && canOpenRound() && !watcher.check()) {
+            if (activeRounds(state).some((round) => round.isRecoveryRound)) break
+            const prepared = await prepareRound(context)
+            assertLockHeld(lock)
+            if (prepared.kind !== "round") break
+            const { round } = prepared
+            if (state.activeRound) state.overlappingRounds.push(round)
+            else state.activeRound = round
+            collectRoundWork({ ...context, round, config: configForRound(context.config, round), jobs, replacementNeeds })
+          }
+        }
+        if (watcher.check()) continue
+        if (!state.activeRound && (!canOpenRound() || (!state.queue.length &&
+            (config.source.type === "manifest" || state.source.exhausted)))) {
+          state.status = state.rounds.length || state.recoveryRounds?.length ? "completed" : "failed"
+          state.statusReason = !state.rounds.length && !state.recoveryRounds?.length
+            ? "no tasks available for the first round"
+            : !canOpenRound() ? "maxRounds reached" : "queue exhausted"
+          state.finishedAt = nowIso(now)
           state.nextWakeAt = null
           saveCampaignState(state.campaignDir, state, { now })
-          return { state, outcome: "completed" }
+          return { state, outcome: state.status }
         }
-        if (prepared.kind === "no_tasks") {
-          state.status = "failed"
-          state.statusReason = "no tasks available for the first round"
-          state.finishedAt = new Date(now()).toISOString()
-          saveCampaignState(state.campaignDir, state, { now })
-          return { state, outcome: "failed" }
-        }
-        state.activeRound = prepared.round
-        saveCampaignState(state.campaignDir, state, { now })
       }
+      if (!stop && paused && !workers.size && !recoveredLive) {
+        await finalizeRound({ ...context, round: paused })
+        saveCampaignState(state.campaignDir, state, { now })
+        return { state, outcome: "paused" }
+      }
+      const nowMs = now()
+      const wakeAt = recoveredLive ? nowMs + 500 : earliestWakeAt(state, config, nowMs, workers.size > 0)
+      if (!workers.size) {
+        if (!stop) {
+          state.status = "waiting_gate"
+          state.statusReason = describeGates(state) || "waiting for available tasks"
+        }
+        state.nextWakeAt = new Date(wakeAt).toISOString()
+        saveCampaignState(state.campaignDir, state, { now })
+        return { state, outcome: "waiting", wakeAt }
+      }
+      if (!dispatched) saveCampaignState(state.campaignDir, state, { now })
+      if ([...workers.values()].some((worker) => worker.finished)) continue
+      let timer
+      await new Promise((resolve) => {
+        wake = resolve
+        if (Number.isFinite(wakeAt)) timer = setTimeout(resolve, Math.max(1, wakeAt - nowMs))
+      })
+      clearTimeout(timer)
+      wake = null
     }
-    const result = await advanceRound({
-      state,
-      round: state.activeRound,
-      config: configForRound(config, state.activeRound),
-      env,
-      deps,
-      now,
-      lock,
-    })
-    assertLockHeld(lock)
-    if (result.kind === "waiting") {
-      state.status = result.stopping ? "stopping" : "waiting_gate"
-      state.statusReason = state.statusReason || describeGates(state)
-      const wakeMs = result.wakeAt ?? earliestWakeAt(state, configForRound(config, state.activeRound), now())
-      state.nextWakeAt = new Date(wakeMs).toISOString()
-      saveCampaignState(state.campaignDir, state, { now })
-      return { state, outcome: "waiting", wakeAt: wakeMs }
-    }
-    if (result.kind === "stopped") {
-      return { state, outcome: "stopped" }
-    }
-    if (result.kind === "paused") {
-      saveCampaignState(state.campaignDir, state, { now })
-      return { state, outcome: "paused" }
-    }
-    saveCampaignState(state.campaignDir, state, { now })
-    if (config.roundPauseMs > 0 && !readStopRequest(resolvedCampaignDir, env)) {
-      await (deps.sleep || sleep)(config.roundPauseMs)
-    }
+  } finally {
+    if (workers.size) await Promise.allSettled([...workers.values()].map((worker) => worker.promise))
+    watcher.stop()
   }
 }
 
@@ -4838,7 +4642,7 @@ Options:
   --tasks <file>              Manifest source override (manifest mode)
   --accounts-file <file>      Explicit accountProfiles/accounts mapping
   --rounds <n>                Max rounds; 0 means unlimited
-  --tasks-per-round <n>       Tasks selected for each round
+  --tasks-per-round <n>       Tasks per report round (workers refill across rounds by default)
   --quality-mode <mode>       strict | lenient (default: strict)
   --tier <tier>               standard | s-tier (s-tier defaults to engineering, medium effort, self-correction loop, 48 peak concurrency)
   --no-prefetch               Disable background GitHub repo prefetching between rounds

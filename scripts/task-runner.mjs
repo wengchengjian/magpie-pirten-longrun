@@ -3110,6 +3110,7 @@ export function inspectTaskSession(sessionId, {
     qualityMode: mode,
     thresholds,
     sessionId: sessionId || null,
+    codexHome: resolve(codexHome),
     file: null,
     threadSource: "",
     userTurns: 0,
@@ -3478,6 +3479,25 @@ function localQualityStatus(rec) {
   return rec.qualityMode === "strict" && rec.remoteQuality?.applicable ? "WARN" : "FAIL"
 }
 
+function ambiguousRemoteQuality(remote) {
+  const reason = "multiple sessions near remote quality record " + remote.record.recordedAt + "; cannot uniquely match"
+  return { ...remote, ok: false, status: "ambiguous", verdict: null, record: null, matchDeltaMs: null, reasons: [reason] }
+}
+
+async function checkLedgerOverlap(remote, ledgerFile, accountSource, repoKey) {
+  const recordedMs = Date.parse(remote?.record?.recordedAt)
+  if (!remote?.applicable || remote.status === "account_mismatch" || !Number.isFinite(recordedMs)) return remote
+
+  // Wait for other slots inside this record's matching window, not their verification commands.
+  const remaining = recordedMs + DEFAULT_REMOTE_MATCH_TOLERANCE_MS - Date.now()
+  if (remaining > 0) await sleep(Math.min(remaining, 2 * DEFAULT_REMOTE_MATCH_TOLERANCE_MS))
+  const overlap = Object.values(loadRepoLedger(ledgerFile).repos).some(other =>
+    other.repoKey !== repoKey && other.accountSource === accountSource &&
+    Math.abs(parseFinishedAtMs(other.qualityFinishedAt) - recordedMs) <= DEFAULT_REMOTE_MATCH_TOLERANCE_MS
+  )
+  return overlap ? ambiguousRemoteQuality(remote) : remote
+}
+
 function isRemoteQualityWarning(remoteQuality) {
   if (!remoteQuality) return false
   if (remoteQuality.ok && (remoteQuality.status === "pass" || remoteQuality.applicable === false || remoteQuality.status === "skipped")) {
@@ -3493,13 +3513,22 @@ function isRemoteQualityWarning(remoteQuality) {
     (remoteQuality.reasons || []).some((reason) => /timed out|timeout|HTTP 429|\b429\b|rate.?limit/i.test(String(reason)))
 }
 
-function isUnresolvedDoneTask(prev) {
-  if (!prev || !prev.sessionId || !prev.stage) return false
+export function isAccountMismatch(record, expectedAccountSource) {
+  if (record?.status === "failed" && /account.*(?:mismatch|does not match expected)/i.test(record.error || "")) return true
+  const remote = record?.remoteQuality
+  if (remote?.status === "account_mismatch") return true
+  if (!expectedAccountSource || !remote || remote.applicable === false) return false
+  const actual = remote.record?.accountSource
+  return Boolean(remote.ok || actual) && actual !== expectedAccountSource
+}
+
+function isUnresolvedDoneTask(prev, expectedAccountSource) {
+  if (!prev?.sessionId || !["turn1_done", "followup_done"].includes(prev.stage)) return false
   if (prev.status === "failed") {
-    return prev.remoteQuality?.status === "account_mismatch"
-      || /account.*(?:mismatch|does not match expected)/i.test(String(prev.error || ""))
+    return isAccountMismatch(prev, expectedAccountSource)
   }
   if (prev.status !== "done") return false
+  if (isAccountMismatch(prev, expectedAccountSource)) return true
   if (prev.commitStatus === "deferred") return true
   if ((prev.qualityMode || "strict") === "lenient") return !prev.quality?.ok
   return !qualityGatePassed(prev, "strict")
@@ -3729,16 +3758,17 @@ async function runTasksUnlocked({
   stateFile,
   reportFile,
   repoLedgerFile = null,
-  repoCatalogFile = null,
-  issueLedgerFile = null,
-  prDraftDir = null,
-  submitPr = false,
-  prDraft = true,
-  maxPrs = DEFAULT_MAX_PRS_PER_RUN,
-  runPrePrChecks = false,
-  githubClient = null,
-  prSubmitter = submitIssuePr,
-  feedbackPusher = pushPrFeedbackUpdate,
+      repoCatalogFile = null,
+      issueLedgerFile = null,
+      prDraftDir = null,
+      submitPr = false,
+      prDraft = true,
+      maxPrs = DEFAULT_MAX_PRS_PER_RUN,
+      runPrePrChecks = false,
+      githubClient = null,
+      prSubmitter = submitIssuePr,
+      feedbackPusher = pushPrFeedbackUpdate,
+      expectedAccountSource = "",
   apply = false,
   commitChanges = false,
   concurrency = 1,
@@ -3824,7 +3854,11 @@ async function runTasksUnlocked({
   const existingClaimBlocks = (existing, task) => {
     if (!existing) return false
     const sameTask = existing.taskId === task.id && (existing.stateKey || null) === (ledgerStateKey || null)
-    return !sameTask || existing.status === "done"
+    if (!sameTask) return true
+    if (existing.status !== "done") return false
+    const previous = state.tasks[task.id]
+    return !(retryUnresolved && existing.sessionId && existing.sessionId === previous?.sessionId &&
+      isAccountMismatch(previous, expectedAccountSource))
   }
   const duplicateRepositoryReason = (repoKey, existing) => (
     `duplicate repository ${repoKey}: already assigned to task ${existing?.taskId || "unknown"} (${existing?.status || "recorded"})`
@@ -3860,8 +3894,12 @@ async function runTasksUnlocked({
     }
     seenRepoKeys.add(repoKey)
     const deferredCommit = prev?.status === "done" && prev.commitStatus === "deferred" && shouldCommitTask(task)
-    const unresolvedRetry = retryUnresolved && isUnresolvedDoneTask(prev) &&
+    const unresolvedRetry = retryUnresolved && isUnresolvedDoneTask(prev, expectedAccountSource) &&
       (prev.qualityMode || "strict") === taskQualityMode
+    if (unresolvedRetry && taskQualityMode === "strict" &&
+        (!sessionInspector || !remoteQualityInspector || (prev.model && prev.model !== task.model))) {
+      return { skipReason: "unresolved retry requires --verify-session and the original model" }
+    }
     if (prev?.status === "done" && !deferredCommit && !unresolvedRetry) {
       return { skipReason: "already done" }
     }
@@ -4034,6 +4072,7 @@ async function runTasksUnlocked({
         taskId: task.id,
         stateFile: stateFile ? resolve(stateFile) : null,
         stateKey: ledgerStateKey,
+        ...(expectedAccountSource && { accountSource: expectedAccountSource, qualityFinishedAt: existing?.qualityFinishedAt }),
         status: "running",
         baseCommit: baseCommit || null,
         commit: baseCommit || null,
@@ -4453,6 +4492,7 @@ async function runTasksUnlocked({
       }
 
       const useRemoteQuality = taskQualityMode === "strict" && remoteQualityInspector && isPirtenModelRef(task.model)
+      const shareCompletions = useRemoteQuality && expectedAccountSource && effectiveLedgerFile
       const continuationLimit = Math.max(0, Math.floor(Number(maxQualityContinuations)) || 0)
       const localContinuationLimit = useRemoteQuality ? 0 : continuationLimit
       let continuationCount = 0
@@ -4507,6 +4547,7 @@ async function runTasksUnlocked({
             await sessionInspector(sessionId, task),
             taskThresholds,
           )
+          if (shareCompletions) await updateRepositoryClaim(claim, { qualityFinishedAt: quality?.finishedAt })
           record.quality = quality
           persist()
           if (quality?.ok) break
@@ -4648,8 +4689,10 @@ async function runTasksUnlocked({
         }
       }
 
+      // Publish task_complete before a slow verification can hide a matching session.
+      if (shareCompletions) await inspectQuality()
       await runVerification({ allowSelfCorrection: true })
-      await inspectQuality()
+      if (!shareCompletions) await inspectQuality()
       if (continuationCount > 0) await runVerification({ allowSelfCorrection: false })
       const captureCommitSnapshot = async () => {
         if (!autoCommit) return
@@ -4666,16 +4709,20 @@ async function runTasksUnlocked({
         for (;;) {
           stageTimeout()
           onLog(`[task-runner] ${task.id} checking remote Pirten quality: ${sessionId || "unknown"}`)
-          const remoteQuality = await remoteQualityInspector({
+          let remoteQuality = await remoteQualityInspector({
             sessionId,
             task,
             quality,
             record,
             deadlineMs: qualityDeadlineMs,
           })
+          if (shareCompletions) {
+            remoteQuality = await checkLedgerOverlap(remoteQuality, effectiveLedgerFile, expectedAccountSource, repoKey)
+          }
           record.remoteQuality = remoteQuality
           persist()
           const shortTrajectory = remoteQuality?.applicable && !remoteQuality.ok &&
+            ["pending", "fail"].includes(remoteQuality.status) &&
             remoteQuality.record?.reasonCode === "short_trajectory"
           if (shortTrajectory && sessionId && continuationCount < continuationLimit) {
             const recordedTurns = Number(remoteQuality.record?.assistantTurns)
@@ -4759,7 +4806,7 @@ async function runTasksUnlocked({
         && record.remoteQuality?.applicable,
       )
       if (!needsBatchCollisionCheck) {
-        let ledgerStatus = "done"
+        let ledgerStatus = isRemoteQualityWarning(record.remoteQuality) ? "unresolved" : "done"
         let ledgerCommit = record.baseCommit || null
         if (autoCommit) {
           if (isRemoteQualityWarning(record.remoteQuality)) {
@@ -5010,9 +5057,8 @@ async function runTasksUnlocked({
       const recordedMs = Date.parse(remote?.record?.recordedAt)
       if (remote?.applicable && Number.isFinite(recordedMs) &&
           hasOtherCompletionNear(record, recordedMs, DEFAULT_REMOTE_MATCH_TOLERANCE_MS)) {
-        const reason = "multiple sessions near remote quality record " + remote.record.recordedAt + "; cannot uniquely match"
-        record.remoteQuality = { ...remote, ok: false, status: "ambiguous", verdict: null, record: null, matchDeltaMs: null, reasons: [reason] }
-        onLog(`[task-runner] ${task.id} WARN remote quality: ${reason}`)
+        record.remoteQuality = ambiguousRemoteQuality(remote)
+        onLog(`[task-runner] ${task.id} WARN remote quality: ${record.remoteQuality.reasons[0]}`)
       }
     }
 
@@ -5021,7 +5067,7 @@ async function runTasksUnlocked({
     const settleOne = async (item) => {
       const { task, record, claim, autoCommit, startMs, lock } = item
       try {
-        let ledgerStatus = "done"
+        let ledgerStatus = isRemoteQualityWarning(record.remoteQuality) ? "unresolved" : "done"
         let ledgerCommit = record.baseCommit || null
         if (autoCommit) {
           if (isRemoteQualityWarning(record.remoteQuality)) {
@@ -5373,11 +5419,11 @@ export function createRemoteQualityInspector({
       ...(effectiveProfile ? { browserProfile: effectiveProfile } : {}),
       env,
     })
-    let accountSource = result?.record?.accountSource || (!useMulti ? activeAuth?.source || "" : "")
-    if (result?.ok && result?.record && !result.record.accountSource && accountSource) {
+    const accountSource = result?.record?.accountSource || (!useMulti ? activeAuth?.source || "" : "")
+    if (result?.record && !result.record.accountSource && accountSource) {
       result.record = { ...result.record, accountSource }
     }
-    if (result?.ok && expectedAccountSource && accountSource !== expectedAccountSource) {
+    if ((result?.ok || result?.record) && expectedAccountSource && accountSource !== expectedAccountSource) {
       return {
         ...result,
         ok: false,
@@ -6325,12 +6371,13 @@ async function main() {
       stateFile,
       reportFile,
       repoLedgerFile,
-      repoCatalogFile,
-      issueLedgerFile: opts.issueLedger ? resolve(opts.issueLedger) : join(baseDir, "issue-ledger.json"),
-      submitPr: Boolean(opts.submitPr),
-      prDraft: !opts.prReady,
-      runPrePrChecks: Boolean(opts.runPrePrChecks),
-      maxPrs: opts.maxPrs,
+        repoCatalogFile,
+        issueLedgerFile: opts.issueLedger ? resolve(opts.issueLedger) : join(baseDir, "issue-ledger.json"),
+        submitPr: Boolean(opts.submitPr),
+        prDraft: !opts.prReady,
+        runPrePrChecks: Boolean(opts.runPrePrChecks),
+        maxPrs: opts.maxPrs,
+        expectedAccountSource: opts.expectedAccountSource,
       apply: opts.apply,
       commitChanges: Boolean(opts.commitChanges),
       concurrency: opts.concurrency,

@@ -159,13 +159,12 @@ test("extractCompletedFinalOutput 仅接受完整纯文本收尾，拒绝工具�
   assert.equal(extracted[1].role, "assistant")
 
   assert.equal(extractCompletedFinalOutput({ status: "incomplete", output: finalPayload.output }), null)
-  assert.equal(extractCompletedFinalOutput({
-    status: "completed",
-    output: [
-      ...finalPayload.output,
-      { type: "function_call", call_id: "c1", name: "exec_command", arguments: "{}" },
-    ],
-  }), null)
+  for (const type of ["function_call", "shell_call", "apply_patch_call", "mcp_call"]) {
+    assert.equal(extractCompletedFinalOutput({
+      status: "completed",
+      output: [...finalPayload.output, { type, call_id: "c1" }],
+    }), null, type)
+  }
 })
 
 test("SSE 编码子代理收尾空闲后复用同一 alias 静默补发只读第 2 轮，并读干流不打断", async () => {

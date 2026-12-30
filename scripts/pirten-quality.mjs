@@ -287,6 +287,7 @@ function qualityRecordKey(record) {
     record?.user_turns ?? "",
     record?.assistant_turns ?? "",
     record?.reason_code || "",
+    record?.session_id || "",
   ]
   if (record?.account_source) parts.push(record.account_source)
   return parts.join("|")

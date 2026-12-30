@@ -9,26 +9,28 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.27` |
+| 当前版本 | `0.1.30` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
-## 二、当前状态（2026-12-30）
+## 二、当前状态（2026-12-31）
 
 ```text
 分支        fix/longrun-uninterrupted-handoff
-版本        0.1.27
-本机热修    0.1.27-local.1，已核对 Magpie 热重载。原故障线程累计 75 次请求后在工具回传时自动交接，新段前 12 次请求均返回 HTTP 200。
-本批新增    旧段已有 2 条真实提问和 15 轮助手输出时，累计 75 次请求后可在完整工具组交接。未达到条件时，累计 90 次请求后也可交接。提前触限且尚未输出时携带摘要和工具组重试一次。
+版本        0.1.30
+本批新增    Issue Farming、PR 生命周期、跨轮 S 档编排、会话恢复、共享前缀对齐与 v0.1.29 工具交接修复已合并，全量测试 564 项通过。
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 15 个 |
-| `tests/` | 20 个 / 534 条（`node --test` 全过） |
+| `src/` 模块 | 16 个 |
+| `tests/` | 21 个文件 / 564 项（`node --test` 全过，含技能复查测试） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 51 条 |
+| AGENTS-REFERENCE.md 坑表 | 53 条 |
 
+本批（`0.1.30`）合入 Issue Farming（`--preset issue`）与 PR 生命周期、跨轮 S 档质量编排、48 并发与并行账号探测、后台仓库预取、跨客户端中断会话恢复、稳定 AGENTS 指令共享前缀对齐，并保留主线 `0.1.29` 的连续工具交接与 Shell/补丁/工具搜索配对修复。
+
+本批（`0.1.27`）在主线 `0.1.25` 的双质量门 `strict`/`lenient`、本地 1.5 倍门槛和 75 轮交接基础上，合入跨轮流式派发、全局共享并发池、空闲账号接手未绑定任务、槽位独立状态/日志/会话目录、同账号结算歧义检查和跨轮停止恢复。用 `status --json` 的 `activeRounds[].inFlightTaskIds` 查看在途任务；`strict` 保留账号错配暂停与原会话复检，`lenient` 跳过远程接口与账号探针。
 本批（`0.1.22`）新增 `scripts/quality-orchestrator.mjs`：campaign / 轮次 / 槽位 / 账号分片 / inFlight PID / 门禁 / 重试 / 替换状态持久化，`run` / `daemon` / `supervise` / `status` / `stop` / `resume` / `cleanup` 完整状态机；支持自动补位与跨轮续跑、账号/容器/远端门禁自动等待与明确 paused、优雅停止和实例锁。paused 保留当前活动轮且不计入完成轮数，`resume` 清除门禁后继续同一轮；锁被替换时中止运行且不删除新锁，回收目录使用唯一所有权标记隔离。多账号按 1 对 1 Profile、独立 CODEX_HOME/状态/清单/日志、单 Profile 参数、会话 owner 与远端 accountSource 校验隔离；多账号必须每账号独立 `gatewayKeyFile` 并在 Magpie 侧限定到对应 provider 账号，缺失/重复或 `isolation: off` 启动前拒绝；`browserCreds` 默认关闭、容器安装需显式授权。每轮结束与手动 `cleanup` 回收托管 `repos/` 中空闲克隆（默认保留活动/排队/失败/持锁、暂停/停止轮、retry_wait 与未结算槽位、替换链与最近仓库）及过期 `.tmp`，并回收 task-runner 空锁目录。
 
 本批（`0.1.20`）修复质量守卫静默补轮次复用已改写请求并保持派生 ID 一致，按折叠前输入判断 99 轮上限，统一跟踪未包装 SSE 前台流以维持 busy 串行，回写每日额度 429 注入的北京时间零点 `Retry-After`，并清理字符串 metadata 中的过期 compaction 标记；修复 Antigravity/Gemini 完成事件重复或时间错误、Claude 注入消息计入用户事件；修复 `task-runner` 的 `--tasks` 只读误判、`--sandbox` 规范化、`--limit 0`、Podman provider 选择、`setup-sandbox --json`、`privacy-scan` 掩码与扫描范围、`release.mjs` 带点仓库名、`pirten-quality` 的 `magpie data` 解析与多账号回退、`quality-repair` 混合模型轮数过滤；`pirten-quality` 技能明确授权规则：首次读取本机浏览器凭证并调用质量接口前直接向用户请求授权，完全访问模式免询问直接读取凭证并调用接口。
@@ -55,7 +57,8 @@
 
 ## 三、下一步
 
-- 按 `UPDATING.md` 经 PR 合并到 `main` 后，从合并提交推送版本标签。由 `release.yml` 创建 GitHub Release 并发布 npm，随后执行五项发布验证。
+- 在 Magpie 的交接模型下拉框中核对路由组刷新、选中后自动保存和重新打开后的回显。按 `UPDATING.md` 经 PR 合并到 `main`。
+- 合并到 `main` 后，从合并提交推送版本标签，由 `release.yml` 创建 GitHub Release，并执行五项发布验证。
 - 后续复查按同一会话的远程结算核对本地告警，分别统计首次五分钟达标率和超时后恢复次数。
 - 本机临时版切换到正式版时，核对 Magpie 加载目录和插件进程启动时间，复跑 `tests/plugin.test.mjs` 中的压缩重启、75 次工具交接、单次提问连续执行 205 次请求和并行工具触限用例。
 - `scripts/pirten-quality.mjs` 现在只读使用 `free.pirten.com` 的浏览器 `auth_token`；站点换域或登录态失效时只需重新登录浏览器，脚本不写回也不刷新令牌。

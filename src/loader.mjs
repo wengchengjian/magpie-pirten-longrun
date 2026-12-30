@@ -5,11 +5,11 @@ import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   alignSharedPrefix, buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
-  compactedSummary, expandCompactionItems, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isRealUserMessage, metadataObject,
+  compactedSummary, expandCompactionItems, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
-import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, isToolOutput, planToolPreviews } from "./budget.mjs"
+import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
 import {
   bindingIdentities, identityKey, rewriteRequestForAlias, sessionHash, stringifyHeaderJson,
 } from "./continuity.mjs"
@@ -365,7 +365,7 @@ function prepareHandoff(input, options, previous) {
   const items = input.filter(item => !isSessionInstruction(item))
   const index = previous?.index ?? items.length - 1
   const request = items[index]
-  if (isToolOutput(request)) return toolHandoff(input, items, index, options)
+  if (isPairedToolOutput(request)) return toolHandoff(input, items, index, options)
   if (!isRealUserMessage(request)) return null
   const history = items.slice(0, index)
   if (!completeToolPairs(history)) return null
@@ -1249,7 +1249,7 @@ export function createLoader({ store, options = {} } = {}) {
         } else if (reason) {
           initial = pending ?? prepareHandoff(items, redactOptions)
         }
-      } else if (!source.guardian && session && isToolOutput(request)) {
+      } else if (!source.guardian && session && isPairedToolOutput(request)) {
         // Leave room for a second question, but never depend on it to finish a tool loop.
         const limit = ready ? HANDOFF_AFTER_REQUESTS : TOOL_HANDOFF_DEADLINE
         if (session.count >= limit) {
@@ -1446,7 +1446,7 @@ export function createLoader({ store, options = {} } = {}) {
             }
           }
         } else if (kind === "call_100" || kind === "turn_100") {
-          if (handedOff || (source.guardian && isToolOutput(request))) return boundaryResponse(kind)
+          if (handedOff) return boundaryResponse(kind)
           const handoff = prepareHandoff(items, redactOptions)
           if (!handoff) return boundaryResponse(kind)
           const next = reserve(alias, handoff.boundary, kind)

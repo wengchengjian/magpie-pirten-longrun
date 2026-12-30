@@ -135,7 +135,7 @@ test("LongRun 供应商面板随插件打包，选项默认值和可选模型符
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
   const panel = pkg.magpie.panels?.find(({ slot }) => slot === "provider")
   assert.ok(panel, "缺少供应商设置面板")
-  assert.ok(pkg.files.includes(panel.file.split("/")[0]))
+  assert.ok(pkg.files.some((entry) => entry === panel.file || entry === "panel"))
   const html = await readFile(new URL(`../${panel.file}`, import.meta.url), "utf8")
   assert.ok(html.includes('src="_magpie/bridge.js"'))
   for (const key of ["compactionMode", "compactionModel", "silentFollowupMode", "qualityRepairModel", "qualityRepairEffort"]) {
@@ -158,7 +158,7 @@ test("LongRun 供应商面板随插件打包，选项默认值和可选模型符
   }
 })
 
-async function mountSettings(options) {
+async function mountSettings(options, catalog) {
   const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
   const fields = []
   for (const name of ["compactionMode", "compactionModel", "customModel", "routingModel", "routingChoice",
@@ -185,19 +185,28 @@ async function mountSettings(options) {
   }
   const panel = Object.assign(new EventTarget(), { elements: fields })
   const button = new EventTarget()
+  const refreshButton = Object.assign(new EventTarget(), { disabled: false })
   const output = {}
   const status = {}
   const repairSummary = {}
   const bindingSummary = {}
   const bindingSettings = { open: false }
-  const elements = { fieldset: panel, button, output, "#compressionStatus": status,
+  const catalogStatus = {}
+  const elements = { fieldset: panel, button, "footer button": button, output, "#compressionStatus": status,
     "#repairSummary": repairSummary, "#bindingSummary": bindingSummary, "#bindingSettings": bindingSettings,
-    "#routingSettings": { hidden: true }, "#routingChoices": { hidden: true } }
+    "#routingSettings": { hidden: true }, "#routingChoices": { hidden: true },
+    "#routingCatalogStatus": catalogStatus, "#routingRefresh": refreshButton }
   const document = { querySelector: selector => elements[selector] }
+  const scripts = []
+  if (catalog) {
+    document.createElement = () => ({ remove() {} })
+    document.head = { append: script => scripts.push(script) }
+  }
   const waits = []
   const setTimeout = (resume, delay) => { waits.push(delay); return setImmediate(resume) }
   await runInNewContext(source, {
     document, Option, magpie: { ready: Promise.resolve(), options }, setTimeout, clearTimeout: clearImmediate, Date: { now: () => 100 },
+    __LONGRUN_ROUTING_GROUPS__: catalog,
   })
   function edit(name, value, eventType) {
     fields[name].value = value
@@ -210,7 +219,8 @@ async function mountSettings(options) {
     event.clipboardData = { getData: () => text }
     return fields.routingModel.dispatchEvent(event)
   }
-  return { fields, button, panel, output, status, waits, paste, repairSummary, bindingSummary, bindingSettings,
+  return { fields, button, refreshButton, panel, output, status, catalogStatus, waits, paste,
+    repairSummary, bindingSummary, bindingSettings, scripts,
     routingChoices: elements["#routingChoices"],
     change: (name, value) => edit(name, value, "change"),
     input: (name, value) => edit(name, value, "input"),
@@ -278,6 +288,65 @@ test("路由组列表只提取完整引用，选定后才自动保存，重开�
   assert.equal(stored.compactionMode, "local")
   assert.equal(stored.compactionModel, "auto/vendor/flash")
   assert.equal(reopened.fields.routingModel.disabled, true)
+})
+
+test("面板自动读取宿主导出的路由组目录并可直接选择", async () => {
+  let stored = {}
+  const options = {
+    get: async () => ({ ...stored }),
+    set: async next => { normalizeOptions(next); stored = { ...next } },
+  }
+  const catalog = {
+    version: 1,
+    updatedAt: "2026-12-30T00:00:00.000Z",
+    groups: [
+      { id: "group/fast", name: "Fast" },
+      { id: "auto/flash", name: "Flash" },
+      { id: "provider/not-a-group", name: "Ignore" },
+      { id: "group/<svg/onload=alert(1)>", name: "Ignore" },
+    ],
+  }
+  const editor = await mountSettings(options, catalog)
+  assert.equal(editor.routingChoices.hidden, false)
+  assert.deepEqual(editor.fields.routingChoice.options.map(option => option.value),
+    ["", "group/fast", "auto/flash"])
+  assert.equal(editor.fields.routingChoice.options[1].text, "Fast (group/fast)")
+  assert.match(editor.catalogStatus.textContent, /已自动读取 2 个路由组/)
+  assert.equal(editor.refreshButton.disabled, true)
+
+  editor.change("compactionMode", "model")
+  editor.change("compactionModel", "routing-group")
+  assert.equal(editor.fields.routingModel.disabled, false)
+  assert.equal(editor.refreshButton.disabled, false)
+  editor.change("routingChoice", "group/fast")
+  await new Promise(setImmediate)
+  assert.deepEqual(stored, { compactionMode: "model", compactionModel: "group/fast" })
+
+  const reopened = await mountSettings(options, catalog)
+  assert.equal(reopened.fields.compactionMode.value, "model")
+  assert.equal(reopened.fields.compactionModel.value, "routing-group")
+  assert.equal(reopened.fields.routingModel.value, "group/fast")
+  assert.equal(reopened.fields.routingChoice.value, "group/fast")
+})
+
+test("路由组目录初始为空时，刷新后可立即选择并自动保存", async () => {
+  const catalog = { version: 1, groups: [] }
+  let stored = { compactionMode: "model", compactionModel: "group/previous" }
+  const editor = await mountSettings({
+    get: async () => ({ ...stored }),
+    set: async next => { stored = { ...next } },
+  }, catalog)
+  assert.equal(editor.fields.routingChoice.disabled, true)
+  editor.refreshButton.dispatchEvent(new Event("click"))
+  const script = editor.scripts.at(-1)
+  assert.match(script.src, /^routing-groups\.js\?t=/)
+  catalog.groups.push({ id: "group/fast", name: "Fast" })
+  script.onload()
+  assert.equal(editor.fields.routingChoice.disabled, false)
+  assert.equal(stored.compactionModel, "group/previous")
+  editor.change("routingChoice", "group/fast")
+  await new Promise(setImmediate)
+  assert.equal(stored.compactionModel, "group/fast")
 })
 
 test("路由组兼容旧配置、Magpie 分享文本和模型目录，拒绝无效引用", async () => {

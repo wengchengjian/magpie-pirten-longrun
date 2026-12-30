@@ -1,4 +1,4 @@
-import { countModelTurns, isRealUserMessage } from "./continuation.mjs"
+import { countModelTurns, isPairedToolCall, isRealUserMessage } from "./continuation.mjs"
 import { isSafetyPolicyBlock } from "./continuity.mjs"
 
 const MAX_TRACKED_SCOPES = 1024
@@ -14,14 +14,6 @@ const DEFAULT_COOLDOWN_MS = 60_000
 const DEFAULT_MAX_COOLDOWN_MS = 300_000
 const MAX_RETRY_AFTER_MS = 600_000
 const T3_AGENT_PREFIX = "[T3 Code: the agent in T3 thread "
-
-const TOOL_CALL_TYPES = new Set([
-  "function_call",
-  "custom_tool_call",
-  "local_shell_call",
-  "tool_search_call",
-  "mcp_call",
-])
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
 
@@ -97,7 +89,7 @@ export function extractCompletedFinalOutput(payload) {
   if (response.status && response.status !== "completed") return null
   const output = Array.isArray(response.output) ? response.output : null
   if (!output || !output.length) return null
-  if (output.some((item) => isObject(item) && TOOL_CALL_TYPES.has(item.type))) return null
+  if (output.some(item => isPairedToolCall(item) || item?.type === "mcp_call")) return null
   if (!output.some(isAssistantTextMessage)) return null
   const cleaned = output.map(sanitizeOutputItem).filter(Boolean)
   return cleaned.some(isAssistantTextMessage) ? cleaned : null
