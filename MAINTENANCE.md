@@ -9,24 +9,25 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.22` |
+| 当前版本 | `0.1.24` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-30）
 
 ```text
-分支        main
-版本        0.1.22
+分支        t3/quality-boost-no-remote-api
+版本        0.1.24
+本机热修    0.1.23-local.1 已热重载。可见历史 75 轮折叠，当前会话累计 75 次请求后在用户续问时交接，第 80 次起回传工具结果时要求文字收尾。
 本批新增    多轮无人值守编排器、持久状态与门禁恢复、进程守护、paused 活动轮与 resume、远端待核复检、多账号独立网关 Key 隔离与 fail-closed 校验、锁丢失中止与回收目录所有权、空闲仓库与临时副本清理；补充 task-runner 待核重试与账号来源/会话 owner 校验
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 14 个 |
-| `tests/` | 19 个 / 469 条（`node --test` 全过） |
+| `tests/` | 19 个 / 480 条（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 49 条 |
+| AGENTS-REFERENCE.md 坑表 | 51 条 |
 
 本批（`0.1.22`）新增 `scripts/quality-orchestrator.mjs`：campaign / 轮次 / 槽位 / 账号分片 / inFlight PID / 门禁 / 重试 / 替换状态持久化，`run` / `daemon` / `supervise` / `status` / `stop` / `resume` / `cleanup` 完整状态机；支持自动补位与跨轮续跑、账号/容器/远端门禁自动等待与明确 paused、优雅停止和实例锁。paused 保留当前活动轮且不计入完成轮数，`resume` 清除门禁后继续同一轮；锁被替换时中止运行且不删除新锁，回收目录使用唯一所有权标记隔离。多账号按 1 对 1 Profile、独立 CODEX_HOME/状态/清单/日志、单 Profile 参数、会话 owner 与远端 accountSource 校验隔离；多账号必须每账号独立 `gatewayKeyFile` 并在 Magpie 侧限定到对应 provider 账号，缺失/重复或 `isolation: off` 启动前拒绝；`browserCreds` 默认关闭、容器安装需显式授权。每轮结束与手动 `cleanup` 回收托管 `repos/` 中空闲克隆（默认保留活动/排队/失败/持锁、暂停/停止轮、retry_wait 与未结算槽位、替换链与最近仓库）及过期 `.tmp`，并回收 task-runner 空锁目录。
 
@@ -56,7 +57,7 @@
 
 - 按 `UPDATING.md` 经 PR 流程合并到 `main`；本项目通过 GitHub tag + Release 发布，不发布 npm，发布时补对应版本 tag 并复核维护检查。
 - 后续复查按同一会话的远程结算核对本地告警，分别统计首次五分钟达标率和超时后恢复次数。
-- 本机 Magpie 已同步 `0.1.10` 并在 `app.log` 验证 `quality_guard` 落盘；后续可用 `magpie log -n 100 | Select-String '"event":"quality_guard"'` 复查。
+- 本机临时版切换到正式版时，核对 Magpie 加载目录和插件进程启动时间，复跑 `tests/plugin.test.mjs` 中的 75 次主动交接和第 80 次工具收尾用例。
 - `scripts/pirten-quality.mjs` 现在只读使用 `free.pirten.com` 的浏览器 `auth_token`；站点换域或登录态失效时只需重新登录浏览器，脚本不写回也不刷新令牌。
 - 在真实 Magpie + Codex 会话里验证一次 `compactionMode: "model"` 的自动压缩；质量切片产物仍为本地快照，需实际重放调用后才会新增 Pirten 质量记录。
 

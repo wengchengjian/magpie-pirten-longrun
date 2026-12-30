@@ -24,10 +24,13 @@ import {
   buildQualityContinuationPrompt,
   loadState,
   normalizeRepoIdentity,
+  normalizeQualityMode,
   parseCliArgs,
   parseManifest,
   parseSessionId,
+  qualityGatePassed,
   renderMarkdownReport,
+  resolveQualityThresholds,
   resolveIsolationReadOnly,
   resolveDefaultRunFiles,
   resolveRepoIdentity,
@@ -57,18 +60,20 @@ test("报告仅对首次通过适用质量门的任务标记五分钟目标", ()
   const finishedAt = "2026-12-29T10:05:00.000Z"
   const record = {
     status: "done", attempts: 1, durationMs: 300_000, finishedAt,
-    quality: { ok: true, finishedAt }, remoteQuality: { ok: true, applicable: false },
+    quality: { ok: true, finishedAt },
+    remoteQuality: { ok: true, applicable: true, status: "pass", verdict: "pass" },
   }
   const report = (changes) => renderMarkdownReport({ tasks: [{ id: "job" }], state: { tasks: { job: { ...record, ...changes } } } })
   assert.match(report({}), /5m target: met/)
   assert.match(report({ durationMs: 300_001 }), /5m target: exceeded/)
   assert.match(report({
     quality: { ok: true, finishedAt: "2026-12-29T10:04:59.999Z" },
-    remoteQuality: { ok: true, applicable: true },
+    remoteQuality: { ok: true, applicable: true, status: "pass", verdict: "pass" },
   }), /5m target: met/)
+  assert.match(report({ quality: { ok: false, finishedAt } }), /5m target: met/)
   for (const changes of [
     { status: "failed" }, { quality: null }, { remoteQuality: null }, { attempts: 2 },
-    { quality: { ok: false, finishedAt } }, { remoteQuality: { ok: false, applicable: true } },
+    { remoteQuality: { ok: false, applicable: true } },
     { quality: { ok: true, finishedAt: "" } }, { quality: { ok: true } },
     { quality: { ok: true, finishedAt: "invalid" } },
     { quality: { ok: true, finishedAt: "2026-12-29T10:05:00.001Z" } },
@@ -123,6 +128,17 @@ test("parseManifest 校验清单结构、默认值合并与重复 ID 拦截", ()
   assert.equal(parseManifest({
     tasks: [{ id: "opt-out-commit", cwd: "/tmp", prompt: "x", commitChanges: false }],
   }, { cliDefaults: { commitChanges: true } }).tasks[0].commitChanges, false)
+  assert.equal(parseManifest({
+    defaults: { qualityMode: "lenient" },
+    tasks: [{ id: "lenient-manifest", cwd: "/tmp", prompt: "x" }],
+  }).tasks[0].qualityMode, "lenient")
+  assert.equal(parseManifest({
+    defaults: { qualityMode: "strict" },
+    tasks: [{ id: "strict-task", cwd: "/tmp", prompt: "x", qualityMode: "lenient" }],
+  }).tasks[0].qualityMode, "lenient")
+  assert.throws(() => parseManifest({
+    tasks: [{ id: "bad-mode", cwd: "/tmp", prompt: "x", qualityMode: "loose" }],
+  }), /qualityMode/)
   assert.throws(() => parseManifest({
     tasks: [{ id: "bad-commit", cwd: "/tmp", prompt: "x", commitChanges: "yes" }],
   }), /invalid commitChanges/)
@@ -674,7 +690,10 @@ test("engineering 验证干净基线、失败回归与修复，新增测试和�
         return { status: 0 }
       },
       sessionInspector: async () => { stages.push("local"); return { ok: true } },
-      remoteQualityInspector: async () => { stages.push("remote"); return { ok: true } },
+      remoteQualityInspector: async () => {
+        stages.push("remote")
+        return { ok: true, applicable: true, status: "pass", verdict: "pass", reasons: [] }
+      },
     })
     const record = loadState(stateFile).tasks[tasks[0].id]
     assert.deepEqual(stages, expected, scenario + ": " + record.error)
@@ -1124,6 +1143,7 @@ test("同批远程结算歧义在统一结算时阻止两个任务提前提交",
     assert.equal(git(repo, "rev-parse", "HEAD"), before[index])
     assert.match(git(repo, "status", "--porcelain"), /app\.js/)
     assert.equal(saved[`overlap-${index + 1}`].commitStatus, "deferred")
+    assert.equal(saved[`overlap-${index + 1}`].qualityGatePassed, false)
   }
   const ledgerEntries = Object.values(JSON.parse(await readFile(ledger, "utf8")).repos)
   assert.equal(ledgerEntries.length, 2)
@@ -2327,7 +2347,7 @@ test("inspectTaskSession 校验单任务会话轮次、工具配对与完整收�
   }
 })
 
-test("质量门默认要求 15 个助手消息，14 个失败且不提供降低门槛的严格模式", async () => {
+test("严格质量门默认要求 15 个助手消息，14 个失败；宽松门模式另行验证", async () => {
   const home = await mkdtemp(join(tmpdir(), "task-runner-15-"))
   const sessionId = "01a2c0d0-7777-7b50-bc49-7a5d9227f823"
   const dir = join(home, "sessions", "2026", "12", "29")
@@ -2366,6 +2386,9 @@ test("质量门默认要求 15 个助手消息，14 个失败且不提供降低�
     assert.equal(boundary.assistantTurns, 15)
     assert.equal(parseCliArgs(["--github-search"]).githubMinAssistants, 15)
     assert.equal(parseCliArgs(["--github-search"]).githubStrictPirten, undefined)
+    assert.equal(parseCliArgs(["--github-search"]).qualityMode, "strict")
+    assert.equal(parseCliArgs(["--github-search", "--quality-mode", "lenient"]).qualityMode, "lenient")
+    assert.throws(() => parseCliArgs(["--quality-mode", "loose"]), /quality|strict|lenient/i)
     assert.throws(() => parseCliArgs(["--github-min-assistants", "14"]), /at least 15/)
     assert.throws(
       () => parseCliArgs(["--github-min-assistants", "20", "--github-max-assistants", "19"]),
@@ -2376,7 +2399,206 @@ test("质量门默认要求 15 个助手消息，14 个失败且不提供降低�
   }
 })
 
-test("质量续审提示包含独立检查目标且质量门可在 15 轮前自动补审", async () => {
+test("宽松质量门把用户、有效用户、助手和工具调用最低门槛放大到 1.5 倍并向上取整", async () => {
+  assert.equal(normalizeQualityMode(undefined), "strict")
+  assert.equal(normalizeQualityMode("strict"), "strict")
+  assert.equal(normalizeQualityMode("lenient"), "lenient")
+  assert.throws(() => normalizeQualityMode("loose"), /qualityMode/)
+  assert.deepEqual(
+    resolveQualityThresholds({ qualityMode: "lenient", expectFollowUp: true }),
+    {
+      qualityMode: "lenient",
+      multiplier: 1.5,
+      expectFollowUp: true,
+      minUsers: 3,
+      minMeaningfulUsers: 3,
+      minAssistants: 23,
+      maxAssistants: 100,
+      minToolCalls: 2,
+    },
+  )
+  assert.equal(resolveQualityThresholds({ qualityMode: "lenient", minAssistants: 20 }).minAssistants, 30)
+  assert.equal(resolveQualityThresholds({ qualityMode: "lenient", minToolCalls: 0 }).minToolCalls, 0)
+  assert.equal(resolveQualityThresholds({ qualityMode: "strict", expectFollowUp: true }).minUsers, 2)
+  assert.equal(resolveQualityThresholds({ qualityMode: "strict" }).minAssistants, 15)
+
+  const home = await mkdtemp(join(tmpdir(), "task-runner-lenient-"))
+  const sessionId = "01a2c0d0-9999-7b50-bc49-7a5d9227f823"
+  const dir = join(home, "sessions", "2026", "12", "29")
+  const file = join(dir, `rollout-2026-12-29T10-00-00-${sessionId}.jsonl`)
+  const makeRows = ({ users, assistants, tools }) => {
+    let ordinal = 0
+    let second = 1
+    const stamp = () => `2026-12-29T10:00:${String(second++).padStart(2, "0")}.000Z`
+    const rows = [{ timestamp: stamp(), ordinal: ordinal++, type: "session_meta", payload: { id: sessionId, thread_source: "user" } }]
+    for (let turn = 0; turn < users; turn++) {
+      rows.push({ timestamp: stamp(), ordinal: ordinal++, type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `第 ${turn + 1} 轮真实源码审查请求` }] } })
+      rows.push({ timestamp: stamp(), ordinal: ordinal++, type: "event_msg", payload: { type: "task_started" } })
+      if (turn === 0) {
+        for (let tool = 0; tool < tools; tool++) {
+          rows.push({ timestamp: stamp(), ordinal: ordinal++, type: "response_item", payload: { type: "function_call", call_id: `c${tool}`, name: "exec_command", arguments: "{}" } })
+          rows.push({ timestamp: stamp(), ordinal: ordinal++, type: "response_item", payload: { type: "function_call_output", call_id: `c${tool}`, output: "ok" } })
+        }
+      }
+      const count = turn === users - 1 ? assistants - (users - 1) : 1
+      for (let i = 0; i < count; i++) {
+        rows.push({ timestamp: stamp(), ordinal: ordinal++, type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `第 ${turn + 1} 轮证据 ${i + 1}` }] } })
+      }
+      rows.push({ timestamp: stamp(), ordinal: ordinal++, type: "event_msg", payload: { type: "task_complete" } })
+    }
+    return rows
+  }
+  try {
+    await mkdir(dir, { recursive: true })
+    const check = async (spec, expectOk, pattern) => {
+      await writeFile(file, makeRows(spec).map((row) => JSON.stringify(row)).join("\n") + "\n")
+      const result = inspectTaskSession(sessionId, { codexHome: home, expectFollowUp: true, qualityMode: "lenient" })
+      assert.equal(result.ok, expectOk, result.reasons.join("; "))
+      if (pattern) assert.match(result.reasons.join("; "), pattern)
+      return result
+    }
+    await check({ users: 2, assistants: 23, tools: 2 }, false, /user turns=2 < 3/)
+    await check({ users: 3, assistants: 22, tools: 2 }, false, /assistant turns=22 < 23/)
+    await check({ users: 3, assistants: 23, tools: 1 }, false, /tool calls=1 < 2/)
+    const passed = await check({ users: 3, assistants: 23, tools: 2 }, true)
+    assert.equal(passed.thresholds.minAssistants, 23)
+    assert.equal(passed.thresholds.minUsers, 3)
+    assert.equal(passed.thresholds.minToolCalls, 2)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test("严格门只认远程 pass，宽松门跳过远程并对本地门槛执行 1.5 倍判定", async () => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-quality-modes-"))
+  const repo = join(root, "repo")
+  await mkdir(repo, { recursive: true })
+  const sid = "01a2c0d0-aaaa-7b50-bc49-7a5d9227f823"
+  const { tasks } = parseManifest({
+    tasks: [{ id: "gate-task", cwd: repo, prompt: "审查源码", followUpPrompt: "复核结论" }],
+  })
+  const execRunner = async () => ({ status: 0, stdout: `session id: ${sid}\n`, stderr: "" })
+  const runOnce = async (name, options) => {
+    const stateFile = join(root, `${name}.state.json`)
+    const result = await runTasks({
+      tasks,
+      stateFile,
+      apply: true,
+      execRunner,
+      diffReader: () => "",
+      maxQualityContinuations: 0,
+      ...options,
+    })
+    return { result, state: loadState(stateFile) }
+  }
+  try {
+    const skipped = await runOnce("strict-skipped", {
+      qualityMode: "strict",
+      sessionInspector: async () => ({ ok: true, userTurns: 3, meaningfulUserTurns: 3, assistantTurns: 23, toolCalls: 2, status: "complete", reasons: [] }),
+      remoteQualityInspector: async () => ({ ok: true, applicable: false, status: "skipped", verdict: null, record: null, reasons: [] }),
+    })
+    assert.equal(skipped.result.failed, 1)
+    assert.match(skipped.state.tasks["gate-task"].error, /strict quality mode requires an applicable remote quality pass/)
+    assert.equal(qualityGatePassed(skipped.state.tasks["gate-task"], "strict"), false)
+
+    const strictBadVerdict = await runOnce("strict-bad-verdict", {
+      qualityMode: "strict",
+      sessionInspector: async () => ({ ok: true, userTurns: 3, meaningfulUserTurns: 3, assistantTurns: 23, toolCalls: 2, status: "complete", reasons: [] }),
+      remoteQualityInspector: async () => ({ ok: true, applicable: true, status: "pass", verdict: "fail", record: { verdict: "fail" }, reasons: [] }),
+    })
+    assert.equal(strictBadVerdict.result.failed, 1)
+    assert.match(strictBadVerdict.state.tasks["gate-task"].error, /strict quality mode requires an applicable remote quality pass/)
+    assert.equal(strictBadVerdict.state.tasks["gate-task"].qualityGatePassed, undefined)
+
+    const strictPass = await runOnce("strict-pass", {
+      qualityMode: "strict",
+      sessionInspector: async () => ({ ok: false, userTurns: 1, meaningfulUserTurns: 1, assistantTurns: 5, toolCalls: 0, status: "complete", reasons: ["assistant turns=5 < 15"] }),
+      remoteQualityInspector: async () => ({ ok: true, applicable: true, status: "pass", verdict: "pass", record: { verdict: "pass" }, reasons: [] }),
+    })
+    assert.equal(strictPass.result.done, 1)
+    assert.equal(strictPass.state.tasks["gate-task"].qualityGatePassed, true)
+    assert.equal(qualityGatePassed(strictPass.state.tasks["gate-task"], "strict"), true)
+
+    let remoteCalls = 0
+    const lenientShort = await runOnce("lenient-short", {
+      qualityMode: "lenient",
+      sessionInspector: async () => ({ ok: true, userTurns: 2, meaningfulUserTurns: 2, assistantTurns: 22, toolCalls: 2, status: "complete", reasons: [] }),
+      remoteQualityInspector: async () => { remoteCalls++; return { ok: true, applicable: true, status: "pass", reasons: [] } },
+    })
+    assert.equal(remoteCalls, 0)
+    assert.equal(lenientShort.result.failed, 1)
+    assert.match(lenientShort.state.tasks["gate-task"].error, /user turns=2 < 3/)
+    assert.match(lenientShort.state.tasks["gate-task"].error, /assistant turns=22 < 23/)
+
+    const lenientPass = await runOnce("lenient-pass", {
+      qualityMode: "lenient",
+      sessionInspector: async () => ({ ok: true, userTurns: 3, meaningfulUserTurns: 3, assistantTurns: 23, toolCalls: 2, status: "complete", reasons: [] }),
+      remoteQualityInspector: async () => { remoteCalls++; return { ok: true, applicable: true, status: "pass", reasons: [] } },
+    })
+    assert.equal(remoteCalls, 0)
+    assert.equal(lenientPass.result.done, 1)
+    assert.equal(lenientPass.state.tasks["gate-task"].remoteQuality.status, "skipped")
+    assert.equal(lenientPass.state.tasks["gate-task"].qualityGatePassed, true)
+    assert.equal(qualityGatePassed(lenientPass.state.tasks["gate-task"], "lenient"), true)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("宽松门允许无远程验收的自动提交，并记录本地 1.5 倍门槛结果", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-lenient-commit-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const repo = join(root, "repo")
+  const before = await initGitRepo(repo)
+  const sessionId = "01a2c0d0-bbbb-7b50-bc49-7a5d9227f823"
+  let remoteCalls = 0
+  const result = await runTasks({
+    tasks: parseManifest({
+      tasks: [{
+        id: "lenient-commit",
+        cwd: repo,
+        prompt: "修复",
+        followUpPrompt: "复核",
+        verifyCmd: "npm test",
+        commitChanges: true,
+        qualityMode: "lenient",
+      }],
+    }).tasks,
+    stateFile: join(root, "state.json"),
+    repoLedgerFile: join(root, "ledger.json"),
+    apply: true,
+    execRunner: async (_bin, args) => {
+      if (args[1] !== "resume") await writeFile(join(repo, "app.js"), "export const value = 1\n")
+      return { status: 0, stdout: `session id: ${sessionId}\n`, stderr: "" }
+    },
+    shellRunner: async () => ({ status: 0 }),
+    sessionInspector: async () => ({
+      ok: true,
+      userTurns: 3,
+      meaningfulUserTurns: 3,
+      assistantTurns: 23,
+      toolCalls: 2,
+      status: "complete",
+      finishedAt: new Date().toISOString(),
+      reasons: [],
+    }),
+    remoteQualityInspector: async () => {
+      remoteCalls++
+      throw new Error("lenient mode must not call remote quality")
+    },
+    diffReader: () => "",
+  })
+  assert.equal(remoteCalls, 0)
+  assert.equal(result.done, 1)
+  assert.equal(result.failed, 0)
+  assert.notEqual(git(repo, "rev-parse", "HEAD"), before)
+  const record = loadState(join(root, "state.json")).tasks["lenient-commit"]
+  assert.equal(record.qualityGatePassed, true)
+  assert.equal(record.quality.thresholds.minAssistants, 23)
+  assert.equal(record.commitStatus, "committed")
+})
+
+test("质量续审提示包含独立检查目标且宽松质量门会按 1.5 倍门槛自动补审", async () => {
   const prompt = buildQualityContinuationPrompt(1)
   assert.match(prompt, /第 2 项|独立|源码|路径/)
   assert.match(prompt, /只读|不要修改/)
@@ -2402,7 +2624,8 @@ test("质量续审提示包含独立检查目标且质量门可在 15 轮前自�
     const res = await runTasks({
       tasks,
       apply: true,
-      maxQualityContinuations: 15,
+      qualityMode: "lenient",
+      maxQualityContinuations: 21,
       qualityTimeBudgetMs: 20_000,
       execRunner: async (_bin, args) => {
         calls.push(args)
@@ -2410,23 +2633,23 @@ test("质量续审提示包含独立检查目标且质量门可在 15 轮前自�
       },
       diffReader: () => "",
       sessionInspector: async () => {
-        const assistantTurns = Math.min(15, inspections.length + 2)
+        const assistantTurns = Math.min(23, inspections.length + 2)
         inspections.push(assistantTurns)
         return {
-          ok: assistantTurns >= 15,
+          ok: assistantTurns >= 23,
           userTurns: 2,
           meaningfulUserTurns: 2,
           assistantTurns,
-          toolCalls: 1,
+          toolCalls: 2,
           status: "complete",
-          reasons: assistantTurns >= 15 ? [] : [`assistant turns=${assistantTurns} < 15`],
+          reasons: assistantTurns >= 23 ? [] : [`assistant turns=${assistantTurns} < 23`],
         }
       },
     })
     assert.equal(res.done, 1)
-    assert.equal(calls.length, 14)
+    assert.equal(calls.length, 22)
     assert.ok(calls.slice(1).every((args) => args[0] === "exec" && args[1] === "resume" && args[2] === sid))
-    assert.equal(inspections.at(-1), 15)
+    assert.equal(inspections.at(-1), 23)
     assert.ok(calls[1].at(-1).includes("[task-runner 续审 1]"))
 
     const toolCalls = []
@@ -2434,6 +2657,7 @@ test("质量续审提示包含独立检查目标且质量门可在 15 轮前自�
     const toolShortfall = await runTasks({
       tasks: parseManifest({ tasks: [{ id: "tool-shortfall", cwd: repo, prompt: "审查" }] }).tasks,
       apply: true,
+      qualityMode: "lenient",
       maxQualityContinuations: 2,
       qualityTimeBudgetMs: 20_000,
       execRunner: async (_bin, args) => {
@@ -2448,10 +2672,10 @@ test("质量续审提示包含独立检查目标且质量门可在 15 轮前自�
           ok: fixed,
           userTurns: 2,
           meaningfulUserTurns: 2,
-          assistantTurns: 15,
-          toolCalls: fixed ? 1 : 0,
+          assistantTurns: fixed ? 23 : 15,
+          toolCalls: fixed ? 2 : 0,
           status: "complete",
-          reasons: fixed ? [] : ["tool calls=0 < 1"],
+          reasons: fixed ? [] : ["tool calls=0 < 2"],
         }
       },
     })
@@ -2523,6 +2747,9 @@ test("质量续审提示包含独立检查目标且质量门可在 15 轮前自�
         status: "complete",
         reasons: [],
       }),
+      remoteQualityInspector: async () => ({
+        ok: true, applicable: true, status: "pass", verdict: "pass", reasons: [],
+      }),
     })
     assert.equal(retried.done, 1)
     assert.deepEqual(loadState(retryStateFile).tasks["retry-task"].qualityContinuations, [])
@@ -2553,6 +2780,9 @@ test("质量续审提示包含独立检查目标且质量门可在 15 轮前自�
         toolCalls: 1,
         status: "complete",
         reasons: [],
+      }),
+      remoteQualityInspector: async () => ({
+        ok: true, applicable: true, status: "pass", verdict: "pass", reasons: [],
       }),
     })
     assert.equal(verified.done, 1)
@@ -3252,6 +3482,9 @@ test("普通手动任务只在显式指定预算时收紧总时长", async () =>
         finishedAt: "2026-12-29T13:36:58.419Z",
         reasons: [],
       }),
+      remoteQualityInspector: async () => ({
+        ok: true, applicable: true, status: "pass", verdict: "pass", reasons: [],
+      }),
       diffReader: () => "",
     })
     assert.equal(seenTimeout, 600_000)
@@ -3319,6 +3552,9 @@ test("验收只用剩余预算，预算耗尽不启动命令或误报完成", as
       now += 50
       return { ok: true }
     },
+    remoteQualityInspector: async () => ({
+      ok: true, applicable: true, status: "pass", verdict: "pass", reasons: [],
+    }),
     diffReader: () => "",
   })
   assert.equal((await run(900)).done, 1)

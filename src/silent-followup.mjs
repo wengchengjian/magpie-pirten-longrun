@@ -306,7 +306,8 @@ export function createSilentFollowupScheduler({
   pickPrompt = defaultPickPrompt,
   onEvent = null,
 } = {}) {
-  const completedScopes = new Set()
+  // The client thread survives a handoff. Completion and outcome belong to one upstream alias.
+  const aliasStates = new Map()
   const scopeEpoch = new Map()
   const inFlightByScope = new Map()
   const timers = new Map()
@@ -316,20 +317,6 @@ export function createSilentFollowupScheduler({
   let dispatchQueue = Promise.resolve()
   let disposed = false
 
-  const emit = (action, fields = {}) => {
-    if (mode === "off" || typeof onEvent !== "function") return
-    try {
-      onEvent({ action, ...fields })
-    } catch {}
-  }
-
-  const pruneSet = (set, limit = MAX_TRACKED_SCOPES) => {
-    while (set.size > limit) {
-      const oldest = set.values().next().value
-      set.delete(oldest)
-    }
-  }
-
   const pruneMap = (map, limit = MAX_TRACKED_SCOPES) => {
     while (map.size > limit) {
       const oldest = map.keys().next().value
@@ -337,9 +324,30 @@ export function createSilentFollowupScheduler({
     }
   }
 
+  const stateFor = (alias) => {
+    if (!aliasStates.has(alias)) {
+      aliasStates.set(alias, { completed: false, guardAction: "unobserved" })
+      pruneMap(aliasStates)
+    }
+    return aliasStates.get(alias)
+  }
+
+  const emit = (action, fields = {}) => {
+    if (mode === "off") return
+    if (fields.alias && action !== "handoff" && action !== "handoff_warning") {
+      const state = stateFor(fields.alias)
+      state.guardAction = action
+      state.guardReason = fields.reason
+    }
+    try {
+      onEvent?.({ action, ...fields })
+    } catch {}
+  }
+
   const decisionFields = (decision, extra = {}) => {
     const fields = {
       scope: decision.scope,
+      alias: decision.alias,
       accountKey: decision.accountKey,
       mode: decision.mode,
       source: decision.source,
@@ -442,10 +450,9 @@ export function createSilentFollowupScheduler({
     return null
   }
 
-  const markDone = (scope) => {
+  const markDone = (scope, alias) => {
     clearTimer(scope)
-    completedScopes.add(scope)
-    pruneSet(completedScopes)
+    stateFor(alias).completed = true
   }
 
   const beginRequest = (scope) => {
@@ -465,20 +472,39 @@ export function createSilentFollowupScheduler({
     }
   }
 
-  const evaluate = ({ scope, accountKey, source, input, rawInput }) => {
+  const boundary = ({ scope, accountKey, source, alias, input, requestCount, previousAlias, reason }) => {
+    if (mode === "off" || source?.guardian) return false
+    const sourceKind = isSubagentLike(source, input) ? "subagent" : "main"
+    if (mode === "subagent" && sourceKind !== "subagent") return false
+    const userTurns = countRealUserTurns(input)
+    const fields = { scope, accountKey, alias, mode, source: sourceKind, requestCount, userTurns, assistantTurns: countModelTurns(input), reason }
+    const state = stateFor(previousAlias ?? alias)
+    if (previousAlias) {
+      emit("handoff", { ...fields, previousAlias, guardAction: state.guardAction, guardReason: state.guardReason })
+    } else if (reason === "closing") {
+      emit("skipped", fields)
+    } else if (userTurns === 1 && !state.completed && !state.warned) {
+      state.warned = true
+      emit("handoff_warning", fields)
+      return true
+    }
+    return false
+  }
+
+  const evaluate = ({ scope, alias = scope, accountKey, source, input, rawInput }) => {
     const raw = rawInput ?? input
     const userTurns = countRealUserTurns(raw)
     const assistantTurns = Math.max(countModelTurns(raw), countModelTurns(input)) + 1
     const sourceKind = source?.guardian ? "guardian" : isSubagentLike(source, raw) ? "subagent" : "main"
-    const decision = { scope, accountKey, mode, source: sourceKind, userTurns, assistantTurns, minAssistants }
+    const decision = { scope, alias, accountKey, mode, source: sourceKind, userTurns, assistantTurns, minAssistants }
     if (disposed || mode === "off" || typeof dispatch !== "function") return { eligible: false, reason: "inactive", ...decision }
     if (source?.guardian) return { eligible: false, reason: "guardian", ...decision }
-    if (completedScopes.has(scope)) return { eligible: false, reason: "completed", ...decision }
+    if (aliasStates.get(alias)?.completed) return { eligible: false, reason: "completed", ...decision }
     const blocked = accountBlockedReason(accountKey)
     if (blocked?.tripped) return { eligible: false, reason: "account_blocked", ...decision }
     if (mode === "subagent" && sourceKind !== "subagent") return { eligible: false, reason: "mode_excluded", ...decision }
     if (userTurns >= 2) {
-      markDone(scope)
+      markDone(scope, alias)
       return { eligible: false, reason: "multi_user", ...decision }
     }
     if (userTurns !== 1) return { eligible: false, reason: "no_user", ...decision }
@@ -499,7 +525,7 @@ export function createSilentFollowupScheduler({
   }
 
   const scheduleSend = (ctx, completedOutput, busyDeferrals = 0, cooldownDeferrals = 0, customDelayMs = null) => {
-    if (disposed || completedScopes.has(ctx.scope)) return
+    if (disposed || aliasStates.get(ctx.alias)?.completed) return
     if (scopeEpoch.get(ctx.scope) !== ctx.epoch) return
     const preBlocked = accountBlockedReason(ctx.accountKey)
     if (preBlocked?.tripped) return
@@ -518,7 +544,7 @@ export function createSilentFollowupScheduler({
     }
     const timer = setTimeout(() => {
       timers.delete(ctx.scope)
-      if (disposed || completedScopes.has(ctx.scope)) return
+      if (disposed || aliasStates.get(ctx.alias)?.completed) return
       if (scopeEpoch.get(ctx.scope) !== ctx.epoch) return
       if ((inFlightByScope.get(ctx.scope) ?? 0) > 0) return
       const blocked = accountBlockedReason(ctx.accountKey)
@@ -548,7 +574,7 @@ export function createSilentFollowupScheduler({
         .then(async () => {
           let stopReason = null
           if (disposed) stopReason = "disposed"
-          else if (completedScopes.has(ctx.scope)) stopReason = "completed"
+          else if (aliasStates.get(ctx.alias)?.completed) stopReason = "completed"
           else if (scopeEpoch.get(ctx.scope) !== ctx.epoch) stopReason = "new_request"
           else if ((inFlightByScope.get(ctx.scope) ?? 0) > 0) stopReason = "in_flight"
           if (stopReason) {
@@ -568,7 +594,7 @@ export function createSilentFollowupScheduler({
             emit("skipped", decisionFields(ctx.decision, { reason: "empty_prompt" }))
             return
           }
-          markDone(ctx.scope)
+          markDone(ctx.scope, ctx.alias)
           const followupBody = buildFollowupBody(ctx.body, completedOutput, promptText)
           const startedAt = now()
           let outcome
@@ -619,7 +645,7 @@ export function createSilentFollowupScheduler({
       if (disposed || scopeEpoch.get(scope) !== epoch) return
       const output = extractCompletedFinalOutput(payload)
       if (!output) return
-      const decision = evaluate(args)
+      const decision = evaluate({ ...args, alias })
       if (!decision.eligible) {
         if (decision.reason === "below_min" || decision.reason === "above_max" || decision.reason === "account_blocked" || decision.reason === "multi_user") {
           emit("skipped", decisionFields(decision))
@@ -684,6 +710,7 @@ export function createSilentFollowupScheduler({
 
   return {
     beginRequest,
+    boundary,
     recordUpstreamOutcome,
     isEligible,
     shouldObserve,

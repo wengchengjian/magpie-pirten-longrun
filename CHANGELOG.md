@@ -1,5 +1,18 @@
 # 更新记录
 
+## 0.1.24 — 2026-12-30
+
+- 为 `task-runner` 与 `quality-orchestrator` 新增双质量门模式 `--quality-mode strict|lenient`（默认 `strict`），任务清单 `defaults.qualityMode` / `tasks[].qualityMode` 与编排器配置 `qualityMode` 同样支持。
+- `strict` 只在远程质量接口 `applicable=true` 且 `status/verdict=pass` 时通过；`skipped` / `missing` 不算通过，`pending` / `ambiguous` / `error` 保留待核与告警流程。
+- `lenient` 不调用远程质量接口、不回退到远程账号探针且不要求浏览器 Profile，改用本地门槛向上取整乘 1.5：带复核的用户轮次与有效用户轮次 `2 → 3`，无复核 `1 → 2`，助手轮次 `15 → 23`，工具调用 `1 → 2`，助手 `100` 轮上限不变，自定义助手下限按 1.5 倍放大。多账号仍要求每个账号独立的 `gatewayKeyFile`，但不因账号来源错配或远端待核暂停。
+- 编排器、报告、状态文件与 `recheck` 记录 `qualityMode`，通过统计新增 `qualityPassed` 口径，五分钟目标改为按当前模式的 `qualityPassed` 计算；`recheck --state` 会按任务保存的模式与门槛重新计算。
+
+## 0.1.23 — 2026-12-30
+
+- 将可见模型历史的默认折叠阈值从 90 轮下调到 75 轮，保留最近 15 轮。按账号和线程累计当前会话的本地请求预留次数，压缩及重启后延续计数。
+- 累计 75 次请求后，在下一条真实用户请求且工具调用已配对时主动交接。并发相同请求复用新会话和摘要，后续请求继续核对交接指纹。
+- 第 80 次起，若请求仍在回传工具结果，保留结果并要求模型用文字总结进度、验证情况和下一步，等用户续问再交接。收尾响应跳过静默补轮，自动审批跳过提前交接和收尾。
+
 ## 0.1.22 — 2026-12-30
 
 - 新增独立多轮无人值守编排器 `scripts/quality-orchestrator.mjs`（`npm run quality-orchestrator`）：支持 `run` / `daemon` / `supervise` / `status` / `stop` / `resume` / `cleanup`，持久化 campaign、轮次、槽位、账号分片、在途 PID、门禁、重试与清理状态；自动完成多轮续跑、失败替换、远端待核复检、worker 崩溃恢复与异常退出守护。

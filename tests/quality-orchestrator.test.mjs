@@ -1016,11 +1016,13 @@ test("orchestrator CLI 校验与状态报告参数", () => {
     "daemon",
     "--campaign", "campaign",
     "--config", "campaign.json",
+    "--quality-mode", "lenient",
     "--poll-ms", "5000",
   ])
   assert.equal(run.command, "daemon")
   assert.equal(run.campaign, "campaign")
   assert.equal(run.config, "campaign.json")
+  assert.equal(run.qualityMode, "lenient")
   assert.equal(run.pollMs, 5000)
   const stop = parseOrchestratorCli(["stop", "--campaign", "campaign", "--reason", "maintenance"])
   assert.equal(stop.command, "stop")
@@ -1028,6 +1030,225 @@ test("orchestrator CLI 校验与状态报告参数", () => {
   const cleanup = parseOrchestratorCli(["cleanup", "--campaign", "campaign"])
   assert.equal(cleanup.command, "cleanup")
   assert.throws(() => parseOrchestratorCli(["run", "--poll-ms", "0"]), /poll-ms/i)
+  assert.throws(
+    () => parseOrchestratorCli(["run", "--campaign", "campaign", "--tasks", "tasks.json", "--quality-mode", "loose"]),
+    /qualityMode|strict|lenient/i,
+  )
+  const campaignDir = join(tmpdir(), "orchestrator-quality-mode-config")
+  const source = { type: "manifest", manifest: join(campaignDir, "tasks.json") }
+  assert.equal(normalizeCampaignConfig({ source }, { campaignDir }).qualityMode, "strict")
+  assert.equal(normalizeCampaignConfig({ source, qualityMode: "lenient" }, { campaignDir }).qualityMode, "lenient")
+  assert.throws(
+    () => normalizeCampaignConfig({ source, qualityMode: "loose" }, { campaignDir }),
+    /qualityMode|strict|lenient/i,
+  )
+})
+
+test("宽松模式不调用远程账号探针，允许无浏览器 Profile，并透传 mode 到 task-runner", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: { gatewayKeyFile: "gateway-keys/a001.key" } },
+    config: {
+      qualityMode: "lenient",
+      tasksPerRound: 1,
+      maxRounds: 1,
+    },
+  })
+  await mkdir(join(fixture.campaignDir, "gateway-keys"), { recursive: true })
+  await writeFile(join(fixture.campaignDir, "gateway-keys", "a001.key"), "gateway-key-a001\n", "utf8")
+  let probes = 0
+  const invocations = []
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: () => {
+        probes++
+        throw new Error("lenient mode must not probe remote quality")
+      },
+      spawnTaskRunner: async (invocation) => {
+        invocations.push(invocation)
+        return writeRunnerState(invocation, {
+          "task-a": (task, inv) => doneRecord(task, inv, {
+            qualityMode: "lenient",
+            quality: {
+              ok: true,
+              status: "complete",
+              finishedAt: FINISHED_AT,
+              userTurns: 3,
+              meaningfulUserTurns: 3,
+              assistantTurns: 23,
+              toolCalls: 2,
+              reasons: [],
+            },
+            remoteQuality: {
+              ok: true,
+              applicable: false,
+              status: "skipped",
+              verdict: null,
+              record: null,
+              reasons: [],
+            },
+          }),
+        })
+      },
+    },
+  })
+  assert.equal(probes, 0)
+  assert.equal(invocations.length, 1)
+  const args = invocations[0].args
+  assert.equal(args[args.indexOf("--quality-mode") + 1], "lenient")
+  assert.ok(!args.includes("--browser-profile"))
+  assert.ok(!args.includes("--expected-account-source"))
+  assert.ok(!args.includes("--auth-token-file"))
+  assert.equal(invocations[0].expectedAccountSource, "")
+  assert.equal(result.state.status, "completed")
+  assert.equal(result.state.config.qualityMode, "lenient")
+  assert.equal(result.state.rounds[0].qualityMode, "lenient")
+  assert.equal(result.state.rounds[0].summary.qualityMode, "lenient")
+  assert.equal(result.state.rounds[0].summary.qualityPassed, 1)
+  assert.equal(result.state.rounds[0].summary.within5m.passed, 1)
+  const round = JSON.parse(await readFile(join(fixture.campaignDir, result.state.rounds[0].roundId, "round.json"), "utf8"))
+  assert.equal(round.qualityMode, "lenient")
+})
+
+test("严格模式不会把远程 skipped 当通过，而是进入待核暂停", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: {
+      qualityMode: "strict",
+      tasksPerRound: 1,
+      maxRounds: 1,
+      maxUnresolvedRetries: 0,
+    },
+  })
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: async (invocation) => writeRunnerState(invocation, {
+        "task-a": (task, inv) => doneRecord(task, inv, {
+          qualityMode: "strict",
+          remoteQuality: {
+            ok: true,
+            applicable: false,
+            status: "skipped",
+            verdict: null,
+            record: null,
+            reasons: [],
+          },
+        }),
+      }),
+    },
+  })
+  assert.equal(result.state.status, "paused")
+  assert.equal(result.state.gates.failure.kind, "remote_quality_unresolved")
+  assert.equal(result.state.summary.tasksDone, 0)
+})
+
+test("编排器重写清单时保留任务自定义质量门槛", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { qualityMode: "lenient", tasksPerRound: 1, maxRounds: 1 },
+  })
+  const raw = JSON.parse(await readFile(fixture.manifestPath, "utf8"))
+  raw.tasks[0] = { ...raw.tasks[0], minAssistants: 20, maxAssistants: 60, minToolCalls: 3 }
+  await writeJson(fixture.manifestPath, raw)
+  let writtenManifest = null
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      spawnTaskRunner: async (invocation) => {
+        writtenManifest = JSON.parse(await readFile(invocation.manifestPath, "utf8"))
+        return writeRunnerState(invocation, {
+          "task-a": (task, inv) => doneRecord(task, inv, {
+            qualityMode: "lenient",
+            remoteQuality: { ok: false, applicable: false, status: "skipped", verdict: null, record: null, reasons: [] },
+          }),
+        })
+      },
+    },
+  })
+  assert.equal(result.state.status, "completed")
+  assert.deepEqual({
+    minAssistants: writtenManifest.tasks[0].minAssistants,
+    maxAssistants: writtenManifest.tasks[0].maxAssistants,
+    minToolCalls: writtenManifest.tasks[0].minToolCalls,
+  }, { minAssistants: 20, maxAssistants: 60, minToolCalls: 3 })
+})
+
+test("活动轮次的质量模式在启动时固定，重载配置只影响后续轮次", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: {
+      qualityMode: "strict",
+      tasksPerRound: 1,
+      maxRounds: 1,
+      maxUnresolvedRetries: 0,
+    },
+  })
+  let spawns = 0
+  const invocations = []
+  const spawnUnresolved = async (invocation) => {
+    spawns++
+    invocations.push(invocation)
+    return writeRunnerState(invocation, {
+      "task-a": (task, inv) => doneRecord(task, inv, {
+        qualityMode: "strict",
+        remoteQuality: {
+          ok: false,
+          applicable: true,
+          status: "ambiguous",
+          verdict: null,
+          record: null,
+          reasons: ["multiple sessions"],
+        },
+        commitStatus: "deferred",
+        qualityGatePassed: false,
+      }),
+    })
+  }
+  const first = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: spawnUnresolved,
+    },
+  })
+  assert.equal(first.state.status, "paused")
+  assert.equal(first.state.activeRound.qualityMode, "strict")
+  const resumed = await resumeCampaign({
+    campaignDir: fixture.campaignDir,
+    config: { ...fixture.config, qualityMode: "lenient" },
+    env: {},
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: spawnUnresolved,
+    },
+  })
+  assert.equal(resumed.state.status, "paused")
+  assert.equal(resumed.state.config.qualityMode, "lenient")
+  assert.equal(resumed.state.activeRound.qualityMode, "strict")
+  assert.equal(resumed.state.activeRound.summary.qualityMode, "strict")
+  assert.equal(spawns, 2)
+  for (const invocation of invocations) {
+    assert.equal(invocation.args[invocation.args.indexOf("--quality-mode") + 1], "strict")
+  }
 })
 
 test("空闲仓库与过期临时副本按托管台账清理，活动、排队、失败现场与持锁仓库保留", async (context) => {

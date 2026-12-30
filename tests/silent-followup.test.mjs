@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { createAliasStore } from "../src/continuity.mjs"
+import { createAliasStore, sessionHash } from "../src/continuity.mjs"
 import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER } from "../src/continuation.mjs"
 import { createLoader } from "../src/loader.mjs"
 import {
@@ -507,6 +507,111 @@ test("进入第二轮用户消息后一次性记录 multi_user 跳过并取消�
     assert.equal(cancelled.session, scheduled.session)
     assert.equal(guardEvents.filter((event) => event.action === "cancelled").length, 1)
     assert.equal(guardEvents.filter((event) => event.reason === "multi_user").length, 1)
+  })
+})
+
+test("单用户第 70 次预警一次，第 80 次工具收尾记录跳过，交接只统计旧段", async () => {
+  await withLoader({ silentFollowupMode: "all" }, async ({ fetch, guardEvents }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      const output = sent.length === 80 ? [{ role: "assistant", content: "核对完成" }] : []
+      return Response.json({ status: "completed", output })
+    }
+    const history = makeToolHistory(79, "只出现在请求里的原任务")
+    for (let i = 0; i < 80; i++) {
+      const response = await sendRequest(fetch, history.slice(0, 2 + 2 * i))
+      assert.equal(response.status, 200)
+    }
+    assert.deepEqual(sent.flatMap((body, i) => body.instructions.includes("确认进度") ? [i + 1] : []), [70])
+    assert.equal(sent[69].tool_choice, undefined)
+    assert.equal(sent[79].tool_choice, "none")
+    const warning = guardEvents.find(e => e.action === "handoff_warning")
+    assert.equal(warning.requestCount, 70)
+    assert.equal(warning.userTurns, 1)
+    const closing = guardEvents.find(e => e.reason === "closing")
+    assert.equal(closing.requestCount, 80)
+    assert.equal(closing.action, "skipped")
+    assert.equal(closing.alias, warning.alias)
+    history.push({ role: "assistant", content: "核对完成" }, { role: "user", content: "继续查验" })
+    await sendRequest(fetch, history)
+    assert.equal(sent.length, 81)
+    assert.equal(sent[80].instructions, sent[0].instructions)
+    const handoff = guardEvents.find(e => e.action === "handoff")
+    assert.equal(handoff.reason, "request_limit")
+    assert.equal(handoff.requestCount, 80)
+    assert.equal(handoff.userTurns, 1)
+    assert.equal(handoff.assistantTurns, 80)
+    assert.equal(handoff.guardReason, "closing")
+    assert.equal(handoff.previousAlias, sessionHash(sent[79].prompt_cache_key).slice(0, 12))
+    assert.equal(handoff.alias, sessionHash(sent[80].prompt_cache_key).slice(0, 12))
+    assert.notEqual(handoff.alias, handoff.previousAlias)
+    assert.equal(handoff.session, warning.session)
+    assert.equal(guardEvents.some(e => e.action === "scheduled"), false)
+    assert.doesNotMatch(JSON.stringify(guardEvents), /原任务|继续查验|sess-root|[a-f0-9]{8}-[a-f0-9]{4}-/)
+  })
+})
+
+test("交接前待发复核取消后记录原因，并发续问只记录一次换段", async () => {
+  await withLoader({ silentFollowupMode: "all", silentFollowupIdleMs: 45_000 }, async ({ fetch, guardEvents }) => {
+    const history = makeToolHistory(74)
+    let calls = 0
+    globalThis.fetch = async () => {
+      const output = ++calls === 75 ? [{ role: "assistant", content: "检查完成" }] : []
+      return Response.json({ status: "completed", output })
+    }
+    for (let i = 0; i < 75; i++) await sendRequest(fetch, history.slice(0, 2 + 2 * i))
+    assert.equal(await waitFor(() => guardEvents.some(e => e.action === "scheduled")), true)
+    history.push({ role: "assistant", content: "检查完成" }, { role: "user", content: "继续复查" })
+    await Promise.all([sendRequest(fetch, history), sendRequest(fetch, history)])
+    const handoffs = guardEvents.filter(e => e.action === "handoff")
+    assert.equal(handoffs.length, 1)
+    assert.equal(handoffs[0].guardAction, "cancelled")
+    assert.equal(handoffs[0].guardReason, "new_request")
+    assert.equal(handoffs[0].userTurns, 1)
+    assert.equal(handoffs[0].requestCount, 75)
+    assert.equal(calls, 77)
+  })
+})
+
+test("交接后按新别名独立判断，旧段多用户标记不遮蔽新段，迟到响应不取消新段复核", async () => {
+  await withLoader({ silentFollowupMode: "all", silentFollowupIdleMs: 45_000 }, async ({ fetch, guardEvents }) => {
+    const sent = []
+    const late = Promise.withResolvers()
+    const ready = Promise.withResolvers()
+    const done = () => Response.json({ status: "completed", output: [{ role: "assistant", content: "已检查" }] })
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      if (sent.length === 2) {
+        ready.resolve()
+        return late.promise
+      }
+      if (sent.length === 3) return Response.json({ error: { message: "Pirten: 当前会话已达 100 轮上限，请新开会话继续" } }, { status: 400 })
+      if (sent.length === 4) return Response.json({ status: "completed", output: [] })
+      return done()
+    }
+    const history = [...makeToolHistory(15), { role: "user", content: "核对边界" }]
+    await sendRequest(fetch, history)
+    const old = sendRequest(fetch, history)
+    await ready.promise
+    const next = [...history, { role: "assistant", content: "已检查" }, { role: "user", content: "查验下一项" }]
+    await sendRequest(fetch, next)
+    await sendRequest(fetch, [...next, ...makeToolHistory(13).slice(2)])
+    const observed = await waitFor(() => guardEvents.some(e => e.action === "scheduled"))
+    late.resolve(done())
+    await old
+    assert.equal(observed, true)
+    const scheduled = guardEvents.filter(e => e.action === "scheduled")
+    assert.equal(scheduled.length, 1)
+    const handoff = guardEvents.find(e => e.action === "handoff")
+    assert.equal(handoff.reason, "turn_100")
+    assert.equal(handoff.guardReason, "multi_user")
+    assert.equal(handoff.userTurns, 2)
+    assert.equal(scheduled[0].alias, handoff.alias)
+    assert.equal(scheduled[0].userTurns, 1)
+    assert.equal(scheduled[0].assistantTurns, 14)
+    assert.equal(guardEvents.filter(e => e.reason === "multi_user").length, 1)
+    assert.equal(guardEvents.some(e => e.action === "cancelled"), false)
   })
 })
 
