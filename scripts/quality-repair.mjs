@@ -19,6 +19,7 @@ import { basename, dirname, join, resolve, sep } from "node:path"
 import { spawnSync } from "node:child_process"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
+import { NEON_ID } from "../src/context.mjs"
 import {
   DEFAULT_OPTIONS,
   DEFAULT_QUALITY_REPAIR_PROMPT,
@@ -677,6 +678,9 @@ export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
   if (summary.threadSource && summary.threadSource !== "user") return false
   if (summary.historyBase) return false
   if (summary.forkedFrom) return false
+  // 自动补全使用 Responses，不能接管 Gemini 分组的会话。
+  const lastModel = summary.lastModel || summary.models?.at(-1)
+  if (!anyModel && lastModel?.split("/").at(-1) === NEON_ID) return false
   if (!anyModel && Array.isArray(summary.models) && summary.models.length > 0 && !summary.models.some(isPirtenModelRef)) {
     return false
   }

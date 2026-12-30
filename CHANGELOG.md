@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.32 — 2026-12-31
+
+- 支持 OpenCode 和 Gemini CLI 使用 Pirten 的 Gemini 4 Neon High（#27）。新增 Gemini 分组密钥登录，按账号提供模型目录，走 Gemini 原生接口并保留工具签名、流式响应和会话绑定。
+
 ## 0.1.30 — 2026-12-31
 
 - 新增 Issue Farming 模式（`--preset issue`）与 PR 生命周期闭环：支持开源 Issue 选择、双阶段 TDD、Draft PR 闸门，以及 `pr-status`、`pr-promote`、`pr-feedback`、`pr-report` 跟踪。

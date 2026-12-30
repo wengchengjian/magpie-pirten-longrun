@@ -89,6 +89,154 @@ function send(loader, input, headers = {}, extra = {}) {
   })
 }
 
+test("OpenCode 使用 Neon 分组新密钥传输 Gemini 工具调用、签名和原始 SSE", async () => {
+  await withPlugin(async ({ plugin, loader: gpt }) => {
+    const { metadata } = await plugin.auth.methods[1].authorize()
+    const auth = { type: "api", key: "old-key", metadata }
+    const loader = await plugin.auth.loader(async () => auth)
+    const [model] = Object.values(await plugin.provider.models({}, { auth }))
+    const url = loader.baseURL + "/models/" + model.api.id + ":streamGenerateContent?alt=sse"
+    const tool = { name: "read_file", args: { path: "main.js" } }
+    const body = {
+      systemInstruction: { parts: [{ text: "Work as a coding assistant." }] },
+      contents: [
+        { role: "user", parts: [{ text: "Check main.js" }] },
+        { role: "model", parts: [{ functionCall: tool, thoughtSignature: "signed-part" }] },
+        { role: "user", parts: [{ functionResponse: { name: tool.name, response: { password: "private-value" } } }] },
+      ],
+      tools: [{ functionDeclarations: [{ name: tool.name }] }],
+      generationConfig: { thinkingConfig: { thinkingLevel: "HIGH" } },
+    }
+    const seen = []
+    const stream = new Response('data: {"candidates":[]}\n\n', { headers: { "content-type": "text/event-stream" } })
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url: String(url), headers: new Headers(init.headers), body: parseBody(init) })
+      return stream
+    }
+    auth.key = "current-neon-key"
+    const response = await loader.fetch(new Request(url + "&key=old", {
+      method: "POST",
+      headers: {
+        "x-magpie-caller-agent": "opencode", "x-magpie-session": "session-a", "user-agent": "magpie/1",
+        "x-goog-api-key": "old", "x-api-key": "old", authorization: "old", cookie: "private",
+      },
+      body: JSON.stringify(body),
+    }))
+    assert.equal(response.status, 200)
+    assert.equal(response, stream)
+    assert.equal(response.bodyUsed, false)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].url, "https://free.pirten.com/v1beta/models/gemini-4-neon-high:streamGenerateContent?alt=sse")
+    const { headers, body: sent } = seen[0]
+    assert.match(headers.get("user-agent"), /^opencode[/]/i)
+    assert.equal(headers.get("x-goog-api-key"), auth.key)
+    for (const key of ["authorization", "x-api-key", "cookie", "x-magpie-session", "x-magpie-caller-agent"]) {
+      assert.equal(headers.has(key), false)
+    }
+    assert.equal(JSON.stringify(sent).includes("private-value"), false)
+    assert.deepEqual(sent.contents[1], body.contents[1])
+    assert.deepEqual(sent.tools, body.tools)
+    assert.deepEqual(sent.generationConfig, body.generationConfig)
+    assert.equal(sent.input, undefined)
+    globalThis.fetch = async () => Response.json({ status: "completed", output: [] })
+    assert.equal((await send(gpt, "continue")).status, 200)
+  })
+})
+
+test("Neon 拒绝跨分组、跨源、错误客户端和错误模型，密钥不会出站", async () => {
+  await withPlugin(async ({ plugin, loader: gpt }) => {
+    const { metadata } = await plugin.auth.methods[1].authorize()
+    let auth = { type: "api", key: "test-neon", metadata }
+    const neon = await plugin.auth.loader(async () => auth)
+    const url = neon.baseURL + "/models/gemini-4-neon-high:generateContent"
+    const init = { method: "POST", headers: { "user-agent": "opencode/2.6.7" }, body: '{"contents":[{"parts":[{"text":"code"}]}]}' }
+    let calls = 0
+    globalThis.fetch = async () => { calls++; return Response.json({}) }
+    assert.equal((await gpt.fetch(url, init)).status, 404)
+    assert.equal((await gpt.fetch(url.replace("v1beta", "v1"), init)).status, 404)
+    assert.equal((await send(gpt, "continue", {}, { model: "gemini-4-neon-high" })).status, 404)
+    assert.equal((await neon.fetch(BASE + "/responses", init)).status, 404)
+    assert.equal((await neon.fetch(url.replace("free.pirten.com", "other.example"), init)).status, 400)
+    assert.equal((await neon.fetch(url.replace("gemini-4-neon-high", "other"), init)).status, 404)
+    const wrongClient = { ...init.headers, "x-magpie-caller-agent": "codex" }
+    assert.equal((await neon.fetch(url, { ...init, headers: wrongClient })).status, 403)
+    assert.equal((await neon.fetch(url, { ...init, body: "bad-json" })).status, 400)
+    auth = { type: "api", key: "gpt-key" }
+    assert.equal((await neon.fetch(url, init)).status, 403)
+    const current = await plugin.auth.loader(async () => auth)
+    auth = { type: "api", key: "neon-key", metadata }
+    assert.equal((await send(current, "continue")).status, 403)
+    assert.equal(calls, 0)
+    auth = { type: "api", key: "gpt-key" }
+    globalThis.fetch = async () => {
+      calls++
+      auth = { type: "api", key: "neon-key", metadata }
+      return jsonError(CALL_LIMIT)
+    }
+    const retry = await send(current, [{ role: "user", content: "retry" }])
+    assert.equal(retry.status, 403)
+    assert.equal(retry.headers.has("x-magpie-sign-in"), false)
+    assert.equal(calls, 1)
+  }, { strictAccountBinding: false })
+})
+
+test("Neon 普通生成沿用 OpenCode 会话别名，严格绑定阻止跨 key 续发", async () => {
+  await withPlugin(async ({ plugin }) => {
+    const { metadata } = await plugin.auth.methods[1].authorize()
+    const login = key => plugin.auth.loader(async () => ({ type: "api", key, metadata }))
+    const first = await login("neon-first")
+    const second = await login("neon-second")
+    const url = first.baseURL + "/models/gemini-4-neon-high:generateContent"
+    const init = {
+      method: "POST",
+      headers: { "user-agent": "opencode/stable/2.6.7/opencode", "x-magpie-session": "original" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [
+        { text: "code" }, { inlineData: { data: "private-image" } }, { fileData: { fileUri: "private-url" } },
+      ] }] }),
+    }
+    const calls = []
+    globalThis.fetch = async (_url, init) => {
+      calls.push(init)
+      return Response.json({ candidates: [] })
+    }
+    assert.equal((await first.fetch(url, init)).status, 200)
+    assert.equal((await first.fetch(url, init)).status, 200)
+    assert.equal((await second.fetch(url, init)).status, 400)
+    assert.equal(calls.length, 2)
+    const session = calls[0].headers.get("x-opencode-session")
+    assert.ok(session && session !== "original")
+    assert.equal(calls[1].headers.get("x-opencode-session"), session)
+    assert.equal(calls[0].headers.get("user-agent"), init.headers["user-agent"])
+    assert.doesNotMatch(calls[0].body, /inlineData|fileData|private-|prompt_cache_key/)
+    assert.equal(parseBody(calls[0]).contents[0].parts[0].text, "code")
+  }, { autoDiscoverAccountProfiles: false })
+})
+
+test("Gemini CLI 计数不占用会话，保留上游错误和取消信号", async () => {
+  await withPlugin(async ({ plugin, dir }) => {
+    const { metadata } = await plugin.auth.methods[1].authorize()
+    const neon = await plugin.auth.loader(async () => ({ type: "api", key: "test-neon", metadata }))
+    const url = neon.baseURL + "/models/gemini-4-neon-high:countTokens"
+    const upstream = Response.json({ error: { message: "rate limited" } }, { status: 429 })
+    const signal = new AbortController().signal
+    let sent
+    globalThis.fetch = async (_url, init) => { sent = init; return upstream }
+    const contents = [{ role: "user", parts: [{ text: "code" }] }]
+    const res = await neon.fetch(url, {
+      method: "POST", signal,
+      headers: { "x-magpie-caller-agent": "gemini", "x-magpie-session": "original" },
+      body: JSON.stringify({ generateContentRequest: { model: "models/gemini-4-neon-high", contents } }),
+    })
+    assert.equal(res.status, 429)
+    assert.equal(res, upstream)
+    assert.equal(res.bodyUsed, false)
+    assert.match(sent.headers.get("user-agent"), /^GeminiCLI[/]/)
+    assert.equal(sent.signal, signal)
+    assert.equal(sent.redirect, "manual")
+    await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })
+  })
+})
+
 test("请求发往正确 Responses 地址、使用最新 key 与 Codex UA，并清理 Magpie 内部头", async () => {
   await withPlugin(async ({ dir, loader }) => {
     const seen = []

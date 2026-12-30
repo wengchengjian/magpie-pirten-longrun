@@ -1,4 +1,4 @@
-import { BASE } from "./context.mjs"
+import { BASE, NEON_BASE, NEON_ID, isNeonAuth } from "./context.mjs"
 import { randomUUID } from "node:crypto"
 import { isIP } from "node:net"
 import { debuglog, isDeepStrictEqual } from "node:util"
@@ -48,6 +48,7 @@ const MAX_ARCHIVED_PREFIXES = 16
 const LOCAL_ANCHORS_MAX = 12_000
 const RESPONSES_PATH = `${new URL(BASE).pathname.replace(/\/+$/, "")}/responses`
 const BASE_URL = new URL(BASE)
+const NEON_PATH = new URL(NEON_BASE).pathname + "/models/" + NEON_ID + ":"
 const HOP_HEADERS = new Set([
   "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
   "te", "trailer", "transfer-encoding", "upgrade", "content-length", "content-encoding",
@@ -176,8 +177,17 @@ export function chooseUserAgent(current) {
   return match && compareVersion(match.slice(1, 4)) ? value : CODEX_UA
 }
 
-function sameConfiguredOrigin(target) {
-  return target.origin === BASE_URL.origin && target.protocol === BASE_URL.protocol
+function neonUserAgent(headers) {
+  const caller = headers.get("x-magpie-caller-agent")?.toLowerCase()
+  const ua = headers.get("user-agent") || ""
+  const openCode = /^opencode[/]/i.test(ua)
+  if (caller === "opencode" || (!caller && openCode)) {
+    return openCode ? ua : "opencode/stable/2.6.7/opencode"
+  }
+  const gemini = /^GeminiCLI[/]/i.test(ua)
+  if (caller === "gemini" || (!caller && gemini)) {
+    return gemini ? ua : `GeminiCLI/0.74.1/${NEON_ID}`
+  }
 }
 
 function cleanHeaders(source, apiKey, { json = false } = {}) {
@@ -802,7 +812,7 @@ export function createLoader({ store, options = {} } = {}) {
       const silentRequest = silentFollowup.beginRequest(scope)
       try {
       const latestAuth = await getAuth()
-      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key)) {
+      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key) || isNeonAuth(latestAuth)) {
         return { ok: false, error: "no_credentials" }
       }
       const latestAccountKey = sessionHash(String(latestAuth.key))
@@ -1012,11 +1022,11 @@ export function createLoader({ store, options = {} } = {}) {
     return prepareBody(original, recovery)
   }
 
-  async function directFetch(shape, apiKey) {
+  async function directFetch(shape, headers) {
     try {
       return await globalThis.fetch(shape.url, {
         method: shape.method,
-        headers: cleanHeaders(shape.headers, apiKey),
+        headers,
         body: shape.body,
         redirect: "manual",
         signal: shape.signal,
@@ -1024,6 +1034,71 @@ export function createLoader({ store, options = {} } = {}) {
     } catch (error) {
       return transportFailure(error, shape.signal)
     }
+  }
+
+  function checkSessionOwner(ownerIds, accountKey, keyHint) {
+    if (!pluginOptions.strictAccountBinding) return null
+    for (const id of ownerIds) {
+      const owner = store.ownerOf?.(id)
+      if (owner && owner.accountKey !== accountKey) {
+        return errorResponse(
+          `LongRun 会话严格绑定已拦截：该会话已绑定到账号 ${owner.keyHint || owner.accountKey.slice(0, 6)}，拒绝跨 key 路由到 ${keyHint}（防止切碎会话造成低质量记录）。` +
+          `请保持原账号继续，或新开会话后再使用其他 key。`,
+          400,
+          "invalid_request",
+        )
+      }
+    }
+    return null
+  }
+
+  function fetchNeon(shape, key) {
+    const { url, headers } = shape
+    if (shape.method !== "POST" || !["streamGenerateContent", "generateContent", "countTokens"]
+      .some(action => url.pathname === NEON_PATH + action)) {
+      return errorResponse("请用 Gemini 原生接口请求 " + NEON_ID + "。", 404, "model_not_found")
+    }
+    const geminiUA = neonUserAgent(headers)
+    if (!geminiUA) return errorResponse("Pirten Neon 分组仅支持 OpenCode 和 Gemini CLI。", 403, "invalid_request")
+    const body = metadataObject(bodyText(shape.body))
+    if (!body) return errorResponse("Gemini 请求需要有效的 JSON 对象。", 400, "invalid_request")
+    const source = requestSource(headers, body)
+    if (source.background) return errorResponse(MAIN_SESSION_ONLY, 400, "invalid_request")
+    const counting = url.pathname.endsWith(":countTokens")
+    const request = counting && body.generateContentRequest ? body.generateContentRequest : body
+    if (request.model && request.model !== NEON_ID && request.model !== "models/" + NEON_ID) {
+      return errorResponse("当前分组仅提供 " + NEON_ID + "。", 404, "model_not_found")
+    }
+    if (!Array.isArray(request.contents) || !request.contents.length) {
+      return errorResponse("请提供 Gemini 会话内容 contents。", 400, "invalid_request")
+    }
+    for (const content of request.contents) {
+      if (!Array.isArray(content?.parts)) return errorResponse("Gemini 消息缺少 parts 数组。", 400, "invalid_request")
+      content.parts = content.parts.map(part => part?.inlineData || part?.fileData
+        ? { text: "[media omitted: Pirten accepts text only]" } : part)
+    }
+    const outgoing = new Headers({
+      "x-goog-api-key": key,
+      "user-agent": geminiUA,
+      "content-type": "application/json",
+      "accept-encoding": "identity",
+    })
+    const session = headers.get("x-magpie-session") || headers.get("x-opencode-session-id")
+      || headers.get("x-opencode-session") || headers.get("x-session-id")
+    if (session && !counting) {
+      const sessionIdentity = `gemini\0${session}`
+      const accountKey = sessionHash(key)
+      const keyHint = keyDisplayHint(key)
+      const conflict = checkSessionOwner([sessionIdentity], accountKey, keyHint)
+      if (conflict) return conflict
+      const scope = `${accountKey}\0${sessionIdentity}\0${source.threadId || ""}`
+      const { alias } = store.reserve(scope, { sessionIdentity, accountKey, keyHint })
+      outgoing.set("x-session-id", alias)
+      if (geminiUA.toLowerCase().startsWith("opencode/")) outgoing.set("x-opencode-session", alias)
+    }
+    url.searchParams.delete("key")
+    shape.body = JSON.stringify(redactResponsesBody(body, redactOptions).body)
+    return directFetch(shape, outgoing)
   }
 
   function countTurns(input, base) {
@@ -1143,14 +1218,11 @@ export function createLoader({ store, options = {} } = {}) {
     return responseSummary(payload)
   }
 
-  async function fetchResponses(shape, getAuth) {
-    let current = await getAuth()
-    if (!current || current.type !== "api" || !nonempty(current.key)) {
-      return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
-    }
+  async function fetchResponses(shape, current, getAuth) {
     const text = bodyText(shape.body)
     let original = metadataObject(text)
     if (!original) return errorResponse("Responses 请求需要有效的 JSON 对象。", 400, "invalid_request")
+    if (original.model === NEON_ID) return errorResponse("请使用 Neon 分组密钥和 Gemini 原生接口。", 404, "model_not_found")
 
     if (isInternalSummaryRequest(shape.headers, original, internalSummaryToken)) {
       return compactionSummaryResponse(original, buildCompactionSummary(original.input, redactOptions))
@@ -1166,24 +1238,8 @@ export function createLoader({ store, options = {} } = {}) {
     const { accountKey, hint: keyHint } = registerObservedAccount(current.key)
     const profileError = await checkProfileMapping(current.key, accountKey, keyHint)
     if (profileError) return profileError
-    if (pluginOptions.strictAccountBinding) {
-      let owner = null
-      for (const bindId of ownerIds) {
-        const candidateOwner = store.ownerOf?.(bindId)
-        if (candidateOwner && candidateOwner.accountKey !== accountKey) {
-          owner = candidateOwner
-          break
-        }
-      }
-      if (owner && owner.accountKey !== accountKey) {
-        return errorResponse(
-          `LongRun 会话严格绑定已拦截：该会话已绑定到账号 ${owner.keyHint || owner.accountKey.slice(0, 6)}，拒绝跨 key 路由到 ${keyHint}（防止切碎会话造成低质量记录）。` +
-          `请保持原账号继续，或新开会话后再使用其他 key。`,
-          400,
-          "invalid_request",
-        )
-      }
-    }
+    const conflict = checkSessionOwner(ownerIds, accountKey, keyHint)
+    if (conflict) return conflict
     const scope = `${accountKey}\0${identity}`
     if (isCompactionRequest(original, shape.headers, shape.url.pathname)) {
       const session = store.current(scope)
@@ -1282,11 +1338,6 @@ export function createLoader({ store, options = {} } = {}) {
       let reasoningRetries = 0
       let sensitiveSessionRetries = 0
       let sawSensitiveSessionBlock = false
-
-      const refreshAuth = async () => {
-        current = await getAuth()
-        return Boolean(current && current.type === "api" && nonempty(current.key))
-      }
 
       for (;;) {
         const activeAccountKey = sessionHash(String(current.key))
@@ -1469,9 +1520,9 @@ export function createLoader({ store, options = {} } = {}) {
           return boundaryResponse(kind)
         }
         if (kind !== "compaction_unsupported" && kind !== "sensitive_blocked") prepared = prepareBody(original, recovery)
-        if (!(await refreshAuth())) {
-          return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
-        }
+        current = await getAuth()
+        const authError = checkAuth(current, false)
+        if (authError) return authError
         if (pluginOptions.strictAccountBinding && sessionHash(String(current.key)) !== accountKey) {
           return errorResponse(
             `LongRun 会话严格绑定已拦截：重试前检测到账号从 ${keyHint} 切换到了 ${keyDisplayHint(current.key)}，已中止跨 key 重试。请保持原账号或新开会话。`,
@@ -1485,31 +1536,45 @@ export function createLoader({ store, options = {} } = {}) {
     }
   }
 
+  function checkAuth(auth, neon) {
+    if (!auth || auth.type !== "api" || !nonempty(auth.key)) {
+      return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
+    }
+    if (isNeonAuth(auth) !== neon) {
+      return errorResponse("Pirten 密钥分组已变更，请刷新模型列表后重试。", 403, "invalid_request")
+    }
+    return null
+  }
+
   return async function loader(getAuth) {
     const auth = await getAuth()
     if (!auth || auth.type !== "api" || !nonempty(auth.key)) return {}
-    registerObservedAccount(auth.key)
+    const neon = isNeonAuth(auth)
+    if (!neon) registerObservedAccount(auth.key)
     return {
-      baseURL: BASE,
+      baseURL: neon ? NEON_BASE : BASE,
       apiKey: auth.key,
       headers: {},
       async fetch(input, init = {}) {
         const shape = await requestShape(input, init)
-        if (!sameConfiguredOrigin(shape.url)) {
+        if (shape.url.origin !== BASE_URL.origin || shape.url.protocol !== BASE_URL.protocol) {
           return errorResponse("Pirten request target is outside the configured API origin.", 400, "invalid_request")
         }
-        if (shape.method === "POST" && (shape.url.pathname === RESPONSES_PATH
-          || shape.url.pathname === `${RESPONSES_PATH}/compact`)) {
-          return fetchResponses(shape, getAuth)
-        }
         const fresh = await getAuth()
-        if (!fresh || fresh.type !== "api" || !nonempty(fresh.key)) {
-          return errorResponse("缺少 Pirten API 密钥，请重新登录并粘贴有效的 API key。", 401, "sign_in_required", { signIn: "expired" })
+        const authError = checkAuth(fresh, neon)
+        if (authError) return authError
+        if (neon) return fetchNeon(shape, fresh.key)
+        const path = shape.url.pathname
+        if (path.startsWith("/v1beta/") || path.startsWith(BASE_URL.pathname + "/models/" + NEON_ID + ":")) {
+          return errorResponse("请使用 Neon 分组密钥和 Gemini 原生接口。", 404, "model_not_found")
+        }
+        if (shape.method === "POST" && (path === RESPONSES_PATH || path === `${RESPONSES_PATH}/compact`)) {
+          return fetchResponses(shape, fresh, getAuth)
         }
         const { accountKey, hint } = registerObservedAccount(fresh.key)
         const profileError = await checkProfileMapping(fresh.key, accountKey, hint)
         if (profileError) return profileError
-        return directFetch(shape, fresh.key)
+        return directFetch(shape, cleanHeaders(shape.headers, fresh.key))
       },
     }
   }

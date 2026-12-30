@@ -97,6 +97,7 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
     "openkodo/deepseek-v4.1-flash-1214",
     "capy/zai/glm-5.3-flash-ads",
     "pirten-longrun/unknown-model",
+    "pirten-longrun/gemini-4-neon-high",
     "",
   ]) {
     assert.throws(() => parsePirtenModel(model), /Pirten/)

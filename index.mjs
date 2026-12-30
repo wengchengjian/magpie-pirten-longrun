@@ -39,6 +39,12 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
           label: "Pirten API 密钥",
           placeholder: "粘贴 sk-…",
         },
+        {
+          type: "api",
+          label: "Pirten Gemini 4 Neon 分组密钥",
+          placeholder: "粘贴 Gemini 分组的 sk-…",
+          authorize: () => ({ type: "success", metadata: { pirtenGroup: "gemini" } }),
+        },
       ],
       loader,
     },
@@ -50,7 +56,7 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
         if (host.magpie && !context?.local && String(process.env.MAGPIE_ADDR ?? "").trim()) {
           await routingGroups.refresh()
         }
-        return staticModels()
+        return staticModels(context?.auth)
       },
     },
   }

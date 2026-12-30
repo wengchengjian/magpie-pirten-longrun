@@ -1,4 +1,4 @@
-import { MODELS, PROVIDER } from "./context.mjs"
+import { PROVIDER, RESPONSES_MODELS } from "./context.mjs"
 import { COMPACT_PROMPT } from "./continuation.mjs"
 
 export const PIR_PROVIDER_IDS = Object.freeze([PROVIDER, "pirten", "pirten-2"])
@@ -15,7 +15,7 @@ export const DEFAULT_QUALITY_REPAIR_PROMPTS = Object.freeze([
 export const DEFAULT_QUALITY_REPAIR_PROMPT = DEFAULT_QUALITY_REPAIR_PROMPTS[0]
 
 const MODEL_META = new Map(
-  MODELS.map(([id, _name, _context, output, efforts]) => [id, { output, efforts }]),
+  RESPONSES_MODELS.map(([id, _name, _context, output, efforts]) => [id, { output, efforts }]),
 )
 const MODEL_IDS = [...MODEL_META.keys()]
 
