@@ -282,6 +282,7 @@ export function prepareIsolatedCodexHome({
 export function toContainerMountPath(hostPath, { platform = process.platform } = {}) {
   const raw = String(hostPath || "")
   if (platform !== "win32") return raw.startsWith("/") ? raw : resolve(raw)
+  if (/^[A-Za-z]:[\\/]/.test(raw)) return raw.replace(/\\/g, "/")
   const abs = resolve(raw)
   // Podman / Docker on Windows accept forward-slash drive paths cleanly (e.g. F:/project/repo).
   return abs.replace(/\\/g, "/")
