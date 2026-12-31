@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.39 — 2026-12-31
+
+- 固定开源仓库池与全局持久化拒绝列表（`src/repo-policy.mjs`）：编排器零配置快启默认切换为内置 60 个高置信度宽松许可工程仓（`source.type = "curated-pool"`），支持 `--repos` / `--repos-file` / `--include-curated` 指定或合并仓库与 `--reuse-repos` 同仓多视角复用，原动态 `--github-search` 退居显式开关；克隆、预检与运行期命中安全策略（`session_blocked_by_cyber_policy` / `audit_blocked`）、仓库授权未通过或受限/缺失许可时，自动写入全局 `~/pirten-quality-campaigns/repo-denylist.json` 并归类为 `repo_denied`（不误停账号）、同步清理同仓队列，新增 `denylist list|add|remove|clear` 子命令。
+- 单仓深度 Issue Tracker 模式（`src/issue-tracker.mjs` 与 `quality-orchestrator track`）：面向单个目标仓库自动维护主镜像、Monorepo 子包拓扑画像（`repo-profile.json`）、工具链就绪检查、中文无标签 Issue 翻页分诊与真机/硬件类过滤；每个 Issue 使用独立 `git worktree` 与固定持久化目录 `<campaign>/runs/issue-<N>/` 并行修复（默认 2 并发、最多 3 个活跃 PR、单阶段 30 分钟超时），超时记为 `timeout_resumable` 而非 `fix_failed` 并在下轮优先自动续跑；默认走完整外部 PR 闭环（fork → push → Draft PR → CI/Review 反馈自动修复推送 → 合并后清理 worktree，支持 `--auto-promote`），遇到拒收外部 PR / 禁 AI PR 自动降级为本地分支 + `.patch` 报告，copyleft 许可需显式 `--allow-copyleft` 放行；同时修复 Windows 回归测试摘要因 BOM/CRLF/尾随换行归一化导致的误杀与 `--no-verify-session` 下的 PR 门禁误拦。
+
 ## 0.1.38 — 2026-12-31
 
 - 优化 `pausedKeys` 在 Magpie 路由阶段的避让体验：新增零出站 `auth.usage` 钩子，开启 `pausedKeys` 时将已暂停 key 上报为 `used: 100`（卡片显示「已暂停」，路由自动沉底）、启用 key 上报为 `used: 0`（「启用中」），让 Magpie 选号前即跳过暂停 key；将网关暂停拦截提前到后台请求判定之前，避免 `thread_title` 等请求在暂停 key 上报 400；并将本地 429 冷却延长至 600 秒，消除每分钟重复试探日志。

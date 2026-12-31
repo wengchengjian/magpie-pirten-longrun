@@ -29,6 +29,7 @@ import {
   createRemoteQualityInspector,
   detectProjectStack,
   detectRepoLicenseRisk,
+  discoverCuratedOrPinnedRepos,
   discoverLocalRepos,
   discoverOrReuseGithubRepos,
   inspectTaskSession,
@@ -62,6 +63,7 @@ import {
 } from "../scripts/task-runner.mjs"
 import { fetchPirtenQuality } from "../scripts/pirten-quality.mjs"
 import { createCachedProxyReader } from "../src/proxy.mjs"
+import { loadRepoDenylist, recordDeniedRepo } from "../src/repo-policy.mjs"
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim()
@@ -5189,4 +5191,172 @@ test("Token 减负：测试报错日志去噪压缩（去 ANSI/通过行/冗余�
     tier: "s-tier",
   })
   assert.match(tasks[0].prompt, /测试目录：`tests`/)
+})
+
+test("固定精选池、同仓视角复用与三层全局拒绝列表（克隆/预检/运行期安全与授权自动拉黑）", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-curated-deny-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const denylistFile = join(root, "repo-denylist.json")
+  const catalogFile = join(root, "repo-catalog.json")
+
+  const cli = parseCliArgs([
+    "--repos", "colinhacks/zod,pallets/click",
+    "--include-curated",
+    "--reuse-repos",
+    "--repo-denylist", denylistFile,
+    "--preset", "engineering",
+    "--allow-github-verify-cmd",
+  ])
+  assert.deepEqual(cli.repos, ["colinhacks/zod", "pallets/click"])
+  assert.equal(cli.includeCurated, true)
+  assert.equal(cli.reuseRepos, true)
+  assert.equal(cli.repoDenylist, denylistFile)
+
+  recordDeniedRepo(denylistFile, {
+    fullName: "acme/pre-denied",
+    category: "authorization",
+    reason: "repository authorization denied",
+    source: "manual",
+  })
+  const cloneCalls = []
+  const fakeClone = async (candidates, { limit }) => {
+    cloneCalls.push(candidates.map((c) => c.fullName))
+    const repos = []
+    const skipped = []
+    for (const c of candidates) {
+      if (c.fullName === "acme/gpl-pinned") {
+        skipped.push({ fullName: c.fullName, reason: "restricted copyleft license: LICENSE (GPL-3.0)" })
+        continue
+      }
+      repos.push({
+        ...c,
+        cwd: join(root, "clones", c.name),
+        stack: "node",
+        verifyCmd: "npm test",
+        commit: "abc1234",
+      })
+      if (limit && repos.length >= limit) break
+    }
+    return { repos, skipped }
+  }
+  const firstPool = await discoverCuratedOrPinnedRepos({
+    repos: ["acme/pre-denied", "acme/gpl-pinned", "colinhacks/zod"],
+    includeCurated: false,
+    denylistFile,
+    catalogFile,
+    workDir: join(root, "clones"),
+    cloneImpl: fakeClone,
+    limit: 5,
+  })
+  assert.deepEqual(cloneCalls[0], ["acme/gpl-pinned", "colinhacks/zod"])
+  assert.deepEqual(firstPool.repos.map((r) => r.fullName), ["colinhacks/zod"])
+  assert.equal(loadRepoDenylist(denylistFile).repos["github:acme/gpl-pinned"]?.category, "license")
+
+  const reuseRound1 = await discoverCuratedOrPinnedRepos({
+    repos: ["colinhacks/zod"],
+    includeCurated: false,
+    denylistFile,
+    usedRepos: { "github:colinhacks/zod#angle=boundary-invariants": { status: "done" } },
+    reuseRepos: true,
+    workDir: join(root, "clones"),
+    cloneImpl: fakeClone,
+    limit: 2,
+  })
+  assert.equal(reuseRound1.repos.length, 2)
+  assert.notEqual(reuseRound1.repos[0].focusAngle, "boundary-invariants")
+  assert.notEqual(reuseRound1.repos[0].repoClaimKey, reuseRound1.repos[1].repoClaimKey)
+
+  const safetyRepoDir = join(root, "repo-safety")
+  const authRepoDir = join(root, "repo-auth")
+  const normalRepoDir = join(root, "repo-normal")
+  for (const [dir, remote] of [
+    [safetyRepoDir, "https://github.com/org/safety-repo.git"],
+    [authRepoDir, "https://github.com/org/unapproved-repo.git"],
+    [normalRepoDir, "https://github.com/org/normal-repo.git"],
+  ]) {
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, "LICENSE"), "MIT License\nPermission is hereby granted, free of charge\n")
+    execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" })
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd: dir, stdio: "ignore" })
+  }
+  const stateFile = join(root, "state.json")
+  let safetyExecCount = 0
+  const run1 = await runTasks({
+    manifestPath: "denylist-runtime-test",
+    tasks: [
+      {
+        id: "t-safety",
+        cwd: safetyRepoDir,
+        repoUrl: "https://github.com/org/safety-repo.git",
+        prompt: "audit",
+        model: "pirten-longrun/gpt-6.3-astra",
+        effort: "low",
+        timeoutMs: 30_000,
+      },
+      {
+        id: "t-auth",
+        cwd: authRepoDir,
+        repoUrl: "https://github.com/org/unapproved-repo.git",
+        prompt: "audit",
+        model: "pirten-longrun/gpt-6.3-astra",
+        effort: "low",
+        timeoutMs: 30_000,
+      },
+      {
+        id: "t-normal",
+        cwd: normalRepoDir,
+        repoUrl: "https://github.com/org/normal-repo.git",
+        prompt: "audit",
+        model: "pirten-longrun/gpt-6.3-astra",
+        effort: "low",
+        timeoutMs: 30_000,
+      },
+    ],
+    stateFile,
+    repoCatalogFile: catalogFile,
+    repoDenylistFile: denylistFile,
+    apply: true,
+    execRunner: async (_bin, _args, { cwd }) => {
+      if (cwd === safetyRepoDir) {
+        safetyExecCount++
+        return { status: 1, stdout: "", stderr: "error: session_blocked_by_cyber_policy" }
+      }
+      if (cwd === authRepoDir) {
+        return { status: 1, stdout: "", stderr: "该开源仓库未通过授权审核" }
+      }
+      return { status: 1, stdout: "", stderr: "HTTP 401 authentication_error: Pirten auth_token expired" }
+    },
+    diffReader: () => "",
+  })
+  assert.equal(run1.failed, 3)
+  assert.equal(safetyExecCount, 1)
+  const afterDenylist = loadRepoDenylist(denylistFile)
+  assert.equal(afterDenylist.repos["github:org/safety-repo"]?.category, "safety_policy")
+  assert.equal(afterDenylist.repos["github:org/unapproved-repo"]?.category, "authorization")
+  assert.equal(afterDenylist.repos["github:org/normal-repo"], undefined, "account 401 must not denylist repository")
+
+  const run2 = await runTasks({
+    manifestPath: "denylist-preflight-test",
+    tasks: [
+      {
+        id: "t-safety-again",
+        cwd: safetyRepoDir,
+        repoUrl: "https://github.com/org/safety-repo.git",
+        prompt: "audit",
+        model: "pirten-longrun/gpt-6.3-astra",
+        effort: "low",
+        timeoutMs: 30_000,
+      },
+    ],
+    stateFile: join(root, "state-2.json"),
+    repoDenylistFile: denylistFile,
+    apply: true,
+    execRunner: async () => {
+      safetyExecCount++
+      return { status: 0, stdout: "", stderr: "" }
+    },
+    diffReader: () => "",
+  })
+  assert.equal(safetyExecCount, 1, "denied repo must be blocked before invoking Codex")
+  assert.ok(run2.skipped.some((item) => /repository denied \(safety_policy\)/i.test(item.reason)))
 })

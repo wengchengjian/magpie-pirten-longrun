@@ -48,7 +48,10 @@ import { isSafetyPolicyBlock } from "../src/continuity.mjs"
 import {
   buildIssueTaskPrompts,
   createGithubClient,
+  DEFAULT_MAX_ACTIVE_PRS_PER_REPO,
+  DEFAULT_MAX_ISSUE_RESUME_ATTEMPTS,
   DEFAULT_MAX_PRS_PER_RUN,
+  isResumableIssueTimeoutError,
   ISSUE_INSTRUCTIONS,
   issueKey,
   loadIssueLedger,
@@ -60,7 +63,20 @@ import {
   submitIssuePr,
   updateIssueLedger,
 } from "../src/issue-farming.mjs"
+import { parseIssueTriageMarker } from "../src/issue-tracker.mjs"
 import { proxyEnvFor, resolveProxyEnv } from "../src/proxy.mjs"
+import {
+  classifyRepoDenyReason,
+  CURATED_OPEN_SOURCE_REPOS,
+  getDeniedRepoEntry,
+  loadRepoDenylist,
+  loadReposFromFile,
+  normalizeRepoKeyString,
+  parseRepoListInput,
+  recordDeniedRepo,
+  resolveCuratedPoolCandidates,
+  resolveDefaultRepoDenylistPath,
+} from "../src/repo-policy.mjs"
 import {
   checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, fetchPirtenQuality, parseFinishedAtMs,
   resolveAllPirtenAuthTokens, resolvePirtenAuthToken, resolveProfileForKey, resolveProfileForSession,
@@ -1068,7 +1084,7 @@ function readFileHeadUtf8(filePath, maxBytes = 2048) {
   }
 }
 
-export function detectRepoLicenseRisk(repoDir, { declaredLicense = "", requireAuthorization = true } = {}) {
+export function detectRepoLicenseRisk(repoDir, { declaredLicense = "", requireAuthorization = true, allowCopyleft = false } = {}) {
   if (!repoDir || !existsSync(repoDir)) return null
 
   const rootFiles = []
@@ -1078,6 +1094,7 @@ export function detectRepoLicenseRisk(repoDir, { declaredLicense = "", requireAu
     const head = readFileHeadUtf8(full, 8192)
     const state = classifyLicenseFileText(head)
     if (state === "restricted") {
+      if (allowCopyleft) return null
       const hit = head.match(RESTRICTED_LICENSE_RE)
       return `restricted copyleft license: ${name}${hit ? ` (${hit[0]})` : ""}`
     }
@@ -1102,6 +1119,7 @@ export function detectRepoLicenseRisk(repoDir, { declaredLicense = "", requireAu
             : ""
       const state = classifyLicenseDeclaration(rawLicense)
       if (state === "restricted") {
+        if (allowCopyleft) return null
         const hit = rawLicense.match(RESTRICTED_LICENSE_RE)
         return `restricted copyleft license: package.json license=${rawLicense.trim()}${hit ? ` (${hit[0]})` : ""}`
       }
@@ -1121,6 +1139,7 @@ export function detectRepoLicenseRisk(repoDir, { declaredLicense = "", requireAu
       const value = extracted ? (extracted[1] || extracted[2] || extracted[3] || "").trim() : line
       const state = classifyLicenseDeclaration(value)
       if (state === "restricted") {
+        if (allowCopyleft) return null
         const hit = value.match(RESTRICTED_LICENSE_RE)
         return `restricted copyleft license: pyproject.toml${hit ? ` (${hit[0]})` : ""}`
       }
@@ -1132,6 +1151,7 @@ export function detectRepoLicenseRisk(repoDir, { declaredLicense = "", requireAu
 
   const declaredState = classifyLicenseDeclaration(declaredLicense)
   if (declaredState === "restricted") {
+    if (allowCopyleft) return null
     const hit = String(declaredLicense).match(RESTRICTED_LICENSE_RE)
     return `restricted copyleft license: declared license=${String(declaredLicense).trim()}${hit ? ` (${hit[0]})` : ""}`
   }
@@ -1141,12 +1161,18 @@ export function detectRepoLicenseRisk(repoDir, { declaredLicense = "", requireAu
   return null
 }
 
-const PERMANENT_REJECT_RE = /no test command detected|Rust project|insufficient multi-file complexity|restricted copyleft license|missing license authorization|unclear license authorization|git clone failed|baseline_failed|missing_dependencies/i
+const PERMANENT_REJECT_RE = /no test command detected|Rust project|insufficient multi-file complexity|restricted copyleft license|missing license authorization|unclear license authorization|repository denied|safety_policy|cyber_policy|audit_blocked|git clone failed|baseline_failed|missing_dependencies/i
+
+export function repoClaimKeyFor(repoKey, task = null) {
+  const custom = String(task?.repoClaimKey || "").trim()
+  return custom || repoKey
+}
 
 export function selectCatalogCandidates(catalog, {
   usedRepos = {},
   retryFailed = false,
   stateKey = null,
+  denylist = null,
   minStars = DEFAULT_GITHUB_MIN_STARS,
   updatedWithinDays = DEFAULT_GITHUB_UPDATED_DAYS,
   language = "",
@@ -1168,6 +1194,7 @@ export function selectCatalogCandidates(catalog, {
   for (const [repoKey, entry] of Object.entries(catalog?.repos || {})) {
     if (!isObject(entry) || !entry.repoUrl || !entry.fullName) continue
     if (entry.status === "rejected") continue
+    if (getDeniedRepoEntry(denylist, repoKey)) continue
     if (String(entry.language || "").toLowerCase() === "rust") continue
     if (!isPermissiveSpdxLicense(entry.license)) continue
     if (langFilter && String(entry.language || "").toLowerCase() !== langFilter) continue
@@ -1235,6 +1262,7 @@ export async function discoverOrReuseGithubRepos({
   catalogFile = "",
   catalogTtlMs = DEFAULT_CATALOG_TTL_MS,
   refreshCatalog = false,
+  denylistFile = "",
   usedRepos = {},
   retryFailed = false,
   stateKey = null,
@@ -1260,6 +1288,7 @@ export async function discoverOrReuseGithubRepos({
 } = {}) {
   const nowMs = now()
   const needed = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : null
+  const denylist = denylistFile ? loadRepoDenylist(denylistFile) : null
   const fingerprint = catalogQueryFingerprint({
     keywords,
     minStars,
@@ -1274,6 +1303,7 @@ export async function discoverOrReuseGithubRepos({
     usedRepos,
     retryFailed,
     stateKey,
+    denylist,
     minStars,
     updatedWithinDays,
     language,
@@ -1338,8 +1368,24 @@ export async function discoverOrReuseGithubRepos({
     })
   }
   const persistCloneOutcomesToCatalog = async (clonedResult) => {
-    if (!catalogFile) return
     const stamp = new Date(now()).toISOString()
+    if (denylistFile) {
+      for (const skipped of clonedResult.skipped || []) {
+        const denyMatch = classifyRepoDenyReason(skipped.reason)
+        if (!denyMatch || !skipped.fullName) continue
+        try {
+          recordDeniedRepo(denylistFile, {
+            fullName: skipped.fullName,
+            repoUrl: `https://github.com/${skipped.fullName}.git`,
+            category: denyMatch.category,
+            reason: denyMatch.reason,
+            source: "clone",
+            now,
+          })
+        } catch {}
+      }
+    }
+    if (!catalogFile) return
     await updateRepoCatalog(catalogFile, (cat) => {
       for (const repo of clonedResult.repos || []) {
         const key = normalizeRepoIdentity(repo.repoUrl)
@@ -1402,6 +1448,7 @@ export async function discoverOrReuseGithubRepos({
     }
     const filtered = found.filter((repo) => {
       const key = normalizeRepoIdentity(repo.repoUrl)
+      if (getDeniedRepoEntry(denylist, key)) return false
       const entry = usedRepos?.[key]
       if (!entry) return true
       return Boolean(retryFailed && entry.status !== "done" && entry.stateKey === stateKey)
@@ -1466,6 +1513,159 @@ export async function discoverOrReuseGithubRepos({
     skipped: cloned.skipped,
     fromCatalog,
     searchedGithub,
+  }
+}
+
+export async function discoverCuratedOrPinnedRepos({
+  repos = [],
+  includeCurated = null,
+  denylistFile = "",
+  catalogFile = "",
+  usedRepos = {},
+  retryFailed = false,
+  stateKey = null,
+  reuseRepos = false,
+  limit = DEFAULT_GITHUB_LIMIT,
+  language = "",
+  exclude = [],
+  workDir,
+  requireVerify = false,
+  minSourceFiles = 0,
+  cloneConcurrency = DEFAULT_CLONE_CONCURRENCY,
+  cloneImpl = cloneGithubRepos,
+  onRepoReady = null,
+  now = Date.now,
+  onLog = () => {},
+} = {}) {
+  const needed = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : null
+  const denylist = denylistFile ? loadRepoDenylist(denylistFile) : null
+  const catalog = catalogFile ? loadRepoCatalog(catalogFile) : null
+  const resolved = resolveCuratedPoolCandidates({
+    repos,
+    includeCurated,
+    language,
+    exclude,
+    denylist,
+    catalog,
+  })
+  const poolSkipped = [...resolved.skipped]
+  const canUseLedgerKey = (claimKey) => {
+    const entry = usedRepos?.[claimKey]
+    if (!entry) return true
+    return Boolean(retryFailed && entry.status !== "done" && entry.stateKey === stateKey)
+  }
+
+  const fresh = []
+  if (!reuseRepos) {
+    for (const repo of resolved.candidates) {
+      const ledgerKey = normalizeRepoIdentity(repo.repoUrl)
+      if (!canUseLedgerKey(ledgerKey) || !canUseLedgerKey(repo.repoKey)) continue
+      fresh.push(repo)
+    }
+  } else {
+    // Interleave across repositories by focus angle so repeated runs rotate angles cleanly.
+    for (let slot = 0; slot < ENGINEERING_FOCUS_ANGLES.length; slot++) {
+      const angle = ENGINEERING_FOCUS_ANGLES[slot]
+      for (const repo of resolved.candidates) {
+        const ledgerKey = normalizeRepoIdentity(repo.repoUrl)
+        const claimKey = `${ledgerKey}#angle=${angle.id}`
+        const legacyClaimKey = `${repo.repoKey}#angle=${angle.id}`
+        if (!canUseLedgerKey(claimKey) || !canUseLedgerKey(legacyClaimKey)) continue
+        fresh.push({
+          ...repo,
+          focusAngle: angle.id,
+          reuseSlot: slot,
+          repoClaimKey: claimKey,
+        })
+      }
+    }
+  }
+
+  if (!fresh.length) {
+    const deniedCount = poolSkipped.filter((item) => item.denied).length
+    const hint = deniedCount > 0
+      ? ` (${deniedCount} skipped by repo denylist)`
+      : ""
+    throw new Error(
+      `All eligible curated/pinned repositories are exhausted or already recorded in the ledger${hint}; add --repos, enable --reuse-repos, or use a new ledger`,
+    )
+  }
+
+  onLog(
+    `[task-runner] selecting from fixed repo pool (pinned=${resolved.pinnedCount}, curated=${resolved.includeCurated ? CURATED_OPEN_SOURCE_REPOS.length : 0}, eligible=${fresh.length}${reuseRepos ? ", reuseRepos=on" : ""})`,
+  )
+  const cloned = await cloneImpl(fresh, {
+    workDir,
+    limit: needed,
+    requireVerify,
+    minSourceFiles,
+    cloneConcurrency,
+    onRepoReady,
+    onLog,
+  })
+
+  if (denylistFile) {
+    for (const skipped of cloned.skipped || []) {
+      const denyMatch = classifyRepoDenyReason(skipped.reason)
+      if (!denyMatch || !skipped.fullName) continue
+      try {
+        recordDeniedRepo(denylistFile, {
+          fullName: skipped.fullName,
+          repoUrl: `https://github.com/${skipped.fullName}.git`,
+          category: denyMatch.category,
+          reason: denyMatch.reason,
+          source: "clone",
+          now,
+        })
+      } catch {}
+    }
+  }
+  if (catalogFile) {
+    const stamp = new Date(now()).toISOString()
+    await updateRepoCatalog(catalogFile, (cat) => {
+      for (const repo of cloned.repos || []) {
+        const key = normalizeRepoIdentity(repo.repoUrl)
+        const existing = cat.repos[key] || {}
+        cat.repos[key] = {
+          ...existing,
+          repoKey: key,
+          fullName: repo.fullName,
+          name: repo.name,
+          repoUrl: repo.repoUrl,
+          language: repo.language || existing.language || "",
+          license: repo.license || existing.license || "",
+          keyword: repo.keyword || existing.keyword || "curated",
+          status: "ready",
+          rejectReason: null,
+          stack: repo.stack || existing.stack || "",
+          verifyCmd: repo.verifyCmd ?? existing.verifyCmd ?? null,
+          commit: repo.commit || existing.commit || null,
+          cwd: repo.cwd || existing.cwd || null,
+          repoContext: repo.repoContext || existing.repoContext || null,
+          updatedAt: stamp,
+        }
+      }
+      for (const skipped of cloned.skipped || []) {
+        if (!PERMANENT_REJECT_RE.test(String(skipped.reason || ""))) continue
+        const repoUrl = `https://github.com/${skipped.fullName}.git`
+        const key = normalizeRepoIdentity(repoUrl)
+        const existing = cat.repos[key] || { repoKey: key, fullName: skipped.fullName, repoUrl }
+        cat.repos[key] = {
+          ...existing,
+          status: "rejected",
+          rejectReason: String(skipped.reason || "rejected"),
+          updatedAt: stamp,
+        }
+      }
+    }).catch(() => {})
+  }
+
+  return {
+    repos: cloned.repos,
+    skipped: [...poolSkipped, ...(cloned.skipped || [])],
+    fromCuratedPool: true,
+    pinnedCount: resolved.pinnedCount,
+    includeCurated: resolved.includeCurated,
   }
 }
 
@@ -1903,7 +2103,7 @@ export function buildSelfCorrectionPrompt({
   ].filter(Boolean).join("\n")
 }
 
-const NON_RECOVERABLE_SESSION_ERROR_RE = /auth_error|unauthorized|forbidden|\b401\b|\b403\b|safety policy|安全策略|restricted copyleft license|account.*(?:mismatch|does not match expected)|retracted|auto-commit refused|cwd does not exist|Rust project|verifyCmd baseline failed|regression already passes|engineering requires a clean git working tree|copyright|开源许可限制/i
+const NON_RECOVERABLE_SESSION_ERROR_RE = /auth_error|unauthorized|forbidden|\b401\b|\b403\b|safety policy|安全策略|audit_blocked|session_blocked_by_cyber_policy|repository denied|restricted copyleft license|missing license authorization|unclear license authorization|account.*(?:mismatch|does not match expected)|retracted|auto-commit refused|cwd does not exist|Rust project|verifyCmd baseline failed|regression already passes|engineering requires a clean git working tree|copyright|开源许可限制|未通过.*授权/i
 const RECOVERABLE_SESSION_ERROR_RE = /timed out|timeout|turn1 failed|followUp failed|quality continuation|self-correction|incomplete|aborted|crashed|open_tail|cut_short|interrupted|empty_complete|short_trajectory|few_user_turns|assistant turns=\d+ <|tool calls=\d+ <|user turns=\d+ <|follow-up (?:missing|not meaningful)|session quality check failed|remained running after worker exit/i
 
 export function isRecoverableLowQualityRecord(record, { qualityMode = null } = {}) {
@@ -2063,6 +2263,9 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
       tier,
       focusAngle,
       archetype,
+      repoClaimKey: String(entry.repoClaimKey || "").trim() || null,
+      worktreeIsolated: Boolean(entry.worktreeIsolated),
+      allowCopyleft: Boolean(entry.allowCopyleft),
       maxSelfCorrections,
       issue: isObject(entry.issue) ? entry.issue : null,
       prFeedback: isObject(entry.prFeedback) ? entry.prFeedback : null,
@@ -2194,7 +2397,7 @@ async function isRepoCleanAsync(cwd, gitBin = "git") {
   return result.status === 0 && !String(result.stdout || "").trim()
 }
 
-async function changeDigestAsync(cwd, files, gitBin = "git") {
+async function changeDigestAsync(cwd, files, gitBin = "git", { normalizeEol = false } = {}) {
   let root = findGitRootFast(cwd)
   if (!root) {
     const top = await runGitReadAsync(cwd, ["rev-parse", "--show-toplevel"], gitBin, 10_000)
@@ -2213,7 +2416,14 @@ async function changeDigestAsync(cwd, files, gitBin = "git") {
     } else if (info.isDirectory()) {
       hash.update("dir\0")
     } else {
-      hash.update(readFileSync(full)).update("\0")
+      const raw = readFileSync(full)
+      const data = normalizeEol && !raw.includes(0)
+        ? Buffer.from(
+            raw.toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\n+$/, ""),
+            "utf8",
+          )
+        : raw
+      hash.update(data).update("\0")
     }
   }
   return hash.digest("hex")
@@ -2796,6 +3006,10 @@ export function analyzeRepoContext(repoDir, { maxDepth = 2, maxEntries = 240 } =
 }
 
 export function selectEngineeringFocus(repo) {
+  if (repo?.focusAngle) {
+    const explicit = ENGINEERING_FOCUS_ANGLES.find((item) => item.id === repo.focusAngle)
+    if (explicit) return explicit
+  }
   const seed = String(repo?.repoUrl || repo?.fullName || repo?.name || repo?.cwd || "repo")
   const digest = createHash("sha256").update(seed).digest()
   const index = digest.readUInt32BE(0) % ENGINEERING_FOCUS_ANGLES.length
@@ -2803,8 +3017,13 @@ export function selectEngineeringFocus(repo) {
 }
 
 export function selectEngineeringArchetype(repo) {
-  const seed = String(repo?.repoUrl || repo?.fullName || repo?.name || repo?.cwd || "repo")
-  const digest = createHash("sha256").update(`archetype:${seed}`).digest()
+  if (repo?.archetype) {
+    const explicit = ENGINEERING_TASK_ARCHETYPES.find((item) => item.id === repo.archetype)
+    if (explicit) return explicit
+  }
+  const baseSeed = String(repo?.repoUrl || repo?.fullName || repo?.name || repo?.cwd || "repo")
+  const slotSuffix = Number.isInteger(repo?.reuseSlot) && repo.reuseSlot > 0 ? `#slot=${repo.reuseSlot}` : ""
+  const digest = createHash("sha256").update(`archetype:${baseSeed}${slotSuffix}`).digest()
   const index = digest.readUInt32BE(0) % ENGINEERING_TASK_ARCHETYPES.length
   return ENGINEERING_TASK_ARCHETYPES[index]
 }
@@ -3362,11 +3581,14 @@ export function discoverLocalRepos(rootDir, {
   exclude = [],
   cleanOnly = false,
   cleanChecker = isRepoClean,
+  denylistFile = "",
+  denylist = null,
 } = {}) {
   const absRoot = resolve(rootDir)
   if (!existsSync(absRoot) || !statSync(absRoot).isDirectory()) {
     throw new Error(`scan-repos directory does not exist: ${absRoot}`)
   }
+  const activeDenylist = denylist || (denylistFile ? loadRepoDenylist(denylistFile) : null)
   const needles = exclude.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)
   const matchesExclude = (dir) => {
     if (!needles.length) return false
@@ -3380,6 +3602,10 @@ export function discoverLocalRepos(rootDir, {
     if (existsSync(join(dir, ".git"))) {
       if (matchesExclude(dir)) return
       if (cleanOnly && !cleanChecker(dir)) return
+      if (activeDenylist) {
+        const localKey = resolveRepoIdentity({ cwd: dir })
+        if (getDeniedRepoEntry(activeDenylist, localKey)) return
+      }
       const detected = detectProjectStack(dir)
       if (detected.stack === "rust") return
       if (detectRepoLicenseRisk(dir)) return
@@ -3435,7 +3661,9 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
     const taskCommitChanges = preset === "audit" || !verifyCmd ? false : commitChanges
     const baseId = preset === "issue" && repo.issue?.number
       ? `${slugifyTaskId(repo.name)}-issue-${repo.issue.number}`
-      : `${slugifyTaskId(repo.name)}-${preset}`
+      : (repo.focusAngle && repo.repoClaimKey
+          ? `${slugifyTaskId(repo.name)}-${preset}-${slugifyTaskId(repo.focusAngle)}`
+          : `${slugifyTaskId(repo.name)}-${preset}`)
     let id = baseId
     let suffix = 2
     while (usedIds.has(id)) id = `${baseId}-${suffix++}`
@@ -3489,6 +3717,8 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
         commitChanges: taskCommitChanges,
         tier: resolvedTier,
+        ...(repo.focusAngle ? { focusAngle: repo.focusAngle } : {}),
+        ...(repo.repoClaimKey ? { repoClaimKey: repo.repoClaimKey } : {}),
         prompt: `${PRESET_INSTRUCTIONS.audit}\n请只读审查当前 ${repo.stack} 仓库（${repo.name}），追踪一条公开行为的调用链。`,
         followUpPrompt: "用 2 分钟复核首轮同一条调用链，只挑一个最可能推翻结论的反例。复用已读源码，合并读取相邻代码，只为缺失证据调用工具，最多 8 次。依次核对实际调用方、触发前提、提前返回、替代路径、边界输入、错误处理、现有测试断言和缺失的回归场景。每项完成后单独用一句话给出路径、行号和判断。证据足够或到达上限就收尾，修正过宽结论，给出最小验证步骤及预期结果，区分实测和推断。不要重复搜索、扩展到其他模块、联网、修改或提交。",
         verifyCmd: null,
@@ -3508,6 +3738,8 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
         commitChanges: taskCommitChanges,
         tier: resolvedTier,
+        ...(repo.focusAngle ? { focusAngle: repo.focusAngle } : {}),
+        ...(repo.repoClaimKey ? { repoClaimKey: repo.repoClaimKey } : {}),
         prompt: `${PRESET_INSTRUCTIONS.tests}\n请为当前 ${repo.stack} 仓库（${repo.name}）补齐单元测试${verifyHint}。`,
         followUpPrompt: `简要复核当前 \`git diff\`：确认断言有效、无脆弱依赖、无范围外改动${verifyHint}；不要自行提交或推送。`,
         verifyCmd,
@@ -3546,6 +3778,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         tier: resolvedTier,
         focusAngle: focus.id,
         archetype: archetype.id,
+        ...(repo.repoClaimKey ? { repoClaimKey: repo.repoClaimKey } : {}),
         maxSelfCorrections,
         prompt: [
           PRESET_INSTRUCTIONS.engineering,
@@ -3580,6 +3813,8 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
       stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
       commitChanges: taskCommitChanges,
       tier: resolvedTier,
+      ...(repo.focusAngle ? { focusAngle: repo.focusAngle } : {}),
+      ...(repo.repoClaimKey ? { repoClaimKey: repo.repoClaimKey } : {}),
       prompt: `${PRESET_INSTRUCTIONS.hygiene}\n请在当前 ${repo.stack} 仓库（${repo.name}）排查并修复问题${verifyHint}。`,
       followUpPrompt: `简要复核当前 \`git diff\`：确认无行为回归并给出最小回退步骤${verifyHint}；不要自行提交或推送。`,
       verifyCmd,
@@ -3876,11 +4111,14 @@ async function runTasksUnlocked({
   reportFile,
   repoLedgerFile = null,
       repoCatalogFile = null,
+      repoDenylistFile = null,
       issueLedgerFile = null,
       prDraftDir = null,
       submitPr = false,
       prDraft = true,
       maxPrs = DEFAULT_MAX_PRS_PER_RUN,
+      maxActivePrsPerRepo = DEFAULT_MAX_ACTIVE_PRS_PER_REPO,
+      allowCopyleft = false,
       runPrePrChecks = false,
       githubClient = null,
       prSubmitter = submitIssuePr,
@@ -3991,9 +4229,29 @@ async function runTasksUnlocked({
   const skipped = []
   const seenRepoKeys = new Set()
   const initialLedgerRepos = effectiveLedgerFile ? loadRepoLedger(effectiveLedgerFile).repos : {}
+  const activeDenylist = repoDenylistFile ? loadRepoDenylist(repoDenylistFile) : null
+  const recordPreflightLicenseDeny = (task, reason) => {
+    if (!repoDenylistFile || !reason) return
+    const denyMatch = classifyRepoDenyReason(reason)
+    if (!denyMatch) return
+    const fallbackKey = normalizeRepoKeyString(task?.repoUrl || "") || resolveRepoIdentity({ cwd: task?.cwd || "", repoUrl: task?.repoUrl })
+    if (!fallbackKey) return
+    try {
+      recordDeniedRepo(repoDenylistFile, {
+        repoKey: fallbackKey,
+        repoUrl: task?.repoUrl || "",
+        category: denyMatch.category,
+        reason: denyMatch.reason,
+        source: "preflight",
+        taskId: task?.id || "",
+        accountId: expectedAccountSource || "",
+      })
+    } catch {}
+  }
   const detectTaskLicenseRisk = (task) => detectRepoLicenseRisk(task.cwd, {
     declaredLicense: task.license || "",
     requireAuthorization: Boolean(task.repoUrl || task.license),
+    allowCopyleft: Boolean(allowCopyleft || task.allowCopyleft),
   })
 
   const evaluateTaskForPlan = async (task, preResolvedKey = null) => {
@@ -4001,7 +4259,10 @@ async function runTasksUnlocked({
     if (!dirExists) return { skipReason: `cwd does not exist: ${task.cwd}`, preflight: true }
     if (hasCargoManifest(task.cwd)) return { skipReason: "Rust project (Cargo.toml)", preflight: true }
     const licenseRisk = detectTaskLicenseRisk(task)
-    if (licenseRisk) return { skipReason: licenseRisk, preflight: true }
+    if (licenseRisk) {
+      recordPreflightLicenseDeny(task, licenseRisk)
+      return { skipReason: licenseRisk, preflight: true }
+    }
     const prev = state.tasks[task.id]
     const taskQualityMode = normalizeQualityMode(task.qualityMode || runQualityMode)
     const repoKey = preResolvedKey || await resolveRepoIdentityAsync({
@@ -4010,10 +4271,16 @@ async function runTasksUnlocked({
       gitBin,
       runner: gitRunner,
     })
-    if (seenRepoKeys.has(repoKey)) {
-      return { skipReason: `duplicate repository ${repoKey}: already selected in this manifest` }
+    const currentDenylist = repoDenylistFile ? loadRepoDenylist(repoDenylistFile) : activeDenylist
+    const denied = getDeniedRepoEntry(currentDenylist, repoKey)
+    if (denied) {
+      return { skipReason: `repository denied (${denied.category}): ${denied.reason}`, preflight: true }
     }
-    seenRepoKeys.add(repoKey)
+    const claimKey = repoClaimKeyFor(repoKey, task)
+    if (seenRepoKeys.has(claimKey)) {
+      return { skipReason: `duplicate repository ${claimKey}: already selected in this manifest` }
+    }
+    seenRepoKeys.add(claimKey)
     const deferredCommit = prev?.status === "done" && prev.commitStatus === "deferred" && shouldCommitTask(task)
     const unresolvedRetry = retryUnresolved && isUnresolvedDoneTask(prev, expectedAccountSource) &&
       (prev.qualityMode || "strict") === taskQualityMode
@@ -4048,7 +4315,10 @@ async function runTasksUnlocked({
     if (!dirExists) return { idx, skipReason: `cwd does not exist: ${task.cwd}`, preflight: true }
     if (hasCargoManifest(task.cwd)) return { idx, skipReason: "Rust project (Cargo.toml)", preflight: true }
     const licenseRisk = detectTaskLicenseRisk(task)
-    if (licenseRisk) return { idx, skipReason: licenseRisk, preflight: true }
+    if (licenseRisk) {
+      recordPreflightLicenseDeny(task, licenseRisk)
+      return { idx, skipReason: licenseRisk, preflight: true }
+    }
     return { idx, skipReason: null }
   })
   const toResolve = preValid.filter((item) => !item.skipReason)
@@ -4176,6 +4446,8 @@ async function runTasksUnlocked({
         draft: prDraft,
         draftDir: effectivePrDraftDir,
         issueLedgerFile,
+        maxActivePrsPerRepo,
+        allowCopyleft: Boolean(allowCopyleft || task.allowCopyleft),
         runExtraChecks: Boolean(runPrePrChecks),
         client: githubClient,
         gitBin,
@@ -4462,16 +4734,27 @@ async function runTasksUnlocked({
       if (requiresRemoteQuality && prev.model && prev.model !== task.model) {
         throw new Error("auto-commit retry must keep the original model for remote quality verification")
       }
-      lock = await acquireRepoLock(repoKey, {
+      const lockRepoKey = task.worktreeIsolated
+        ? `local:${normalizeCwdKey(task.cwd)}`
+        : repoKey
+      lock = await acquireRepoLock(lockRepoKey, {
         lockDir,
         timeoutMs: Math.max(lockTimeoutMs, task.timeoutMs + 60_000),
         pollMs: lockPollMs,
         taskId: task.id,
       })
+      const claimKey = repoClaimKeyFor(repoKey, task)
+      if (repoDenylistFile) {
+        const deniedNow = getDeniedRepoEntry(loadRepoDenylist(repoDenylistFile), repoKey)
+        if (deniedNow) {
+          skipped.push({ id: task.id, reason: `repository denied (${deniedNow.category}): ${deniedNow.reason}` })
+          return
+        }
+      }
       if (effectiveLedgerFile) {
-        const existing = initialLedgerRepos[repoKey]
+        const existing = initialLedgerRepos[claimKey]
         if (existingClaimBlocks(existing, task)) {
-          skipped.push({ id: task.id, reason: duplicateRepositoryReason(repoKey, existing) })
+          skipped.push({ id: task.id, reason: duplicateRepositoryReason(claimKey, existing) })
           return
         }
       }
@@ -4512,9 +4795,9 @@ async function runTasksUnlocked({
         record.baseCommit = gitState.head || null
         verifiedClean = Boolean(gitState.clean)
       }
-      const claimed = await claimRepository(task, repoKey, record.baseCommit)
+      const claimed = await claimRepository(task, claimKey, record.baseCommit)
       if (!claimed.allowed) {
-        skipped.push({ id: task.id, reason: duplicateRepositoryReason(repoKey, claimed.existing) })
+        skipped.push({ id: task.id, reason: duplicateRepositoryReason(claimKey, claimed.existing) })
         return
       }
       claim = claimed
@@ -4652,7 +4935,7 @@ async function runTasksUnlocked({
         let prompt = task.followUpPrompt
         if (task.requireDiff && record.regressionDigest && record.regressionExitCode === 1) {
           const { tests } = await engineeringChangesAsync(task.cwd, gitBin)
-          if ((await changeDigestAsync(task.cwd, tests, gitBin)) !== record.regressionDigest) {
+          if ((await changeDigestAsync(task.cwd, tests, gitBin, { normalizeEol: true })) !== record.regressionDigest) {
             throw new Error("engineering requires the same failing regression test on resume")
           }
           prompt += RESUME_FIX
@@ -4661,9 +4944,9 @@ async function runTasksUnlocked({
           if (record.baselineExitCode !== 0 || !tests.length || tests.length !== files.length) {
             throw new Error("engineering requires a clean baseline and test-only regression before the fix")
           }
-          const digest = await changeDigestAsync(task.cwd, tests, gitBin)
+          const digest = await changeDigestAsync(task.cwd, tests, gitBin, { normalizeEol: true })
           const failure = await verify("regression", tests)
-          if ((await changeDigestAsync(task.cwd, (await engineeringChangesAsync(task.cwd, gitBin)).files, gitBin)) !== digest) {
+          if ((await changeDigestAsync(task.cwd, (await engineeringChangesAsync(task.cwd, gitBin)).files, gitBin, { normalizeEol: true })) !== digest) {
             throw new Error("regression command changed the working tree")
           }
           record.regressionDigest = digest
@@ -4794,7 +5077,7 @@ async function runTasksUnlocked({
               throw new Error("engineering requires a source fix alongside the regression test")
             }
             if (record.baselineExitCode !== 0 || record.regressionExitCode !== 1 || !tests.length ||
-                (await changeDigestAsync(task.cwd, tests, gitBin)) !== record.regressionDigest) {
+                (await changeDigestAsync(task.cwd, tests, gitBin, { normalizeEol: true })) !== record.regressionDigest) {
               throw new Error("engineering requires the same failing regression test after the fix")
             }
             const beforeVerify = await changeDigestAsync(task.cwd, [...tests, ...sources], gitBin)
@@ -5125,11 +5408,42 @@ async function runTasksUnlocked({
           onLog(`[task-runner] ${task.id} repository ledger update failed: ${ledgerError?.message || ledgerError}`)
         }
       }
-      // Self-healing repo catalog: permanently reject repos whose baseline is broken so future rounds & accounts skip them.
+      // Auto-denylist & self-healing repo catalog: reject repos hitting authorization/safety/license blocks or broken baselines.
+      const denyMatch = classifyRepoDenyReason(record.error, {
+        reasonCode: record.remoteQuality?.record?.reasonCode || "",
+      })
+      if (denyMatch && repoKey) {
+        record.repoDenied = {
+          repoKey,
+          category: denyMatch.category,
+          reason: denyMatch.reason,
+          denylistFile: repoDenylistFile ? resolve(repoDenylistFile) : null,
+        }
+        state.tasks[task.id] = record
+        persist()
+        if (repoDenylistFile) {
+          try {
+            recordDeniedRepo(repoDenylistFile, {
+              repoKey,
+              repoUrl: task.repoUrl || "",
+              category: denyMatch.category,
+              reason: denyMatch.reason,
+              source: "runtime",
+              taskId: task.id,
+              accountId: expectedAccountSource || "",
+            })
+            onLog(`[task-runner] ${task.id} added ${repoKey} to repo denylist (${denyMatch.category}): ${denyMatch.reason}`)
+          } catch (denyError) {
+            onLog(`[task-runner] ${task.id} repo denylist update failed: ${denyError?.message || denyError}`)
+          }
+        }
+      }
       const isBaselineBroken = (Number.isInteger(record.baselineExitCode) && record.baselineExitCode !== 0)
-        || /verifyCmd baseline failed|restricted copyleft license|Rust project/i.test(String(record.error || ""))
-      if (repoCatalogFile && isBaselineBroken && repoKey) {
-        const rejectReason = `baseline_failed: ${String(record.error || "baseline failed").slice(0, 180)}`
+        || /verifyCmd baseline failed|restricted copyleft license|missing license authorization|unclear license authorization|Rust project/i.test(String(record.error || ""))
+      if (repoCatalogFile && (isBaselineBroken || denyMatch) && repoKey) {
+        const rejectReason = denyMatch
+          ? `${denyMatch.category}: ${denyMatch.reason.slice(0, 180)}`
+          : `baseline_failed: ${String(record.error || "baseline failed").slice(0, 180)}`
         updateRepoCatalog(repoCatalogFile, (cat) => {
           const existing = cat.repos[repoKey] || { repoKey, repoUrl: task.repoUrl || null }
           cat.repos[repoKey] = {
@@ -5142,14 +5456,35 @@ async function runTasksUnlocked({
       }
       if (task.issue && issueLedgerFile && !isBaselineBroken) {
         const fullName = task.issue.fullName || `${task.issue.owner}/${task.issue.repo}`
+        const key = issueKey(fullName, task.issue.number)
+        const triage = parseIssueTriageMarker(`${record.prSummary || ""}\n${record.error || ""}`)
+        const isTimeout = !triage && isResumableIssueTimeoutError(record.error)
         const isReproFail = record.stage !== "followup_done" || /regression|turn1/i.test(String(record.error || ""))
         try {
-          updateIssueLedger(issueLedgerFile, issueKey(fullName, task.issue.number), {
-            status: isReproFail ? "repro_failed" : "fix_failed",
-            fullName,
-            issueNumber: task.issue.number,
-            error: String(record.error || "").slice(0, 200),
-          })
+          if (isTimeout) {
+            const existingLedger = loadIssueLedger(issueLedgerFile)
+            const prevEntry = existingLedger.issues?.[key] || {}
+            const nextResumeAttempts = (Number(prevEntry.resumeAttempts) || 0) + 1
+            const exhausted = nextResumeAttempts >= DEFAULT_MAX_ISSUE_RESUME_ATTEMPTS
+            updateIssueLedger(issueLedgerFile, key, {
+              status: exhausted ? "timeout_exhausted" : "timeout_resumable",
+              fullName,
+              issueNumber: task.issue.number,
+              resumeAttempts: nextResumeAttempts,
+              sessionId: record.sessionId || prevEntry.sessionId || null,
+              stage: record.stage || prevEntry.stage || null,
+              cwd: task.cwd,
+              stateFile: stateFile ? resolve(stateFile) : (prevEntry.stateFile || null),
+              error: String(record.error || "timed out").slice(0, 200),
+            })
+          } else {
+            updateIssueLedger(issueLedgerFile, key, {
+              status: triage?.status || (isReproFail ? "repro_failed" : "fix_failed"),
+              fullName,
+              issueNumber: task.issue.number,
+              error: String(triage?.detail || record.error || "").slice(0, 200),
+            })
+          }
         } catch {}
       }
       if (typeof onTaskFailed === "function" && enqueueTaskHook && !gracefulStop.check()) {
@@ -5792,6 +6127,11 @@ export function parseCliArgs(argv) {
   const opts = {
     tasks: null,
     scanRepos: null,
+    curatedRepos: false,
+    repos: [],
+    reposFile: null,
+    includeCurated: null,
+    reuseRepos: false,
     githubSearch: false,
     githubKeywords: null,
     githubKeywordPreset: "general",
@@ -5827,6 +6167,7 @@ export function parseCliArgs(argv) {
     report: null,
     repoLedger: null,
     repoCatalog: null,
+    repoDenylist: null,
     issueLedger: null,
     issueRepos: [],
     issueLabels: [],
@@ -5835,6 +6176,8 @@ export function parseCliArgs(argv) {
     prReady: false,
     runPrePrChecks: false,
     maxPrs: DEFAULT_MAX_PRS_PER_RUN,
+    maxActivePrsPerRepo: DEFAULT_MAX_ACTIVE_PRS_PER_REPO,
+    allowCopyleft: false,
     refreshCatalog: false,
     catalogTtlMs: DEFAULT_CATALOG_TTL_MS,
     apply: false,
@@ -5889,6 +6232,11 @@ export function parseCliArgs(argv) {
     if (arg === "-h" || arg === "--help") opts.help = true
     else if (arg === "--tasks") opts.tasks = next()
     else if (arg === "--scan-repos") opts.scanRepos = next()
+    else if (arg === "--curated-repos") opts.curatedRepos = true
+    else if (arg === "--repos") opts.repos.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    else if (arg === "--repos-file") opts.reposFile = next()
+    else if (arg === "--include-curated") opts.includeCurated = true
+    else if (arg === "--reuse-repos") opts.reuseRepos = true
     else if (arg === "--github-search") opts.githubSearch = true
     else if (arg === "--github-keywords") opts.githubKeywords = next().split(",").map((s) => s.trim()).filter(Boolean)
     else if (arg === "--github-keyword-preset") opts.githubKeywordPreset = next().trim()
@@ -5940,6 +6288,7 @@ export function parseCliArgs(argv) {
     else if (arg === "--report") opts.report = next()
     else if (arg === "--repo-ledger") opts.repoLedger = next()
     else if (arg === "--repo-catalog") opts.repoCatalog = next()
+    else if (arg === "--repo-denylist") opts.repoDenylist = next()
     else if (arg === "--issue-ledger") opts.issueLedger = next()
     else if (arg === "--issue-repos") opts.issueRepos.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
     else if (arg === "--issue-labels") opts.issueLabels.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
@@ -5948,6 +6297,8 @@ export function parseCliArgs(argv) {
     else if (arg === "--pr-ready") opts.prReady = true
     else if (arg === "--run-pre-pr-checks") opts.runPrePrChecks = true
     else if (arg === "--max-prs") opts.maxPrs = nextInteger(0)
+    else if (arg === "--max-active-prs") opts.maxActivePrsPerRepo = nextInteger(1)
+    else if (arg === "--allow-copyleft") opts.allowCopyleft = true
     else if (arg === "--refresh-catalog") opts.refreshCatalog = true
     else if (arg === "--catalog-ttl-ms") opts.catalogTtlMs = nextInteger(0)
     else if (arg === "--apply") opts.apply = true
@@ -6009,8 +6360,9 @@ export function parseCliArgs(argv) {
     throw new Error("--github-max-assistants must be an integer greater than or equal to --github-min-assistants")
   }
   if (opts.submitPr && opts.commitChanges === null) opts.commitChanges = true
-  if (opts.preset === "issue" && (opts.issueRepos.length || opts.issueSearch) && !opts.githubSearch) opts.githubSearch = true
-  if (opts.githubSearch) {
+  const hasCuratedOrPinned = opts.curatedRepos || opts.repos.length > 0 || Boolean(opts.reposFile)
+  if (opts.preset === "issue" && (opts.issueRepos.length || opts.issueSearch) && !opts.githubSearch && !hasCuratedOrPinned) opts.githubSearch = true
+  if (opts.githubSearch || hasCuratedOrPinned) {
     opts.timeoutMs ??= (opts.githubQualityTimeBudgetMs > 0 ? opts.githubQualityTimeBudgetMs : DEFAULT_QUALITY_TIME_BUDGET_MS)
   }
   return opts
@@ -6022,12 +6374,20 @@ function printHelp() {
   node scripts/task-runner.mjs --tasks tasks.json [--apply] [--concurrency 2]
   node scripts/task-runner.mjs --scan-repos <rootDir> [--preset audit|tests|hygiene|engineering] [--exclude a,b] [--out tasks.json]
   node scripts/task-runner.mjs --scan-repos <rootDir> [--preset audit|tests|hygiene|engineering] [--apply] [--concurrency 2]
+  node scripts/task-runner.mjs --curated-repos [--limit 5] [--preset engineering] [--allow-github-verify-cmd] [--apply]
+  node scripts/task-runner.mjs --repos owner/repo1,owner/repo2 [--reuse-repos] [--preset engineering] [--allow-github-verify-cmd] [--apply]
   node scripts/task-runner.mjs --github-search [--github-keyword-preset general] [--limit 5] [--out tasks.json]
   node scripts/task-runner.mjs --github-search [--github-keywords cli,sdk] [--preset audit] [--model openkodo/deepseek-v4.1-flash-1214] [--apply]
 
 Options:
   --tasks <file>        Path to JSON task manifest
   --scan-repos <dir>    Auto-discover local git repos under <dir> and build preset tasks
+  --curated-repos       Use built-in high-confidence permissive OSS repository pool (zero GitHub search API calls)
+  --repos <a/b,c/d>     Explicit comma-separated GitHub repositories (owner/repo or URL)
+  --repos-file <file>   Load explicit repositories from a text (1 per line) or JSON array file
+  --include-curated     Combine built-in curated pool with explicit --repos / --repos-file
+  --reuse-repos         Allow reusing fixed repositories across distinct engineering focus angles
+  --repo-denylist <file>  Global persistent repository denylist JSON (auto-records license/authorization/safety blocks)
   --github-search       Discover public GitHub OSS repos via keyword/topic search, shallow-clone them, then build tasks
   --github-keywords <a,b>  Override preset keywords (default: preset list)
   --github-keyword-preset <name>  Keyword preset: ${Object.keys(GITHUB_KEYWORD_PRESETS).join(" | ")} (default: general)
@@ -6110,7 +6470,7 @@ export function generatedManifest(tasks, cliDefaults) {
     },
     tasks: tasks.map(({
       id, cwd, prompt, followUpPrompt, verifyCmd, sandbox, repoUrl, commit, keyword, stars,
-      requireDiff, commitChanges, requireDiffFiles, tier, focusAngle, archetype, maxSelfCorrections, issue, prFeedback, unboundedBudget,
+      requireDiff, commitChanges, requireDiffFiles, tier, focusAngle, archetype, repoClaimKey, worktreeIsolated, allowCopyleft, maxSelfCorrections, issue, prFeedback, unboundedBudget,
     }) => ({
       id,
       cwd,
@@ -6126,6 +6486,9 @@ export function generatedManifest(tasks, cliDefaults) {
       ...(tier && tier !== "standard" ? { tier } : {}),
       ...(focusAngle ? { focusAngle } : {}),
       ...(archetype ? { archetype } : {}),
+      ...(repoClaimKey ? { repoClaimKey } : {}),
+      ...(worktreeIsolated ? { worktreeIsolated: true } : {}),
+      ...(allowCopyleft ? { allowCopyleft: true } : {}),
       ...(Number.isSafeInteger(maxSelfCorrections) && maxSelfCorrections > 0 ? { maxSelfCorrections } : {}),
       ...(unboundedBudget ? { unboundedBudget: true } : {}),
       ...(issue ? { issue } : {}),
@@ -6341,13 +6704,17 @@ async function main() {
     console.log(`Sample manifest written to ${outPath}`)
     return
   }
-  const sourceCount = [opts.tasks, opts.scanRepos, opts.githubSearch].filter(Boolean).length
+  const useCuratedPool = opts.curatedRepos || opts.repos.length > 0 || Boolean(opts.reposFile)
+  const sourceCount = [opts.tasks, opts.scanRepos, opts.githubSearch, useCuratedPool].filter(Boolean).length
   if (sourceCount !== 1) {
-    if (sourceCount > 1) throw new Error("Choose exactly one of --tasks, --scan-repos, or --github-search")
+    if (sourceCount > 1) throw new Error("Choose exactly one of --tasks, --scan-repos, --curated-repos/--repos, or --github-search")
     printHelp()
     process.exitCode = 1
     return
   }
+  const repoDenylistFile = resolve(
+    opts.repoDenylist || process.env.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
+  )
   const log = (line) => { if (!opts.json) console.error(line) }
   const cliDefaults = {
     model: opts.model ?? undefined,
@@ -6382,6 +6749,7 @@ async function main() {
       maxDepth: Number.isSafeInteger(opts.maxDepth) && opts.maxDepth >= 0 ? opts.maxDepth : 2,
       exclude: opts.exclude,
       cleanOnly: opts.cleanOnly,
+      denylistFile: repoDenylistFile,
     })
     const scanLedgerFile = resolve(opts.repoLedger || defaultRepoLedgerFile(scanRoot))
     const scanRunFiles = resolveDefaultRunFiles(baseDir, runIdentity)
@@ -6403,6 +6771,133 @@ async function main() {
       writeFileSync(outPath, JSON.stringify(generatedManifest(tasks, cliDefaults), null, 2) + "\n", "utf8")
       console.log(`Generated ${tasks.length} ${opts.preset} task(s) from ${scanRoot} -> ${outPath}`)
       return
+    }
+  } else if (useCuratedPool) {
+    const fileRepos = opts.reposFile ? loadReposFromFile(opts.reposFile) : []
+    const cliRepos = parseRepoListInput(opts.repos)
+    const explicitRepos = [...cliRepos, ...fileRepos]
+    const includeCurated = opts.includeCurated !== null
+      ? Boolean(opts.includeCurated)
+      : (opts.curatedRepos || explicitRepos.length === 0)
+    const workDir = resolve(opts.githubWorkdir || join(tmpdir(), "magpie-task-runner-github"))
+    baseDir = workDir
+    manifestPath = `curated-pool (pinned=${explicitRepos.length}, curated=${includeCurated}, preset=${opts.preset})`
+    const allowRepoVerify = opts.allowGithubVerify || ((opts.preset === "engineering" || opts.preset === "issue") && Boolean(opts.out))
+    runIdentity = [
+      "curated-pool",
+      normalizeCwdKey(workDir),
+      `preset=${opts.preset}`,
+      `pinned=${explicitRepos.map((r) => r.repoKey).sort().join(",")}`,
+      `curated=${includeCurated}`,
+      `reuse=${Boolean(opts.reuseRepos)}`,
+      `model=${cliDefaults.model ?? DEFAULT_OPTIONS.qualityRepairModel}`,
+      `allowVerify=${allowRepoVerify}`,
+    ].join("|")
+    const poolLedgerFile = resolve(opts.repoLedger || defaultRepoLedgerFile(workDir))
+    const poolCatalogFile = resolve(
+      opts.repoCatalog || process.env.PIRTEN_REPO_CATALOG_FILE || join(workDir, "repo-catalog.json"),
+    )
+    const poolLimit = opts.limit === null
+      ? DEFAULT_GITHUB_LIMIT
+      : (Number.isSafeInteger(opts.limit) && opts.limit > 0 ? opts.limit : null)
+    const usedRepos = loadRepoLedger(poolLedgerFile).repos
+    const poolRunFiles = resolveDefaultRunFiles(baseDir, runIdentity)
+    const poolStateKey = normalizeCwdKey(resolve(opts.state || poolRunFiles.stateFile))
+    if ((opts.preset === "engineering" || opts.preset === "issue") && !allowRepoVerify) {
+      throw new Error(`Curated pool ${opts.preset} requires --allow-github-verify-cmd or --out for review`)
+    }
+    const curatedArgs = {
+      repos: explicitRepos,
+      includeCurated,
+      denylistFile: repoDenylistFile,
+      catalogFile: poolCatalogFile,
+      usedRepos,
+      retryFailed: opts.retryFailed,
+      stateKey: poolStateKey,
+      reuseRepos: Boolean(opts.reuseRepos),
+      limit: opts.preset === "issue" && poolLimit ? Math.max(poolLimit * 2, poolLimit + 4) : poolLimit,
+      language: opts.githubLanguage,
+      exclude: opts.exclude,
+      workDir,
+      requireVerify: opts.preset === "engineering" || opts.preset === "issue",
+      minSourceFiles: opts.tier === "s-tier" ? DEFAULT_S_TIER_MIN_SOURCE_FILES : 0,
+      cloneConcurrency: opts.cloneConcurrency,
+      onLog: log,
+    }
+    if (opts.preset === "issue") {
+      const poolIssueLedgerFile = resolve(opts.issueLedger || join(workDir, "issue-ledger.json"))
+      const cloned = await discoverCuratedOrPinnedRepos(curatedArgs)
+      for (const skipped of cloned.skipped) log(`[task-runner] skipped ${skipped.fullName}: ${skipped.reason}`)
+      const issueSelection = await selectCandidateIssuesForRepos(cloned.repos, {
+        requiredLabels: opts.issueLabels,
+        ledger: loadIssueLedger(poolIssueLedgerFile),
+        onLog: log,
+      })
+      const cappedRepos = poolLimit ? issueSelection.repos.slice(0, poolLimit) : issueSelection.repos
+      if (!cappedRepos.length) {
+        throw new Error("No eligible open GitHub issues found across curated/pinned repositories")
+      }
+      tasks = buildPresetTasks(cappedRepos, {
+        preset: "issue",
+        cliDefaults: { ...cliDefaults, submitPr: opts.submitPr },
+        allowRepoVerify,
+        tier: opts.tier,
+      })
+      if (opts.out) {
+        const outPath = resolve(opts.out)
+        mkdirSync(dirname(outPath), { recursive: true })
+        writeFileSync(outPath, JSON.stringify(generatedManifest(tasks, cliDefaults), null, 2) + "\n", "utf8")
+        console.log(`Generated ${tasks.length} issue task(s) from curated/pinned pool -> ${outPath}`)
+        return
+      }
+    } else if (opts.apply && !opts.out) {
+      const usedStreamIds = new Set()
+      taskProducer = async (enqueue) => {
+        const cloned = await discoverCuratedOrPinnedRepos({
+          ...curatedArgs,
+          onRepoReady: (repo) => {
+            const built = buildPresetTasks([repo], {
+              preset: opts.preset,
+              cliDefaults,
+              allowRepoVerify,
+              tier: opts.tier,
+            })
+            for (const task of built) {
+              const baseId = task.id
+              let uniqueId = baseId
+              let suffix = 2
+              while (usedStreamIds.has(uniqueId)) uniqueId = `${baseId}-${suffix++}`
+              usedStreamIds.add(uniqueId)
+              task.id = uniqueId
+              const saved = task.qualityThresholds || {}
+              task.qualityThresholds = {
+                baseMinAssistants: saved.baseMinAssistants ?? opts.githubMinAssistants,
+                maxAssistants: saved.maxAssistants ?? opts.githubMaxAssistants,
+                baseMinToolCalls: saved.baseMinToolCalls ?? opts.minSessionToolCalls,
+              }
+              enqueue(task)
+            }
+          },
+        })
+        for (const skipped of cloned.skipped) log(`[task-runner] skipped ${skipped.fullName}: ${skipped.reason}`)
+        if (!cloned.repos.length) {
+          throw new Error("No eligible repositories remain after cloning and filtering")
+        }
+      }
+    } else {
+      const cloned = await discoverCuratedOrPinnedRepos(curatedArgs)
+      for (const skipped of cloned.skipped) log(`[task-runner] skipped ${skipped.fullName}: ${skipped.reason}`)
+      if (!cloned.repos.length) {
+        throw new Error("No eligible repositories remain after cloning and filtering")
+      }
+      tasks = buildPresetTasks(cloned.repos, { preset: opts.preset, cliDefaults, allowRepoVerify, tier: opts.tier })
+      if (opts.out) {
+        const outPath = resolve(opts.out)
+        mkdirSync(dirname(outPath), { recursive: true })
+        writeFileSync(outPath, JSON.stringify(generatedManifest(tasks, cliDefaults), null, 2) + "\n", "utf8")
+        console.log(`Generated ${tasks.length} ${opts.preset} task(s) from curated/pinned pool -> ${outPath}`)
+        return
+      }
     }
   } else if (opts.githubSearch) {
     const presetName = String(opts.githubKeywordPreset || "general").trim()
@@ -6442,6 +6937,7 @@ async function main() {
       catalogFile: githubCatalogFile,
       catalogTtlMs: opts.catalogTtlMs,
       refreshCatalog: opts.refreshCatalog,
+      denylistFile: repoDenylistFile,
       usedRepos,
       retryFailed: opts.retryFailed,
       stateKey: githubStateKey,
@@ -6609,7 +7105,7 @@ async function main() {
   const repoCatalogFile = opts.repoCatalog
     ? resolve(opts.repoCatalog)
     : (process.env.PIRTEN_REPO_CATALOG_FILE ? resolve(process.env.PIRTEN_REPO_CATALOG_FILE) : null)
-  const shouldVerifySession = opts.verifySession ?? (opts.githubSearch || tasks.some(task => task.requireDiff))
+  const shouldVerifySession = opts.verifySession ?? (opts.githubSearch || useCuratedPool || tasks.some(task => task.requireDiff))
   const isolationMode = normalizeIsolationMode(opts.isolation, "off")
   let gatewayApiKey = ""
   if (opts.gatewayApiKeyFile) {
@@ -6655,7 +7151,7 @@ async function main() {
   const maxQualityContinuations = opts.githubMaxContinuations
   const qualityTimeBudgetMs = opts.githubQualityTimeBudgetMs !== null && opts.githubQualityTimeBudgetMs !== undefined
     ? opts.githubQualityTimeBudgetMs
-    : (opts.preset === "issue" ? 0 : (opts.githubSearch ? DEFAULT_QUALITY_TIME_BUDGET_MS : null))
+    : (opts.preset === "issue" ? 0 : ((opts.githubSearch || useCuratedPool) ? DEFAULT_QUALITY_TIME_BUDGET_MS : null))
   const sessionInspector = shouldVerifySession
     ? (sessionId, task) => {
         const resolvedMode = normalizeQualityMode(task.qualityMode || opts.qualityMode)
@@ -6715,11 +7211,14 @@ async function main() {
       reportFile,
       repoLedgerFile,
         repoCatalogFile,
+        repoDenylistFile,
         issueLedgerFile: opts.issueLedger ? resolve(opts.issueLedger) : join(baseDir, "issue-ledger.json"),
         submitPr: Boolean(opts.submitPr),
         prDraft: !opts.prReady,
         runPrePrChecks: Boolean(opts.runPrePrChecks),
         maxPrs: opts.maxPrs,
+        maxActivePrsPerRepo: opts.maxActivePrsPerRepo,
+        allowCopyleft: Boolean(opts.allowCopyleft),
         expectedAccountSource: opts.expectedAccountSource,
       apply: opts.apply,
       commitChanges: Boolean(opts.commitChanges),

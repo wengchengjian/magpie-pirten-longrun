@@ -16,15 +16,15 @@
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        fix/paused-keys-routing
-版本        0.1.38
-本批新增    优化 pausedKeys 路由避让：新增零出站 auth.usage（暂停 key 上报 used:100 沉底、启用 key 上报 used:0）、前置暂停拦截到后台检查前，并将 429 冷却延长至 600 秒。
+分支        feat/curated-pool-denylist-issue-tracker
+版本        0.1.39
+本批新增    新增固定高置信度开源仓库池（60 仓，默认启用）、全局持久化拒绝列表 repo-denylist.json（安全/授权/许可拦截自动拉黑）与单仓深度 Issue Tracker（track 模式：Monorepo 子包路由、独立 git worktree 并发、超时自动续跑与外部 PR 闭环）。
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 16 个 |
-| `tests/` | 22 个文件 / 610 项（`node --test` 全过） |
+| `src/` 模块 | 18 个 |
+| `tests/` | 24 个文件（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 59 条 |
 
