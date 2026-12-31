@@ -38,6 +38,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   contentGuardTerms: Object.freeze([]),
   contentGuardPatterns: Object.freeze([]),
   strictAccountBinding: true,
+  allowSubagents: false,
   allowLegacyHandoffRecovery: false,
   accountProfiles: Object.freeze({}),
   pausedKeys: Object.freeze([]),
@@ -323,6 +324,10 @@ export function normalizeOptions(raw = {}) {
     throw new Error("strictAccountBinding must be a boolean")
   }
   const strictAccountBinding = source.strictAccountBinding ?? DEFAULT_OPTIONS.strictAccountBinding
+  if (source.allowSubagents !== undefined && typeof source.allowSubagents !== "boolean") {
+    throw new Error("allowSubagents must be a boolean")
+  }
+  const allowSubagents = source.allowSubagents ?? DEFAULT_OPTIONS.allowSubagents
   if (source.allowLegacyHandoffRecovery !== undefined && typeof source.allowLegacyHandoffRecovery !== "boolean") {
     throw new Error("allowLegacyHandoffRecovery must be a boolean")
   }
@@ -377,6 +382,7 @@ export function normalizeOptions(raw = {}) {
     contentGuardTerms: [...contentGuardTerms],
     contentGuardPatterns: [...contentGuardPatterns],
     strictAccountBinding,
+    allowSubagents,
     allowLegacyHandoffRecovery,
     accountProfiles,
     pausedKeys,

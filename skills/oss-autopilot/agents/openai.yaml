@@ -1,0 +1,4 @@
+interface:
+  display_name: "开源仓 Issue 自动攻关与质量编排"
+  short_description: "单仓深度 Issue 监控修复与 PR 闭环、队列控制与战报、以及多仓精选池 S 档质量编排"
+  default_prompt: "用 $oss-autopilot 处理开源仓库 Issue 自动攻关或账号质量编排：针对目标仓库先跑 track --plan --json --compact 输出体检卡片，确认策略后启动 track 并用 track watch --until-done --compact 零 Token 盯盘，最后读取 SUMMARY.md 汇总 PR/patch/续跑/分诊战报。"

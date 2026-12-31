@@ -1253,7 +1253,7 @@ test("自动审批工具回传触限时在独立会话交接一次", async () =>
     assert.equal(new Set(sent).size, 3)
     assert.equal((await send(loader, input)).status, 200)
     assert.equal(sent[3], sent[0])
-  })
+  }, { allowSubagents: true })
 })
 
 test("并行工具触限时只重试一次，交接包含原任务和完整结果，后续校验交接指纹", async () => {
@@ -2306,7 +2306,7 @@ test("编码子代理按线程独立续跑，主会话和同级子代理互不�
     assert.equal(requests[4].body.client_metadata["x-codex-turn-metadata"].thread_id, keys[4])
     assert.equal(new Set(keys).size, 3)
     assert.deepEqual(keys, [keys[0], keys[1], keys[2], keys[1], keys[2], keys[0]])
-  })
+  }, { allowSubagents: true })
 })
 
 test("仅有子代理类型时按任务区分，同一任务的后续轮次复用别名", async () => {
@@ -2323,7 +2323,7 @@ test("仅有子代理类型时按任务区分，同一任务的后续轮次复�
     await send(loader, [...task, { role: "user", content: "继续" }], {}, { metadata: { subagent_kind: "thread_spawn" } })
     assert.equal(new Set(keys).size, 3)
     assert.equal(keys[3], keys[1])
-  })
+  }, { allowSubagents: true })
 })
 
 test("子代理编码任务通过同一套输入、指令和工具校验", async () => {
@@ -2343,7 +2343,7 @@ test("子代理编码任务通过同一套输入、指令和工具校验", async
       assert.match((await response.json()).error.message, hint)
     }
     assert.equal((await send(loader, task, headers, extra)).status, 200)
-  })
+  }, { allowSubagents: true })
 })
 
 test("Codex 自动审批 Guardian 以独立只读子代理放行，并与主会话隔离别名", async () => {
@@ -2422,7 +2422,7 @@ test("Codex 自动审批 Guardian 以独立只读子代理放行，并与主会�
 
     const state = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
     assert.equal(Object.keys(state.sessions).length, 2)
-  })
+  }, { allowSubagents: true })
 })
 
 test("Guardian 审批兼容元数据和请求头的附加标记，拒绝时只报告已知来源枚举", async () => {
@@ -2459,7 +2459,7 @@ test("Guardian 审批兼容元数据和请求头的附加标记，拒绝时只�
       assert.doesNotMatch(error.message, /private-/)
     }
     assert.equal(sent.length, cases.length)
-  })
+  }, { allowSubagents: true })
 })
 
 test("Guardian 兼容各版本来源标记，并与普通后台用途冲突时仍本地拦截", async () => {
@@ -2505,7 +2505,7 @@ test("Guardian 兼容各版本来源标记，并与普通后台用途冲突时�
       assert.equal((await blocked.json()).error.code, "invalid_request")
     }
     assert.equal(fetched.length, before)
-  })
+  }, { allowSubagents: true })
 })
 
 test("Guardian 仍须通过输入、指令、工具与工具配对校验，失败时不写会话状态", async () => {
@@ -2533,7 +2533,7 @@ test("Guardian 仍须通过输入、指令、工具与工具配对校验，失�
     }
     assert.equal(calls, 0)
     await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })
-  })
+  }, { allowSubagents: true })
 })
 
 test("标题、采样、记忆和后台审查请求在本地停止，子代理标记不能覆盖后台用途", async () => {
@@ -3385,6 +3385,7 @@ test("后台压缩请求在模型摘要前被拒绝，编码子代理压缩正�
     assert.equal(allowed.status, 200)
     assert.equal(calls, 1)
   }, {
+    allowSubagents: true,
     compactionMode: "model",
     compactionModel: "openkodo/deepseek-v4.1-flash-1214",
   })
@@ -4031,5 +4032,233 @@ test("pausedKeys 暂停指定 key：返回 429 冷却供故障转移且零出站
     globalThis.fetch = originalFetch
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("默认关闭子代理支持（allowSubagents=false）：拦截子代理与 Guardian 请求，且零上游出站", async () => {
+  await withPlugin(async ({ loader, dir }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return Response.json({ status: "completed", output: [] })
+    }
+    const task = [{ role: "user", content: "在子代理中检查代码" }]
+    const cases = [
+      [{ "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "child-1" }, {}],
+      [{ "x-magpie-subagent": "child-2" }, {}],
+      [{}, { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_source: "subagent", thread_id: "c3" }) } }],
+      [{}, { metadata: { subagent_kind: "thread_spawn" } }],
+      [{ "x-codex-guardian": "reviewer", "x-openai-subagent": "guardian" }, { client_metadata: { thread_source: "guardian_review" } }],
+    ]
+    for (const [headers, extra] of cases) {
+      const res = await send(loader, task, headers, extra)
+      assert.equal(res.status, 400)
+      const body = await res.json()
+      assert.equal(body.error.code, "invalid_request")
+      assert.match(body.error.message, /已关闭子代理支持/)
+    }
+    assert.equal(calls, 0, "blocked subagents must never call upstream")
+    await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })
+  })
+})
+
+test("默认关闭子代理支持时确定性剥离主会话 tools 与 additional_tools 中的子代理工具并保持缓存前缀逐字节稳定", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sentBodies = []
+    globalThis.fetch = async (_url, init) => {
+      sentBodies.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const mixedTools = [
+      { type: "function", name: "exec_command", parameters: { type: "object" } },
+      { type: "function", name: "spawn_agent", parameters: { type: "object" } },
+      { type: "function", name: "wait", parameters: { type: "object" } },
+      { type: "function", name: "close_agent", parameters: { type: "object" } },
+      { type: "function", name: "Agent", parameters: { type: "object" } },
+      { type: "function", name: "apply_patch", parameters: { type: "object" } },
+      {
+        type: "namespace",
+        name: "collab",
+        tools: [
+          { type: "function", name: "invoke_subagent", parameters: { type: "object" } },
+          { type: "function", name: "swarm", parameters: { type: "object" } },
+        ],
+      },
+      {
+        type: "namespace",
+        name: "fs",
+        tools: [
+          { type: "function", name: "read_file", parameters: { type: "object" } },
+          { type: "function", name: "Task", parameters: { type: "object" } },
+        ],
+      },
+    ]
+    const input1 = [
+      {
+        type: "additional_tools",
+        tools: [
+          { type: "function", name: "send_input", parameters: { type: "object" } },
+          { type: "function", name: "grep_files", parameters: { type: "object" } },
+        ],
+      },
+      { role: "user", content: "第一轮修复 bug" },
+    ]
+    const res1 = await send(loader, input1, { "session-id": "main-stable-tools" }, { tools: mixedTools })
+    assert.equal(res1.status, 200)
+    const res2 = await send(
+      loader,
+      [...input1, { role: "assistant", content: "已定位" }, { role: "user", content: "继续验证" }],
+      { "session-id": "main-stable-tools" },
+      { tools: mixedTools },
+    )
+    assert.equal(res2.status, 200)
+    assert.equal(sentBodies.length, 2)
+    // Tools stripped deterministically, preserving exact order of coding tools and byte-identical across turns
+    assert.deepEqual(sentBodies[0].tools.map((t) => t.name), ["exec_command", "apply_patch", "fs"])
+    assert.deepEqual(sentBodies[0].tools[2].tools.map((t) => t.name), ["read_file"])
+    assert.equal(JSON.stringify(sentBodies[0].tools), JSON.stringify(sentBodies[1].tools))
+    const addToolsItem = sentBodies[0].input.find((i) => i.type === "additional_tools")
+    assert.deepEqual(addToolsItem.tools.map((t) => t.name), ["grep_files"])
+  })
+
+  // Explicitly enabling allowSubagents preserves subagent tools untouched
+  await withPlugin(async ({ loader }) => {
+    let sentTools = null
+    globalThis.fetch = async (_url, init) => {
+      sentTools = parseBody(init).tools
+      return Response.json({ status: "completed", output: [] })
+    }
+    const tools = [
+      { type: "function", name: "exec_command", parameters: { type: "object" } },
+      { type: "function", name: "spawn_agent", parameters: { type: "object" } },
+    ]
+    const res = await send(loader, [{ role: "user", content: "allow subagents" }], {}, { tools })
+    assert.equal(res.status, 200)
+    assert.deepEqual(sentTools.map((t) => t.name), ["exec_command", "spawn_agent"])
+  }, { allowSubagents: true })
+})
+
+test("压缩摘要自动提取工作区文件与命令锚点并增强模型交接防失忆提示", async () => {
+  await withPlugin(async ({ loader }) => {
+    let modelCompactionSent = null
+    globalThis.fetch = async (_url, init) => {
+      modelCompactionSent = parseBody(init)
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "MODEL_HANDOFF_OK" }] }],
+      })
+    }
+    const history = [
+      { role: "user", content: "修复 src/loader.mjs 里的子代理过滤并跑测试" },
+      {
+        type: "custom_tool_call",
+        call_id: "p1",
+        name: "apply_patch",
+        input: "*** Begin Patch\n*** Update File: src/loader.mjs\n@@\n-old\n+new\n*** End Patch",
+      },
+      { type: "custom_tool_call_output", call_id: "p1", output: "Success. Updated src/loader.mjs" },
+      {
+        type: "function_call",
+        call_id: "c1",
+        name: "exec_command",
+        arguments: JSON.stringify({ cmd: "node --test tests/plugin.test.mjs" }),
+      },
+      { type: "function_call_output", call_id: "c1", output: "Process exited with code 0\npass 120" },
+      { role: "assistant", content: "已完成修改并通过全部 120 项测试。" },
+      { role: "user", content: COMPACT_PROMPT },
+    ]
+    const res = await send(loader, history, {}, { tools: [], stream: false })
+    assert.equal(res.status, 200)
+    const summaryText = (await res.json()).output[0].content[0].text
+    assert.match(summaryText, /## Workspace anchors \(files & commands\)/)
+    assert.match(summaryText, /src\/loader\.mjs/)
+    assert.match(summaryText, /node --test tests\/plugin\.test\.mjs/)
+    assert.match(summaryText, /MODEL_HANDOFF_OK/)
+    const promptSentToModel = modelCompactionSent.input.at(-1).content[0].text
+    assert.match(promptSentToModel, /Preserve exact file paths/)
+  }, {
+    compactionMode: "model",
+    compactionModel: "openkodo/deepseek-v4.1-flash-1214",
+  })
+})
+
+test("跨版本升级兼容：v0.1.39 过滤合并 AGENTS.md+提问生成的工具交接 replay，在新版本继续工具回传仍精确匹配不报 handoff_mismatch", async () => {
+  const key = "upgrade-handoff-account"
+  await withPlugin(async ({ loader, dir }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const mergedAgentsUser = {
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nRun tests.\n</INSTRUCTIONS>" },
+        { type: "input_text", text: "请修复登录边界问题" },
+      ],
+    }
+    const followUser = { type: "message", role: "user", content: [{ type: "input_text", text: "继续查下一处" }] }
+    const call1 = { type: "function_call", call_id: "c_up_1", name: "exec_command", arguments: "{\"cmd\":\"npm test\"}" }
+    const out1 = { type: "function_call_output", call_id: "c_up_1", output: "ok 1" }
+    const call2 = { type: "function_call", call_id: "c_up_2", name: "exec_command", arguments: "{\"cmd\":\"git diff\"}" }
+    const out2 = { type: "function_call_output", call_id: "c_up_2", output: "ok 2" }
+
+    // Construct the exact replay hash v0.1.39 would have saved (excluding mergedAgentsUser as a legacy instruction)
+    const legacyPrefix = [followUser, call1, out1]
+    const canonical = (items) => JSON.stringify(items, (_, v) => (
+      v && typeof v === "object" && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]]))
+        : v
+    ))
+    const { identityKey, sessionHash } = await import("../src/continuity.mjs")
+    const legacyBoundary = {
+      index: legacyPrefix.length - 1,
+      hash: sessionHash(JSON.stringify(legacyPrefix)),
+      replay: {
+        index: legacyPrefix.length - 1,
+        hash: sessionHash(canonical(legacyPrefix)),
+        taskHash: sessionHash("继续查下一处"),
+      },
+    }
+    const accountKey = sessionHash(key)
+    const id = identityKey(new Headers({ "x-magpie-session": "session-root", "session-id": "upgrade-sess" }), {})
+    const scope = `${accountKey}\0${id}`
+    const sessionsPath = join(dir, "sessions.json")
+    await writeFile(sessionsPath, JSON.stringify({
+      version: 1,
+      sessions: {
+        [sessionHash(scope)]: {
+          alias: "01999999-aaaa-7bbb-8ccc-000000000001",
+          count: 10,
+          lastSeen: Date.now(),
+          handoff: legacyBoundary,
+        },
+      },
+      owners: {},
+      accounts: {},
+    }, null, 2), "utf8")
+
+    const reloadedPlugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir, strictAccountBinding: false })
+    const reloadedLoader = await reloadedPlugin.auth.loader(async () => ({ type: "api", key }))
+
+    // Next tool output turn after upgrading from 0.1.39 -> 0.1.43 must match seamlessly (200, NOT 400 handoff_mismatch)
+    const res = await send(
+      reloadedLoader,
+      [mergedAgentsUser, followUser, call1, out1, call2, out2],
+      { "session-id": "upgrade-sess" },
+    )
+    assert.equal(res.status, 200, await res.clone().text())
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].prompt_cache_key, "01999999-aaaa-7bbb-8ccc-000000000001")
+
+    // Tampered tool output must STILL be rejected with 400 handoff_mismatch
+    const tampered = await send(
+      reloadedLoader,
+      [mergedAgentsUser, followUser, call1, { ...out1, output: "TAMPERED" }, call2, out2],
+      { "session-id": "upgrade-sess" },
+    )
+    assert.equal(tampered.status, 400)
+    assert.match((await tampered.json()).error.message, /无法核对本次历史与已保存的交接点/)
+  }, {}, key)
 })
 

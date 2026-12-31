@@ -8,10 +8,14 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
   const pluginOptions = normalizeOptions(options)
   const stateDir = typeof options?.stateDir === "string" && options.stateDir.trim() ? options.stateDir : undefined
   const store = createAliasStore({ stateDir })
-  const loader = createLoader({ store, options })
   const host = _ctx && typeof _ctx === "object" ? _ctx : {}
+  const panelDir = host.magpie ? new URL("./panel/", import.meta.url) : (options?.panelDir || "")
+  const loader = createLoader({ store, options, panelDir })
   const routingGroups = createRoutingGroupCatalog({ userAgent: chooseUserAgent("") })
 
+  if (host.magpie) {
+    loader.cacheMetrics?.syncPanel?.()
+  }
   if (host.magpie && String(process.env.MAGPIE_ADDR ?? "").trim()) {
     const timer = setTimeout(() => { void routingGroups.refresh() }, 0)
     timer.unref?.()

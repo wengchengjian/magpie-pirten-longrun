@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.1.43 — 2026-12-31
+
+- 修复插件从 `0.1.39` 升级到 `0.1.40/0.1.42` 后，正在运行的长会话工具交接因合并 `AGENTS.md` + 提问的过滤口径变更而触发 `handoff_mismatch`（进而被 Magpie 外层包装成 256K 上下文超限）的问题：`toolHandoff` 与新提问兜底校验新增密码学精确的 `0.1.39` 兼容视图回放对齐，既无缝恢复升级前长会话，又继续严格拦截被篡改的历史。
+- 新增 `allowSubagents` 选项（默认 `false`）及设置面板「会话与质量守卫 → 子代理支持」开关：默认拦截子代理与 Guardian 请求（返回 400、零上游出站、不污染账号状态），并确定性保序剥离主会话 `tools`、`namespace`、`additional_tools`（及 Gemini `functionDeclarations`）中的子代理工具，让任务留在单一主会话连续完成并最大化 Prompt Cache 命中率。
+- 加固长会话压缩防失忆：`buildCompactionSummary` 自动从 `apply_patch` / `edit_file` / `write_file` / `exec_command` / `shell` 调用中抽取脱敏工作区文件与命令锚点（`## Workspace anchors`）；模型交接压缩自动附加精准保留文件路径、改动符号、测试结果与用户约束指令；提升归档与紧预算尾部中助手结论及补丁/命令参数的保留上限。
+- 新增三层 Prompt Cache 命中率量化体系：`src/cache-metrics.mjs` 在运行期通过无损 SSE/JSON 旁路统计上游真实 `cached_tokens` 命中率、出站前缀零抖动率与漂移归因（落盘 `cache-stats.json` 与 `panel/cache-stats.js`）；设置面板直显近 50 次续聊命中率、前缀零抖动率与累计命中缓存 Token；新增 `scripts/cache-metrics.mjs`（`npm run cache-metrics`）只读扫描本机 Codex / Claude 会话日志量化全量/续聊命中率与子代理损耗对比。
+- 全面升级单仓深度 `track` 模式用户体验并将通用技能重命名为 `skills/oss-autopilot`：新增 `track --plan --json --compact` 体检卡片、`track status` / `track watch --until-done --compact` / `track stop` / `track queue` / `track skip` / `track retry` / `track summary` 全套子命令、运行期阶段心跳（`livePhase`）与自动生成的 `<campaign>/SUMMARY.md` 战报；同步在 `AGENTS.md` 置顶明确本项目禁止使用子代理硬约束。
+
 ## 0.1.42 — 2026-12-31
 
 - 修复 #35 后续发现的用户轮数偏差。Windows 换行的检查点按历史记录处理，OpenCode、ZCode 和 DSH 跨文本块的环境标签不再吞掉真实提问。

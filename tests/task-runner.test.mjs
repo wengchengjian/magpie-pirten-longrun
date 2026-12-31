@@ -2380,7 +2380,7 @@ test("inspectTaskSession 校验单任务会话轮次、工具配对与完整收�
       second: { id: "second", status: "done", sessionId, quality: other },
     }
     await writeFile(stateFile, JSON.stringify({ tasks }))
-    const batch = JSON.parse(execFileSync(process.execPath, ["skills/pirten-quality/scripts/recheck.mjs", "--state", stateFile], {
+    const batch = JSON.parse(execFileSync(process.execPath, ["skills/oss-autopilot/scripts/recheck.mjs", "--state", stateFile], {
       encoding: "utf8", env: { ...process.env, CODEX_HOME: otherHome },
     }))
     assert.deepEqual(batch.rows.map((row) => row.users), [2, 1])

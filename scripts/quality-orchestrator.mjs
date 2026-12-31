@@ -101,7 +101,15 @@ import {
   DEFAULT_TRACKER_INTERVAL_MS,
   DEFAULT_TRACKER_MAX_ACTIVE_PRS,
   DEFAULT_TRACKER_MAX_PAGES,
+  DEFAULT_TRACKER_WATCH_INTERVAL_MS,
+  buildTrackerStatusSnapshot,
+  compactTrackerSnapshot,
+  formatTrackerStatusLine,
+  retryTrackedIssues,
   runIssueTrackerDaemon,
+  skipTrackedIssues,
+  watchIssueTracker,
+  writeTrackerSummary,
 } from "../src/issue-tracker.mjs"
 import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
 import { run as runQualityRepairCli } from "./quality-repair.mjs"
@@ -365,6 +373,7 @@ export function parseOrchestratorCli(argv = []) {
     denylistAction: "list",
     denylistTarget: "",
     denylistCategory: "manual",
+    trackAction: "run",
     trackRepo: "",
     trackOnce: false,
     trackPlan: false,
@@ -449,8 +458,25 @@ export function parseOrchestratorCli(argv = []) {
         }
       }
     } else if (options.command === "track" && argv[start] && !argv[start].startsWith("-")) {
-      options.trackRepo = argv[start].trim()
-      start++
+      const token = String(argv[start]).trim()
+      const lowerToken = token.toLowerCase()
+      if (["status", "watch", "stop", "queue", "skip", "retry", "summary"].includes(lowerToken)) {
+        options.trackAction = lowerToken
+        start++
+        if (argv[start] && !argv[start].startsWith("-")) {
+          options.trackRepo = argv[start].trim()
+          start++
+        }
+        if ((lowerToken === "skip" || lowerToken === "retry") && argv[start] && !argv[start].startsWith("-")) {
+          options.trackIssues.push(
+            ...String(argv[start]).split(",").map((s) => Number(s.trim())).filter((n) => Number.isSafeInteger(n) && n > 0),
+          )
+          start++
+        }
+      } else {
+        options.trackRepo = token
+        start++
+      }
     }
   }
   for (let index = start; index < argv.length; index++) {
@@ -591,7 +617,8 @@ export function parseOrchestratorCli(argv = []) {
   const isPrCommand = ["pr-status", "pr-promote", "pr-feedback", "pr-report"].includes(options.command)
   const isDenylistCommand = options.command === "denylist"
   const isTrackCommand = options.command === "track"
-  if (isTrackCommand && !options.trackRepo) {
+  const trackCampaignOnlyActions = new Set(["status", "watch", "stop", "queue", "summary"])
+  if (isTrackCommand && !options.trackRepo && !(options.campaign && trackCampaignOnlyActions.has(options.trackAction))) {
     throw new Error("track requires --repo <owner/repo|url> (or positional <owner/repo>)")
   }
   if (!options.campaign && !(isPrCommand && options.issueLedger) && !isDenylistCommand) {
@@ -5276,7 +5303,8 @@ function printOrchestratorHelp() {
     Each round and manual cleanup reclaim shared Go, sccache, Zig and Node.js build caches older than cleanup.minAgeMs on the host.
   node scripts/quality-orchestrator.mjs resume --campaign <dir> [--config <campaign.json>] [--json]
   node scripts/quality-orchestrator.mjs denylist [list | add <owner/repo> | remove <owner/repo> | clear] [--repo-denylist <file>] [--reason "..."] [--json]
-  node scripts/quality-orchestrator.mjs track <owner/repo|url> [--account <key>] [--plan] [--once] [--concurrency 2] [--max-active-prs 3] [--subsystem <a,b>] [--issues <1,2>] [--auto-promote] [--allow-copyleft] [--no-submit-pr] [--json]
+  node scripts/quality-orchestrator.mjs track <owner/repo|url> [--account <key>] [--plan] [--once] [--concurrency 2] [--max-active-prs 3] [--subsystem <a,b>] [--issues <1,2>] [--auto-promote] [--allow-copyleft] [--no-submit-pr] [--json] [--compact]
+  node scripts/quality-orchestrator.mjs track [status | watch | stop | queue | skip | retry | summary] <owner/repo|url> [issue#,...] [--until-done] [--compact] [--json] [--reason "..."]
 
 Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tier + curated-pool):
   --account, --key <id>       Target single or comma-separated account key(s) (e.g. 182b)
@@ -5636,16 +5664,174 @@ export async function runTrackCommand(options, {
   deps = {},
   stdout = (s) => process.stdout.write(s),
 } = {}) {
-  const parsed = parseRepoFullName(options.trackRepo)
-  if (!parsed) throw new Error(`Invalid repository for track: ${options.trackRepo}`)
+  const action = String(options.trackAction || "run").toLowerCase()
+  const parsed = options.trackRepo ? parseRepoFullName(options.trackRepo) : null
+  if (options.trackRepo && !parsed) {
+    throw new Error(`Invalid repository for track: ${options.trackRepo}`)
+  }
   const campaignDir = resolve(options.campaign || resolveDefaultCampaignDir(options))
+  const issueLedgerFile = options.issueLedger
+    ? resolve(options.issueLedger)
+    : join(campaignDir, "issue-ledger.json")
+
+  if (action === "status") {
+    const snap = buildTrackerStatusSnapshot(campaignDir, {
+      nowMs: (deps.now || Date.now)(),
+      stallWarnMs: options.stallWarnMs,
+      issueLedgerFile,
+    })
+    if (!snap.exists) {
+      if (options.json) stdout(JSON.stringify(options.compact ? compactTrackerSnapshot(snap) : { status: "missing", campaignDir }) + "\n")
+      else stdout(`[quality-orchestrator] no track state at ${campaignDir} (run: node scripts/quality-orchestrator.mjs track ${parsed?.fullName || "<owner/repo>"} --plan)\n`)
+      return { exitCode: 1, snapshot: snap }
+    }
+    if (options.json) {
+      stdout(JSON.stringify(options.compact ? compactTrackerSnapshot(snap) : snap, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(`${formatTrackerStatusLine(snap)}\n`)
+      if (snap.activeIssues.length) {
+        for (const a of snap.activeIssues) {
+          stdout(`  active #${a.number} phase=${a.phase} elapsed=${a.elapsedSec}s ws=${a.workspace}${a.stalled ? " [STALLED]" : ""} ${a.title}\n`)
+        }
+      }
+      if (snap.openPrs.length) {
+        for (const pr of snap.openPrs) {
+          stdout(`  pr #${pr.number} -> ${pr.prUrl || `#${pr.prNumber || "?"}`} (${pr.draft ? "draft" : pr.prState}, ci=${pr.ciState})\n`)
+        }
+      }
+      if (snap.timeoutResumable.length) {
+        for (const t of snap.timeoutResumable) {
+          stdout(`  resumable #${t.number} (${t.resumeAttempts}/${t.maxResumeAttempts}) ${t.title}\n`)
+        }
+      }
+      stdout(`  summary: ${snap.summaryFile}\n`)
+      if (snap.nextAction) stdout(`  next: ${snap.nextAction}\n`)
+    }
+    return { exitCode: 0, snapshot: snap }
+  }
+
+  if (action === "watch") {
+    const watchInterval = options.intervalExplicit ? options.intervalMs : DEFAULT_TRACKER_WATCH_INTERVAL_MS
+    const watched = await watchIssueTracker({
+      campaignDir,
+      intervalMs: watchInterval,
+      stallWarnMs: options.stallWarnMs,
+      untilDone: Boolean(options.untilDone),
+      compact: Boolean(options.compact),
+      json: Boolean(options.json),
+      issueLedgerFile,
+      stdout,
+      sleepImpl: deps.sleep,
+      now: deps.now,
+      maxTicks: deps.maxTicks || 0,
+    })
+    return { exitCode: watched.exitCode, result: watched }
+  }
+
+  if (action === "stop") {
+    mkdirSync(campaignDir, { recursive: true })
+    const request = writeStopRequest(campaignDir, options.reason)
+    if (options.json) stdout(JSON.stringify({ ok: true, action: "stop", campaignDir, ...request }) + "\n")
+    else stdout(`[quality-orchestrator] track stop requested for ${parsed?.fullName || campaignDir}: ${request.reason}\n`)
+    return { exitCode: 0, request }
+  }
+
+  if (action === "queue") {
+    const queueFile = join(campaignDir, "issue-queue.json")
+    const queue = readJsonIfExists(queueFile)
+    if (!queue) {
+      if (options.json) stdout(JSON.stringify({ ok: false, status: "missing", queueFile }) + "\n")
+      else stdout(`[quality-orchestrator] no issue queue at ${queueFile} (run --plan first)\n`)
+      return { exitCode: 1, queue: null }
+    }
+    const limit = Math.max(1, Number(options.sourceLimit) || 20)
+    const items = (Array.isArray(queue.candidates) ? queue.candidates : []).slice(0, limit)
+    if (options.json) {
+      const payload = options.compact
+        ? {
+            repo: queue.fullName,
+            syncedAt: queue.syncedAt,
+            scanned: queue.totalScanned,
+            eligible: queue.eligibleCount,
+            items: items.map((c) => ({
+              number: c.number,
+              score: c.score,
+              ws: c.workspace?.relPath || ".",
+              resuming: c.resuming || undefined,
+              title: c.title,
+            })),
+            skippedSummary: queue.skippedSummary,
+          }
+        : { ...queue, candidates: items }
+      stdout(JSON.stringify(payload, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(
+        `[quality-orchestrator] track queue ${queue.fullName} eligible=${queue.eligibleCount}/${queue.totalScanned} syncedAt=${queue.syncedAt}\n`,
+      )
+      for (const c of items) {
+        const badge = c.resuming ? " [RESUMING]" : ""
+        stdout(`  #${c.number}${badge} score=${c.score} ws=${c.workspace?.relPath || "."} verify=${c.workspace?.verifyCmd || "-"} | ${c.title}\n`)
+      }
+      const skips = Object.entries(queue.skippedSummary || {}).sort((a, b) => b[1] - a[1])
+      if (skips.length) {
+        stdout(`  skipped: ${skips.map(([k, v]) => `${k}=${v}`).join(", ")}\n`)
+      }
+    }
+    return { exitCode: 0, queue }
+  }
+
+  if (action === "skip") {
+    const repoName = parsed?.fullName || buildTrackerStatusSnapshot(campaignDir, { issueLedgerFile }).fullName
+    if (!repoName) throw new Error("track skip requires <owner/repo>")
+    const res = skipTrackedIssues({
+      campaignDir,
+      repo: repoName,
+      issueNumbers: options.trackIssues,
+      issueLedgerFile,
+      reason: options.reason,
+      now: deps.now,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else stdout(`[quality-orchestrator] track skipped ${res.fullName} issues=${res.skipped.map((n) => `#${n}`).join(",")} (${res.reason})\n`)
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "retry") {
+    const repoName = parsed?.fullName || buildTrackerStatusSnapshot(campaignDir, { issueLedgerFile }).fullName
+    if (!repoName) throw new Error("track retry requires <owner/repo>")
+    const res = retryTrackedIssues({
+      campaignDir,
+      repo: repoName,
+      issueNumbers: options.trackIssues,
+      issueLedgerFile,
+      now: deps.now,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else {
+      stdout(`[quality-orchestrator] track re-queued ${res.fullName} issues=${res.retried.map((r) => `#${r.number}`).join(",")} for priority resume\n`)
+      stdout(`  next: ${res.nextCommand}\n`)
+    }
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "summary") {
+    const generated = writeTrackerSummary(campaignDir, {
+      issueLedgerFile,
+      nowMs: (deps.now || Date.now)(),
+    })
+    if (options.json) {
+      stdout(JSON.stringify({ ok: true, filePath: generated.filePath, snapshot: options.compact ? compactTrackerSnapshot(generated.snapshot) : generated.snapshot }, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(generated.markdown)
+    }
+    return { exitCode: 0, result: generated }
+  }
+
+  if (!parsed) throw new Error(`Invalid repository for track: ${options.trackRepo}`)
   mkdirSync(campaignDir, { recursive: true })
   const repoDenylistFile = resolve(
     options.repoDenylist || env?.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
   )
-  const issueLedgerFile = options.issueLedger
-    ? resolve(options.issueLedger)
-    : join(campaignDir, "issue-ledger.json")
   const concurrency = options.concurrency ?? DEFAULT_TRACKER_CONCURRENCY
   const maxActivePrsPerRepo = options.trackMaxActivePrs ?? DEFAULT_TRACKER_MAX_ACTIVE_PRS
   const intervalMs = options.intervalExplicit ? options.intervalMs : DEFAULT_TRACKER_INTERVAL_MS
@@ -5710,6 +5896,7 @@ export async function runTrackCommand(options, {
     maxActivePrsPerRepo: activeCap,
     issueLedgerFile: ledgerPath,
     repoDenylistFile: denyPath,
+    onTaskPhase = () => {},
   }) => {
     const runner = deps.spawnAndWait || spawnAndWait
     const repoLedgerPath = join(campaignDir, "repo-ledger.json")
@@ -5727,6 +5914,12 @@ export async function runTrackCommand(options, {
       const shouldRetryFailed = Boolean(
         task.resuming || (priorTaskRecord && (priorTaskRecord.status === "failed" || priorTaskRecord.status === "running")),
       )
+      onTaskPhase({
+        taskId: task.id,
+        phase: shouldRetryFailed ? "resuming" : "launched",
+        statePath,
+        reportPath,
+      })
       writeJsonAtomic(manifestPath, generatedManifest([task], {
         model,
         effort,
@@ -5771,6 +5964,13 @@ export async function runTrackCommand(options, {
       const res = await runner(process.execPath, args, { env, cwd: campaignDir })
       const savedState = readJsonIfExists(statePath)
       const rec = savedState?.tasks?.[task.id] || null
+      onTaskPhase({
+        taskId: task.id,
+        phase: rec?.status === "done" ? "done" : (res.exitCode === 0 ? "done" : "failed"),
+        sessionId: rec?.sessionId || null,
+        statePath,
+        reportPath,
+      })
       return { exitCode: res.exitCode, manifestPath, statePath, reportPath, taskId: task.id, record: rec, resumed: shouldRetryFailed }
     }
 
@@ -5860,10 +6060,43 @@ export async function runTrackCommand(options, {
     })
     const last = result.last || {}
     if (options.json) {
-      stdout(JSON.stringify(options.trackPlan || options.trackOnce ? last : result, null, 2) + "\n")
+      if (options.compact && last.status === "planned") {
+        stdout(JSON.stringify({
+          ok: true,
+          repo: last.fullName,
+          status: last.status,
+          license: last.license || null,
+          delivery: last.deliveryMode,
+          downgrade: last.deliveryDowngradeReason || undefined,
+          workspaces: (last.profile?.workspaces || []).map((w) => ({
+            path: w.relPath,
+            stack: w.stack,
+            ready: w.toolchainReady,
+            verify: w.verifyCmd || null,
+          })),
+          scanned: last.queue?.totalScanned || 0,
+          eligible: last.queue?.eligibleCount || 0,
+          openPrs: `${last.openPrCount || 0}/${last.maxActivePrsPerRepo || maxActivePrsPerRepo}`,
+          skippedSummary: last.queue?.skippedSummary || {},
+          topCandidates: (last.queue?.topCandidates || []).slice(0, 5).map((c) => ({
+            number: c.number,
+            score: c.score,
+            ws: c.workspace,
+            resuming: c.resuming || undefined,
+            title: c.title,
+          })),
+          summaryFile: last.summaryFile || null,
+          nextAction: `node scripts/quality-orchestrator.mjs track ${last.fullName} --once`,
+        }) + "\n")
+      } else if (options.compact) {
+        const snap = buildTrackerStatusSnapshot(campaignDir, { issueLedgerFile, nowMs: (deps.now || Date.now)() })
+        stdout(JSON.stringify(compactTrackerSnapshot(snap)) + "\n")
+      } else {
+        stdout(JSON.stringify(options.trackPlan || options.trackOnce ? last : result, null, 2) + "\n")
+      }
     } else if (last.status === "planned") {
       stdout(
-        `[quality-orchestrator] track plan repo=${last.fullName} delivery=${last.deliveryMode}` +
+        `[quality-orchestrator] track plan repo=${last.fullName} license=${last.license || "unknown"} delivery=${last.deliveryMode}` +
         `${last.deliveryDowngradeReason ? ` (${last.deliveryDowngradeReason})` : ""}` +
         ` workspaces=${last.profile.runnableWorkspaceCount}/${last.profile.workspaces.length}` +
         ` scanned=${last.queue.totalScanned} eligible=${last.queue.eligibleCount} activePrs=${last.openPrCount}\n`,
@@ -5872,10 +6105,13 @@ export async function runTrackCommand(options, {
         stdout(`  ws ${ws.relPath} [${ws.stack}] ready=${ws.toolchainReady} verify=${ws.verifyCmd || "-"}\n`)
       }
       for (const cand of last.queue.topCandidates) {
-        stdout(`  #${cand.number} (score=${cand.score}, ws=${cand.workspace}) ${cand.title}\n`)
+        const badge = cand.resuming ? " [RESUMING]" : ""
+        stdout(`  #${cand.number}${badge} (score=${cand.score}, ws=${cand.workspace}) ${cand.title}\n`)
       }
+      if (last.summaryFile) stdout(`  summary: ${last.summaryFile}\n`)
     } else if (!last.ok) {
       stdout(`[quality-orchestrator] track blocked repo=${last.fullName || parsed.fullName} status=${last.status}: ${last.reason}\n`)
+      if (last.summaryFile) stdout(`  summary: ${last.summaryFile}\n`)
     } else {
       stdout(
         `[quality-orchestrator] track repo=${last.fullName} status=${last.status} delivery=${last.deliveryMode}` +
@@ -5883,6 +6119,10 @@ export async function runTrackCommand(options, {
         ` promoted=${last.promoted || 0} cleanedWorktrees=${last.cleanedWorktrees || 0}` +
         ` openPrs=${last.openPrCount}/${last.maxActivePrsPerRepo}\n`,
       )
+      if (last.status === "timeout_resumable") {
+        stdout(`  resumable timeout detected; resume with: node scripts/quality-orchestrator.mjs track ${last.fullName} --once\n`)
+      }
+      if (last.summaryFile) stdout(`  summary: ${last.summaryFile}\n`)
     }
     return { exitCode: last.ok ? 0 : 1, result }
   } finally {
