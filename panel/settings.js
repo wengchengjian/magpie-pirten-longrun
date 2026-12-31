@@ -183,9 +183,6 @@ function values() {
     compactionMode: fields.compactionMode.value,
     compactionModel: selected === routingGroupOption ? fields.routingModel.value.trim()
       : selected || fields.customModel.value.trim(),
-    silentFollowupMode: fields.silentFollowupMode.value,
-    silentFollowupIdleMs: Math.round(fields.silentFollowupIdleMs.valueAsNumber * 1000),
-    silentFollowupMinAssistants: fields.silentFollowupMinAssistants.valueAsNumber,
     qualityRepairModel: fields.qualityRepairModel.value,
     qualityRepairEffort: fields.qualityRepairEffort.value,
   }
@@ -226,9 +223,6 @@ function update() {
   fields.routingModel.disabled = routingSettings.hidden
   fields.routingChoice.disabled = fields.routingModel.disabled || routingChoices.hidden
   if (routingRefresh) routingRefresh.disabled = fields.routingModel.disabled
-  const guardOff = fields.silentFollowupMode.value === "off"
-  fields.silentFollowupIdleMs.disabled = guardOff
-  fields.silentFollowupMinAssistants.disabled = guardOff
   const sol = fields.qualityRepairModel.value.endsWith("/gpt-6.2-sol")
   fields.qualityRepairEffort.querySelector('[value="persistent"]').disabled = sol
   if (sol && fields.qualityRepairEffort.value === "persistent") fields.qualityRepairEffort.value = "low"
@@ -288,7 +282,6 @@ function display(options) {
       field.value = ""
       fields.customModel.value = value
     }
-    if (key === "silentFollowupIdleMs") field.value = Number(value) / 1000
     if (key === "qualityRepairModel" && !field.value) field.value = "pirten-longrun/" + value
   }
   showRoutingCatalog()

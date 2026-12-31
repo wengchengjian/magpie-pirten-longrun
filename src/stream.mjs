@@ -139,9 +139,37 @@ function dailyResetHeaders(response, message) {
   return { "retry-after": String(reset.seconds) }
 }
 
+// Observe the bytes already being replayed to the caller, without a second reader.
+function completionObserver(onComplete) {
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let finished = false
+  const finish = (payload) => {
+    finished = true
+    buffer = ""
+    try { onComplete(payload) } catch {}
+  }
+  return (chunk) => {
+    if (finished) return
+    buffer += chunk ? decoder.decode(chunk, { stream: true }) : decoder.decode() + "\n\n"
+    let boundary
+    while ((boundary = buffer.match(/\r?\n\r?\n/))) {
+      const block = buffer.slice(0, boundary.index)
+      buffer = buffer.slice(boundary.index + boundary[0].length)
+      if (!block.includes("response.completed") && !block.includes("response.failed")
+        && !block.includes("response.incomplete") && !block.includes("error")) continue
+      const { type, payload } = eventInfo(block)
+      if (type === "response.completed") return finish(payload?.response ?? payload ?? null)
+      if (type === "response.failed" || type === "response.incomplete" || type === "error") return finish(null)
+    }
+    if (!chunk || buffer.length > 2 * 1024 * 1024) finish(null)
+  }
+}
+
 export async function inspectStream(response, {
   peek = true,
   startupTimeoutMs = STARTUP_TIMEOUT_MS,
+  onComplete,
 } = {}) {
   const contentType = response.headers.get("content-type") ?? ""
   if (!peek || !response.body || !contentType.toLowerCase().includes("text/event-stream")) {
@@ -210,16 +238,19 @@ export async function inspectStream(response, {
     }
   }
   const extraHeaders = sseDailyReset ? dailyResetHeaders(response, errorText) : undefined
+  const observe = onComplete && response.ok && !retryable && !truncated ? completionObserver(onComplete) : null
   let index = 0
   const body = new ReadableStream({
     async pull(controller) {
       try {
         if (index < prefix.length) {
+          observe?.(prefix[index])
           controller.enqueue(prefix[index])
           prefix[index++] = undefined
           return
         }
         if (finished) {
+          observe?.()
           release()
           controller.close()
           return
@@ -227,6 +258,7 @@ export async function inspectStream(response, {
         const next = pending ?? reader.read()
         pending = undefined
         const chunk = await next
+        observe?.(chunk.value)
         if (chunk.done) {
           finished = true
           release()

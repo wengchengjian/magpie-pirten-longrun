@@ -5,7 +5,7 @@ import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   alignSharedPrefix, buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, countRealUserTurns, foldResponsesInput, hasInstructions,
-  compactedSummary, expandCompactionItems, inspectResponsesBody, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
+  compactedSummary, expandCompactionItems, inspectResponsesBody, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, isSubagentLike, metadataObject,
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
@@ -21,7 +21,6 @@ import {
 } from "./options.mjs"
 import { readBrowserAuthToken } from "./browser-local-storage.mjs"
 import { createCacheMetricsTracker } from "./cache-metrics.mjs"
-import { createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
@@ -971,37 +970,27 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     webAccountOwners.set(webTokenHash, { accountKey, hint, profile: matched.profile })
     return null
   }
-  const writeQualityGuardLog = typeof options.qualityGuardLog === "function"
-    ? options.qualityGuardLog
-    : (event) => {
-        try {
-          console.error(JSON.stringify({
-            level: event.action === "failed" || event.action === "account_blocked" ? "warn" : "info",
-            at: new Date().toISOString(),
-            plugin: "pirten-longrun",
-            event: "quality_guard",
-            ...event,
-          }))
-        } catch {}
-      }
-  const emitQualityGuardEvent = (event) => {
-    if (!isObject(event)) return
-    const { scope, accountKey, alias, previousAlias, ...fields } = event
-    const record = { ...fields }
-    if (scope) record.session = sessionHash(String(scope)).slice(0, 12)
-    if (accountKey) record.account = String(accountKey).slice(0, 12)
-    if (alias) record.alias = sessionHash(alias).slice(0, 12)
+  const logHandoff = ({ scope, accountKey, source, input, alias, previousAlias, ...fields }) => {
+    if (source.guardian) return
+    const record = {
+      ...fields,
+      source: isSubagentLike(source, input) ? "subagent" : "main",
+      session: sessionHash(scope).slice(0, 12),
+      account: accountKey.slice(0, 12),
+      alias: sessionHash(alias).slice(0, 12),
+    }
     if (previousAlias) record.previousAlias = sessionHash(previousAlias).slice(0, 12)
     try {
-      writeQualityGuardLog(record)
+      if (typeof options.handoffLog === "function") options.handoffLog(record)
+      else console.error(JSON.stringify({
+        level: "info", at: new Date().toISOString(), plugin: "pirten-longrun", event: "session_handoff", ...record,
+      }))
     } catch {}
   }
 
-  const contentGuardHits = (body) => pluginOptions.contentGuardMode === "block"
-    ? inspectResponsesBody(body, pluginOptions).hits
-    : []
   const contentGuardResponse = (body) => {
-    const hits = contentGuardHits(body)
+    if (pluginOptions.contentGuardMode !== "block") return null
+    const { hits } = inspectResponsesBody(body, pluginOptions)
     if (!hits.length) return null
     debug("content_guard_blocked: %s", hits.join(", "))
     return errorResponse(
@@ -1013,102 +1002,6 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       "invalid_request",
     )
   }
-
-  const silentFollowup = createSilentFollowupScheduler({
-    mode: pluginOptions.silentFollowupMode,
-    idleMs: pluginOptions.silentFollowupIdleMs,
-    minAssistants: pluginOptions.silentFollowupMinAssistants,
-    prompts: pluginOptions.qualityRepairPrompts,
-    timeoutMs: pluginOptions.qualityRepairTimeoutMs,
-    onEvent: emitQualityGuardEvent,
-    cooldownMs: Number(options.silentFollowupCooldownMs) > 0
-      ? Number(options.silentFollowupCooldownMs)
-      : undefined,
-    maxCooldownMs: Number(options.silentFollowupMaxCooldownMs) > 0
-      ? Number(options.silentFollowupMaxCooldownMs)
-      : undefined,
-    pickPrompt: typeof options.pickSilentFollowupPrompt === "function"
-      ? options.pickSilentFollowupPrompt
-      : undefined,
-    async dispatch({ scope, accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
-      const silentRequest = silentFollowup.beginRequest(scope)
-      try {
-      const latestAuth = await getAuth()
-      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key) || isNeonAuth(latestAuth)) {
-        return { ok: false, error: "no_credentials" }
-      }
-      const latestAccountKey = sessionHash(String(latestAuth.key))
-      if (accountKey && latestAccountKey !== accountKey) {
-        return { ok: false, error: "account_changed" }
-      }
-      if (matchPausedKey(latestAuth.key, latestAccountKey, pluginOptions.pausedKeys)) {
-        return { ok: false, error: "account_paused" }
-      }
-      const redacted = redactResponsesBody(body, redactOptions).body
-      if (contentGuardHits(redacted).length) return { ok: false, error: "content_guard_blocked" }
-      const outHeaders = cleanHeaders(headers, latestAuth.key, { json: true })
-      const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
-      let res
-      try {
-        res = await globalThis.fetch(url, {
-          method: "POST",
-          headers: outHeaders,
-          body: JSON.stringify(redacted),
-          redirect: "manual",
-          signal,
-        })
-      } catch {
-        silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, { networkError: true })
-        return { ok: false, error: "network_error" }
-      }
-      let retryAfter = res.headers?.get?.("retry-after")
-      if (!res.ok) {
-        let errorText = ""
-        try {
-          const inspected = await probeNonStream(res)
-          errorText = inspected.errorText ?? ""
-          retryAfter = inspected.response?.headers?.get?.("retry-after") ?? retryAfter
-          if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
-        } catch {
-          if (res?.body) await res.body.cancel().catch(() => {})
-        }
-        silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, {
-          status: res.status,
-          retryAfter,
-          errorText,
-        })
-        return { ok: false, status: res.status, error: "http_error" }
-      }
-      const drain = async (body) => {
-        if (!body) return
-        const reader = body.getReader()
-        try {
-          while (!(await reader.read()).done) {}
-        } finally {
-          try { reader.releaseLock() } catch {}
-        }
-      }
-      const contentType = String(res.headers?.get?.("content-type") ?? "").toLowerCase()
-      if (contentType.includes("text/event-stream")) {
-        let completed = false
-        const observed = observeSseCompletion(res, {
-          onFinish: (payload) => { completed = Boolean(payload) },
-        })
-        await drain(observed.body)
-        if (!completed) return { ok: false, status: res.status, error: "stream_error" }
-      } else {
-        await drain(res.body)
-      }
-      silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, {
-        status: res.status,
-        retryAfter,
-      })
-      return { ok: true, status: res.status }
-      } finally {
-        silentRequest.release()
-      }
-    },
-  })
 
   const pruneBudgets = () => {
     const cutoff = Date.now() - BUDGET_TTL_MS
@@ -1529,312 +1422,250 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     const guarded = contentGuardResponse(original)
     if (guarded) return guarded
     const transcript = original.input
-    const foreground = silentFollowup.beginRequest(scope)
-    try {
-      const session = store.current(scope)
-      const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
-      const currentInput = handoffInput(transcript, session?.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
-      const { input, turns } = restoreHistory(currentInput ?? transcript, session)
-      const request = items.findLast(item => !isSessionInstruction(item))
-      const newRequest = isRealUserMessage(request)
-      const requestHash = newRequest ? sessionHash(JSON.stringify([scope, turns, messageText(request)])) : undefined
-      // The incoming request only counts in the session that receives it.
-      const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
-      const boundary = { scope, accountKey, source, input, ...(currentInput && previousTurns) }
-      const reserve = (previousAlias, handoff, reason) => {
-        const previous = store.current(scope)
-        const next = store.reserve(scope, {
-          force: Boolean(reason), previousAlias, handoff, requestHash,
-          sessionIdentity: identity, ownerIdentities: ownerIds, accountKey, keyHint,
+    const session = store.current(scope)
+    const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
+    const currentInput = handoffInput(transcript, session?.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
+    const { input, turns } = restoreHistory(currentInput ?? transcript, session)
+    const request = items.findLast(item => !isSessionInstruction(item))
+    const newRequest = isRealUserMessage(request)
+    const requestHash = newRequest ? sessionHash(JSON.stringify([scope, turns, messageText(request)])) : undefined
+    // The incoming request only counts in the session that receives it.
+    const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
+    const boundary = { scope, accountKey, source, input, ...(currentInput && previousTurns) }
+    const reserve = (previousAlias, handoff, reason) => {
+      const previous = store.current(scope)
+      const next = store.reserve(scope, {
+        force: Boolean(reason), previousAlias, handoff, requestHash,
+        sessionIdentity: identity, ownerIdentities: ownerIds, accountKey, keyHint,
+      })
+      if (reason && previous?.alias === previousAlias && next.alias !== previousAlias) {
+        logHandoff({
+          ...boundary, action: "handoff", reason, previousAlias, alias: next.alias, requestCount: previous.count,
         })
-        if (reason && previous?.alias === previousAlias && next.alias !== previousAlias) {
-          silentFollowup.boundary({
-            ...boundary, action: "handoff", reason, previousAlias, alias: next.alias, requestCount: previous.count,
-          })
-          compacted.delete(previousAlias)
-          prefixes.delete(scope)
-        }
-        return next
+        compacted.delete(previousAlias)
+        prefixes.delete(scope)
       }
+      return next
+    }
 
-      let initial
-      let reason
-      const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
-      if (!currentInput) {
-        // An unverified replay can only start a separate segment at a fresh user request.
-        const { replay, index } = session.handoff
-        const history = items.filter(item => !isSessionInstruction(item) && replayItem(item))
-        const legacyHistory = items.filter(item => !isLegacySessionInstruction(item) && replayItem(item))
-        const taskMatches = !replay || replay.taskHash === taskHash(history) || replay.taskHash === taskHash(legacyHistory)
-        if (!newRequest || source.guardian || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
-          || history.length - 1 <= (replay?.index ?? index) || !taskMatches
-          || history.some(item => compactedSummary(item) !== null)) {
-          return boundaryResponse("handoff_mismatch")
-        }
+    let initial
+    let reason
+    const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
+    if (!currentInput) {
+      // An unverified replay can only start a separate segment at a fresh user request.
+      const { replay, index } = session.handoff
+      const history = items.filter(item => !isSessionInstruction(item) && replayItem(item))
+      const legacyHistory = items.filter(item => !isLegacySessionInstruction(item) && replayItem(item))
+      const taskMatches = !replay || replay.taskHash === taskHash(history) || replay.taskHash === taskHash(legacyHistory)
+      if (!newRequest || source.guardian || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
+        || history.length - 1 <= (replay?.index ?? index) || !taskMatches
+        || history.some(item => compactedSummary(item) !== null)) {
+        return boundaryResponse("handoff_mismatch")
+      }
+      initial = prepareHandoff(items, redactOptions)
+      if (!initial) return boundaryResponse("handoff_mismatch")
+      reason = "history_changed"
+    } else if (!session && compactionPrefix(items)) {
+      initial = newRequest && prepareHandoff(items, redactOptions)
+      if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
+    } else if (!source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
+      const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
+      if (pending) reason = "compaction"
+      else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
+      else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
+      if (reason && session && !ready) {
+        logHandoff({
+          ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
+        })
+      } else if (reason) {
+        initial = pending ?? prepareHandoff(items, redactOptions)
+      }
+    } else if (!source.guardian && session && isPairedToolOutput(request)) {
+      // Leave room for a second question, but never depend on it to finish a tool loop.
+      const limit = ready ? HANDOFF_AFTER_REQUESTS : TOOL_HANDOFF_DEADLINE
+      if (session.count >= limit) {
+        reason = "tool_limit"
         initial = prepareHandoff(items, redactOptions)
-        if (!initial) return boundaryResponse("handoff_mismatch")
-        reason = "history_changed"
-      } else if (!session && compactionPrefix(items)) {
-        initial = newRequest && prepareHandoff(items, redactOptions)
-        if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
-      } else if (!source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
-        const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
-        if (pending) reason = "compaction"
-        else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
-        else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
-        if (reason && session && !ready) {
-          silentFollowup.boundary({
-            ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
-          })
-        } else if (reason) {
-          initial = pending ?? prepareHandoff(items, redactOptions)
-        }
-      } else if (!source.guardian && session && isPairedToolOutput(request)) {
-        // Leave room for a second question, but never depend on it to finish a tool loop.
-        const limit = ready ? HANDOFF_AFTER_REQUESTS : TOOL_HANDOFF_DEADLINE
-        if (session.count >= limit) {
-          reason = "tool_limit"
-          initial = prepareHandoff(items, redactOptions)
-        }
       }
-      let handedOff = Boolean(session && initial)
-      const reservation = reserve(session?.alias, initial?.boundary, handedOff ? reason : undefined)
-      if (initial && reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("handoff_mismatch")
-      let activeHandoff = reservation.handoff
-      let alias = reservation.alias
-      let clearTurnState = reservation.rotated
-      let reusedSession = !clearTurnState
-      original.input = initial?.input ?? input
-      let guardTurns = initial ? countTurns(original.input) : turns
-      if (!initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
-        silentFollowup.boundary({
-          ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount: WARN_AFTER_REQUESTS,
+    }
+    let handedOff = Boolean(session && initial)
+    const reservation = reserve(session?.alias, initial?.boundary, handedOff ? reason : undefined)
+    if (initial && reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("handoff_mismatch")
+    let activeHandoff = reservation.handoff
+    let alias = reservation.alias
+    let clearTurnState = reservation.rotated
+    let reusedSession = !clearTurnState
+    original.input = initial?.input ?? input
+    if (!initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
+      logHandoff({
+        ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount: WARN_AFTER_REQUESTS,
+      })
+    }
+    const rawInput = original.input
+    const restored = recoverPrefix(rawInput, alias)
+    original.input = restored.input
+    const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
+    let prepared = prepareBody(original, recovery)
+    let contextRetries = 0
+    let vaultRetries = 0
+    let compactionRetries = 0
+    let reasoningRetries = 0
+    let sensitiveSessionRetries = 0
+    let sawSensitiveSessionBlock = false
+
+    for (;;) {
+      const guardedPrepared = contentGuardResponse(prepared)
+      if (guardedPrepared) return guardedPrepared
+      const rewritten = rewriteRequestForAlias({
+        headers: shape.headers,
+        body: prepared,
+        alias,
+        clearTurnState,
+      })
+      stripCompactionMetadataHeaders(rewritten.headers)
+      const headers = cleanHeaders(rewritten.headers, current.key, { json: true })
+      const rewriteReason = handedOff
+        ? "handoff"
+        : (recovery.sensitiveRecovery ? "sensitive_redacted" : (recovery.rewriteReason || ""))
+      const cacheTurn = cacheMetrics.beginTurn({
+        alias,
+        model: rewritten.body?.model || "",
+        body: rewritten.body,
+        rewriteReason,
+      })
+      const recordUsage = payload => cacheMetrics.recordTurn(cacheTurn, payload)
+      let response
+      try {
+        response = await globalThis.fetch(shape.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(rewritten.body),
+          redirect: "manual",
+          signal: shape.signal,
         })
+      } catch (error) {
+        return transportFailure(error, shape.signal)
       }
-      const rawInput = original.input
-      const restored = recoverPrefix(rawInput, alias)
-      original.input = restored.input
-      const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
-      let prepared = prepareBody(original, recovery)
-      let contextRetries = 0
-      let vaultRetries = 0
-      let compactionRetries = 0
-      let reasoningRetries = 0
-      let sensitiveSessionRetries = 0
-      let sawSensitiveSessionBlock = false
 
-      for (;;) {
-        const guardedPrepared = contentGuardResponse(prepared)
-        if (guardedPrepared) return guardedPrepared
-        const activeAccountKey = sessionHash(String(current.key))
-        const rewritten = rewriteRequestForAlias({
-          headers: shape.headers,
-          body: prepared,
-          alias,
-          clearTurnState,
-        })
-        stripCompactionMetadataHeaders(rewritten.headers)
-        const headers = cleanHeaders(rewritten.headers, current.key, { json: true })
-        const rewriteReason = handedOff
-          ? "handoff"
-          : (recovery.sensitiveRecovery ? "sensitive_redacted" : (recovery.rewriteReason || ""))
-        const cacheTurn = cacheMetrics.beginTurn({
-          alias,
-          model: rewritten.body?.model || "",
-          body: rewritten.body,
-          rewriteReason,
-        })
-        let response
-        try {
-          response = await globalThis.fetch(shape.url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(rewritten.body),
-            redirect: "manual",
-            signal: shape.signal,
-          })
-        } catch (error) {
-          if (!shape.signal?.aborted) {
-            silentFollowup.recordUpstreamOutcome(activeAccountKey, { networkError: true })
-          }
-          return transportFailure(error, shape.signal)
-        }
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase()
+      let inspected
+      try {
+        inspected = contentType.includes("text/event-stream")
+          ? await inspectStream(response, { startupTimeoutMs: streamStartupTimeoutMs, onComplete: recordUsage })
+          : response.ok
+            ? { response, limit: null }
+            : await probeNonStream(response)
+      } catch (error) {
+        if (shape.signal?.aborted) throw error
+        return errorResponse("Pirten request failed before a reply arrived.", 503, "upstream_unavailable")
+      }
 
-        const contentType = (response.headers.get("content-type") ?? "").toLowerCase()
-        let inspected
-        try {
-          inspected = contentType.includes("text/event-stream")
-            ? await inspectStream(response, { peek: true, startupTimeoutMs: streamStartupTimeoutMs })
-            : response.ok
-              ? { response, limit: null }
-              : await probeNonStream(response)
-        } catch (error) {
-          if (shape.signal?.aborted) throw error
-          silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: 503 })
-          return errorResponse("Pirten request failed before a reply arrived.", 503, "upstream_unavailable")
-        }
-
-        if (response.ok && inspected.truncated) {
-          if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
-          if (shape.signal?.aborted) throw shape.signal.reason ?? new Error("request aborted")
-          silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: 503 })
-          return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
-        }
-        if (!inspected.limit) {
-          if (response.ok && recovery.sensitiveRecovery && !handedOff && Array.isArray(rawInput)) {
-            recovered.set(alias, {
-              length: rawInput.length,
-              hash: sessionHash(JSON.stringify(rawInput)),
-              omitBefore: recovery.omitBefore ?? restored.omitBefore,
-              until: Date.now() + BUDGET_TTL_MS,
-            })
-            if (recovered.size > MAX_ARCHIVED_PREFIXES) recovered.delete(recovered.keys().next().value)
-          }
-          const deferredSseRecovery = response.ok
-            && contentType.includes("text/event-stream")
-            && Boolean(silentFollowup.accountState(activeAccountKey))
-          if (!deferredSseRecovery) {
-            silentFollowup.recordUpstreamOutcome(activeAccountKey, {
-              status: response.status,
-              retryAfter: inspected.response?.headers?.get("retry-after") ?? response.headers.get("retry-after"),
-              errorText: inspected.errorText ?? "",
-            })
-          }
-          if (response.ok) {
-            const guardArgs = {
-              scope,
-              alias,
-              turns: guardTurns,
-              accountKey: activeAccountKey,
-              source,
-              input: rewritten.body.input,
-              rawInput: original.input,
-            }
-            const onComplete = (payload) => {
-              if (deferredSseRecovery && payload) {
-                silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: response.status })
-              }
-              cacheMetrics.recordTurn(cacheTurn, payload)
-            }
-            if (foreground.isCurrent() && store.current(scope)?.alias === alias && silentFollowup.shouldObserve(guardArgs)) {
-              return silentFollowup.wrapResponse({
-                response: inspected.response,
-                contentType,
-                scope,
-                accountKey: activeAccountKey,
-                alias,
-                url: shape.url,
-                headers: rewritten.headers,
-                body: rewritten.body,
-                getAuth,
-                args: guardArgs,
-                onComplete,
-              })
-            }
-            if (contentType.includes("text/event-stream")) {
-              return silentFollowup.trackStream(observeSseCompletion(inspected.response, { onFinish: onComplete }))
-            }
-            if (typeof inspected.response?.clone === "function") {
-              void inspected.response.clone().json()
-                .then((payload) => cacheMetrics.recordTurn(cacheTurn, payload))
-                .catch(() => cacheMetrics.recordTurn(cacheTurn, null))
-            } else {
-              cacheMetrics.recordTurn(cacheTurn, null)
-            }
-          }
-          return inspected.response
-        }
+      if (response.ok && inspected.truncated) {
         if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
-        const kind = inspected.limit
+        if (shape.signal?.aborted) throw shape.signal.reason ?? new Error("request aborted")
+        return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
+      }
+      if (!inspected.limit) {
+        if (response.ok && !contentType.includes("text/event-stream")) {
+          void inspected.response.clone().json().then(recordUsage, () => recordUsage(null))
+        }
+        if (response.ok && recovery.sensitiveRecovery && !handedOff && Array.isArray(rawInput)) {
+          recovered.set(alias, {
+            length: rawInput.length,
+            hash: sessionHash(JSON.stringify(rawInput)),
+            omitBefore: recovery.omitBefore ?? restored.omitBefore,
+            until: Date.now() + BUDGET_TTL_MS,
+          })
+          if (recovered.size > MAX_ARCHIVED_PREFIXES) recovered.delete(recovered.keys().next().value)
+        }
+        return inspected.response
+      }
+      if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
+      const kind = inspected.limit
 
-        if (kind === "vault_invalid") {
-          if (vaultRetries >= MAX_VAULT_RETRIES) return boundaryResponse(kind)
-          vaultRetries++
-          recovery.vaultRecovery = true
-        } else if (kind === "reasoning_incomplete") {
-          if (reasoningRetries >= MAX_REASONING_RETRIES) return boundaryResponse(kind)
-          reasoningRetries++
-          recovery.vaultRecovery = true
-        } else if (kind === "compaction_unsupported") {
-          if (compactionRetries >= MAX_COMPACTION_RETRIES) return boundaryResponse(kind)
-          compactionRetries++
-          clearTurnState = true
-        } else if (kind === "sensitive_blocked") {
-          const sessionBlocked = Boolean(inspected.sessionBlocked)
-          if (sessionBlocked) {
-            sawSensitiveSessionBlock = true
-            const alreadyRedacted = Boolean(recovery.sensitiveRecovery)
-            const nextPrepared = retrySensitiveSession(original, recovery)
-            const changed = !isDeepStrictEqual(nextPrepared, prepared)
-            const canRotate = sensitiveSessionRetries < MAX_SENSITIVE_SESSION_RETRIES
-              && (changed || reusedSession || alreadyRedacted)
-            if (!canRotate) {
-              return sensitiveResponse(original, strongOptions, {
-                sessionBlocked: true,
-                rotated: sensitiveSessionRetries > 0,
-              })
-            }
-            const next = reserve(alias, activeHandoff, kind)
-            if (next.alias === alias) {
-              return sensitiveResponse(original, strongOptions, {
-                sessionBlocked: true,
-                rotated: sensitiveSessionRetries > 0,
-              })
-            }
-            alias = next.alias
-            guardTurns = countTurns(original.input)
-            clearTurnState = true
-            reusedSession = false
-            sensitiveSessionRetries++
-            prepared = nextPrepared
-          } else {
-            prepared = retrySensitive(original, recovery, prepared)
-            if (!prepared) {
-              return sensitiveResponse(original, strongOptions, {
-                sessionBlocked: sawSensitiveSessionBlock,
-                rotated: sensitiveSessionRetries > 0,
-              })
-            }
+      if (kind === "vault_invalid") {
+        if (vaultRetries >= MAX_VAULT_RETRIES) return boundaryResponse(kind)
+        vaultRetries++
+        recovery.vaultRecovery = true
+      } else if (kind === "reasoning_incomplete") {
+        if (reasoningRetries >= MAX_REASONING_RETRIES) return boundaryResponse(kind)
+        reasoningRetries++
+        recovery.vaultRecovery = true
+      } else if (kind === "compaction_unsupported") {
+        if (compactionRetries >= MAX_COMPACTION_RETRIES) return boundaryResponse(kind)
+        compactionRetries++
+        clearTurnState = true
+      } else if (kind === "sensitive_blocked") {
+        const sessionBlocked = Boolean(inspected.sessionBlocked)
+        if (sessionBlocked) {
+          sawSensitiveSessionBlock = true
+          const alreadyRedacted = Boolean(recovery.sensitiveRecovery)
+          const nextPrepared = retrySensitiveSession(original, recovery)
+          const changed = !isDeepStrictEqual(nextPrepared, prepared)
+          const canRotate = sensitiveSessionRetries < MAX_SENSITIVE_SESSION_RETRIES
+            && (changed || reusedSession || alreadyRedacted)
+          if (!canRotate) {
+            return sensitiveResponse(original, strongOptions, {
+              sessionBlocked: true,
+              rotated: sensitiveSessionRetries > 0,
+            })
           }
-        } else if (kind === "call_100" || kind === "turn_100") {
-          if (handedOff) return boundaryResponse(kind)
-          const handoff = prepareHandoff(items, redactOptions)
-          if (!handoff) return boundaryResponse(kind)
-          const next = reserve(alias, handoff.boundary, kind)
-          if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse("handoff_mismatch")
-          original.input = Array.isArray(transcript) ? handoff.input : transcript
-          recovery.omitBefore = 0
-          activeHandoff = next.handoff
-          guardTurns = countTurns(original.input)
+          const next = reserve(alias, activeHandoff, kind)
+          if (next.alias === alias) {
+            return sensitiveResponse(original, strongOptions, {
+              sessionBlocked: true,
+              rotated: sensitiveSessionRetries > 0,
+            })
+          }
           alias = next.alias
           clearTurnState = true
           reusedSession = false
-          handedOff = true
-        } else if (kind === "context_250k") {
-          if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
-          contextRetries++
-          const learned = tightenBudget(scope, estimateTokens(prepared))
-          recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), learned))
-          recovery.forceTurns = retainedTurns
+          sensitiveSessionRetries++
+          prepared = nextPrepared
         } else {
-          return boundaryResponse(kind)
+          prepared = retrySensitive(original, recovery, prepared)
+          if (!prepared) {
+            return sensitiveResponse(original, strongOptions, {
+              sessionBlocked: sawSensitiveSessionBlock,
+              rotated: sensitiveSessionRetries > 0,
+            })
+          }
         }
-        if (kind !== "compaction_unsupported" && kind !== "sensitive_blocked") prepared = prepareBody(original, recovery)
-        current = await getAuth()
-        const authError = checkAuth(current, false)
-        if (authError) return authError
-        const retryPaused = pausedKeyResponse(current.key, sessionHash(String(current.key)), keyDisplayHint(current.key))
-        if (retryPaused) return retryPaused
-        if (pluginOptions.strictAccountBinding && sessionHash(String(current.key)) !== accountKey) {
-          return errorResponse(
-            `LongRun 会话严格绑定已拦截：重试前检测到账号从 ${keyHint} 切换到了 ${keyDisplayHint(current.key)}，已中止跨 key 重试。请保持原账号或新开会话。`,
-            400,
-            "invalid_request",
-          )
-        }
+      } else if (kind === "call_100" || kind === "turn_100") {
+        if (handedOff) return boundaryResponse(kind)
+        const handoff = prepareHandoff(items, redactOptions)
+        if (!handoff) return boundaryResponse(kind)
+        const next = reserve(alias, handoff.boundary, kind)
+        if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse("handoff_mismatch")
+        original.input = Array.isArray(transcript) ? handoff.input : transcript
+        recovery.omitBefore = 0
+        activeHandoff = next.handoff
+        alias = next.alias
+        clearTurnState = true
+        reusedSession = false
+        handedOff = true
+      } else if (kind === "context_250k") {
+        if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
+        contextRetries++
+        const learned = tightenBudget(scope, estimateTokens(prepared))
+        recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), learned))
+        recovery.forceTurns = retainedTurns
+      } else {
+        return boundaryResponse(kind)
       }
-    } finally {
-      foreground.release()
+      if (kind !== "compaction_unsupported" && kind !== "sensitive_blocked") prepared = prepareBody(original, recovery)
+      current = await getAuth()
+      const authError = checkAuth(current, false)
+      if (authError) return authError
+      const retryPaused = pausedKeyResponse(current.key, sessionHash(String(current.key)), keyDisplayHint(current.key))
+      if (retryPaused) return retryPaused
+      if (pluginOptions.strictAccountBinding && sessionHash(String(current.key)) !== accountKey) {
+        return errorResponse(
+          `LongRun 会话严格绑定已拦截：重试前检测到账号从 ${keyHint} 切换到了 ${keyDisplayHint(current.key)}，已中止跨 key 重试。请保持原账号或新开会话。`,
+          400,
+          "invalid_request",
+        )
+      }
     }
   }
 

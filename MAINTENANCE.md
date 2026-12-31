@@ -9,22 +9,22 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.43` |
+| 当前版本 | `0.1.45` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        feat/issue-tracker-ux-universal-skill
-版本        0.1.43
-本批新增    跨版本工具交接防 handoff_mismatch 兼容对齐、默认关闭子代理（allowSubagents=false）与压缩防失忆加固、三层 Prompt Cache 命中率量化（在线旁路 + 面板直显 + cache-metrics CLI）、track UX 全套子命令与通用技能 skills/oss-autopilot。
+分支        fix/quality-repair-unification
+版本        0.1.45
+本批变更    质量修复统一由 quality-repair 执行。CLI 与编排器共享会话去重、账号校验和远端验收，限流按账号暂停。长会话交接使用 session_handoff 日志。
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 19 个 |
-| `tests/` | 25 个文件（`node --test` 全过） |
+| `src/` 模块 | 18 个 |
+| `tests/` | 24 个文件 |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 60 条 |
 
@@ -61,7 +61,7 @@
 - 变更分组登录或模型路由时，运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对目录、鉴权与跨分组拦截。
 - 在 Magpie 的交接模型下拉框中核对路由组刷新、选中后自动保存和重新打开后的回显。按 `UPDATING.md` 经 PR 合并到 `main`。
 - 合并到 `main` 后，从合并提交推送版本标签，由 `release.yml` 创建 GitHub Release，并执行五项发布验证。
-- 后续复查按同一会话的远程结算核对本地告警，分别统计首次五分钟达标率和超时后恢复次数。
+- 历史补轮复查以同一账号唯一匹配的远端 pass 为准，核对 confirmed 计数，partial 先人工检查会话。
 - 本机临时版切换到正式版时，核对 Magpie 加载目录和插件进程启动时间，复跑 `tests/plugin.test.mjs` 中的压缩重启、75 次工具交接、单次提问连续执行 205 次请求和并行工具触限用例。
 - `scripts/pirten-quality.mjs` 现在只读使用 `free.pirten.com` 的浏览器 `auth_token`；站点换域或登录态失效时只需重新登录浏览器，脚本不写回也不刷新令牌。
 - 在真实 Magpie + Codex 会话里验证一次 `compactionMode: "model"` 的自动压缩；质量切片产物仍为本地快照，需实际重放调用后才会新增 Pirten 质量记录。
