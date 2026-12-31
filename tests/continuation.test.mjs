@@ -137,6 +137,20 @@ test("前导成对系统标签与真实用户输入合并时仍识别为真实�
   }
 })
 
+test("CRLF 检查点不计用户轮，清理和摘要仍按原始记录读取", () => {
+  const record = { item: { role: "user", content: "原始任务", encrypted_content: "opaque" } }
+  const text = (CHECKPOINT_HEADER + JSON.stringify(record) + CHECKPOINT_FOOTER).replaceAll("\n", "\r\n")
+  const input = [message("user", text)]
+  assert.equal(countRealUserTurns(input), 0)
+  assert.equal(countRealUserTurns("<app-context>x</app-context>" + text), 0)
+  const cleaned = sanitizeCheckpoints(input)[0].content[0].text
+  assert.doesNotMatch(cleaned, /encrypted_content/)
+  assert.match(cleaned, /原始任务/)
+  const summary = buildCompactionSummary(input)
+  assert.match(summary, /原始任务/)
+  assert.doesNotMatch(summary, /longrun-checkpoint/)
+})
+
 test("90 个模型轮次触发无损检查点并保留最近 14 轮", () => {
   const input = history(100)
   const original = structuredClone(input)

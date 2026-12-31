@@ -9,16 +9,16 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.40` |
+| 当前版本 | `0.1.42` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        fix/issue-35-turn-counts
-版本        0.1.40
-本批修复    #35 合并用户消息触发工具交接，统一运行时与离线扫描的用户轮数判定，按响应归组并行工具。
+分支        fix/issue-35-checkpoint-usage
+版本        0.1.42
+本批修复    #35 后续审计，统一 CRLF 检查点解析、跨块用户文本和迟到用量记录的轮数判定。
 ```
 
 | 资产 | 数量 |
@@ -57,7 +57,7 @@
 
 ## 三、下一步
 
-- 改动消息识别或轮数统计时，回归合并消息的 90 次工具交接、调用触限兜底及并行工具计数。
+- 改动消息识别或轮数统计时，回归合并消息的 90 次工具交接、调用触限兜底、跨块标签、CRLF 检查点和重复用量记录。
 - 变更分组登录或模型路由时，运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对目录、鉴权与跨分组拦截。
 - 在 Magpie 的交接模型下拉框中核对路由组刷新、选中后自动保存和重新打开后的回显。按 `UPDATING.md` 经 PR 合并到 `main`。
 - 合并到 `main` 后，从合并提交推送版本标签，由 `release.yml` 创建 GitHub Release，并执行五项发布验证。

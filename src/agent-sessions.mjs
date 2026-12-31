@@ -1029,7 +1029,7 @@ export function readOpenCodeDb(dbPath, {
                 .map((p) => parseJsonSafe(p.data))
                 .filter((d) => d && d.type === "text" && typeof d.text === "string")
                 .map((d) => d.text)
-              const text = String(data.text || textParts.join("\n") || "").trim()
+              const text = contentText(data.text || textParts)
               ordered.push({ kind: "user", timeCreated: m.time_created, text, model: opencodeModelRef(data) })
             } else if (m.type === "assistant") {
               const mParts = partsByMsg.get(m.id) || []
@@ -1122,7 +1122,7 @@ export function readOpenCodeDb(dbPath, {
               ordered.push({
                 kind: "user",
                 timeCreated: m.time_created,
-                text: texts.join("\n").trim(),
+                text: contentText(texts),
                 model: opencodeModelRef(data),
               })
             } else if (data.role === "assistant") {
@@ -1274,17 +1274,6 @@ function dshSessionFiles(dshHome) {
     if (!prev || rank > prev.rank) byDir.set(dir, { file, rank })
   }
   return [...byDir.values()].map((item) => item.file).sort()
-}
-
-function dshContentText(content) {
-  if (typeof content === "string") return stripSystemBlocks(content)
-  if (!Array.isArray(content)) return ""
-  const texts = []
-  for (const part of content) {
-    if (typeof part === "string") texts.push(part)
-    else if (object(part) && part.type === "text" && typeof part.text === "string") texts.push(part.text)
-  }
-  return stripSystemBlocks(texts.join("\n"))
 }
 
 function dshToolResultText(message) {
@@ -1472,7 +1461,7 @@ export function readDshRollout(file, { sessionId: filterSessionId = "" } = {}) {
     if (row.type === "user/message") {
       const srcKind = String(data.source?.kind || "")
       if (srcKind && srcKind !== "user") continue
-      const text = dshContentText(data.content)
+      const text = stripSystemBlocks(contentText(data.content))
       if (!text || text.startsWith("Current runtime context.")) continue
       if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
       const real = isRealUser(text)

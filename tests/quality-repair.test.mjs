@@ -227,6 +227,9 @@ test("本地扫描和历史快照按响应计数并过滤系统注入", async ()
     assert.equal(server.assistantTurns, 3)
     assert.deepEqual(server.usageTimes, [Date.parse(timestamp)])
     assert.equal(server.unmatchedToolCalls, 0)
+    rows.splice(-1, 0, { timestamp, type: "token_usage_record", payload: { response_id: "server-search" } })
+    await writeFile(file, jsonl(rows))
+    assert.equal(summarizeRollout(file).assistantTurns, 3)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

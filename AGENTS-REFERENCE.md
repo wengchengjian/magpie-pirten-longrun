@@ -112,7 +112,7 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 57 | **旧版工具交接缺少 replay 指纹导致重放被本地拒绝** | 精确 hash 受脱敏和元数据序列化影响，只有新版状态带归一化 `replay`。旧状态需显式开启 `allowLegacyHandoffRecovery`，且必须保留交接索引、完整工具配对与真实用户历史校验，不能无条件放过 `handoff_mismatch`。运行 `node --test --test-name-pattern "旧工具交接" tests/plugin.test.mjs`。 | `src/loader.mjs` · `src/options.mjs` |
 | 58 | **Pirten 返回 400「本会话已检测到企业内部项目或版权限制内容，会话已中止」仍被当作普通错误，或企业/版权内容误触上游导致连续 fail** | 将新文案单独归类为 `restricted_content`，直接返回会话冻结提示且不轮换 alias 重试；可选 `contentGuardMode`（`block` / `redact`）在发往 Pirten 前检测常见版权/保密声明、私有仓库标记及 `contentGuardTerms`/`contentGuardPatterns`。`block` 本地返回 400 并报告命中的字段、规则与字符数；`redact` 用空格替换命中片段且不新增 `{{...}}` 占位符；默认 `off` 不改变既有出站内容。判据：`node --test tests/continuity.test.mjs tests/continuation.test.mjs tests/plugin.test.mjs tests/silent-followup.test.mjs` 相关用例通过 | `src/continuity.mjs` · `src/continuation.mjs` · `src/loader.mjs` · `src/options.mjs` · README「插件参数」 |
 | 59 | **Neon 选对模型却走了 GPT 路径或触发 GPT 的 Profile 校验** | Magpie 优先采用 loader 基址。用 Gemini 分组密钥单独登录，按账号同时选择模型目录和 `/v1beta` 基址。运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对原生路径、跨分组请求和重试。 | `src/context.mjs` · `src/loader.mjs` |
-| 60 | **前导环境块吞掉真实请求，工具交接失效或离线轮数偏差** | 用 `userRequestText` 识别合并消息，保留原始历史。离线按响应 ID 或客户端标明的响应边界计助手轮。运行 `node --test tests/plugin.test.mjs tests/quality-slices.test.mjs tests/agent-sessions.test.mjs` 检查主动交接、`call_100` 兜底和并行工具计数。 | `src/continuation.mjs` · `scripts/quality-slices.mjs` |
+| 60 | **前导环境块吞掉真实请求，工具交接失效或离线轮数偏差** | 按原文拼接用户文本块，再用 `userRequestText` 识别合并消息。LF 和 CRLF 检查点均按历史处理。工具结果后的推理项不截断响应，重复用量 ID 只对相同响应去重。运行 `node --test tests/continuation.test.mjs tests/plugin.test.mjs tests/quality-slices.test.mjs tests/agent-sessions.test.mjs` 检查主动交接、`call_100` 兜底和轮数。 | `src/continuation.mjs` · `scripts/quality-slices.mjs` |
 
 
 
