@@ -150,7 +150,7 @@ test("recheck --session 未传任务对象时仍可按严格模式检查", async
       rows.push({ timestamp: stamp(), ordinal: ordinal++, type: "event_msg", payload: { type: "task_complete" } })
     }
     await writeFile(join(dir, [sessionId, ".jsonl"].join("")), rows.map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8")
-    const result = spawnSync(process.execPath, ["skills/pirten-quality/scripts/recheck.mjs", "--session", sessionId], {
+    const result = spawnSync(process.execPath, ["skills/oss-autopilot/scripts/recheck.mjs", "--session", sessionId], {
       cwd: root,
       env: { ...process.env, CODEX_HOME: home },
       encoding: "utf8",

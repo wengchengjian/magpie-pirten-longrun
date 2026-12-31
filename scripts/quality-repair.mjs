@@ -7,9 +7,8 @@
  *   node scripts/quality-repair.mjs --quality-file work/quality.json
  *   node scripts/quality-repair.mjs --session <uuid> --apply
  *
- * The quality API does not expose session IDs. The script therefore matches
- * quality records against the historical snapshot of each local Codex rollout
- * (user/assistant turn counts at `recorded_at`) and only acts on a unique match.
+ * When a quality record has no session ID, match the historical rollout snapshot
+ * (user/assistant turn counts at `recorded_at`) and only act on a unique match.
  */
 
 import { createHash, randomInt, randomUUID } from "node:crypto"
@@ -18,13 +17,15 @@ import { availableParallelism, homedir } from "node:os"
 import { basename, dirname, join, resolve, sep } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { isDeepStrictEqual } from "node:util"
 import { isMainThread, MessageChannel, receiveMessageOnPort, Worker, workerData } from "node:worker_threads"
 
-import { NEON_ID } from "../src/context.mjs"
+import { NEON_ID, RESPONSES_MODELS } from "../src/context.mjs"
 import { isSafetyPolicyBlock } from "../src/continuity.mjs"
 import {
   DEFAULT_OPTIONS,
   DEFAULT_QUALITY_REPAIR_PROMPT,
+  canonicalProfileCompareKey as normalizeProfileName,
   formatQualityRepairPrompt,
   isAccountKeyPaused,
   normalizeOptions,
@@ -40,10 +41,12 @@ import {
   summarizeClaudeLikeRollout,
 } from "../src/agent-sessions.mjs"
 import {
-  fetchQuality,
   createSuspensionListener,
+  fetchPirtenQuality,
+  fetchQuality,
   isAccountSuspensionMessage,
   loadAccountProfilesOption,
+  matchRemoteQualityRecord,
   parseSuspensionRetryAt,
   resolveProfileForKey,
   resolveProfileForSession,
@@ -68,10 +71,11 @@ const DEFAULT_NEAR_COMPLETION_TOLERANCE_MS = 5_000
 const STALE_ACTIVE_TASK_MS = 30 * 60 * 1000
 const DEFAULT_SCAN_MIN_ASSISTANTS = 1
 const SHORT_TRAJECTORY_THRESHOLD = 15
+const MAX_ASSISTANT_TURNS = 100
 const MAX_APPLY_PER_RUN = 10
 const DEFAULT_REPAIR_CONCURRENCY = 4
 const STATE_VERSION = 1
-const SCAN_CACHE_VERSION = 4
+const SCAN_CACHE_VERSION = 5
 const SCAN_CACHE_MAX_ENTRIES = 8192
 const PLUGIN_OPTION_KEYS = new Set(Object.keys(DEFAULT_OPTIONS))
 export const REPAIRABLE_REASON_CODES = Object.freeze(new Set(["few_user_turns", "short_trajectory"]))
@@ -565,6 +569,9 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
   }
   opts.limit = Math.min(opts.limit, MAX_APPLY_PER_RUN)
   opts.concurrency = Math.min(opts.concurrency, MAX_APPLY_PER_RUN)
+  if ((opts.accountKey || opts.browserProfile) && opts.authTokenFiles.length > 1) {
+    throw new Error("a single account cannot use multiple --auth-token-file arguments")
+  }
   if (opts.scanLocal && opts.direct) {
     throw new Error("--scan-local and --direct cannot be combined")
   }
@@ -636,7 +643,7 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --min-users <N>         --scan-local 最小有意义用户轮次（默认 1）
   --max-users <N>         --scan-local 最大有意义用户轮次（默认 Pirten 模式为 1，--any-model 为 8）
   --min-assistants <N>    --scan-local 的最小助手轮次门槛（默认 ${DEFAULT_SCAN_MIN_ASSISTANTS}，检测任意低质量单轮/短轨迹对话）
-  --max-assistants <N>    --scan-local 的最大助手轮次门槛（默认 Pirten 模式不限，--any-model 为 99）
+  --max-assistants <N>    --scan-local 的最大助手轮次门槛（上限 99）
   --since-hours <H>       --scan-local 仅扫描最近 H 小时内活跃的会话（按 mtime 预剪枝加速，默认不限）
   --no-scan-cache         禁用增量扫描索引缓存，强制全量重解析
   --limit <N>             每次最多处理 N 条（默认 1，最大 ${MAX_APPLY_PER_RUN}）
@@ -644,7 +651,7 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --quality-file <path>   读取已保存的质量 JSON，不访问网络
   --quality-api <url>     质量接口地址
   --recorded-at <ISO>     只处理指定 recorded_at
-  --session <id>          人工指定会话（跳过模糊匹配，仍执行安全检查）
+  --session <id>          限定候选会话，远程模式仍须匹配历史记录
   --state <path>          幂等状态文件
   --codex <path>          codex 可执行文件
   --claude <path>         claude 可执行文件
@@ -658,7 +665,10 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --match-tolerance-ms <ms>  历史快照兜底时间窗口（默认 ${DEFAULT_MATCH_TOLERANCE_MS}）
   --exact-only            仅允许 task_complete ±1s 精确匹配，禁用近完成与时间窗兜底
   --max-input-tokens <N>  跳过估算上下文超过 N 的会话（默认 ${DEFAULT_MAX_INPUT_TOKENS}）
-  --retry-failed          重试之前 failed 的记录
+  --retry-failed          只重试 failed 的记录，partial 需人工复查
+  --all-accounts          按账号匹配记录和会话，本地模式按会话归属派发
+  --key <suffix>          限定会话所属账号和对应浏览器配置
+  --browser-profile <p>   指定已绑定的浏览器配置
   --proxy <url>           质量接口代理；默认使用 HTTPS_PROXY/HTTP_PROXY
   --auth-token-file <path> 从文件读取 Pirten 登录令牌
   --plugin-options-file <path> 读取插件选项 JSON 或 Magpie plugins.json
@@ -671,6 +681,10 @@ Pirten 登录态：优先 PIRTEN_AUTH_TOKEN 或 --auth-token-file；未提供时
 模型优先级：CLI > QUALITY_REPAIR_* 环境变量 > Magpie 插件 Options > 内置默认值；只接受 Pirten 自有模型。`)
 }
 
+function sessionIdentity(client, sessionId) {
+  return `${client || "codex"}|${sessionId}`
+}
+
 export function qualityRecordKey(record) {
   const base = [
     record.recorded_at || "",
@@ -679,14 +693,11 @@ export function qualityRecordKey(record) {
     record.user_turns ?? "",
     record.assistant_turns ?? "",
   ]
-  if (record.session_id && (
-    record.reason_code === "local_few_user_turns"
-    || record.reason_code === "local_short_trajectory"
-    || record.reason_code === "local_boost_candidate"
-    || record.reason_code === "direct"
-  )) {
-    return [record.reason_code, record.session_id, record.recorded_at || "", record.user_turns ?? "", record.assistant_turns ?? ""].join("|")
+  if (record.session_id && (record.reason_code === "direct" || record.reason_code?.startsWith("local_"))) {
+    return sessionIdentity(record.client, record.session_id)
   }
+  if (record.session_id) base.push("session=" + record.session_id)
+  if (record.account_source) base.push("account=" + normalizeProfileName(record.account_source))
   return base.join("|")
 }
 
@@ -714,10 +725,6 @@ export function selectRepairRecords(records, {
     if (recordedAt && record.recorded_at !== recordedAt) return false
     return true
   })
-}
-
-function normalizeProfileName(value) {
-  return String(value || "").trim().replace(/^browser:/i, "").trim().toLowerCase()
 }
 
 export function accountKeyForRecord(record, accountProfiles = {}) {
@@ -765,10 +772,10 @@ export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
   // 自动补全使用 Responses，不能接管 Gemini 分组的会话。
   const lastModel = summary.lastModel || summary.models?.at(-1)
   if (!anyModel && lastModel?.split("/").at(-1) === NEON_ID) return false
-  if (!anyModel && Array.isArray(summary.models) && summary.models.length > 0 && !summary.models.some(isPirtenModelRef)) {
-    return false
-  }
-  return true
+  return anyModel || [lastModel, ...(summary.models || [])].some(model => {
+    const id = String(model || "").split("/").at(-1).toLowerCase().replace(/^auto-/, "").replaceAll(".", "-")
+    return RESPONSES_MODELS.some(([name]) => name.replaceAll(".", "-") === id)
+  })
 }
 
 export function summarizeRollout(file, { pirtenOnly = false } = {}) {
@@ -921,7 +928,7 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
         if (Number.isFinite(ms)) {
           taskCompletes.push({
             time: ms,
-            lastAgentLength: String(payload.last_agent_message || "").length,
+            lastAgentLength: String(payload.last_agent_message || "").trim().length,
           })
         }
       }
@@ -1029,17 +1036,15 @@ function fileNameSessionId(file) {
   return basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
 }
 
+function eventsDigest(summary) {
+  return summary.eventsDigest || createHash("sha256").update(JSON.stringify(summary.events)).digest("hex")
+}
+
 function compactSummaryForCache(summary) {
-  if (!summary) return null
   return {
     ...summary,
-    events: Array.isArray(summary.events)
-      ? summary.events.map((ev) => ({
-          role: ev.role,
-          time: ev.time,
-          text: typeof ev.text === "string" && ev.text.length > 120 ? ev.text.slice(0, 120) : (ev.text || ""),
-        }))
-      : [],
+    eventsDigest: eventsDigest(summary),
+    events: summary.events.map(({ role, time }) => ({ role, time })),
   }
 }
 
@@ -1462,7 +1467,6 @@ function createMatchIndex(rollouts) {
     completionEntries,
     timelines: new Map(),
     completedTimelines: new Map(),
-    completionTimes: new Map(),
     fallbackBuckets: null,
     completedFallbackBuckets: null,
   }
@@ -1480,34 +1484,6 @@ function getRolloutTimeline(index, summary, completed = false) {
 
 function snapshotAt(index, summary, cutoffMs, completed = false) {
   return snapshotFromTimeline(getRolloutTimeline(index, summary, completed), cutoffMs)
-}
-
-function completionTimesFor(index, summary) {
-  let times = index.completionTimes.get(summary)
-  if (!times) {
-    times = (summary?.taskCompletes || [])
-      .map((item) => Number(item?.time))
-      .filter((time) => Number.isFinite(time))
-      .sort((left, right) => left - right)
-    index.completionTimes.set(summary, times)
-  }
-  return times
-}
-
-function hasCompletionAt(index, summary, recordedMs) {
-  const target = Number(recordedMs)
-  if (!Number.isFinite(target)) return false
-  const times = completionTimesFor(index, summary)
-  const position = lowerBound(times, target - DEFAULT_COMPLETION_TOLERANCE_MS)
-  return position < times.length && times[position] <= target + DEFAULT_COMPLETION_TOLERANCE_MS
-}
-
-function hasEligibleCompletionAt(index, recordedMs) {
-  const target = Number(recordedMs)
-  if (!Number.isFinite(target)) return false
-  const entries = index.completionEntries
-  const position = lowerBound(entries, target - DEFAULT_COMPLETION_TOLERANCE_MS, (entry) => entry.time)
-  return position < entries.length && entries[position].time <= target + DEFAULT_COMPLETION_TOLERANCE_MS
 }
 
 function getFallbackBuckets(index, completed = false) {
@@ -1571,18 +1547,26 @@ function completionMatchesFor(index, recordedMs, toleranceMs = DEFAULT_COMPLETIO
   return found.map((entry) => entry.match)
 }
 
-function hasLaterCompletedUser(summary, recordedMs, timeline) {
-  if (!Number.isFinite(recordedMs)) return false
-  let latestCompletion = -Infinity
-  for (const completion of summary?.taskCompletes || []) {
-    const time = Number(completion?.time)
-    if (Number.isFinite(time) && time > recordedMs && time > latestCompletion) latestCompletion = time
+function qualityTurns(summary, anyModel = false) {
+  const users = summary.meaningfulUserTurns ?? summary.events.filter(event => event.role === "user").length
+  const assistants = summary.assistantTurns ?? summary.events.filter(event => event.role === "assistant").length
+  return {
+    users: anyModel ? users : summary.pirtenMeaningfulUserTurns ?? users,
+    assistants: anyModel ? assistants : summary.pirtenAssistantTurns ?? assistants,
   }
-  if (latestCompletion === -Infinity) return false
-  let position = upperBound(timeline.times, recordedMs)
-  while (position < timeline.times.length && timeline.times[position] < latestCompletion) {
-    if (timeline.users[position] > timeline.users[position - 1]) return true
-    position++
+}
+
+function meetsQualityThreshold({ users, assistants }) {
+  return users >= 2 && assistants >= SHORT_TRAJECTORY_THRESHOLD && assistants <= MAX_ASSISTANT_TURNS
+}
+
+function hasLaterCompletedUser(summary, recordedMs, timeline) {
+  if (summary.taskOpen || !meetsQualityThreshold(qualityTurns(summary))) return false
+  const completion = summary.taskCompletes?.at(-1)?.time
+  if (!(completion > recordedMs)) return false
+  for (let i = upperBound(timeline.times, recordedMs); i < timeline.times.length && timeline.times[i] <= completion; i++) {
+    if (timeline.users[i] > timeline.users[i - 1] && timeline.lastAssistants.at(-1) >= timeline.times[i]
+        && timeline.lastAssistants.at(-1) <= completion) return true
   }
   return false
 }
@@ -1644,7 +1628,14 @@ function findFallbackMatches(index, record, recordedMs, targetUsers, targetAssis
 function matchRecordWithIndex(record, index, {
   toleranceMs = DEFAULT_MATCH_TOLERANCE_MS,
   exactOnly = false,
+  ownerKey,
+  accountKey,
 } = {}) {
+  const restrict = (matches) => {
+    if (record.session_id) matches = matches.filter(item => item.summary.sessionId === record.session_id)
+    if (!accountKey || !ownerKey || matches.length < 2) return matches
+    return matches.filter(item => ownerKey(item.summary.sessionId) === accountKey)
+  }
   const recordedMs = Date.parse(record.recorded_at || "")
   if (!Number.isFinite(recordedMs)) return { status: "unmatched", candidates: [] }
   const targetUsers = Number(record.user_turns)
@@ -1652,7 +1643,7 @@ function matchRecordWithIndex(record, index, {
   // The quality recorder stamps `recorded_at` from the same completion event
   // as `task_complete`, so exact completion times are the strongest identity
   // signal available without a session ID.
-  const exactMatches = completionMatchesFor(index, recordedMs)
+  const exactMatches = restrict(completionMatchesFor(index, recordedMs))
   const exactChosen = exactMatches.length
     ? resolveCompletionCandidates(index, exactMatches, recordedMs, targetUsers, targetAssistants)
     : []
@@ -1670,8 +1661,8 @@ function matchRecordWithIndex(record, index, {
   }
   if (exactChosen.length > 1) return { status: "ambiguous", candidates: exactMatches }
   if (exactOnly) return { status: "unmatched", candidates: exactMatches }
-  const nearMatches = completionMatchesFor(index, recordedMs, DEFAULT_NEAR_COMPLETION_TOLERANCE_MS)
-    .filter((match) => match.deltaMs > DEFAULT_COMPLETION_TOLERANCE_MS)
+  const nearMatches = restrict(completionMatchesFor(index, recordedMs, DEFAULT_NEAR_COMPLETION_TOLERANCE_MS)
+    .filter((match) => match.deltaMs > DEFAULT_COMPLETION_TOLERANCE_MS))
   if (nearMatches.length) {
     const chosen = resolveCompletionCandidates(index, nearMatches, recordedMs, targetUsers, targetAssistants)
     if (chosen.length === 1) {
@@ -1695,10 +1686,10 @@ function matchRecordWithIndex(record, index, {
   if (!Number.isInteger(targetUsers) || !Number.isInteger(targetAssistants)) {
     return { status: "unmatched", candidates: [] }
   }
-  let matches = findFallbackMatches(index, record, recordedMs, targetUsers, targetAssistants, toleranceMs)
+  let matches = restrict(findFallbackMatches(index, record, recordedMs, targetUsers, targetAssistants, toleranceMs))
   let matchType = "window_fallback"
   if (!matches.length && record.verdict === "pending") {
-    matches = findFallbackMatches(index, record, recordedMs, targetUsers, targetAssistants, toleranceMs, true)
+    matches = restrict(findFallbackMatches(index, record, recordedMs, targetUsers, targetAssistants, toleranceMs, true))
     if (matches.length) matchType = "pending_snapshot"
   }
   if (matches.length === 0) return { status: "unmatched", candidates: [] }
@@ -1734,7 +1725,7 @@ export function loadState(path) {
   } catch {
     throw new Error(`state file is not valid JSON: ${path}`)
   }
-  if (!raw || typeof raw !== "object" || raw.version !== STATE_VERSION || typeof raw.records !== "object") {
+  if (!object(raw) || raw.version !== STATE_VERSION || !object(raw.records) || !Object.values(raw.records).every(object)) {
     throw new Error(`state file has an unsupported format: ${path}`)
   }
   return raw
@@ -1744,9 +1735,8 @@ export function saveState(path, state) {
   writeJsonAtomic(path, state)
 }
 
-function statePathFor(opts) {
-  if (opts.state) return opts.state
-  const base = process.env.LOCALAPPDATA || join(homedir(), ".local", "state")
+function defaultStatePath(env) {
+  const base = env.LOCALAPPDATA || process.env.LOCALAPPDATA || join(homedir(), ".local", "state")
   return join(base, "magpie-pirten-longrun", "quality-repair-state.json")
 }
 
@@ -1838,107 +1828,142 @@ export function estimateInputTokens(file) {
   }
 }
 
-function appendRepairEvent(record, sessionId, outcome, detail = "") {
+function repairEvent(plan, outcome, detail = "") {
+  const { record, summary } = plan
   return {
     recorded_at: record.recorded_at,
     judged_at: record.judged_at,
     reason_code: record.reason_code,
     user_turns: record.user_turns,
     assistant_turns: record.assistant_turns,
-    session_id: sessionId,
+    session_id: summary.sessionId,
+    client: summary.client || "codex",
+    account_key: plan.accountKey || undefined,
+    account_source: record.account_source || plan.accountSource || undefined,
     outcome,
     detail: String(detail || "").slice(0, 240),
     updated_at: new Date().toISOString(),
   }
 }
 
-export function planRepairs(records, rollouts, opts) {
-  const selected = selectRepairRecords(records, {
-    recordedAt: opts.recordedAt,
-    includePending: opts.includePending,
+function repairAccountRecords(records, source, profile, authTokenFile) {
+  const boundFile = profile && authTokenFile ? "file:" + authTokenFile : null
+  return records.map(record => {
+    const actual = record.account_source || source
+    const account = boundFile && actual === boundFile ? profile : actual
+    return !account || account === record.account_source ? record : { ...record, account_source: account }
   })
-  const rolloutList = rollouts || []
-  if (!selected.length && !opts.session) return []
-  const index = createMatchIndex(rolloutList)
-  if (opts.session) {
-    const summary = rolloutList.find((item) => item.sessionId === opts.session)
-    if (!summary) return [{ record: selected[0] || {}, status: "unmatched", candidates: [], summary: null }]
-    if (selected.length > 1) {
-      throw new Error(`--session matches ${selected.length} quality records; pass --recorded-at <ISO>`)
-    }
-    if (selected.length === 0) throw new Error("no repairable quality record found for --session")
-    const record = selected[0]
-    const recordedMs = Date.parse(record.recorded_at)
-    if (!hasCompletionAt(index, summary, recordedMs)) {
-      const matchesRetracted = dedupeQualityRecords(records).some((row) => (
-        row.retracted === true && REPAIRABLE_REASON_CODES.has(row.reason_code) && row.verdict === "fail"
-        && hasCompletionAt(index, summary, Date.parse(row.recorded_at))
-      ))
-      const matchesOther = hasEligibleCompletionAt(index, recordedMs)
-      if (matchesRetracted || matchesOther) {
-        return [{ record, status: "unmatched", candidates: [], summary: null }]
-      }
-    }
-    const timeline = getRolloutTimeline(index, summary)
-    const snapshot = snapshotFromTimeline(timeline, recordedMs)
-    return [{
-      record,
-      status: hasLaterCompletedUser(summary, recordedMs, timeline) ? "already_remediated" : "matched",
-      summary,
-      snapshot,
-      matchType: "explicit_session",
-      deltaMs: 0,
-      candidates: [{ summary }],
-    }]
+}
+
+function reconcileRepairs(state, records, accountSource = "", accountKey = "") {
+  const scope = normalizeProfileName(accountSource)
+  const matches = new Map()
+  const claimed = new Set(Object.values(state.records).filter(entry => entry.outcome === "confirmed").map(entry => entry.remote_key))
+  for (const [key, entry] of Object.entries(state.records)) {
+    if (entry.outcome !== "applied" || !entry.finished_at) continue
+    if (accountKey && entry.account_key && entry.account_key !== accountKey) continue
+    const source = normalizeProfileName(entry.account_source)
+    const candidates = records.filter(row => {
+      if (row.session_id && row.session_id !== entry.session_id) return false
+      const remoteSource = normalizeProfileName(row.account_source || accountSource)
+      if (scope && remoteSource !== scope) return false
+      if (source && remoteSource) return source === remoteSource
+      return row.session_id === entry.session_id
+    })
+    const { record } = matchRemoteQualityRecord(candidates, {
+      finishedAt: entry.finished_at,
+      userTurns: entry.final_user_turns,
+      assistantTurns: entry.final_assistant_turns,
+    })
+    if (record?.verdict !== "pass" || record.retracted || Number(record.user_turns) !== entry.final_user_turns
+        || Number(record.assistant_turns) !== entry.final_assistant_turns) continue
+    const remoteKey = qualityRecordKey({ ...record, account_source: record.account_source || accountSource })
+    if (claimed.has(remoteKey)) continue
+    // A remote result must also identify just one locally completed repair.
+    matches.set(remoteKey, matches.has(remoteKey) ? null : { key, entry, record, remoteKey })
   }
-  const plans = []
-  for (const record of selected) {
+  const confirmed = []
+  for (const match of matches.values()) {
+    if (!match) continue
+    const { key, entry, record } = match
+    entry.outcome = "confirmed"
+    entry.confirmed_at = record.recorded_at
+    entry.remote_key = match.remoteKey
+    entry.updated_at = new Date().toISOString()
+    confirmed.push({ key, status: "confirmed", client: entry.client, sessionId: entry.session_id, accountKey: entry.account_key })
+  }
+  return confirmed
+}
+
+export function confirmPriorRepairs(env, records, accountSource, account) {
+  const path = defaultStatePath(env)
+  if (!records?.length || !existsSync(path)) return []
+  const release = acquireLock(path)
+  try {
+    const state = loadState(path)
+    const rows = repairAccountRecords(records, accountSource, account.profile, account.authTokenFile)
+    const confirmed = reconcileRepairs(state, rows, account.profile || accountSource, account.id)
+    if (confirmed.length) saveState(path, state)
+    return confirmed
+  } finally {
+    release()
+  }
+}
+
+export function planRepairs(records, rollouts, opts) {
+  return matchSelectedRecords(selectRepairRecords(records, opts), rollouts, opts, records)
+}
+
+function matchSelectedRecords(selected, rollouts, opts, records) {
+  if (!selected.length) return []
+  const index = createMatchIndex(rollouts)
+  const accountFor = record => accountKeyForRecord(record, opts.accountProfiles) || opts.accountKey
+  const revoked = new Set()
+  const identity = (record, summary) => `${normalizeProfileName(record.account_source)}|${sessionIdentity(summary.client, summary.sessionId)}`
+  // An exact withdrawal owns its completion even when the active record has no local file.
+  for (const record of records) {
+    if (!record.retracted) continue
+    const { summary } = matchRecordWithIndex(record, index, {
+      exactOnly: true, accountKey: accountFor(record), ownerKey: opts.ownerKey,
+    })
+    if (summary) revoked.add(identity(record, summary))
+  }
+  const plans = selected.map(record => {
+    const accountKey = accountFor(record)
     const match = matchRecordWithIndex(record, index, {
       toleranceMs: opts.matchToleranceMs,
       exactOnly: opts.exactOnly,
+      accountKey,
+      ownerKey: opts.ownerKey,
     })
-    plans.push({ record, ...match })
-  }
-  return plans
+    if (match.summary && ((!record.session_id && revoked.has(identity(record, match.summary)))
+        || (opts.session && accountKey && opts.ownerKey && opts.ownerKey(match.summary.sessionId) !== accountKey))) {
+      return { record, status: "unmatched", summary: null, candidates: [] }
+    }
+    return { record, summary: null, ...match }
+  })
+  if (!opts.session) return plans
+  const matched = plans.filter(plan => plan.summary?.sessionId === opts.session)
+  if (matched.length > 1) throw new Error(`--session matches ${matched.length} quality records; pass --recorded-at <ISO>`)
+  if (matched.length) return matched
+  return [{ record: selected[0], status: "unmatched", candidates: [], summary: null }]
 }
 
 export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
   const anyModel = Boolean(opts.anyModel)
   const minAssistants = opts.minAssistants ?? DEFAULT_SCAN_MIN_ASSISTANTS
-  const maxAssistants = opts.maxAssistants > 0 ? opts.maxAssistants : (anyModel ? 99 : 0)
+  const maxAssistants = Math.min(opts.maxAssistants || Infinity, MAX_ASSISTANT_TURNS - 1)
   const minUsers = opts.minUsers > 0 ? opts.minUsers : 1
   const explicitMaxUsers = opts.maxUsers > 0
   const maxUsers = explicitMaxUsers ? opts.maxUsers : (anyModel ? 8 : 1)
   const detectShortTrajectory = !anyModel && !explicitMaxUsers && opts.includeShortTrajectory !== false
   const sinceCutoff = opts.sinceHours > 0 ? nowMs - opts.sinceHours * 60 * 60 * 1000 : 0
-  const effectiveAssistantTurns = (summary, fallback) => (
-    !anyModel
-    && typeof summary.pirtenAssistantTurns === "number"
-    && (summary.pirtenAssistantTurns > 0 || (Array.isArray(summary.models) && summary.models.length > 0))
-      ? summary.pirtenAssistantTurns
-      : fallback
-  )
   const candidates = (rollouts || []).filter((summary) => {
     if (!isAutoMatchCandidate(summary, { anyModel })) return false
     if (opts.session && summary.sessionId !== opts.session) return false
     if (!(summary.taskCompletes?.length > 0)) return false
-    const totalMeaningfulUsers = summary.meaningfulUserTurns ?? summary.events.filter((event) => event.role === "user").length
-    const pirtenUsers = typeof summary.pirtenMeaningfulUserTurns === "number"
-      ? summary.pirtenMeaningfulUserTurns
-      : totalMeaningfulUsers
-    const totalAssistants = summary.assistantTurns ?? summary.events.filter((event) => event.role === "assistant").length
-    const pirtenAssistants = typeof summary.pirtenAssistantTurns === "number"
-      ? summary.pirtenAssistantTurns
-      : totalAssistants
-    if (!anyModel && Array.isArray(summary.models) && summary.models.length > 0 && pirtenAssistants <= 0 && !(summary.pirtenModels?.length > 0)) {
-      return false
-    }
-    const effectiveUsers = anyModel
-      ? totalMeaningfulUsers
-      : (pirtenUsers > 0 ? pirtenUsers : totalMeaningfulUsers)
-    const effectiveAssistants = effectiveAssistantTurns(summary, totalAssistants)
-    if (effectiveAssistants < minAssistants) return false
-    if (maxAssistants > 0 && effectiveAssistants > maxAssistants) return false
+    const { users: effectiveUsers, assistants: effectiveAssistants } = qualityTurns(summary, anyModel)
+    if (effectiveAssistants < minAssistants || effectiveAssistants > maxAssistants) return false
     const matchesUserRange = effectiveUsers >= minUsers && effectiveUsers <= maxUsers
     const matchesMultiUserShort = detectShortTrajectory
       && effectiveUsers >= minUsers
@@ -1953,13 +1978,7 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
   })
   candidates.sort((a, b) => String(b.lastActivityAt || "").localeCompare(String(a.lastActivityAt || "")))
   return candidates.map((summary) => {
-    const totalMeaningfulUsers = summary.meaningfulUserTurns ?? summary.events.filter((event) => event.role === "user").length
-    const pirtenUsers = typeof summary.pirtenMeaningfulUserTurns === "number" && summary.pirtenMeaningfulUserTurns > 0
-      ? summary.pirtenMeaningfulUserTurns
-      : totalMeaningfulUsers
-    const effectiveUsers = anyModel ? totalMeaningfulUsers : pirtenUsers
-    const totalAssistants = summary.assistantTurns ?? summary.events.filter((event) => event.role === "assistant").length
-    const assistants = effectiveAssistantTurns(summary, totalAssistants)
+    const { users: effectiveUsers, assistants } = qualityTurns(summary, anyModel)
     const recordedAt = summary.lastActivityAt || summary.lastAssistantAt || ""
     const reasonCode = anyModel
       ? "local_boost_candidate"
@@ -1971,6 +1990,7 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
         recorded_at: recordedAt,
         judged_at: "",
         reason_code: reasonCode,
+        client: summary.client,
         user_turns: effectiveUsers,
         assistant_turns: assistants,
         session_id: summary.sessionId,
@@ -2010,6 +2030,7 @@ export function planDirectRepair(rollouts, opts = {}) {
       recorded_at: summary.lastActivityAt || summary.lastAssistantAt || "",
       judged_at: "",
       reason_code: "direct",
+      client: summary.client,
       user_turns: users,
       assistant_turns: assistants,
       session_id: summary.sessionId,
@@ -2028,6 +2049,13 @@ function preflight(match, opts) {
   const client = summary.client || "codex"
   if (hasCargoManifest(summary.cwd)) return "Rust project (Cargo.toml)"
   if (client !== "codex" && client !== "claude") return `client "${client}" is unsupported`
+  const turns = qualityTurns(summary, opts.anyModel)
+  if (!opts.direct && (turns.assistants >= MAX_ASSISTANT_TURNS || Number(match.record?.assistant_turns) >= MAX_ASSISTANT_TURNS)) {
+    return "session exceeds assistant turn limit"
+  }
+  if (!opts.direct && !opts.scanLocal && meetsQualityThreshold(turns)) {
+    return "local session already meets quality thresholds"
+  }
   const isShortTrajectory = match.record?.reason_code === "short_trajectory"
     || match.record?.reason_code === "local_short_trajectory"
   if (!opts.direct && !opts.anyModel && !isShortTrajectory && Number(match.record?.user_turns) !== 1) {
@@ -2097,12 +2125,12 @@ export function buildPrompt(opts, random, match = null) {
 function cliEnvFor(client, opts, match = null) {
   const codexHome = match?.codexHome || opts.sessionsDir
   if (client === "codex" && codexHome) {
-    return { ...process.env, CODEX_HOME: codexHome }
+    return { ...opts.env, CODEX_HOME: codexHome }
   }
   if (client === "claude" && opts.claudeHome) {
-    return { ...process.env, CLAUDE_CONFIG_DIR: opts.claudeHome }
+    return { ...opts.env, CLAUDE_CONFIG_DIR: opts.claudeHome }
   }
-  return process.env
+  return opts.env
 }
 
 async function ensureUnarchived(match, opts) {
@@ -2120,8 +2148,8 @@ async function ensureUnarchived(match, opts) {
   return ""
 }
 
-async function executeResume(match, opts, deps = {}, onStderr) {
-  const prompt = buildPrompt(opts, deps.random, match)
+async function executeResume(match, opts, onStderr) {
+  const { prompt } = match
   const client = match.summary.client || "codex"
   let bin = opts.codex
   let args
@@ -2157,19 +2185,36 @@ async function executeResume(match, opts, deps = {}, onStderr) {
   return { result, args, bin, prompt, elapsedMs: Date.now() - started }
 }
 
-function verifyNewUserTurn(before, match, opts) {
-  const client = match.summary.client || "codex"
-  const codexHome = match.codexHome || opts.sessionsDir
-  const after = scanRollouts(codexHome, {
-    claudeHome: opts.claudeHome,
-    clients: [client],
-    agentLocations: opts.agentLocations,
-    sessionId: match.summary.sessionId,
-  }).find((item) => item.sessionId === match.summary.sessionId)
-  if (!after) return { added: false }
-  const beforeUsers = before.events.filter((event) => event.role === "user").length
-  const afterUsers = after.events.filter((event) => event.role === "user").length
-  return { added: afterUsers > beforeUsers, after }
+function currentRollout(plan, opts, scan) {
+  const { client, file, sessionId } = plan.summary
+  if (existsSync(file) && (!plan.codexHome || plan.codexHome === opts.sessionsDir || client === "claude")) {
+    return runScanJob({ kind: client, client, file })
+  }
+  const matches = scan(plan.codexHome || opts.sessionsDir, {
+    claudeHome: opts.claudeHome, clients: [client || "codex"], sessionId,
+  })
+  if (matches.length === 1) return matches[0]
+  return null
+}
+
+function verifyRepair(plan, after, opts) {
+  const before = plan.summary
+  if (!after || after.sessionId !== before.sessionId || !isDeepStrictEqual(after.events.slice(0, before.events.length), before.events)) {
+    return "cannot verify the original rollout"
+  }
+  const [user, ...replies] = after.events.slice(before.events.length)
+  if (user?.role !== "user" || user.text !== plan.prompt || replies.some(event => event.role !== "assistant")) {
+    return "expected exactly the submitted follow-up"
+  }
+  const completion = after.taskCompletes.at(-1)
+  if (!replies.at(-1)?.text?.trim() || !after.lastAssistantAt || after.taskOpen || after.blocked
+      || after.unmatchedToolCalls || after.orphanToolOutputs || after.taskCompletes.length <= before.taskCompletes.length
+      || !completion.lastAgentLength || completion.time < replies.at(-1).time || replies[0].time < user.time) {
+    return "no completed assistant response to the follow-up"
+  }
+  const turns = qualityTurns(after, opts.anyModel)
+  if (!meetsQualityThreshold(turns)) return `quality threshold not met (users=${turns.users}, assistants=${turns.assistants})`
+  return ""
 }
 
 export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
@@ -2182,12 +2227,8 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   }
   const defaults = loadPluginOptionsForRun(argv, deps, env)
   const opts = parseArgs(argv, defaults, env)
-  const accountProfiles = deps.accountProfiles || ((opts.allAccounts || opts.accountKey)
-    ? loadAccountProfilesOption({
-      pluginOptionsFile: opts.pluginOptionsFile || "",
-      env,
-    })
-    : null)
+  opts.env = env
+  const accountProfiles = deps.accountProfiles || loadAccountProfilesOption({ pluginOptionsFile: opts.pluginOptionsFile, env })
   let sessionBoundKey = ""
   if (opts.accountKey) {
     const resolved = resolveProfileForKey(opts.accountKey, {
@@ -2206,17 +2247,27 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     if (sessionBound?.profile) opts.browserProfile = sessionBound.profile
     if (sessionBound?.key) sessionBoundKey = sessionBound.key
   }
-  const statePath = statePathFor(opts)
+  if (opts.browserProfile || opts.authTokenFiles.length) {
+    opts.env = { ...env }
+    delete opts.env.PIRTEN_AUTH_TOKEN
+    delete opts.env.PIRTEN_AUTH_TOKEN_FILE
+    opts.authToken = ""
+    opts.authTokenFile = opts.authTokenFiles[0] || ""
+  }
+  const statePath = opts.state || defaultStatePath(env)
   const scan = deps.scanRollouts || scanRollouts
-  const loadQuality = deps.fetchQuality || fetchQuality
   const unarchive = deps.ensureUnarchived || ensureUnarchived
   const resume = deps.executeResume || executeResume
-  const verifyTurn = deps.verifyNewUserTurn || verifyNewUserTurn
   const resolveOwner = deps.resolveSessionOwner || ((sessionId) => resolveProfileForSession(sessionId, {
     accountProfiles,
     pluginOptionsFile: opts.pluginOptionsFile || "",
     env,
   }))
+  const owners = new Map()
+  const ownerKey = (sessionId) => {
+    if (!owners.has(sessionId)) owners.set(sessionId, resolveOwner(sessionId))
+    return owners.get(sessionId)?.key?.toLowerCase() || ""
+  }
   const lock = deps.acquireLock || acquireLock
   let releaseRunLock = () => {}
   if (opts.apply) {
@@ -2234,18 +2285,18 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     const scanCache = scanCachePath ? createScanCache(scanCachePath) : null
     const scanStats = { filesChecked: 0, filesParsed: 0, cacheHits: 0, mtimePruned: 0, modelPruned: 0 }
     let scanMs = 0
-    const rollouts = ({ minMtimeMs = 0, pirtenOnly = false } = {}) => {
+    const rollouts = ({ minMtimeMs = 0, pirtenOnly = false, sessionId = opts.session } = {}) => {
       const scanStarted = Date.now()
       const safeMinMtime = realClock && minMtimeMs > 0 && minMtimeMs <= Date.now() ? minMtimeMs : 0
       try {
-        if (opts.session && opts.clients.length > 1) {
+        if (sessionId && opts.clients.length > 1) {
           for (const client of opts.clients) {
             const found = scan(opts.sessionsDir, {
               claudeHome: opts.claudeHome,
               client,
               clients: [client],
               agentLocations: opts.agentLocations,
-              sessionId: opts.session,
+              sessionId,
               minMtimeMs: safeMinMtime,
               pirtenOnly: false,
               stats: scanStats,
@@ -2260,9 +2311,9 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           client: opts.client,
           clients: opts.clients,
           agentLocations: opts.agentLocations,
-          sessionId: opts.session,
+          sessionId,
           minMtimeMs: safeMinMtime,
-          pirtenOnly: pirtenOnly && !opts.session,
+          pirtenOnly: pirtenOnly && !sessionId,
           stats: scanStats,
           cache: scanCache,
         })
@@ -2272,6 +2323,8 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       }
     }
     let plans
+    const accountSource = opts.browserProfile
+    let confirmed = []
     if (opts.direct) {
       plans = planDirectRepair(rollouts(), opts)
     } else if (opts.scanLocal) {
@@ -2280,19 +2333,27 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         : 0
       plans = planLocalScans(rollouts({ minMtimeMs, pirtenOnly: !opts.anyModel }), opts, nowMs)
     } else {
-      const records = await loadQuality(opts)
+      const report = deps.fetchQuality ? { records: await deps.fetchQuality(opts) } : await fetchPirtenQuality(opts)
+      const records = repairAccountRecords(report.records, accountSource, opts.browserProfile, opts.authTokenFile)
+      if (opts.apply) {
+        confirmed = reconcileRepairs(state, records, accountSource, opts.accountKey)
+        if (confirmed.length) saveState(statePath, state)
+      }
       const selectedRecords = selectRepairRecords(records, {
         recordedAt: opts.recordedAt,
         includePending: opts.includePending,
       })
-      if (selectedRecords.length || opts.session) {
+      if (selectedRecords.length) {
         const recordedTimes = selectedRecords
           .map((r) => Date.parse(r.recorded_at || ""))
           .filter((ms) => Number.isFinite(ms) && ms > 0)
         const minMtimeMs = recordedTimes.length && !opts.session
           ? Math.max(0, Math.min(...recordedTimes) - opts.matchToleranceMs - 60_000)
           : 0
-        plans = planRepairs(records, rollouts({ minMtimeMs, pirtenOnly: !opts.session }), opts)
+        // Without a remote ID the requested session must compete with all other candidates.
+        const sessionId = selectedRecords.every(record => record.session_id) ? opts.session : ""
+        const candidates = rollouts({ minMtimeMs, pirtenOnly: true, sessionId })
+        plans = matchSelectedRecords(selectedRecords, candidates, { ...opts, accountProfiles, ownerKey }, records)
       } else {
         plans = []
       }
@@ -2300,9 +2361,14 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     const results = []
     const jobs = []
     const queuedSessions = new Set()
-    const blockedSessions = new Set(Object.values(state.records)
-      .filter(record => isSafetyPolicyBlock(record.detail))
-      .map(record => record.session_id))
+    const priorBySession = new Map()
+    const blockedSessions = new Set()
+    for (const entry of Object.values(state.records)) {
+      if (!entry.session_id) continue
+      const id = sessionIdentity(entry.client, entry.session_id)
+      if (isSafetyPolicyBlock(entry.detail)) blockedSessions.add(id)
+      if (!priorBySession.has(id) || entry.outcome !== "failed") priorBySession.set(id, entry)
+    }
 
     const auditFields = (plan) => {
       if (!plan.summary) return {}
@@ -2324,45 +2390,36 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       }
     }
 
-    const reserveSession = (plan) => {
-      const identity = `${plan.summary?.client || "codex"}\0${plan.summary?.sessionId || plan.summary?.file || ""}`
-      if (queuedSessions.has(identity)) return false
-      queuedSessions.add(identity)
-      return true
-    }
-
     for (const plan of plans) {
       const resultIndex = results.length
       results.push(null)
       const key = qualityRecordKey(plan.record)
-      const prior = state.records[key]
-      if (plan.summary?.sessionId && blockedSessions.has(plan.summary.sessionId)) {
+      const identity = plan.summary && sessionIdentity(plan.summary.client, plan.summary.sessionId)
+      if (blockedSessions.has(identity)) {
         results[resultIndex] = { key, status: "skipped", reason: "session_blocked_by_cyber_policy", sessionId: plan.summary.sessionId, ...auditFields(plan) }
         continue
       }
-      if (prior && prior.outcome !== "failed") {
-        if (prior.outcome === "running" && opts.retryFailed) {
-          const since = Date.parse(prior.updated_at || "")
-          const alreadyAdded = Number.isFinite(since) && (plan.summary?.events || [])
-            .some((event) => event.role === "user" && event.time > since)
-          if (alreadyAdded) {
-            if (opts.apply) {
-              state.records[key] = appendRepairEvent(plan.record, prior.session_id || plan.summary?.sessionId || "", "partial", "stale running state already has a new user turn; inspect before retry")
-              saveState(statePath, state)
-            }
-            results[resultIndex] = { key, status: "partial", reason: "stale running state already has a new user turn", sessionId: prior.session_id || plan.summary?.sessionId || "", ...auditFields(plan) }
-            continue
+      const prior = priorBySession.get(identity) || state.records[key]
+      if (prior?.outcome === "running" && opts.retryFailed && plan.summary) {
+        const since = Date.parse(prior.updated_at)
+        const written = plan.summary.events.some(event => event.role === "user" && event.time >= since)
+        if (written) {
+          const reason = "interrupted repair already has a new user turn; inspect before retry"
+          if (opts.apply) {
+            prior.outcome = "partial"
+            prior.detail = reason
+            saveState(statePath, state)
           }
-        } else {
-          results[resultIndex] = { key, status: "skipped", reason: `state=${prior.outcome}`, sessionId: prior.session_id || "", ...auditFields(plan) }
+          results[resultIndex] = { key, status: "partial", reason, sessionId: prior.session_id, ...auditFields(plan) }
           continue
         }
       }
-      if (prior?.outcome === "failed" && !opts.retryFailed) {
-        results[resultIndex] = { key, status: "skipped", reason: "state=failed (pass --retry-failed to retry)", sessionId: prior.session_id || "", ...auditFields(plan) }
+      if (prior && !(opts.retryFailed && prior.outcome === "failed")) {
+        const reason = prior.outcome === "failed" ? "state=failed (pass --retry-failed to retry)" : `state=${prior.outcome}`
+        results[resultIndex] = { key, status: "skipped", reason, sessionId: prior.session_id, ...auditFields(plan) }
         continue
       }
-      if (!opts.session && plan.status !== "matched") {
+      if (plan.status !== "matched") {
         const reason = plan.status === "already_remediated"
           ? "already has a completed user follow-up after recorded_at"
           : plan.status === "ambiguous"
@@ -2377,7 +2434,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         }
         continue
       }
-      if (!opts.session && plan.summary?.metaSessionId && plan.summary.metaSessionId !== plan.summary.sessionId) {
+      if (plan.summary?.metaSessionId && plan.summary.metaSessionId !== plan.summary.sessionId) {
         results[resultIndex] = {
           key,
           status: "ambiguous",
@@ -2387,210 +2444,161 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         }
         continue
       }
-      if (opts.accountKey || opts.allAccounts) {
-        const expectedKey = opts.accountKey || accountKeyForRecord(plan.record, accountProfiles)
-        if (!expectedKey) {
-          results[resultIndex] = {
-            key,
-            status: "skipped",
-            reason: "cannot map quality record to an account key",
-            sessionId: plan.summary?.sessionId || "",
-            ...auditFields(plan),
-          }
-          continue
-        }
-        const expectedPaused = isAccountKeyPaused(expectedKey, opts.pausedKeys)
-        if (expectedPaused) {
-          results[resultIndex] = {
-            key,
-            status: "skipped",
-            reason: `account ${expectedKey} is paused in pausedKeys (${expectedPaused})`,
-            sessionId: plan.summary?.sessionId || "",
-            ...auditFields(plan),
-          }
-          continue
-        }
-        const owner = plan.summary?.sessionId ? resolveOwner(plan.summary.sessionId) : null
-        if (!owner?.key) {
-          results[resultIndex] = {
-            key,
-            status: "skipped",
-            reason: `session account owner unknown (record account ${expectedKey})`,
-            sessionId: plan.summary?.sessionId || "",
-            ...auditFields(plan),
-          }
-          continue
-        }
-        const ownerPaused = isAccountKeyPaused(owner.key, opts.pausedKeys)
-        if (ownerPaused) {
-          results[resultIndex] = {
-            key,
-            status: "skipped",
-            reason: `account ${owner.key} is paused in pausedKeys (${ownerPaused})`,
-            sessionId: plan.summary?.sessionId || "",
-            ...auditFields(plan),
-          }
-          continue
-        }
-        if (String(owner.key).toLowerCase() !== String(expectedKey).toLowerCase()) {
-          results[resultIndex] = {
-            key,
-            status: "skipped",
-            reason: `session owner ${owner.key} does not match record account ${expectedKey}`,
-            sessionId: plan.summary?.sessionId || "",
-            ...auditFields(plan),
-          }
-          continue
-        }
-        plan.accountKey = owner.key
-        if (opts.allAccounts && opts.sessionsDir) {
-          const resumeHome = repairHomeForAccount(opts.sessionsDir, owner.key)
-          if (resumeHome && resumeHome !== opts.sessionsDir) plan.codexHome = resumeHome
-        }
-      } else if (opts.pausedKeys?.length) {
-        const ownerKey = sessionBoundKey
-          || (plan.summary?.sessionId ? resolveOwner(plan.summary.sessionId)?.key : "")
-        const pausedMatch = ownerKey ? isAccountKeyPaused(ownerKey, opts.pausedKeys) : null
-        if (pausedMatch) {
-          results[resultIndex] = {
-            key,
-            status: "skipped",
-            reason: `account ${ownerKey} is paused in pausedKeys (${pausedMatch})`,
-            sessionId: plan.summary?.sessionId || "",
-            ...auditFields(plan),
-          }
-          continue
-        }
+      const local = opts.scanLocal || opts.direct
+      const source = plan.record.account_source || opts.browserProfile
+      const expected = opts.accountKey || accountKeyForRecord({ account_source: source }, accountProfiles)
+      const owner = sessionBoundKey || ((opts.allAccounts || expected || opts.pausedKeys.length || opts.apply)
+        ? ownerKey(plan.summary.sessionId) : "")
+      const paused = isAccountKeyPaused(expected || owner, opts.pausedKeys)
+      let reason = ""
+      if (paused) reason = `account ${expected || owner} is paused in pausedKeys (${paused})`
+      else if (opts.browserProfile && source && normalizeProfileName(source) !== normalizeProfileName(opts.browserProfile)) {
+        reason = "quality record account does not match requested profile"
+      } else if (opts.browserProfile && !expected) reason = "cannot map browser profile to an account key"
+      else if (opts.allAccounts && !local && !expected) reason = "cannot map quality record to an account key"
+      else if ((opts.allAccounts || expected) && !owner) reason = "session account owner unknown"
+      else if (expected && owner !== expected.toLowerCase()) reason = `session owner ${owner} does not match record account ${expected}`
+      if (reason) {
+        results[resultIndex] = { key, status: "skipped", reason, sessionId: plan.summary.sessionId, ...auditFields(plan) }
+        continue
       }
+      plan.accountKey = owner
+      plan.accountSource = accountProfiles?.[owner] || owners.get(plan.summary.sessionId)?.profile || accountSource
+      if (owner && opts.sessionsDir) plan.codexHome = repairHomeForAccount(opts.sessionsDir, owner)
       const block = preflight(plan, opts)
       if (block) {
         results[resultIndex] = { key, status: plan.status === "matched" ? "skipped" : plan.status, reason: block, sessionId: plan.summary?.sessionId || "", ...auditFields(plan) }
         continue
       }
+      if (queuedSessions.has(identity) || jobs.length >= opts.limit) {
+        const reason = queuedSessions.has(identity) ? "session already scheduled in this run" : `limit=${opts.limit}`
+        results[resultIndex] = { key, status: "deferred", reason, sessionId: plan.summary.sessionId, ...auditFields(plan) }
+        continue
+      }
+      queuedSessions.add(identity)
       if (!opts.apply) {
-        if (!reserveSession(plan)) {
-          results[resultIndex] = { key, status: "deferred", reason: "session already scheduled in this run", sessionId: plan.summary.sessionId, ...auditFields(plan) }
-          continue
-        }
         results[resultIndex] = { key, status: "would_apply", sessionId: plan.summary.sessionId, ...auditFields(plan) }
         continue
       }
-      if (jobs.length >= opts.limit) {
-        results[resultIndex] = { key, status: "deferred", reason: `limit=${opts.limit}`, sessionId: plan.summary.sessionId, ...auditFields(plan) }
-        continue
-      }
-      if (!reserveSession(plan)) {
-        results[resultIndex] = { key, status: "deferred", reason: "session already scheduled in this run", sessionId: plan.summary.sessionId, ...auditFields(plan) }
-        continue
-      }
-      const source = plan.accountKey || sessionBoundKey || normalizeProfileName(plan.record.account_source || opts.browserProfile)
-      const account = source || (opts.authTokenFile ? createHash("sha256").update(resolve(opts.authTokenFile)).digest("hex") : "default")
-      jobs.push({ plan, key, resultIndex, account, audit: auditFields(plan) })
+      let account = owner || normalizeProfileName(source)
+      if (!account && opts.authTokenFile) account = createHash("sha256").update(resolve(opts.authTokenFile)).digest("hex")
+      jobs.push({ plan, key, resultIndex, audit: auditFields(plan), account })
     }
 
-    const runRepairJob = async (job) => {
-      const { plan, key, resultIndex, audit, account } = job
+    const pausedAccounts = new Set()
+    const runRepairJob = async ({ plan, key, resultIndex, audit, account }) => {
       const sessionId = plan.summary.sessionId
-      const deferIfSuspended = () => {
+      const report = (status, reason) => {
+        results[resultIndex] = { key, status, sessionId, ...audit, reason }
+      }
+      const deferIfPaused = () => {
         const retryAt = state.suspensions?.[account]
-        if (!(Date.parse(retryAt) > now())) return false
-        results[resultIndex] = { key, status: "deferred", reason: "account_suspension", retryAt, sessionId, ...audit }
+        if (Date.parse(retryAt) > now()) {
+          audit.accountGate = "account_suspension"
+          audit.retryAt = retryAt
+          report("deferred", "account_suspension")
+          return true
+        }
+        if (!pausedAccounts.has(account)) return false
+        report("deferred", "account paused for this run after rate limit or suspension")
         return true
       }
-      if (deferIfSuspended()) return
-      const suspendAccount = retryAt => {
+      if (deferIfPaused()) return
+      const suspend = retryAt => {
         state.suspensions ||= {}
         if (retryAt > (state.suspensions[account] || "")) state.suspensions[account] = retryAt
+        audit.retryAt = state.suspensions[account]
+        audit.accountGate = "account_suspension"
+        pausedAccounts.add(account)
       }
-      const recordSuspension = message => {
-        if (!isAccountSuspensionMessage(message)) return
-        const receivedAt = now()
-        suspendAccount(parseSuspensionRetryAt(message, receivedAt) || new Date(receivedAt + 60_000).toISOString())
-      }
+      let outcome = "failed"
+      let detail = ""
+      let after
       try {
         const unarchiveError = await unarchive(plan, opts)
         if (unarchiveError) throw new Error(`unarchive failed: ${unarchiveError}`)
-        if (deferIfSuspended()) return
-        state.records[key] = appendRepairEvent(plan.record, sessionId, "running")
-        saveState(statePath, state)
-        const runResult = (await resume(plan, opts, deps, createSuspensionListener(suspendAccount, now))) || {}
-        const commandStdout = runResult.result?.stdout || ""
-        const commandStderr = runResult.result?.stderr || ""
-        const code = runResult.result?.status
-        const output = [commandStderr, commandStdout].join("\n")
-        if (code !== 0) recordSuspension(output)
-        const verified = await verifyTurn(plan.summary, plan, opts)
-        const addedUser = verified === true || verified?.added === true
-        const timeout = runResult.result?.error?.code === "ETIMEDOUT" || runResult.result?.signal === "SIGTERM"
-        const errorDetail = code !== 0 && isSafetyPolicyBlock(output) ? "session_blocked_by_cyber_policy" : timeout
-          ? `timeout after ${opts.timeoutMs}ms`
-          : runResult.result?.error
-            ? String(runResult.result.error.message || runResult.result.error)
-            : code !== 0
-              ? (commandStderr || commandStdout || `exit ${code}`).trim()
-              : ""
-        if (addedUser && code === 0 && !errorDetail) {
-          state.records[key] = appendRepairEvent(plan.record, plan.summary.sessionId, "applied", `elapsed=${runResult.elapsedMs}ms`)
-          saveState(statePath, state)
-          results[resultIndex] = { key, status: "applied", sessionId, ...audit }
-        } else if (addedUser) {
-          const detail = `user turn written; inspect before retry${errorDetail ? `: ${errorDetail}` : ""}`.slice(0, 240)
-          state.records[key] = appendRepairEvent(plan.record, plan.summary.sessionId, "partial", detail)
-          saveState(statePath, state)
-          results[resultIndex] = { key, status: "partial", reason: detail, sessionId, ...audit }
-        } else if (errorDetail) {
-          const detail = errorDetail.slice(0, 240)
-          state.records[key] = appendRepairEvent(plan.record, plan.summary.sessionId, "failed", detail)
-          saveState(statePath, state)
-          results[resultIndex] = { key, status: "failed", reason: detail, sessionId, ...audit }
-        } else {
-          state.records[key] = appendRepairEvent(plan.record, plan.summary.sessionId, "failed", "rollout has no new user turn")
-          saveState(statePath, state)
-          results[resultIndex] = { key, status: "failed", reason: "rollout has no new user turn", sessionId, ...audit }
+        if (deferIfPaused()) return
+        const before = currentRollout(plan, opts, scan)
+        if (!before || before.sessionId !== sessionId || before.lastActivityAt !== plan.summary.lastActivityAt
+            || before.taskOpen !== plan.summary.taskOpen || before.lastModel !== plan.summary.lastModel
+            || !isDeepStrictEqual(before.taskCompletes, plan.summary.taskCompletes)
+            || eventsDigest(before) !== eventsDigest(plan.summary)) {
+          report("skipped", "session changed while queued")
+          return
         }
-      } catch (error) {
-        const detail = String(error?.message || error)
-        recordSuspension(detail)
-        state.records[key] = appendRepairEvent(plan.record, plan.summary.sessionId, "failed", detail)
+        plan.summary = before
+        const block = preflight(plan, opts)
+        if (block) {
+          report("skipped", block)
+          return
+        }
+        plan.prompt = buildPrompt(opts, deps.random, plan)
+        state.records[key] = repairEvent(plan, "running")
         saveState(statePath, state)
-        results[resultIndex] = { key, status: "failed", reason: detail, sessionId, ...audit }
-      } finally {
-        const retryAt = state.suspensions?.[account]
-        if (results[resultIndex] && Date.parse(retryAt) > now()) results[resultIndex].retryAt = retryAt
-      }
-    }
-
-    if (jobs.length) {
-      let nextJob = 0
-      const laneCount = Math.min(opts.concurrency, jobs.length)
-      const recoveryProbes = new Map()
-      const runLane = async () => {
-        while (nextJob < jobs.length) {
-          const job = jobs[nextJob++]
-          try {
-            const { account } = job
-            if (Date.parse(state.suspensions?.[account]) <= now()) {
-              delete state.suspensions[account]
-              const first = runRepairJob(job)
-              recoveryProbes.set(account, first)
-              await first
-            } else {
-              if (recoveryProbes.has(account)) await recoveryProbes.get(account)
-              await runRepairJob(job)
-            }
-          } catch (error) {
-            const detail = String(error?.message || error)
-            try {
-              state.records[job.key] = appendRepairEvent(job.plan.record, job.plan.summary.sessionId, "failed", detail)
-              saveState(statePath, state)
-            } catch {}
-            results[job.resultIndex] = { key: job.key, status: "failed", reason: detail, sessionId: job.plan.summary.sessionId, ...job.audit }
+        let result
+        try {
+          result = (await resume(plan, opts, createSuspensionListener(suspend, now)))?.result || {}
+        } catch (error) {
+          result = { error }
+        }
+        const timeout = result.error?.code === "ETIMEDOUT" || result.signal === "SIGTERM"
+        const message = [result.error?.message, result.stderr, result.stdout].filter(Boolean).join("\n").trim() || `exit ${result.status}`
+        const failed = timeout || result.error || result.status !== 0
+        if (failed) {
+          if (isAccountSuspensionMessage(message)) {
+            suspend(parseSuspensionRetryAt(message, now()) || audit.retryAt || new Date(now() + 60_000).toISOString())
+          } else if (!audit.accountGate && /\b429\b|too many requests|rate[_ -]?limit/i.test(message)) {
+            audit.accountGate = "account_rate_limit"
+            pausedAccounts.add(account)
           }
         }
+        outcome = "partial"
+        after = currentRollout(plan, opts, scan)
+        if (failed) {
+          detail = timeout ? `timeout after ${opts.timeoutMs}ms` : message
+          if (isSafetyPolicyBlock(message)) detail = "session_blocked_by_cyber_policy"
+          if (!timeout && after && after.events.length === before.events.length && after.lastActivityAt === before.lastActivityAt) {
+            outcome = "failed"
+          }
+        } else {
+          detail = verifyRepair(plan, after, opts)
+          if (!detail) outcome = "applied"
+        }
+      } catch (error) {
+        detail = String(error?.message || error)
       }
-      await Promise.all(Array.from({ length: laneCount }, () => runLane()))
+      const entry = repairEvent(plan, outcome, detail)
+      if (outcome === "applied") {
+        const { users, assistants } = qualityTurns(after, opts.anyModel)
+        entry.finished_at = new Date(after.taskCompletes.at(-1).time).toISOString()
+        entry.final_user_turns = users
+        entry.final_assistant_turns = assistants
+      }
+      state.records[key] = entry
+      if (Date.parse(state.suspensions?.[account]) <= now()) delete state.suspensions[account]
+      saveState(statePath, state)
+      report(outcome, entry.detail || undefined)
     }
 
+    const activeAccounts = new Set()
+    const runLane = async () => {
+      while (jobs.length) {
+        const index = jobs.findIndex(({ account }) => !activeAccounts.has(account) || (!account && !state.suspensions?.[account]))
+        if (index < 0) return
+        const [job] = jobs.splice(index, 1)
+        activeAccounts.add(job.account)
+        try {
+          await runRepairJob(job)
+        } finally {
+          activeAccounts.delete(job.account)
+        }
+      }
+    }
+    const lanes = await Promise.allSettled(Array.from({ length: Math.min(opts.concurrency, jobs.length) }, runLane))
+    const rejected = lanes.find(lane => lane.status === "rejected")
+    if (rejected) throw rejected.reason
+
+    results.push(...confirmed)
     const summary = {
       mode: opts.apply ? "apply" : "dry-run",
       source: opts.direct ? "direct" : opts.scanLocal ? (opts.anyModel ? "local-any-model" : "local-scan") : "quality-api",
@@ -2612,6 +2620,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       scanMs,
       scanStats,
       selected: plans.length,
+      confirmed: confirmed.length,
       applied: results.filter((item) => item.status === "applied").length,
       wouldApply: results.filter((item) => item.status === "would_apply").length,
       skipped: results.filter((item) => item.status === "skipped").length,
@@ -2629,7 +2638,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         summary.deferred ? ` deferred=${summary.deferred}` : "",
         summary.alreadyRemediated ? ` already_remediated=${summary.alreadyRemediated}` : "",
       ].join("")
-      const lines = [`[quality-repair] mode=${summary.mode} source=${summary.source} client=${summary.client} concurrency=${summary.concurrency} selected=${summary.selected} applied=${summary.applied} would_apply=${summary.wouldApply} skipped=${summary.skipped}${extraCounts} failed=${summary.failed} partial=${summary.partial} unmatched=${summary.unmatched} ambiguous=${summary.ambiguous}`]
+      const lines = [`[quality-repair] mode=${summary.mode} source=${summary.source} client=${summary.client} concurrency=${summary.concurrency} selected=${summary.selected} applied=${summary.applied} confirmed=${summary.confirmed} would_apply=${summary.wouldApply} skipped=${summary.skipped}${extraCounts} failed=${summary.failed} partial=${summary.partial} unmatched=${summary.unmatched} ambiguous=${summary.ambiguous}`]
       for (const item of results) {
         const meta = []
         if (item.client) meta.push(`client=${item.client}`)

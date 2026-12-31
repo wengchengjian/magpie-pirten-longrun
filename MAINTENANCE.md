@@ -9,7 +9,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.41` |
+| 当前版本 | `0.1.47` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,14 +17,14 @@
 
 ```text
 分支        fix/issue-39-account-suspension
-版本        0.1.41
+版本        0.1.47
 本批修复    #39 账号级 403 暂停在并发任务、质量修复和单仓跟踪中生效，恢复时限制并发。
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 18 个 |
-| `tests/` | 24 个文件（`node --test` 全过） |
+| `tests/` | 24 个文件 |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 61 条 |
 
@@ -58,11 +58,11 @@
 ## 三、下一步
 
 - 调整并发调度时，使用本地模拟时钟复测 #39 的跨午夜暂停、同账号多槽位和恢复首批并发。
-- 改动消息识别或轮数统计时，回归合并消息的 90 次工具交接、调用触限兜底及并行工具计数。
+- 改动消息识别或轮数统计时，回归合并消息的 90 次工具交接、调用触限兜底、跨块标签、CRLF 检查点和重复用量记录。
 - 变更分组登录或模型路由时，运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对目录、鉴权与跨分组拦截。
 - 在 Magpie 的交接模型下拉框中核对路由组刷新、选中后自动保存和重新打开后的回显。按 `UPDATING.md` 经 PR 合并到 `main`。
 - 合并到 `main` 后，从合并提交推送版本标签，由 `release.yml` 创建 GitHub Release，并执行五项发布验证。
-- 后续复查按同一会话的远程结算核对本地告警，分别统计首次五分钟达标率和超时后恢复次数。
+- 历史补轮复查以同一账号唯一匹配的远端 pass 为准，核对 confirmed 计数，partial 先人工检查会话。
 - 本机临时版切换到正式版时，核对 Magpie 加载目录和插件进程启动时间，复跑 `tests/plugin.test.mjs` 中的压缩重启、75 次工具交接、单次提问连续执行 205 次请求和并行工具触限用例。
 - `scripts/pirten-quality.mjs` 现在只读使用 `free.pirten.com` 的浏览器 `auth_token`；站点换域或登录态失效时只需重新登录浏览器，脚本不写回也不刷新令牌。
 - 在真实 Magpie + Codex 会话里验证一次 `compactionMode: "model"` 的自动压缩；质量切片产物仍为本地快照，需实际重放调用后才会新增 Pirten 质量记录。

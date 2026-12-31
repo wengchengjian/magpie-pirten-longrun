@@ -23,30 +23,6 @@ function makeFakeJwt(payload) {
   return `${header}.${body}.offline_sim_sig`
 }
 
-function makeSseCompletedResponse(id = "resp_sim_ok", text = "done") {
-  const response = {
-    id,
-    object: "response",
-    status: "completed",
-    output: [{
-      id: `msg_${id}`,
-      type: "message",
-      role: "assistant",
-      status: "completed",
-      content: [{ type: "output_text", text, annotations: [] }],
-    }],
-    usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-  }
-  const chunks = [
-    `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { ...response, output: [] } })}\n\n`,
-    `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response })}\n\n`,
-  ].join("")
-  return new Response(chunks, {
-    status: 200,
-    headers: { "content-type": "text/event-stream; charset=utf-8" },
-  })
-}
-
 /**
  * Offline Magpie multi-account gateway simulator.
  * Intercepts globalThis.fetch so zero real network traffic can ever leave this process,
@@ -243,7 +219,7 @@ test("离线模拟 2: 主会话派生的子代理、Guardian、独立 session-id
   const { keys, accountProfiles, verifyBrowserProfileAuth } = fourAccountFixture()
   const [keyA, keyB] = keys
 
-  await withOfflineSimulation({ accountProfiles, verifyBrowserProfileAuth }, async ({
+  await withOfflineSimulation({ allowSubagents: true, accountProfiles, verifyBrowserProfileAuth }, async ({
     createGateway, upstreamCountFor,
   }) => {
     const gw = await createGateway()
@@ -397,22 +373,18 @@ test("离线模拟 3: 丢头换字段（丢失 x-magpie-session 仅留 session-i
   })
 })
 
-test("离线模拟 4: 单请求内部重试中切换 key 与静默跟进等待期间切换 key 均立即中止，绝不发往新 key", async () => {
+test("离线模拟 4: 单请求内部重试中切换 key 时立即中止，绝不发往新 key", async () => {
   const { keys, accountProfiles, verifyBrowserProfileAuth } = fourAccountFixture()
   const [keyA, keyB] = keys
 
   await withOfflineSimulation({
     accountProfiles,
     verifyBrowserProfileAuth,
-    silentFollowupMode: "all",
-    silentFollowupIdleMs: 30,
-    silentFollowupMinAssistants: 1,
-    qualityGuardLog: () => {},
   }, async ({ createGateway, setUpstreamHandler, upstreamCountFor }) => {
     const gw = await createGateway()
     await gw.loadAccount(keyB)
 
-    // 4a. Mid-retry key switch (vault_invalid triggers retry -> getAuth returns Key B)
+    // Mid-retry key switch (vault_invalid triggers retry -> getAuth returns Key B)
     let activeKey = keyA
     const dynamicLoader = await gw.plugin.auth.loader(async () => ({ type: "api", key: activeKey }))
     let calls = 0
@@ -437,38 +409,6 @@ test("离线模拟 4: 单请求内部重试中切换 key 与静默跟进等待�
     assert.equal(retryBody.error.code, "invalid_request")
     assert.match(retryBody.error.message, /中止跨 key 重试/)
     assert.equal(upstreamCountFor(keyB), 0)
-
-    // 4b. Silent follow-up key switch during idle timer
-    let followupKey = keyA
-    const followupEvents = []
-    const gwFollow = await createGateway({
-      accountProfiles,
-      verifyBrowserProfileAuth,
-      silentFollowupMode: "all",
-      silentFollowupIdleMs: 25,
-      silentFollowupMinAssistants: 1,
-      qualityGuardLog: (ev) => followupEvents.push(ev),
-    })
-    const followLoader = await gwFollow.plugin.auth.loader(async () => ({ type: "api", key: followupKey }))
-    setUpstreamHandler(async () => makeSseCompletedResponse("resp_follow_1", "short reply"))
-
-    const followRes = await followLoader.fetch(RESPONSES_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-magpie-session": "silent-followup-switch" },
-      body: JSON.stringify({
-        ...BASE_CODING_BODY,
-        stream: true,
-        input: [{ role: "user", content: "do quick check" }],
-      }),
-    })
-    assert.equal(followRes.status, 200)
-    // Consume SSE stream to arm the idle timer
-    await followRes.text()
-    // Switch active key before the 25ms idle timer fires
-    followupKey = keyB
-    await new Promise((r) => setTimeout(r, 90))
-    assert.equal(upstreamCountFor(keyB), 0)
-    assert.ok(followupEvents.some((ev) => ev.error === "account_changed" || ev.action === "failed"))
   })
 })
 
@@ -587,7 +527,7 @@ test("离线模拟 6: Profile 严格映射门禁（漏配/未登录/过期/不�
 test("离线模拟 7: 4 账号完整 1 对 1 并发多任务隔离演练（各跑主会话+子代理，互相串 key 100% 拦截）", async () => {
   const { keys, accountProfiles, verifyBrowserProfileAuth } = fourAccountFixture()
 
-  await withOfflineSimulation({ accountProfiles, verifyBrowserProfileAuth }, async ({
+  await withOfflineSimulation({ allowSubagents: true, accountProfiles, verifyBrowserProfileAuth }, async ({
     createGateway, upstreamLog, upstreamCountFor,
   }) => {
     const gw = await createGateway()

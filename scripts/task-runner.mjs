@@ -4466,6 +4466,14 @@ async function runTasksUnlocked({
     }
     const allowSubmit = Boolean(submitPr && prsSubmitted < Math.max(0, Number(maxPrs ?? DEFAULT_MAX_PRS_PER_RUN)))
     const capReached = Boolean(submitPr && !allowSubmit)
+    if (record) {
+      record.livePhase = allowSubmit ? "submit_pr" : "write_patch_bundle"
+      record.livePhaseUpdatedAt = new Date().toISOString()
+      if (state?.tasks && task?.id) {
+        state.tasks[task.id] = record
+        persist({ immediate: true })
+      }
+    }
     try {
       const prRes = await prSubmitter({
         task,
@@ -4927,8 +4935,16 @@ async function runTasksUnlocked({
         if (result.status !== 0) throw new Error(`verifyCmd ${stage} failed (exit=${result.status}): ${detail}`)
       }
 
+      const setLivePhase = (phase) => {
+        if (!phase) return
+        record.livePhase = phase
+        record.livePhaseUpdatedAt = new Date().toISOString()
+        state.tasks[task.id] = record
+        persist({ immediate: true })
+      }
       if (task.requireDiff) await checkEngineeringRevisionAsync(task, gitBin)
       if (task.requireDiff && !resume) {
+        setLivePhase("baseline")
         if (!verifiedClean && !(await isRepoCleanAsync(task.cwd, gitBin))) throw new Error("engineering task requires a clean git working tree")
         if (/^go test\b/.test(task.verifyCmd)) {
           record.baselineExitCode = 0
@@ -4941,6 +4957,7 @@ async function runTasksUnlocked({
         persist()
       }
       if (!resume || resumeFirst) {
+        setLivePhase(task.issue ? "turn1_repro" : "turn1")
         const { prompt, model, effort, sandbox } = task
         const firstInvoke = resumeFirst
           ? resumeInvoke({ id: sessionId, prompt, model, effort })
@@ -4982,6 +4999,7 @@ async function runTasksUnlocked({
         if (!sessionId) {
           throw new Error("turn1 succeeded but no Codex session id was parsed for followUpPrompt")
         }
+        setLivePhase(task.issue ? "regression_check" : "followup_prepare")
         let prompt = task.followUpPrompt
         if (task.requireDiff && record.regressionDigest && record.regressionExitCode === 1) {
           const { tests } = await engineeringChangesAsync(task.cwd, gitBin)
@@ -5003,6 +5021,7 @@ async function runTasksUnlocked({
           persist()
           prompt += REGRESSION_OUTPUT + failure
         }
+        setLivePhase(task.issue ? "turn2_fix" : "followUp")
         const followInvoke = resumeInvoke({
           id: sessionId,
           prompt,
@@ -5151,6 +5170,7 @@ async function runTasksUnlocked({
                 effort: task.effort,
               })
               const corrTimeoutMs = stageTimeout()
+              setLivePhase(`self_correction_${selfCorrectionCount}`)
               onLog(`[task-runner] ${task.id} self-correction ${selfCorrectionCount}/${taskMaxSelfCorrections} after verify failure`)
               const corrRes = await runCodexWithBackoff(corrInvoke.args, {
                 cwd: task.cwd,
@@ -5198,6 +5218,7 @@ async function runTasksUnlocked({
                 effort: task.effort,
               })
               const corrTimeoutMs = stageTimeout()
+              setLivePhase(`self_correction_${selfCorrectionCount}`)
               onLog(`[task-runner] ${task.id} self-correction ${selfCorrectionCount}/${taskMaxSelfCorrections} after verify failure`)
               const corrRes = await runCodexWithBackoff(corrInvoke.args, {
                 cwd: task.cwd,

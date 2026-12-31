@@ -8,6 +8,7 @@ import {
   buildPrFeedbackTasks,
   collectOpenPrSignals,
   createGithubClient,
+  DEFAULT_MAX_ISSUE_RESUME_ATTEMPTS,
   filterAndScoreIssue,
   hasOpenCrossReferencedPr,
   inspectTrackedPrs,
@@ -16,6 +17,7 @@ import {
   parseRepoFullName,
   promoteReadyPrs,
   readRepoContributionGuide,
+  saveIssueLedger,
   summarizeIssueComments,
   updateIssueLedger,
 } from "./issue-farming.mjs"
@@ -31,6 +33,20 @@ export const DEFAULT_TRACKER_CONCURRENCY = 2
 export const DEFAULT_TRACKER_MAX_ACTIVE_PRS = 3
 export const DEFAULT_TRACKER_INTERVAL_MS = 5 * 60 * 1000
 export const DEFAULT_TRACKER_MAX_PAGES = 5
+export const DEFAULT_TRACKER_WATCH_INTERVAL_MS = 5_000
+export const DEFAULT_TRACKER_STALL_WARN_MS = 10 * 60 * 1000
+export const TRACKER_SUMMARY_FILE = "SUMMARY.md"
+export const TRACKER_SETTLED_STATUSES = new Set([
+  "planned",
+  "dispatched",
+  "timeout_resumable",
+  "at_pr_cap",
+  "idle",
+  "stopped_gracefully",
+  "execution_failed",
+  "denied",
+  "license_blocked",
+])
 
 const MONOREPO_SCAN_CONTAINERS = Object.freeze([
   "packages",
@@ -826,10 +842,631 @@ export function saveTrackerState(campaignDir, state) {
   writeJsonAtomic(join(resolve(campaignDir), "tracker-state.json"), state)
 }
 
+function formatDurationShort(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  if (m < 60) return rem > 0 ? `${m}m${rem}s` : `${m}m`
+  const h = Math.floor(m / 60)
+  const remM = m % 60
+  return remM > 0 ? `${h}h${remM}m` : `${h}h`
+}
+
+function inferLivePhaseFromTaskRecord(record, fallbackPhase = "starting") {
+  if (!record || typeof record !== "object") return fallbackPhase
+  if (record.status === "done") return "done"
+  if (record.status === "failed") return "failed"
+  if (record.livePhase) return String(record.livePhase)
+  if (record.stage === "followup_done") return "verify"
+  if (record.stage === "turn1_done") return "turn2_fix"
+  if (record.sessionId) return "turn1_repro"
+  return fallbackPhase
+}
+
+function filterLedgerEntriesForRepo(ledger, fullName) {
+  const prefix = fullName ? `${String(fullName).toLowerCase()}#` : ""
+  const entries = []
+  for (const [key, entry] of Object.entries(ledger?.issues || {})) {
+    if (!entry || typeof entry !== "object") continue
+    if (prefix && !key.toLowerCase().startsWith(prefix)) continue
+    const num = Number(entry.issueNumber ?? key.split("#")[1])
+    if (!Number.isSafeInteger(num) || num <= 0) continue
+    entries.push({ key, number: num, ...entry })
+  }
+  entries.sort((a, b) => b.number - a.number)
+  return entries
+}
+
+export function buildTrackerStatusSnapshot(campaignDir, {
+  nowMs = Date.now(),
+  stallWarnMs = DEFAULT_TRACKER_STALL_WARN_MS,
+  issueLedgerFile = "",
+} = {}) {
+  const absCampaign = resolve(String(campaignDir || ""))
+  const state = loadTrackerState(absCampaign)
+  const profile = loadRepoProfile(join(absCampaign, "repo-profile.json"))
+  const queue = readJsonIfExists(join(absCampaign, "issue-queue.json"))
+  const ledgerFile = issueLedgerFile ? resolve(issueLedgerFile) : join(absCampaign, "issue-ledger.json")
+  const ledger = existsSync(ledgerFile) ? loadIssueLedger(ledgerFile) : { version: 1, issues: {} }
+
+  const fullName = state?.fullName || profile?.fullName || queue?.fullName || ""
+  const entries = filterLedgerEntriesForRepo(ledger, fullName)
+
+  const openPrs = []
+  const mergedPrs = []
+  const closedPrs = []
+  const localPatches = []
+  const timeoutResumable = []
+  const triaged = []
+  const failed = []
+  const skippedManual = []
+
+  for (const item of entries) {
+    const status = String(item.status || "")
+    const prState = String(item.prState || "").toLowerCase()
+    if (item.prUrl || status === "pr_created" || status === "submitted" || status === "merged" || status === "closed") {
+      const prInfo = {
+        number: item.number,
+        title: item.issueTitle || item.title || "",
+        prNumber: item.prNumber || null,
+        prUrl: item.prUrl || null,
+        branch: item.branch || null,
+        draft: Boolean(item.draft),
+        prState: prState || (status === "merged" ? "merged" : status === "closed" ? "closed" : "open"),
+        ciState: item.ciState || item.checksStatus || "unknown",
+        reviewState: item.reviewState || null,
+        updatedAt: item.updatedAt || null,
+      }
+      if (prInfo.prState === "merged" || status === "merged") mergedPrs.push(prInfo)
+      else if (prInfo.prState === "closed" || status === "closed") closedPrs.push(prInfo)
+      else openPrs.push(prInfo)
+      continue
+    }
+    if (status === "local_patch_bundle" || item.patchFile || item.draftFile) {
+      localPatches.push({
+        number: item.number,
+        title: item.issueTitle || item.title || "",
+        branch: item.branch || null,
+        patchFile: item.patchFile || null,
+        draftFile: item.draftFile || null,
+        reason: item.reason || null,
+        updatedAt: item.updatedAt || null,
+      })
+      continue
+    }
+    if (status === "timeout_resumable") {
+      timeoutResumable.push({
+        number: item.number,
+        title: item.issueTitle || item.title || "",
+        resumeAttempts: Number(item.resumeAttempts || 0),
+        maxResumeAttempts: Number(item.maxResumeAttempts || DEFAULT_MAX_ISSUE_RESUME_ATTEMPTS),
+        stage: item.stage || null,
+        reason: item.reason || item.lastError || null,
+        updatedAt: item.updatedAt || null,
+      })
+      continue
+    }
+    if (status === "already_fixed" || status === "not_reproducible" || status === "needs_info") {
+      triaged.push({
+        number: item.number,
+        title: item.issueTitle || item.title || "",
+        status,
+        detail: item.triageDetail || item.reason || "",
+        updatedAt: item.updatedAt || null,
+      })
+      continue
+    }
+    if (status === "skipped_manual") {
+      skippedManual.push({
+        number: item.number,
+        title: item.issueTitle || item.title || "",
+        reason: item.reason || "manual skip",
+        updatedAt: item.updatedAt || null,
+      })
+      continue
+    }
+    if (status === "fix_failed" || status === "repro_failed" || status === "timeout_exhausted") {
+      failed.push({
+        number: item.number,
+        title: item.issueTitle || item.title || "",
+        status,
+        reason: item.reason || item.lastError || "",
+        updatedAt: item.updatedAt || null,
+      })
+    }
+  }
+
+  // Enrich active issues from live task-runner state.json files
+  const rawActive = Array.isArray(state?.activeIssues) ? state.activeIssues : []
+  const activeIssues = rawActive.map((item) => {
+    const taskState = item.statePath ? readJsonIfExists(item.statePath) : null
+    const rec = taskState?.tasks?.[item.taskId] || null
+    const phase = inferLivePhaseFromTaskRecord(rec, item.phase || "starting")
+    const startedMs = Date.parse(item.startedAt || "")
+    const phaseUpdatedMs = Date.parse(rec?.livePhaseUpdatedAt || item.updatedAt || item.startedAt || "")
+    const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, Math.round((nowMs - startedMs) / 1000)) : 0
+    const idleMs = Number.isFinite(phaseUpdatedMs) ? Math.max(0, nowMs - phaseUpdatedMs) : 0
+    return {
+      number: item.number,
+      title: item.title || "",
+      taskId: item.taskId || "",
+      workspace: item.workspace || ".",
+      cwd: item.cwd || "",
+      phase,
+      sessionId: rec?.sessionId || item.sessionId || null,
+      resuming: Boolean(item.resuming),
+      resumeAttempts: Number(item.resumeAttempts || 0),
+      startedAt: item.startedAt || null,
+      phaseUpdatedAt: rec?.livePhaseUpdatedAt || item.updatedAt || null,
+      elapsedSec,
+      stalled: Boolean(phase !== "done" && phase !== "failed" && stallWarnMs > 0 && idleMs >= stallWarnMs),
+    }
+  })
+
+  const status = state?.status || (profile || queue ? "planned" : "missing")
+  const deliveryMode = state?.deliveryMode || profile?.deliveryMode || "pr"
+  const deliveryDowngradeReason = state?.deliveryDowngradeReason || profile?.deliveryDowngradeReason || null
+  const maxActivePrsPerRepo = Number(state?.maxActivePrsPerRepo || DEFAULT_TRACKER_MAX_ACTIVE_PRS)
+  const openPrCount = Math.max(Number(state?.openPrCount || 0), openPrs.length)
+  const queueCandidates = Array.isArray(queue?.candidates) ? queue.candidates : []
+  const queueTop = queueCandidates.slice(0, 10).map((c) => ({
+    number: c.number,
+    title: c.title,
+    score: c.score,
+    workspace: c.workspace?.relPath || ".",
+    verifyCmd: c.workspace?.verifyCmd || null,
+    resuming: Boolean(c.resuming),
+    labels: c.labels || [],
+  }))
+
+  let nextAction = ""
+  const repoArg = fullName || "<owner/repo>"
+  if (status === "missing") {
+    nextAction = `node scripts/quality-orchestrator.mjs track ${repoArg} --plan --json --compact`
+  } else if (status === "license_blocked") {
+    nextAction = `node scripts/quality-orchestrator.mjs track ${repoArg} --plan --allow-copyleft --json --compact`
+  } else if (status === "denied") {
+    nextAction = `node scripts/quality-orchestrator.mjs denylist list`
+  } else if (activeIssues.length > 0 || status === "running" || status === "syncing" || status === "triaging") {
+    nextAction = `node scripts/quality-orchestrator.mjs track watch ${repoArg} --until-done --compact`
+  } else if (timeoutResumable.length > 0) {
+    nextAction = `node scripts/quality-orchestrator.mjs track ${repoArg} --once`
+  } else if (status === "planned" && queueCandidates.length > 0) {
+    nextAction = `node scripts/quality-orchestrator.mjs track ${repoArg} --once`
+  } else if (openPrs.length > 0 && status === "at_pr_cap") {
+    nextAction = `node scripts/quality-orchestrator.mjs track status ${repoArg}`
+  } else if (status === "idle") {
+    nextAction = `node scripts/quality-orchestrator.mjs track queue ${repoArg}`
+  } else {
+    nextAction = `node scripts/quality-orchestrator.mjs track ${repoArg} --once`
+  }
+
+  return {
+    version: TRACKER_STATE_VERSION,
+    exists: Boolean(state || profile || queue || entries.length),
+    fullName,
+    campaignDir: absCampaign,
+    summaryFile: join(absCampaign, TRACKER_SUMMARY_FILE),
+    status,
+    phase: state?.phase || null,
+    reason: state?.reason || null,
+    deliveryMode,
+    deliveryDowngradeReason,
+    pid: state?.pid || null,
+    cycleCount: Number(state?.cycleCount || 0),
+    openPrCount,
+    maxActivePrsPerRepo,
+    prCapacity: Number.isFinite(Number(state?.prCapacity)) ? Number(state.prCapacity) : Math.max(0, maxActivePrsPerRepo - openPrCount),
+    workspaces: Array.isArray(profile?.workspaces) ? profile.workspaces : [],
+    runnableWorkspaceCount: Number(profile?.runnableWorkspaceCount || 0),
+    activeIssues,
+    stalledCount: activeIssues.filter((a) => a.stalled).length,
+    openPrs,
+    mergedPrs,
+    closedPrs,
+    localPatches,
+    timeoutResumable,
+    triaged,
+    failed,
+    skippedManual,
+    queueScanned: Number(queue?.totalScanned ?? state?.queueScanned ?? 0),
+    queueEligible: queueCandidates.length,
+    skippedSummary: queue?.skippedSummary || {},
+    queueTop,
+    nextSyncAt: state?.nextSyncAt || null,
+    updatedAt: state?.updatedAt || queue?.syncedAt || profile?.builtAt || null,
+    nextAction,
+  }
+}
+
+export function compactTrackerSnapshot(snapshot) {
+  if (!snapshot || !snapshot.exists) {
+    return { status: "missing", fullName: snapshot?.fullName || null, nextAction: snapshot?.nextAction || null }
+  }
+  return {
+    repo: snapshot.fullName,
+    status: snapshot.status,
+    phase: snapshot.phase || undefined,
+    delivery: snapshot.deliveryMode,
+    downgrade: snapshot.deliveryDowngradeReason || undefined,
+    active: (snapshot.activeIssues || []).map((a) => ({
+      issue: a.number,
+      phase: a.phase,
+      elapsed: formatDurationShort(a.elapsedSec),
+      stalled: a.stalled || undefined,
+    })),
+    prs: `${snapshot.openPrCount}/${snapshot.maxActivePrsPerRepo}`,
+    merged: snapshot.mergedPrs?.length || 0,
+    patches: snapshot.localPatches?.length || 0,
+    resumable: (snapshot.timeoutResumable || []).map((t) => `#${t.number}(${t.resumeAttempts}/${t.maxResumeAttempts})`),
+    triaged: snapshot.triaged?.length || 0,
+    failed: snapshot.failed?.length || 0,
+    queue: snapshot.queueEligible,
+    nextAction: snapshot.nextAction,
+  }
+}
+
+function watchDigestForTracker(snapshot) {
+  if (!snapshot || !snapshot.exists) return "missing"
+  return JSON.stringify({
+    repo: snapshot.fullName,
+    status: snapshot.status,
+    phase: snapshot.phase || null,
+    delivery: snapshot.deliveryMode,
+    active: (snapshot.activeIssues || []).map((a) => `${a.number}:${a.phase}:${a.stalled ? "stall" : "ok"}`),
+    openPrs: snapshot.openPrCount,
+    merged: snapshot.mergedPrs?.length || 0,
+    patches: snapshot.localPatches?.length || 0,
+    resumable: (snapshot.timeoutResumable || []).map((t) => `${t.number}:${t.resumeAttempts}`),
+    triaged: snapshot.triaged?.length || 0,
+    failed: snapshot.failed?.length || 0,
+    queue: snapshot.queueEligible,
+  })
+}
+
+export function formatTrackerStatusLine(snapshot) {
+  if (!snapshot || !snapshot.exists) {
+    return `[issue-tracker] no state found at ${snapshot?.campaignDir || ""}`
+  }
+  const activePart = snapshot.activeIssues?.length
+    ? ` active=[${snapshot.activeIssues.map((a) => `#${a.number}:${a.phase}(${formatDurationShort(a.elapsedSec)})${a.stalled ? "!STALL" : ""}`).join(", ")}]`
+    : ""
+  const resumablePart = snapshot.timeoutResumable?.length
+    ? ` resumable=[${snapshot.timeoutResumable.map((t) => `#${t.number}(${t.resumeAttempts}/${t.maxResumeAttempts})`).join(",")}]`
+    : ""
+  const patchPart = snapshot.localPatches?.length ? ` patches=${snapshot.localPatches.length}` : ""
+  const triagedPart = snapshot.triaged?.length ? ` triaged=${snapshot.triaged.length}` : ""
+  const failedPart = snapshot.failed?.length ? ` failed=${snapshot.failed.length}` : ""
+  const reasonPart = snapshot.reason ? ` reason="${snapshot.reason}"` : ""
+  return (
+    `[issue-tracker] ${snapshot.fullName || "repo"} status=${snapshot.status}` +
+    `${snapshot.phase && snapshot.status !== snapshot.phase ? `(${snapshot.phase})` : ""}` +
+    ` delivery=${snapshot.deliveryMode}${activePart}` +
+    ` prs=${snapshot.openPrCount}/${snapshot.maxActivePrsPerRepo}` +
+    `${patchPart}${resumablePart}${triagedPart}${failedPart}` +
+    ` queue=${snapshot.queueEligible}/${snapshot.queueScanned}${reasonPart}`
+  )
+}
+
+export function renderTrackerSummaryMarkdown(snapshot) {
+  const s = snapshot || {}
+  const repo = s.fullName || "unknown-repo"
+  const lines = []
+  lines.push(`# Issue Tracker 战报 · ${repo}`)
+  lines.push("")
+  lines.push(`- **状态**：\`${s.status || "unknown"}\`${s.phase ? `（阶段：\`${s.phase}\`）` : ""}`)
+  lines.push(`- **交付模式**：\`${s.deliveryMode || "pr"}\`${s.deliveryDowngradeReason ? `（已自动降级：${s.deliveryDowngradeReason}）` : ""}`)
+  lines.push(`- **活跃 PR 配额**：${s.openPrCount ?? 0} / ${s.maxActivePrsPerRepo ?? DEFAULT_TRACKER_MAX_ACTIVE_PRS}（已合并：${s.mergedPrs?.length || 0}）`)
+  lines.push(`- **候补队列**：${s.queueEligible ?? 0} 个符合条件（累计扫描 ${s.queueScanned ?? 0} 个开放 Issue）`)
+  lines.push(`- **工作目录**：\`${s.campaignDir || ""}\``)
+  if (s.updatedAt) lines.push(`- **更新时间**：${s.updatedAt}`)
+  if (s.nextSyncAt) lines.push(`- **下次同步**：${s.nextSyncAt}`)
+  if (s.reason) lines.push(`- **阻塞/说明**：${s.reason}`)
+  lines.push("")
+
+  if (Array.isArray(s.workspaces) && s.workspaces.length) {
+    lines.push("## 仓库子包与工具链")
+    lines.push("")
+    lines.push("| 子包 | 技术栈 | 工具链就绪 | 验证命令 |")
+    lines.push("| :--- | :--- | :---: | :--- |")
+    for (const ws of s.workspaces) {
+      lines.push(`| \`${ws.relPath}\` | ${ws.stack} | ${ws.toolchainReady ? "✅" : "❌"} | ${ws.verifyCmd ? `\`${ws.verifyCmd}\`` : (ws.unsupportedReason || "-")} |`)
+    }
+    lines.push("")
+  }
+
+  if (Array.isArray(s.activeIssues) && s.activeIssues.length) {
+    lines.push("## 进行中")
+    lines.push("")
+    lines.push("| Issue | 当前阶段 | 已耗时 | 子包 | 标题 |")
+    lines.push("| :--- | :--- | :--- | :--- | :--- |")
+    for (const item of s.activeIssues) {
+      lines.push(`| #${item.number} | \`${item.phase}\`${item.stalled ? " ⚠️疑似卡滞" : ""} | ${formatDurationShort(item.elapsedSec)} | \`${item.workspace}\` | ${item.title.replace(/\|/g, "\\|")} |`)
+    }
+    lines.push("")
+  }
+
+  const allPrs = [...(s.openPrs || []), ...(s.mergedPrs || []), ...(s.closedPrs || [])]
+  if (allPrs.length) {
+    lines.push("## 已提交 PR")
+    lines.push("")
+    lines.push("| Issue | PR | 状态 | CI | 分支 |")
+    lines.push("| :--- | :--- | :--- | :--- | :--- |")
+    for (const pr of allPrs) {
+      const prCell = pr.prUrl ? `[#${pr.prNumber || "PR"}](${pr.prUrl})` : (pr.prNumber ? `#${pr.prNumber}` : "-")
+      const stateText = pr.prState === "open" && pr.draft ? "draft" : pr.prState
+      lines.push(`| #${pr.number} | ${prCell} | ${stateText} | ${pr.ciState || "unknown"} | \`${pr.branch || "-"}\` |`)
+    }
+    lines.push("")
+  }
+
+  if (Array.isArray(s.localPatches) && s.localPatches.length) {
+    lines.push("## 本地 Patch 产物（未外推 PR）")
+    lines.push("")
+    for (const patch of s.localPatches) {
+      lines.push(`- **Issue #${patch.number}** ${patch.title || ""}`)
+      if (patch.patchFile) lines.push(`  - 应用补丁：\`git apply "${patch.patchFile}"\``)
+      if (patch.draftFile) lines.push(`  - PR 草稿说明：\`${patch.draftFile}\``)
+      if (patch.reason) lines.push(`  - 降级原因：${patch.reason}`)
+    }
+    lines.push("")
+  }
+
+  if (Array.isArray(s.timeoutResumable) && s.timeoutResumable.length) {
+    lines.push("## ⏳ 超时待续跑")
+    lines.push("")
+    for (const item of s.timeoutResumable) {
+      lines.push(`- **#${item.number}**（已尝试 ${item.resumeAttempts}/${item.maxResumeAttempts}${item.stage ? `，停在 \`${item.stage}\`` : ""}）${item.title ? `：${item.title}` : ""}`)
+    }
+    lines.push("")
+    lines.push("一键续跑：")
+    lines.push("```bash")
+    lines.push(`node scripts/quality-orchestrator.mjs track ${repo} --once`)
+    lines.push("```")
+    lines.push("")
+  }
+
+  if (Array.isArray(s.triaged) && s.triaged.length) {
+    lines.push("## 🔍 诚实分诊结论（无需硬写补丁）")
+    lines.push("")
+    for (const item of s.triaged) {
+      lines.push(`- **#${item.number}** [\`${item.status}\`]：${item.detail || item.title || "(无补充说明)"}`)
+    }
+    lines.push("")
+  }
+
+  if (Array.isArray(s.failed) && s.failed.length) {
+    lines.push("## 失败记录")
+    lines.push("")
+    for (const item of s.failed) {
+      lines.push(`- **#${item.number}** [\`${item.status}\`]：${String(item.reason || "").slice(0, 240)}`)
+    }
+    lines.push("")
+  }
+
+  if (Array.isArray(s.skippedManual) && s.skippedManual.length) {
+    lines.push("## 人工跳过")
+    lines.push("")
+    for (const item of s.skippedManual) {
+      lines.push(`- **#${item.number}**：${item.reason}`)
+    }
+    lines.push("")
+  }
+
+  if (Array.isArray(s.queueTop) && s.queueTop.length) {
+    lines.push("## 候补队列（Top 10）")
+    lines.push("")
+    lines.push("| Issue | 评分 | 子包 | 验证命令 | 标题 |")
+    lines.push("| :--- | :---: | :--- | :--- | :--- |")
+    for (const cand of s.queueTop) {
+      const badge = cand.resuming ? " ⏳续跑" : ""
+      lines.push(`| #${cand.number}${badge} | ${cand.score} | \`${cand.workspace}\` | ${cand.verifyCmd ? `\`${cand.verifyCmd}\`` : "-"} | ${String(cand.title || "").replace(/\|/g, "\\|")} |`)
+    }
+    lines.push("")
+  }
+
+  const skipEntries = Object.entries(s.skippedSummary || {}).sort((a, b) => b[1] - a[1])
+  if (skipEntries.length) {
+    lines.push("## 队列过滤分布")
+    lines.push("")
+    for (const [reason, count] of skipEntries.slice(0, 12)) {
+      lines.push(`- \`${reason}\`：${count}`)
+    }
+    lines.push("")
+  }
+
+  lines.push("## 常用控制命令")
+  lines.push("")
+  lines.push("```bash")
+  lines.push(`node scripts/quality-orchestrator.mjs track status ${repo}`)
+  lines.push(`node scripts/quality-orchestrator.mjs track watch ${repo} --until-done --compact`)
+  lines.push(`node scripts/quality-orchestrator.mjs track queue ${repo}`)
+  lines.push(`node scripts/quality-orchestrator.mjs track skip ${repo} <issue#> --reason "..."`)
+  lines.push(`node scripts/quality-orchestrator.mjs track retry ${repo} <issue#>`)
+  lines.push(`node scripts/quality-orchestrator.mjs track stop ${repo} --reason "manual stop"`)
+  lines.push("```")
+  lines.push("")
+  return lines.join("\n")
+}
+
+export function writeTrackerSummary(campaignDir, {
+  snapshot = null,
+  issueLedgerFile = "",
+  nowMs = Date.now(),
+} = {}) {
+  const absCampaign = resolve(String(campaignDir || ""))
+  mkdirSync(absCampaign, { recursive: true })
+  const snap = snapshot || buildTrackerStatusSnapshot(absCampaign, { nowMs, issueLedgerFile })
+  const markdown = renderTrackerSummaryMarkdown(snap)
+  const filePath = join(absCampaign, TRACKER_SUMMARY_FILE)
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  writeFileSync(tmp, markdown, "utf8")
+  renameSync(tmp, filePath)
+  return { filePath, markdown, snapshot: snap }
+}
+
+export function skipTrackedIssues({
+  campaignDir,
+  repo,
+  issueNumbers = [],
+  issueLedgerFile = "",
+  reason = "skipped by operator",
+  now = Date.now,
+} = {}) {
+  const parsed = parseRepoFullName(repo)
+  if (!parsed) throw new Error(`Invalid repository specification: ${repo}`)
+  const absCampaign = resolve(String(campaignDir || ""))
+  mkdirSync(absCampaign, { recursive: true })
+  const ledgerFile = issueLedgerFile ? resolve(issueLedgerFile) : join(absCampaign, "issue-ledger.json")
+  const queueFile = join(absCampaign, "issue-queue.json")
+  const nums = [...new Set(
+    (Array.isArray(issueNumbers) ? issueNumbers : [issueNumbers])
+      .map((n) => Number(n))
+      .filter((n) => Number.isSafeInteger(n) && n > 0),
+  )]
+  if (!nums.length) throw new Error("At least one valid positive issue number is required for skip")
+
+  const nowIso = new Date(now()).toISOString()
+  for (const num of nums) {
+    updateIssueLedger(ledgerFile, issueKey(parsed.fullName, num), {
+      issueNumber: num,
+      repo: parsed.fullName,
+      status: "skipped_manual",
+      reason: String(reason || "skipped by operator").trim(),
+      skippedAt: nowIso,
+    })
+  }
+
+  const queue = readJsonIfExists(queueFile)
+  if (queue && Array.isArray(queue.candidates)) {
+    const skipSet = new Set(nums)
+    const before = queue.candidates.length
+    queue.candidates = queue.candidates.filter((c) => !skipSet.has(Number(c.number)))
+    if (queue.candidates.length !== before) {
+      queue.eligibleCount = queue.candidates.length
+      queue.skippedCount = Number(queue.skippedCount || 0) + (before - queue.candidates.length)
+      queue.skippedSummary = queue.skippedSummary || {}
+      queue.skippedSummary.skipped_manual = (queue.skippedSummary.skipped_manual || 0) + (before - queue.candidates.length)
+      writeJsonAtomic(queueFile, queue)
+    }
+  }
+
+  const summary = writeTrackerSummary(absCampaign, { issueLedgerFile: ledgerFile, nowMs: now() })
+  return {
+    ok: true,
+    action: "skip",
+    fullName: parsed.fullName,
+    skipped: nums,
+    reason: String(reason || "skipped by operator").trim(),
+    ledgerFile,
+    summaryFile: summary.filePath,
+  }
+}
+
+export function retryTrackedIssues({
+  campaignDir,
+  repo,
+  issueNumbers = [],
+  issueLedgerFile = "",
+  now = Date.now,
+} = {}) {
+  const parsed = parseRepoFullName(repo)
+  if (!parsed) throw new Error(`Invalid repository specification: ${repo}`)
+  const absCampaign = resolve(String(campaignDir || ""))
+  mkdirSync(absCampaign, { recursive: true })
+  const ledgerFile = issueLedgerFile ? resolve(issueLedgerFile) : join(absCampaign, "issue-ledger.json")
+  const nums = [...new Set(
+    (Array.isArray(issueNumbers) ? issueNumbers : [issueNumbers])
+      .map((n) => Number(n))
+      .filter((n) => Number.isSafeInteger(n) && n > 0),
+  )]
+  if (!nums.length) throw new Error("At least one valid positive issue number is required for retry")
+
+  const ledger = loadIssueLedger(ledgerFile)
+  const nowIso = new Date(now()).toISOString()
+  const updated = []
+  for (const num of nums) {
+    const key = issueKey(parsed.fullName, num)
+    const prev = isObject(ledger.issues[key]) ? ledger.issues[key] : {}
+    ledger.issues[key] = {
+      ...prev,
+      issueNumber: num,
+      repo: parsed.fullName,
+      previousStatus: prev.status || null,
+      status: "timeout_resumable",
+      resumeAttempts: 0,
+      manualRetryAt: nowIso,
+      updatedAt: nowIso,
+    }
+    updated.push({ number: num, previousStatus: prev.status || null })
+  }
+  saveIssueLedger(ledgerFile, ledger)
+  const summary = writeTrackerSummary(absCampaign, { issueLedgerFile: ledgerFile, nowMs: now() })
+  return {
+    ok: true,
+    action: "retry",
+    fullName: parsed.fullName,
+    retried: updated,
+    ledgerFile,
+    summaryFile: summary.filePath,
+    nextCommand: `node scripts/quality-orchestrator.mjs track ${parsed.fullName} --issues ${nums.join(",")} --once`,
+  }
+}
+
+export async function watchIssueTracker({
+  campaignDir,
+  intervalMs = DEFAULT_TRACKER_WATCH_INTERVAL_MS,
+  stallWarnMs = DEFAULT_TRACKER_STALL_WARN_MS,
+  untilDone = false,
+  compact = false,
+  json = false,
+  issueLedgerFile = "",
+  stdout = (text) => process.stdout.write(text),
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  now = Date.now,
+  maxTicks = 0,
+} = {}) {
+  const absDir = resolve(String(campaignDir || ""))
+  if (!absDir) throw new Error("campaignDir is required")
+  let lastDigest = ""
+  let ticks = 0
+  let lastSnapshot = null
+  for (;;) {
+    ticks++
+    const nowMs = now()
+    const snapshot = buildTrackerStatusSnapshot(absDir, { nowMs, stallWarnMs, issueLedgerFile })
+    lastSnapshot = snapshot
+    const digest = watchDigestForTracker(snapshot)
+    if (digest !== lastDigest) {
+      const payload = compact ? compactTrackerSnapshot(snapshot) : snapshot
+      const line = json
+        ? (compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2))
+        : formatTrackerStatusLine(snapshot)
+      stdout(`${line}\n`)
+      lastDigest = digest
+    }
+    const status = snapshot.status || "missing"
+    const isActive = snapshot.activeIssues.length > 0 || status === "running" || status === "syncing" || status === "triaging"
+    if (untilDone && !isActive && TRACKER_SETTLED_STATUSES.has(status)) {
+      const ok = !["execution_failed", "denied", "license_blocked"].includes(status)
+      return { status, exitCode: ok ? 0 : 1, ticks, snapshot: lastSnapshot }
+    }
+    if (!untilDone && maxTicks > 0 && ticks >= maxTicks) {
+      return { status, exitCode: snapshot.exists ? 0 : 1, ticks, snapshot: lastSnapshot }
+    }
+    if (maxTicks > 0 && ticks >= maxTicks) {
+      return { status, exitCode: 2, ticks, snapshot: lastSnapshot }
+    }
+    await sleepImpl(Math.max(50, Number(intervalMs) || DEFAULT_TRACKER_WATCH_INTERVAL_MS))
+  }
+}
+
 export async function runIssueTrackerCycle({
   repo,
   campaignDir,
   planOnly = false,
+  cycleCount = 1,
   submitPr = true,
   prDraft = true,
   autoPromote = false,
@@ -853,6 +1490,7 @@ export async function runIssueTrackerCycle({
   qualityMode = "strict",
   tier = "s-tier",
   sandbox = "workspace-write",
+  heartbeatPollMs = 2_000,
   client = null,
   licenseChecker = null,
   checkBinary = defaultCheckBinary,
@@ -869,15 +1507,6 @@ export async function runIssueTrackerCycle({
   mkdirSync(absCampaign, { recursive: true })
 
   const nowMs = now()
-  const waitingForAccount = (executionSummary = null) => {
-    const retryAt = readJsonIfExists(env.PIRTEN_ACCOUNT_SUSPENSION_FILE)?.retryAt
-    if (!(Date.parse(retryAt) > now())) return null
-    const report = { ok: true, status: "waiting_gate", fullName: parsed.fullName, retryAt, executionSummary }
-    saveTrackerState(absCampaign, { version: TRACKER_STATE_VERSION, ...report })
-    return report
-  }
-  const waiting = !planOnly && waitingForAccount()
-  if (waiting) return waiting
   const mirrorDir = join(absCampaign, "mirror")
   const worktreesDir = join(absCampaign, "worktrees")
   const draftDir = join(absCampaign, "pr-drafts")
@@ -886,19 +1515,58 @@ export async function runIssueTrackerCycle({
   const ledgerFile = issueLedgerFile ? resolve(issueLedgerFile) : join(absCampaign, "issue-ledger.json")
   const repoUrl = `https://github.com/${parsed.fullName}.git`
   const repoKey = `github:${parsed.fullName.toLowerCase()}`
+  const summaryFile = join(absCampaign, TRACKER_SUMMARY_FILE)
+
+  const persistLiveState = (patch) => {
+    const prev = loadTrackerState(absCampaign) || {}
+    saveTrackerState(absCampaign, {
+      ...prev,
+      version: TRACKER_STATE_VERSION,
+      fullName: parsed.fullName,
+      campaignDir: absCampaign,
+      summaryFile,
+      pid: process.pid,
+      cycleCount,
+      maxActivePrsPerRepo,
+      ...patch,
+      updatedAt: new Date(now()).toISOString(),
+    })
+  }
+
+  const waitingForAccount = (executionSummary = null) => {
+    const retryAt = readJsonIfExists(env.PIRTEN_ACCOUNT_SUSPENSION_FILE)?.retryAt
+    if (!(Date.parse(retryAt) > now())) return null
+    const report = { ok: true, status: "waiting_gate", fullName: parsed.fullName, retryAt, executionSummary }
+    persistLiveState({ ...report, phase: report.status, activeIssues: [], nextSyncAt: retryAt })
+    return report
+  }
+  const waiting = !planOnly && waitingForAccount()
+  if (waiting) return waiting
+  const recovering = loadTrackerState(absCampaign)?.status === "waiting_gate"
 
   // 1. Check global repository denylist before doing any work
   if (repoDenylistFile) {
     const denied = getDeniedRepoEntry(loadRepoDenylist(repoDenylistFile), repoKey)
     if (denied) {
-      return {
+      const deniedRes = {
         ok: false,
         status: "denied",
+        phase: "denied",
         fullName: parsed.fullName,
+        campaignDir: absCampaign,
+        summaryFile,
+        activeIssues: [],
         reason: `repository denied (${denied.category}): ${denied.reason}`,
         denied,
       }
+      persistLiveState(deniedRes)
+      writeTrackerSummary(absCampaign, { issueLedgerFile: ledgerFile, nowMs: now() })
+      return deniedRes
     }
+  }
+
+  if (!planOnly) {
+    persistLiveState({ status: "syncing", phase: "sync_mirror", retryAt: null, activeIssues: [], reason: null, nextSyncAt: null })
   }
 
   const gh = client || createGithubClient({ env })
@@ -939,15 +1607,22 @@ export async function runIssueTrackerCycle({
           })
         } catch {}
       }
-      return {
+      const blockedRes = {
         ok: false,
         status: "license_blocked",
+        phase: "license_blocked",
         fullName: parsed.fullName,
+        campaignDir: absCampaign,
+        summaryFile,
+        activeIssues: [],
         license: declaredLicense || null,
         reason: /restricted copyleft license/i.test(licRisk)
           ? `${licRisk} (pass --allow-copyleft to explicitly allow this repository)`
           : licRisk,
       }
+      persistLiveState(blockedRes)
+      writeTrackerSummary(absCampaign, { issueLedgerFile: ledgerFile, nowMs: now() })
+      return blockedRes
     }
   }
 
@@ -967,6 +1642,7 @@ export async function runIssueTrackerCycle({
   let cleanedWorktrees = 0
 
   if (!planOnly && existsSync(ledgerFile)) {
+    persistLiveState({ status: "syncing", phase: "inspect_prs", deliveryMode, deliveryDowngradeReason: profile.deliveryDowngradeReason })
     prReport = await inspectTrackedPrs({ issueLedgerFile: ledgerFile, client: gh, updateLedger: true })
     for (const item of prReport.items || []) {
       if ((item.prState === "merged" || item.prState === "closed") && item.cwd && item.cwd.startsWith(worktreesDir)) {
@@ -991,7 +1667,9 @@ export async function runIssueTrackerCycle({
       })
       if (fbTasks.length) {
         onLog(`[issue-tracker] dispatching ${fbTasks.length} PR feedback repair task(s)`)
+        persistLiveState({ status: "running", phase: "pr_feedback", deliveryMode })
         const fbSummary = await executeTasks({
+          recovering,
           tasks: fbTasks,
           mode: "pr-feedback",
           submitPr: true,
@@ -1011,6 +1689,9 @@ export async function runIssueTrackerCycle({
   }
 
   // 5. Sync & triage open issues into persistent queue
+  if (!planOnly) {
+    persistLiveState({ status: "triaging", phase: "sync_queue", deliveryMode, deliveryDowngradeReason: profile.deliveryDowngradeReason })
+  }
   const queueSync = await syncRepoIssueQueue({
     repo: parsed.fullName,
     profile,
@@ -1042,8 +1723,11 @@ export async function runIssueTrackerCycle({
     const planResult = {
       ok: true,
       status: "planned",
+      phase: "planned",
       fullName: parsed.fullName,
       campaignDir: absCampaign,
+      summaryFile,
+      license: declaredLicense || null,
       deliveryMode,
       deliveryDowngradeReason: profile.deliveryDowngradeReason,
       profile: {
@@ -1066,17 +1750,18 @@ export async function runIssueTrackerCycle({
           score: c.score,
           workspace: c.workspace?.relPath || ".",
           verifyCmd: c.workspace?.verifyCmd || null,
+          resuming: Boolean(c.resuming),
           labels: c.labels,
         })),
       },
       openPrCount,
+      maxActivePrsPerRepo,
+      prCapacity,
       dispatchLimit,
+      activeIssues: [],
     }
-    saveTrackerState(absCampaign, {
-      version: TRACKER_STATE_VERSION,
-      ...planResult,
-      updatedAt: new Date(nowMs).toISOString(),
-    })
+    persistLiveState(planResult)
+    writeTrackerSummary(absCampaign, { issueLedgerFile: ledgerFile, nowMs: now() })
     return planResult
   }
 
@@ -1113,19 +1798,97 @@ export async function runIssueTrackerCycle({
 
   let executionSummary = null
   if (builtTasks.length && typeof executeTasks === "function") {
+    const startedIso = new Date(now()).toISOString()
+    const activeMap = new Map()
+    for (const t of builtTasks) {
+      const issueNum = t.issue.number
+      activeMap.set(t.id, {
+        number: issueNum,
+        title: t.issue.title,
+        taskId: t.id,
+        workspace: String(t.keyword || "").replace(/^tracker:/, "") || ".",
+        cwd: t.cwd,
+        verifyCmd: t.verifyCmd,
+        statePath: join(absCampaign, "runs", `issue-${issueNum}`, "state.json"),
+        reportPath: join(absCampaign, "runs", `issue-${issueNum}`, "report.md"),
+        phase: t.resuming ? "resuming" : "starting",
+        sessionId: null,
+        resuming: Boolean(t.resuming),
+        startedAt: startedIso,
+        updatedAt: startedIso,
+      })
+    }
+    const flushActiveState = () => {
+      persistLiveState({
+        status: "running",
+        phase: "fixing",
+        deliveryMode,
+        deliveryDowngradeReason: profile.deliveryDowngradeReason,
+        openPrCount,
+        prCapacity,
+        queueEligible: queueSync.candidates.length,
+        queueScanned: queueSync.totalScanned,
+        activeIssues: [...activeMap.values()],
+      })
+    }
+    flushActiveState()
+
+    const updateTaskPhase = (taskId, phase, extra = {}) => {
+      const entry = activeMap.get(taskId)
+      if (!entry) return
+      const nextPhase = phase || entry.phase
+      const changed = nextPhase !== entry.phase || (extra.sessionId && extra.sessionId !== entry.sessionId)
+      entry.phase = nextPhase
+      if (extra.sessionId) entry.sessionId = extra.sessionId
+      if (extra.statePath) entry.statePath = extra.statePath
+      if (extra.reportPath) entry.reportPath = extra.reportPath
+      entry.updatedAt = new Date(now()).toISOString()
+      if (changed) {
+        const startedMs = Date.parse(entry.startedAt || "")
+        const elapsed = Number.isFinite(startedMs) ? formatDurationShort((now() - startedMs) / 1000) : "0s"
+        onLog(`[issue-tracker] #${entry.number} phase=${entry.phase} elapsed=${elapsed} ws=${entry.workspace}`)
+        flushActiveState()
+      }
+    }
+
+    const pollHeartbeats = () => {
+      for (const [taskId, entry] of activeMap.entries()) {
+        const taskState = entry.statePath ? readJsonIfExists(entry.statePath) : null
+        const rec = taskState?.tasks?.[taskId]
+        if (!rec) continue
+        const inferred = inferLivePhaseFromTaskRecord(rec, entry.phase)
+        if (inferred !== entry.phase || (rec.sessionId && rec.sessionId !== entry.sessionId)) {
+          updateTaskPhase(taskId, inferred, { sessionId: rec.sessionId || null })
+        }
+      }
+    }
+
+    const heartbeatTimer = heartbeatPollMs > 0
+      ? setInterval(pollHeartbeats, Math.max(250, Number(heartbeatPollMs) || 2_000))
+      : null
+    heartbeatTimer?.unref?.()
+
     onLog(`[issue-tracker] dispatching ${builtTasks.length} issue task(s) for ${parsed.fullName} (delivery=${deliveryMode})`)
-    executionSummary = await executeTasks({
-      tasks: builtTasks,
-      mode: "issue-fix",
-      submitPr: effectiveSubmitPr,
-      prDraft,
-      runPrePrChecks,
-      allowCopyleft,
-      maxActivePrsPerRepo,
-      draftDir,
-      issueLedgerFile: ledgerFile,
-      repoDenylistFile,
-    })
+    try {
+      executionSummary = await executeTasks({
+        recovering,
+        tasks: builtTasks,
+        mode: "issue-fix",
+        submitPr: effectiveSubmitPr,
+        prDraft,
+        runPrePrChecks,
+        allowCopyleft,
+        maxActivePrsPerRepo,
+        draftDir,
+        issueLedgerFile: ledgerFile,
+        repoDenylistFile,
+        onTaskPhase: ({ taskId, phase, sessionId, statePath, reportPath }) => {
+          updateTaskPhase(taskId, phase, { sessionId, statePath, reportPath })
+        },
+      })
+    } finally {
+      if (heartbeatTimer) clearInterval(heartbeatTimer)
+    }
     const paused = waitingForAccount(executionSummary)
     if (paused) return paused
   }
@@ -1138,20 +1901,25 @@ export async function runIssueTrackerCycle({
     && Number(executionSummary.done || 0) === 0
     && !hasResumableTimeouts,
   )
+  const finalStatus = executionFailed
+    ? "execution_failed"
+    : (hasResumableTimeouts && Number(executionSummary?.done || 0) === 0
+        ? "timeout_resumable"
+        : (builtTasks.length ? "dispatched" : (prCapacity === 0 ? "at_pr_cap" : "idle")))
   const cycleReport = {
     ok: !executionFailed,
-    status: executionFailed
-      ? "execution_failed"
-      : (hasResumableTimeouts && Number(executionSummary?.done || 0) === 0
-          ? "timeout_resumable"
-          : (builtTasks.length ? "dispatched" : (prCapacity === 0 ? "at_pr_cap" : "idle"))),
+    status: finalStatus,
+    phase: finalStatus,
     fullName: parsed.fullName,
     campaignDir: absCampaign,
+    summaryFile,
+    license: declaredLicense || null,
     deliveryMode,
     deliveryDowngradeReason: profile.deliveryDowngradeReason,
     openPrCount,
     maxActivePrsPerRepo,
     prCapacity,
+    activeIssues: [],
     dispatchedIssues: builtTasks.map((t) => ({
       id: t.id,
       number: t.issue.number,
@@ -1167,10 +1935,8 @@ export async function runIssueTrackerCycle({
     executionSummary,
     updatedAt: new Date(now()).toISOString(),
   }
-  saveTrackerState(absCampaign, {
-    version: TRACKER_STATE_VERSION,
-    ...cycleReport,
-  })
+  persistLiveState(cycleReport)
+  writeTrackerSummary(absCampaign, { issueLedgerFile: ledgerFile, nowMs: now() })
   return cycleReport
 }
 
@@ -1181,28 +1947,65 @@ export async function runIssueTrackerDaemon(options = {}) {
     maxCycles = 0,
     shouldStop = () => false,
     sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+    now = Date.now,
     onLog = () => {},
   } = options
+  const markStopped = () => {
+    if (!options.campaignDir) return
+    const prev = loadTrackerState(options.campaignDir)
+    if (!prev) return
+    saveTrackerState(options.campaignDir, {
+      ...prev,
+      status: "stopped_gracefully",
+      phase: "stopped_gracefully",
+      activeIssues: [],
+      nextSyncAt: null,
+      updatedAt: new Date(now()).toISOString(),
+    })
+    writeTrackerSummary(options.campaignDir, {
+      issueLedgerFile: options.issueLedgerFile || "",
+      nowMs: now(),
+    })
+  }
   const cycles = []
   let cycleCount = 0
   for (;;) {
-    if (shouldStop()) break
+    if (shouldStop()) {
+      markStopped()
+      break
+    }
     cycleCount++
-    const res = await runIssueTrackerCycle(options)
+    const res = await runIssueTrackerCycle({ ...options, cycleCount })
     cycles.push(res)
     if (once || options.planOnly || !res.ok || (maxCycles > 0 && cycleCount >= maxCycles)) {
+      if (shouldStop()) markStopped()
       return { cycles, last: res, stopped: Boolean(shouldStop()) }
     }
     if (shouldStop()) {
+      markStopped()
       return { cycles, last: res, stopped: true }
     }
     const waitMs = res.retryAt
-      ? Math.max(100, Date.parse(res.retryAt) - (options.now || Date.now)())
+      ? Math.max(100, Date.parse(res.retryAt) - now())
       : Math.max(100, Number(intervalMs) || DEFAULT_TRACKER_INTERVAL_MS)
+    const nextSyncAt = new Date(now() + waitMs).toISOString()
+    if (options.campaignDir) {
+      const prev = loadTrackerState(options.campaignDir)
+      if (prev) {
+        saveTrackerState(options.campaignDir, { ...prev, nextSyncAt, updatedAt: new Date(now()).toISOString() })
+        writeTrackerSummary(options.campaignDir, {
+          issueLedgerFile: options.issueLedgerFile || "",
+          nowMs: now(),
+        })
+      }
+    }
     onLog(`[issue-tracker] cycle #${cycleCount} finished (${res.status}); sleeping ${Math.round(waitMs / 1000)}s before next sync`)
     const deadline = Date.now() + waitMs
     while (Date.now() < deadline) {
-      if (shouldStop()) return { cycles, last: res, stopped: true }
+      if (shouldStop()) {
+        markStopped()
+        return { cycles, last: res, stopped: true }
+      }
       await sleepImpl(Math.min(1_000, Math.max(50, deadline - Date.now())))
     }
   }

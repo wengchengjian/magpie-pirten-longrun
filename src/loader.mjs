@@ -5,7 +5,7 @@ import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   alignSharedPrefix, buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, countRealUserTurns, foldResponsesInput, hasInstructions,
-  compactedSummary, expandCompactionItems, inspectResponsesBody, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
+  compactedSummary, expandCompactionItems, inspectResponsesBody, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, isSubagentLike, metadataObject,
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
@@ -20,7 +20,7 @@ import {
   isAccountKeyPaused, keyDisplayHint, matchAccountProfile, matchPausedKey, normalizeOptions, parseCompactionModel,
 } from "./options.mjs"
 import { readBrowserAuthToken } from "./browser-local-storage.mjs"
-import { createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
+import { createCacheMetricsTracker } from "./cache-metrics.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
@@ -39,6 +39,11 @@ const INTERNAL_SUMMARY_METADATA = "magpie_pirten_summary"
 const INTERNAL_SUMMARY_HEADER = "x-pirten-longrun-summary"
 const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425"
 const MAIN_SESSION_ONLY = "LongRun 仅接收主会话和子代理的编码请求（包括结构化 Guardian 自动审批）。标题生成、采样、记忆和普通审查等后台任务请选择其他模型；自动审批如需独立模型，请在 Magpie Agents 页面配置，或将 approvals_reviewer 设为 user。"
+const CONTEXT_BUDGET_INSTRUCTIONS = "<context_budget>\n"
+  + "批量命令控制总输出。先定位再读相关行，日志、测试和 diff 先看统计与关键错误，截断后缩小范围。\n"
+  + "按依赖逐项完成并验证，达标即转下一项。\n"
+  + "交接简记目标、约束、改动位置、验证结果和待办。续接时复用有效证据，核对变化，从未完成项继续。\n"
+  + "</context_budget>"
 const SENSITIVE_RETRY_PATTERN = {
   pattern: "(^|[^A-Za-z0-9])([A-Za-z0-9_+/=-]{24,})(?=$|[^A-Za-z0-9])",
   flags: "g",
@@ -75,6 +80,121 @@ const nonempty = (value) => typeof value === "string" && value.trim().length > 0
 const debug = debuglog("pirten-longrun")
 
 const SUBAGENT_KINDS = new Set(["subagent", "collab_spawn", "thread_spawn", "agent_job"])
+const SUBAGENT_DISABLED_MESSAGE = "LongRun 已关闭子代理支持（allowSubagents=false），请直接在当前主会话中完成全部任务以保持上下文连贯与高缓存命中率。如需临时启用，可在 LongRun 设置中开启「子代理支持」。"
+export const SUBAGENT_TOOL_NAMES = Object.freeze(new Set([
+  "spawn_agent",
+  "send_input",
+  "wait",
+  "wait_agent",
+  "close_agent",
+  "resume_agent",
+  "list_agents",
+  "collab_spawn",
+  "spawn_agents_on_csv",
+  "invoke_subagent",
+  "define_subagent",
+  "manage_subagents",
+  "swarm",
+  "subagent",
+  "agent",
+  "task",
+  "dispatch_agent",
+  "delegate_task",
+]))
+
+export function isSubagentToolName(name) {
+  const normalized = String(name ?? "").trim().toLowerCase()
+  return Boolean(normalized && SUBAGENT_TOOL_NAMES.has(normalized))
+}
+
+// Deterministic, order-preserving tool filter so Prompt Cache prefix stays byte-stable across turns.
+export function stripSubagentTools(tools) {
+  if (!Array.isArray(tools) || !tools.length) return tools
+  let changed = false
+  const out = []
+  for (const tool of tools) {
+    if (!isObject(tool)) {
+      out.push(tool)
+      continue
+    }
+    if (tool.type === "namespace" && Array.isArray(tool.tools)) {
+      const filtered = stripSubagentTools(tool.tools)
+      if (filtered !== tool.tools) {
+        changed = true
+        if (filtered.length > 0) out.push({ ...tool, tools: filtered })
+      } else {
+        out.push(tool)
+      }
+      continue
+    }
+    if (isSubagentToolName(tool.name)) {
+      changed = true
+      continue
+    }
+    out.push(tool)
+  }
+  return changed ? out : tools
+}
+
+export function stripSubagentToolsFromBody(body) {
+  if (!isObject(body)) return body
+  let next = body
+  let changed = false
+  if (Array.isArray(body.tools)) {
+    const filtered = stripSubagentTools(body.tools)
+    if (filtered !== body.tools) {
+      next = { ...next, tools: filtered }
+      changed = true
+    }
+  }
+  if (Array.isArray(body.input)) {
+    let inputChanged = false
+    const nextInput = []
+    for (const item of body.input) {
+      if (isObject(item) && item.type === "additional_tools" && Array.isArray(item.tools)) {
+        const filtered = stripSubagentTools(item.tools)
+        if (filtered !== item.tools) {
+          inputChanged = true
+          if (filtered.length > 0) nextInput.push({ ...item, tools: filtered })
+          continue
+        }
+      }
+      nextInput.push(item)
+    }
+    if (inputChanged) {
+      next = changed ? { ...next, input: nextInput } : { ...body, input: nextInput }
+      changed = true
+    }
+  }
+  return next
+}
+
+export function stripGeminiSubagentTools(tools) {
+  if (!Array.isArray(tools) || !tools.length) return tools
+  let changed = false
+  const out = []
+  for (const tool of tools) {
+    if (!isObject(tool) || !Array.isArray(tool.functionDeclarations)) {
+      out.push(tool)
+      continue
+    }
+    const kept = tool.functionDeclarations.filter(decl => !isSubagentToolName(decl?.name))
+    if (kept.length !== tool.functionDeclarations.length) {
+      changed = true
+      if (kept.length > 0) {
+        out.push({ ...tool, functionDeclarations: kept })
+      } else {
+        const rest = { ...tool }
+        delete rest.functionDeclarations
+        if (Object.keys(rest).length > 0) out.push(rest)
+      }
+      continue
+    }
+    out.push(tool)
+  }
+  return changed ? out : tools
+}
+
 const BACKGROUND_HEADERS = ["x-openai-memgen-request", "x-openai-codex-luna-reserve"]
 const BACKGROUND_KINDS = new Set([
   "thread_sample", "thread_summary",
@@ -321,8 +441,20 @@ function messageText(item) {
   return parts.join("")
 }
 
+const LEGACY_AGENTS_INSTRUCTION_RE = /^#\s+AGENTS\.md\s+instructions(?:\s+for\s+[^\r\n]+)?(?:\r?\n|$)/
+
+function isLegacyAgentsInstruction(item) {
+  if (!isObject(item) || item.role !== "user") return false
+  const text = messageText(item).trim()
+  return LEGACY_AGENTS_INSTRUCTION_RE.test(text) && text.includes("<INSTRUCTIONS>")
+}
+
 function isSessionInstruction(item) {
   return item?.role === "system" || item?.role === "developer" || item?.type === "additional_tools" || isAgentsInstruction(item)
+}
+
+function isLegacySessionInstruction(item) {
+  return isSessionInstruction(item) || isLegacyAgentsInstruction(item)
 }
 
 // Codex may retain earlier user prompts before its summary. Never skip an assistant or tool item.
@@ -385,7 +517,18 @@ function toolHandoff(input, items, index, options, previous, allowLegacyRecovery
   } else if (hash !== previous.hash) {
     if (previous.replay) {
       prefix = items.filter(replayItem).slice(0, previous.replay.index + 1)
-      if (toolReplayHash(prefix) !== previous.replay.hash) return null
+      if (toolReplayHash(prefix) !== previous.replay.hash) {
+        // Cross-version compatibility: v0.1.39 treated merged AGENTS.md + user prompt messages as
+        // session instructions; re-verify exact SHA-256 replay hash under that legacy filter view.
+        const legacyPrefix = input
+          .filter(item => !isLegacySessionInstruction(item) && replayItem(item))
+          .slice(0, previous.replay.index + 1)
+        if (legacyPrefix.length === previous.replay.index + 1 && toolReplayHash(legacyPrefix) === previous.replay.hash) {
+          prefix = legacyPrefix
+        } else {
+          return null
+        }
+      }
     } else if (!allowLegacyRecovery || !Number.isSafeInteger(index) || index < 0 || index >= items.length) {
       return null
     }
@@ -487,12 +630,11 @@ function compactionHistoryInput(input, prompt) {
 }
 
 function outgoingCompactionPrompt(prompt) {
-  return isCompactionPrompt(prompt)
-    ? prompt.replace(
-      "You are performing a CONTEXT CHECKPOINT COMPACTION.",
-      "Create a context handoff checkpoint.",
-    )
-    : prompt
+  if (!isCompactionPrompt(prompt)) return prompt
+  return prompt.replace(
+    "You are performing a CONTEXT CHECKPOINT COMPACTION.",
+    "Create a context handoff checkpoint.",
+  ) + "\n\nPreserve exact file paths, key symbols edited or inspected, commands/tests already run with their pass/fail status, explicit user constraints or prohibitions, and exact remaining steps so the next turn does not lose context."
 }
 
 function modelCompactionBody(original, {
@@ -641,9 +783,13 @@ function stripCompactionMetadataHeaders(headers) {
   } catch {}
 }
 
-export function createLoader({ store, options = {} } = {}) {
+export function createLoader({ store, options = {}, panelDir = "" } = {}) {
   if (!store || typeof store.reserve !== "function") throw new Error("Pirten loader requires an alias store")
   const pluginOptions = normalizeOptions(options)
+  const cacheMetrics = createCacheMetricsTracker({
+    stateDir: store.dir || "",
+    panelDir: panelDir || options.panelDir || "",
+  })
   const redactOptions = normalizeConfig(pluginOptions)
   const strongOptions = { ...redactOptions, redactPatterns: [SENSITIVE_RETRY_PATTERN, ...redactOptions.redactPatterns] }
   const { triggerTurns, maxRetainedTurns: retainedTurns } = redactOptions
@@ -829,37 +975,27 @@ export function createLoader({ store, options = {} } = {}) {
     webAccountOwners.set(webTokenHash, { accountKey, hint, profile: matched.profile })
     return null
   }
-  const writeQualityGuardLog = typeof options.qualityGuardLog === "function"
-    ? options.qualityGuardLog
-    : (event) => {
-        try {
-          console.error(JSON.stringify({
-            level: event.action === "failed" || event.action === "account_blocked" ? "warn" : "info",
-            at: new Date().toISOString(),
-            plugin: "pirten-longrun",
-            event: "quality_guard",
-            ...event,
-          }))
-        } catch {}
-      }
-  const emitQualityGuardEvent = (event) => {
-    if (!isObject(event)) return
-    const { scope, accountKey, alias, previousAlias, ...fields } = event
-    const record = { ...fields }
-    if (scope) record.session = sessionHash(String(scope)).slice(0, 12)
-    if (accountKey) record.account = String(accountKey).slice(0, 12)
-    if (alias) record.alias = sessionHash(alias).slice(0, 12)
+  const logHandoff = ({ scope, accountKey, source, input, alias, previousAlias, ...fields }) => {
+    if (source.guardian) return
+    const record = {
+      ...fields,
+      source: isSubagentLike(source, input) ? "subagent" : "main",
+      session: sessionHash(scope).slice(0, 12),
+      account: accountKey.slice(0, 12),
+      alias: sessionHash(alias).slice(0, 12),
+    }
     if (previousAlias) record.previousAlias = sessionHash(previousAlias).slice(0, 12)
     try {
-      writeQualityGuardLog(record)
+      if (typeof options.handoffLog === "function") options.handoffLog(record)
+      else console.error(JSON.stringify({
+        level: "info", at: new Date().toISOString(), plugin: "pirten-longrun", event: "session_handoff", ...record,
+      }))
     } catch {}
   }
 
-  const contentGuardHits = (body) => pluginOptions.contentGuardMode === "block"
-    ? inspectResponsesBody(body, pluginOptions).hits
-    : []
   const contentGuardResponse = (body) => {
-    const hits = contentGuardHits(body)
+    if (pluginOptions.contentGuardMode !== "block") return null
+    const { hits } = inspectResponsesBody(body, pluginOptions)
     if (!hits.length) return null
     debug("content_guard_blocked: %s", hits.join(", "))
     return errorResponse(
@@ -871,102 +1007,6 @@ export function createLoader({ store, options = {} } = {}) {
       "invalid_request",
     )
   }
-
-  const silentFollowup = createSilentFollowupScheduler({
-    mode: pluginOptions.silentFollowupMode,
-    idleMs: pluginOptions.silentFollowupIdleMs,
-    minAssistants: pluginOptions.silentFollowupMinAssistants,
-    prompts: pluginOptions.qualityRepairPrompts,
-    timeoutMs: pluginOptions.qualityRepairTimeoutMs,
-    onEvent: emitQualityGuardEvent,
-    cooldownMs: Number(options.silentFollowupCooldownMs) > 0
-      ? Number(options.silentFollowupCooldownMs)
-      : undefined,
-    maxCooldownMs: Number(options.silentFollowupMaxCooldownMs) > 0
-      ? Number(options.silentFollowupMaxCooldownMs)
-      : undefined,
-    pickPrompt: typeof options.pickSilentFollowupPrompt === "function"
-      ? options.pickSilentFollowupPrompt
-      : undefined,
-    async dispatch({ scope, accountKey, alias, url, headers, body, getAuth, timeoutMs }) {
-      const silentRequest = silentFollowup.beginRequest(scope)
-      try {
-      const latestAuth = await getAuth()
-      if (!latestAuth || latestAuth.type !== "api" || !nonempty(latestAuth.key) || isNeonAuth(latestAuth)) {
-        return { ok: false, error: "no_credentials" }
-      }
-      const latestAccountKey = sessionHash(String(latestAuth.key))
-      if (accountKey && latestAccountKey !== accountKey) {
-        return { ok: false, error: "account_changed" }
-      }
-      if (matchPausedKey(latestAuth.key, latestAccountKey, pluginOptions.pausedKeys)) {
-        return { ok: false, error: "account_paused" }
-      }
-      const redacted = redactResponsesBody(body, redactOptions).body
-      if (contentGuardHits(redacted).length) return { ok: false, error: "content_guard_blocked" }
-      const outHeaders = cleanHeaders(headers, latestAuth.key, { json: true })
-      const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
-      let res
-      try {
-        res = await globalThis.fetch(url, {
-          method: "POST",
-          headers: outHeaders,
-          body: JSON.stringify(redacted),
-          redirect: "manual",
-          signal,
-        })
-      } catch {
-        silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, { networkError: true })
-        return { ok: false, error: "network_error" }
-      }
-      let retryAfter = res.headers?.get?.("retry-after")
-      if (!res.ok) {
-        let errorText = ""
-        try {
-          const inspected = await probeNonStream(res)
-          errorText = inspected.errorText ?? ""
-          retryAfter = inspected.response?.headers?.get?.("retry-after") ?? retryAfter
-          if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
-        } catch {
-          if (res?.body) await res.body.cancel().catch(() => {})
-        }
-        silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, {
-          status: res.status,
-          retryAfter,
-          errorText,
-        })
-        return { ok: false, status: res.status, error: "http_error" }
-      }
-      const drain = async (body) => {
-        if (!body) return
-        const reader = body.getReader()
-        try {
-          while (!(await reader.read()).done) {}
-        } finally {
-          try { reader.releaseLock() } catch {}
-        }
-      }
-      const contentType = String(res.headers?.get?.("content-type") ?? "").toLowerCase()
-      if (contentType.includes("text/event-stream")) {
-        let completed = false
-        const observed = observeSseCompletion(res, {
-          onFinish: (payload) => { completed = Boolean(payload) },
-        })
-        await drain(observed.body)
-        if (!completed) return { ok: false, status: res.status, error: "stream_error" }
-      } else {
-        await drain(res.body)
-      }
-      silentFollowup.recordUpstreamOutcome(latestAccountKey || accountKey, {
-        status: res.status,
-        retryAfter,
-      })
-      return { ok: true, status: res.status }
-      } finally {
-        silentRequest.release()
-      }
-    },
-  })
 
   const pruneBudgets = () => {
     const cutoff = Date.now() - BUDGET_TTL_MS
@@ -1000,7 +1040,8 @@ export function createLoader({ store, options = {} } = {}) {
     return input
   }
 
-  function prepareInput(input, overheadTokens, { scope, maxTokens, forceTurns, vaultRecovery, sensitiveRecovery }) {
+  function prepareInput(input, overheadTokens, recovery) {
+    const { scope, maxTokens, forceTurns, vaultRecovery, sensitiveRecovery } = recovery
     const reuse = !forceTurns && !vaultRecovery && !sensitiveRecovery
     const saved = prefixes.get(scope)
     // Whether a developer instruction is repeated depends on the original tail too.
@@ -1008,6 +1049,7 @@ export function createLoader({ store, options = {} } = {}) {
       && sessionHash(JSON.stringify(input.slice(0, saved.length))) === saved.hash) {
       const combined = saved.prefix.concat(input.slice(saved.end))
       if (countModelTurns(combined) < triggerTurns && overheadTokens + estimateTokens(combined) <= maxTokens) {
+        recovery.rewriteReason = ""
         return applyPreviews(combined, saved.previews)
       }
     }
@@ -1022,6 +1064,7 @@ export function createLoader({ store, options = {} } = {}) {
       maxTokens,
       maxTailTurns: folded ? forceTurns ?? retainedTurns : undefined,
     })
+    recovery.rewriteReason = folded ? "folded" : (budgeted.changed ? "budget_trimmed" : "")
     prefixes.delete(scope)
     if (reuse && budgeted.tokens <= maxTokens && (folded || budgeted.changed)) {
       // Only retain the rewritten prefix. The native tail always comes from the current request.
@@ -1041,7 +1084,8 @@ export function createLoader({ store, options = {} } = {}) {
   function prepareBody(original, recovery) {
     const { vaultRecovery, sensitiveRecovery } = recovery
     const redactForAttempt = sensitiveRecovery ? strongOptions : redactOptions
-    const next = { ...redactResponsesBody(original, redactForAttempt).body }
+    const filteredOriginal = pluginOptions.allowSubagents ? original : stripSubagentToolsFromBody(original)
+    const next = { ...redactResponsesBody(filteredOriginal, redactForAttempt).body }
     const stringInput = typeof next.input === "string"
     if (stringInput || Array.isArray(next.input)) {
       let input = stringInput ? [{ role: "user", content: next.input }] : next.input
@@ -1140,7 +1184,7 @@ export function createLoader({ store, options = {} } = {}) {
     return null
   }
 
-  function fetchNeon(shape, key) {
+  async function fetchNeon(shape, key) {
     const { url, headers } = shape
     if (shape.method !== "POST" || !["streamGenerateContent", "generateContent", "countTokens"]
       .some(action => url.pathname === NEON_PATH + action)) {
@@ -1152,8 +1196,19 @@ export function createLoader({ store, options = {} } = {}) {
     if (!body) return errorResponse("Gemini 请求需要有效的 JSON 对象。", 400, "invalid_request")
     const source = requestSource(headers, body)
     if (source.background) return errorResponse(MAIN_SESSION_ONLY, 400, "invalid_request")
+    if (source.subagent && !pluginOptions.allowSubagents) {
+      debug("subagent blocked (neon): allowSubagents=false")
+      return errorResponse(SUBAGENT_DISABLED_MESSAGE, 400, "invalid_request")
+    }
     const counting = url.pathname.endsWith(":countTokens")
     const request = counting && body.generateContentRequest ? body.generateContentRequest : body
+    if (!pluginOptions.allowSubagents && Array.isArray(request.tools)) {
+      const filteredTools = stripGeminiSubagentTools(request.tools)
+      if (filteredTools !== request.tools) {
+        if (filteredTools.length > 0) request.tools = filteredTools
+        else delete request.tools
+      }
+    }
     if (request.model && request.model !== NEON_ID && request.model !== "models/" + NEON_ID) {
       return errorResponse("当前分组仅提供 " + NEON_ID + "。", 404, "model_not_found")
     }
@@ -1173,6 +1228,7 @@ export function createLoader({ store, options = {} } = {}) {
     })
     const session = headers.get("x-magpie-session") || headers.get("x-opencode-session-id")
       || headers.get("x-opencode-session") || headers.get("x-session-id")
+    let neonAlias = ""
     if (session && !counting) {
       const sessionIdentity = `gemini\0${session}`
       const accountKey = sessionHash(key)
@@ -1181,12 +1237,26 @@ export function createLoader({ store, options = {} } = {}) {
       if (conflict) return conflict
       const scope = `${accountKey}\0${sessionIdentity}\0${source.threadId || ""}`
       const { alias } = store.reserve(scope, { sessionIdentity, accountKey, keyHint })
+      neonAlias = alias
       outgoing.set("x-session-id", alias)
       if (geminiUA.toLowerCase().startsWith("opencode/")) outgoing.set("x-opencode-session", alias)
     }
     url.searchParams.delete("key")
-    shape.body = JSON.stringify(redactResponsesBody(body, redactOptions).body)
-    return directFetch(shape, outgoing)
+    const redactedNeonBody = redactResponsesBody(body, redactOptions).body
+    shape.body = JSON.stringify(redactedNeonBody)
+    const neonTurn = !counting
+      ? cacheMetrics.beginTurn({ alias: neonAlias, model: NEON_ID, body: redactedNeonBody })
+      : null
+    const neonRes = await directFetch(shape, outgoing)
+    if (neonTurn && neonRes?.ok) {
+      const ct = (neonRes.headers.get("content-type") ?? "").toLowerCase()
+      if (!ct.includes("text/event-stream") && typeof neonRes.clone === "function") {
+        void neonRes.clone().json()
+          .then((payload) => cacheMetrics.recordTurn(neonTurn, payload))
+          .catch(() => cacheMetrics.recordTurn(neonTurn, null))
+      }
+    }
+    return neonRes
   }
 
   function countTurns(input, base) {
@@ -1323,6 +1393,10 @@ export function createLoader({ store, options = {} } = {}) {
       debug("background: %s", source.background)
       return errorResponse(MAIN_SESSION_ONLY + " 来源判定：" + source.background, 400, "invalid_request")
     }
+    if (source.subagent && !pluginOptions.allowSubagents) {
+      debug("subagent blocked: allowSubagents=false")
+      return errorResponse(SUBAGENT_DISABLED_MESSAGE, 400, "invalid_request")
+    }
     debug("source=%s", source.guardian ? "guardian_review" : source.subagent ? "subagent" : "main")
     const identity = identityKey(shape.headers, original, source)
     const ownerIds = bindingIdentities(shape.headers, original, source)
@@ -1343,303 +1417,264 @@ export function createLoader({ store, options = {} } = {}) {
       return compactionSummaryResponse(original, summary, { source: generated ? "model" : "local" })
     }
 
+    if (!pluginOptions.allowSubagents) {
+      original = stripSubagentToolsFromBody(original)
+    }
     const issue = requestIssue(original)
     if (issue) return errorResponse(issue, 400, "invalid_request")
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
     const guarded = contentGuardResponse(original)
     if (guarded) return guarded
+    const instructions = original.instructions ?? ""
+    if (!source.guardian && typeof instructions === "string" && !instructions.startsWith("<context_budget>")) {
+      original.instructions = instructions ? CONTEXT_BUDGET_INSTRUCTIONS + "\n\n" + instructions : CONTEXT_BUDGET_INSTRUCTIONS
+    }
     const transcript = original.input
-    const foreground = silentFollowup.beginRequest(scope)
-    try {
-      const session = store.current(scope)
-      const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
-      const currentInput = handoffInput(transcript, session?.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
-      const { input, turns } = restoreHistory(currentInput ?? transcript, session)
-      const request = items.findLast(item => !isSessionInstruction(item))
-      const newRequest = isRealUserMessage(request)
-      const requestHash = newRequest ? sessionHash(JSON.stringify([scope, turns, messageText(request)])) : undefined
-      // The incoming request only counts in the session that receives it.
-      const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
-      const boundary = { scope, accountKey, source, input, ...(currentInput && previousTurns) }
-      const reserve = (previousAlias, handoff, reason) => {
-        const previous = store.current(scope)
-        const next = store.reserve(scope, {
-          force: Boolean(reason), previousAlias, handoff, requestHash,
-          sessionIdentity: identity, ownerIdentities: ownerIds, accountKey, keyHint,
+    const session = store.current(scope)
+    const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
+    const currentInput = handoffInput(transcript, session?.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
+    const { input, turns } = restoreHistory(currentInput ?? transcript, session)
+    const request = items.findLast(item => !isSessionInstruction(item))
+    const newRequest = isRealUserMessage(request)
+    const requestHash = newRequest ? sessionHash(JSON.stringify([scope, turns, messageText(request)])) : undefined
+    // The incoming request only counts in the session that receives it.
+    const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
+    const boundary = { scope, accountKey, source, input, ...(currentInput && previousTurns) }
+    const reserve = (previousAlias, handoff, reason) => {
+      const previous = store.current(scope)
+      const next = store.reserve(scope, {
+        force: Boolean(reason), previousAlias, handoff, requestHash,
+        sessionIdentity: identity, ownerIdentities: ownerIds, accountKey, keyHint,
+      })
+      if (reason && previous?.alias === previousAlias && next.alias !== previousAlias) {
+        logHandoff({
+          ...boundary, action: "handoff", reason, previousAlias, alias: next.alias, requestCount: previous.count,
         })
-        if (reason && previous?.alias === previousAlias && next.alias !== previousAlias) {
-          silentFollowup.boundary({
-            ...boundary, action: "handoff", reason, previousAlias, alias: next.alias, requestCount: previous.count,
-          })
-          compacted.delete(previousAlias)
-          prefixes.delete(scope)
-        }
-        return next
+        compacted.delete(previousAlias)
+        prefixes.delete(scope)
       }
+      return next
+    }
 
-      let initial
-      let reason
-      const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
-      if (!currentInput) {
-        // An unverified replay can only start a separate segment at a fresh user request.
-        const { replay, index } = session.handoff
-        const history = items.filter(item => !isSessionInstruction(item) && replayItem(item))
-        if (!newRequest || source.guardian || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
-          || history.length - 1 <= (replay?.index ?? index) || (replay && replay.taskHash !== taskHash(history))
-          || history.some(item => compactedSummary(item) !== null)) {
-          return boundaryResponse("handoff_mismatch")
-        }
+    let initial
+    let reason
+    const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
+    if (!currentInput) {
+      // An unverified replay can only start a separate segment at a fresh user request.
+      const { replay, index } = session.handoff
+      const history = items.filter(item => !isSessionInstruction(item) && replayItem(item))
+      const legacyHistory = items.filter(item => !isLegacySessionInstruction(item) && replayItem(item))
+      const taskMatches = !replay || replay.taskHash === taskHash(history) || replay.taskHash === taskHash(legacyHistory)
+      if (!newRequest || source.guardian || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
+        || history.length - 1 <= (replay?.index ?? index) || !taskMatches
+        || history.some(item => compactedSummary(item) !== null)) {
+        return boundaryResponse("handoff_mismatch")
+      }
+      initial = prepareHandoff(items, redactOptions)
+      if (!initial) return boundaryResponse("handoff_mismatch")
+      reason = "history_changed"
+    } else if (!session && compactionPrefix(items)) {
+      initial = newRequest && prepareHandoff(items, redactOptions)
+      if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
+    } else if (!source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
+      const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
+      if (pending) reason = "compaction"
+      else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
+      else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
+      if (reason && session && !ready) {
+        logHandoff({
+          ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
+        })
+      } else if (reason) {
+        initial = pending ?? prepareHandoff(items, redactOptions)
+      }
+    } else if (!source.guardian && session && isPairedToolOutput(request)) {
+      // Leave room for a second question, but never depend on it to finish a tool loop.
+      const limit = ready ? HANDOFF_AFTER_REQUESTS : TOOL_HANDOFF_DEADLINE
+      if (session.count >= limit) {
+        reason = "tool_limit"
         initial = prepareHandoff(items, redactOptions)
-        if (!initial) return boundaryResponse("handoff_mismatch")
-        reason = "history_changed"
-      } else if (!session && compactionPrefix(items)) {
-        initial = newRequest && prepareHandoff(items, redactOptions)
-        if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
-      } else if (!source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
-        const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
-        if (pending) reason = "compaction"
-        else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
-        else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
-        if (reason && session && !ready) {
-          silentFollowup.boundary({
-            ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
-          })
-        } else if (reason) {
-          initial = pending ?? prepareHandoff(items, redactOptions)
-        }
-      } else if (!source.guardian && session && isPairedToolOutput(request)) {
-        // Leave room for a second question, but never depend on it to finish a tool loop.
-        const limit = ready ? HANDOFF_AFTER_REQUESTS : TOOL_HANDOFF_DEADLINE
-        if (session.count >= limit) {
-          reason = "tool_limit"
-          initial = prepareHandoff(items, redactOptions)
-        }
       }
-      let handedOff = Boolean(session && initial)
-      const reservation = reserve(session?.alias, initial?.boundary, handedOff ? reason : undefined)
-      if (initial && reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("handoff_mismatch")
-      let activeHandoff = reservation.handoff
-      let alias = reservation.alias
-      let clearTurnState = reservation.rotated
-      let reusedSession = !clearTurnState
-      original.input = initial?.input ?? input
-      let guardTurns = initial ? countTurns(original.input) : turns
-      if (!initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
-        silentFollowup.boundary({
-          ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount: WARN_AFTER_REQUESTS,
+    }
+    let handedOff = Boolean(session && initial)
+    const reservation = reserve(session?.alias, initial?.boundary, handedOff ? reason : undefined)
+    if (initial && reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("handoff_mismatch")
+    let activeHandoff = reservation.handoff
+    let alias = reservation.alias
+    let clearTurnState = reservation.rotated
+    let reusedSession = !clearTurnState
+    original.input = initial?.input ?? input
+    if (!initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
+      logHandoff({
+        ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount: WARN_AFTER_REQUESTS,
+      })
+    }
+    const rawInput = original.input
+    const restored = recoverPrefix(rawInput, alias)
+    original.input = restored.input
+    const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
+    let prepared = prepareBody(original, recovery)
+    let contextRetries = 0
+    let vaultRetries = 0
+    let compactionRetries = 0
+    let reasoningRetries = 0
+    let sensitiveSessionRetries = 0
+    let sawSensitiveSessionBlock = false
+
+    for (;;) {
+      const guardedPrepared = contentGuardResponse(prepared)
+      if (guardedPrepared) return guardedPrepared
+      const rewritten = rewriteRequestForAlias({
+        headers: shape.headers,
+        body: prepared,
+        alias,
+        clearTurnState,
+      })
+      stripCompactionMetadataHeaders(rewritten.headers)
+      const headers = cleanHeaders(rewritten.headers, current.key, { json: true })
+      const rewriteReason = handedOff
+        ? "handoff"
+        : (recovery.sensitiveRecovery ? "sensitive_redacted" : (recovery.rewriteReason || ""))
+      const cacheTurn = cacheMetrics.beginTurn({
+        alias,
+        model: rewritten.body?.model || "",
+        body: rewritten.body,
+        rewriteReason,
+      })
+      const recordUsage = payload => cacheMetrics.recordTurn(cacheTurn, payload)
+      let response
+      try {
+        response = await globalThis.fetch(shape.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(rewritten.body),
+          redirect: "manual",
+          signal: shape.signal,
         })
+      } catch (error) {
+        return transportFailure(error, shape.signal)
       }
-      const rawInput = original.input
-      const restored = recoverPrefix(rawInput, alias)
-      original.input = restored.input
-      const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
-      let prepared = prepareBody(original, recovery)
-      let contextRetries = 0
-      let vaultRetries = 0
-      let compactionRetries = 0
-      let reasoningRetries = 0
-      let sensitiveSessionRetries = 0
-      let sawSensitiveSessionBlock = false
 
-      for (;;) {
-        const guardedPrepared = contentGuardResponse(prepared)
-        if (guardedPrepared) return guardedPrepared
-        const activeAccountKey = sessionHash(String(current.key))
-        const rewritten = rewriteRequestForAlias({
-          headers: shape.headers,
-          body: prepared,
-          alias,
-          clearTurnState,
-        })
-        stripCompactionMetadataHeaders(rewritten.headers)
-        const headers = cleanHeaders(rewritten.headers, current.key, { json: true })
-        let response
-        try {
-          response = await globalThis.fetch(shape.url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(rewritten.body),
-            redirect: "manual",
-            signal: shape.signal,
-          })
-        } catch (error) {
-          if (!shape.signal?.aborted) {
-            silentFollowup.recordUpstreamOutcome(activeAccountKey, { networkError: true })
-          }
-          return transportFailure(error, shape.signal)
-        }
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase()
+      let inspected
+      try {
+        inspected = contentType.includes("text/event-stream")
+          ? await inspectStream(response, { startupTimeoutMs: streamStartupTimeoutMs, onComplete: recordUsage })
+          : response.ok
+            ? { response, limit: null }
+            : await probeNonStream(response)
+      } catch (error) {
+        if (shape.signal?.aborted) throw error
+        return errorResponse("Pirten request failed before a reply arrived.", 503, "upstream_unavailable")
+      }
 
-        const contentType = (response.headers.get("content-type") ?? "").toLowerCase()
-        let inspected
-        try {
-          inspected = contentType.includes("text/event-stream")
-            ? await inspectStream(response, { peek: true, startupTimeoutMs: streamStartupTimeoutMs })
-            : response.ok
-              ? { response, limit: null }
-              : await probeNonStream(response)
-        } catch (error) {
-          if (shape.signal?.aborted) throw error
-          silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: 503 })
-          return errorResponse("Pirten request failed before a reply arrived.", 503, "upstream_unavailable")
-        }
-
-        if (response.ok && inspected.truncated) {
-          if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
-          if (shape.signal?.aborted) throw shape.signal.reason ?? new Error("request aborted")
-          silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: 503 })
-          return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
-        }
-        if (!inspected.limit) {
-          if (response.ok && recovery.sensitiveRecovery && !handedOff && Array.isArray(rawInput)) {
-            recovered.set(alias, {
-              length: rawInput.length,
-              hash: sessionHash(JSON.stringify(rawInput)),
-              omitBefore: recovery.omitBefore ?? restored.omitBefore,
-              until: Date.now() + BUDGET_TTL_MS,
-            })
-            if (recovered.size > MAX_ARCHIVED_PREFIXES) recovered.delete(recovered.keys().next().value)
-          }
-          const deferredSseRecovery = response.ok
-            && contentType.includes("text/event-stream")
-            && Boolean(silentFollowup.accountState(activeAccountKey))
-          if (!deferredSseRecovery) {
-            silentFollowup.recordUpstreamOutcome(activeAccountKey, {
-              status: response.status,
-              retryAfter: inspected.response?.headers?.get("retry-after") ?? response.headers.get("retry-after"),
-              errorText: inspected.errorText ?? "",
-            })
-          }
-          if (response.ok) {
-            const guardArgs = {
-              scope,
-              alias,
-              turns: guardTurns,
-              accountKey: activeAccountKey,
-              source,
-              input: rewritten.body.input,
-              rawInput: original.input,
-            }
-            const onComplete = deferredSseRecovery
-              ? (payload) => {
-                  if (payload) silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: response.status })
-                }
-              : undefined
-            if (foreground.isCurrent() && store.current(scope)?.alias === alias && silentFollowup.shouldObserve(guardArgs)) {
-              return silentFollowup.wrapResponse({
-                response: inspected.response,
-                contentType,
-                scope,
-                accountKey: activeAccountKey,
-                alias,
-                url: shape.url,
-                headers: rewritten.headers,
-                body: rewritten.body,
-                getAuth,
-                args: guardArgs,
-                onComplete,
-              })
-            }
-            if (deferredSseRecovery) {
-              return silentFollowup.trackStream(observeSseCompletion(inspected.response, { onFinish: onComplete }))
-            }
-            if (contentType.includes("text/event-stream")) {
-              return silentFollowup.trackStream(inspected.response)
-            }
-          }
-          return inspected.response
-        }
+      if (response.ok && inspected.truncated) {
         if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
-        const kind = inspected.limit
+        if (shape.signal?.aborted) throw shape.signal.reason ?? new Error("request aborted")
+        return errorResponse("Pirten stream ended before any output arrived.", 503, "upstream_unavailable")
+      }
+      if (!inspected.limit) {
+        if (response.ok && !contentType.includes("text/event-stream")) {
+          void inspected.response.clone().json().then(recordUsage, () => recordUsage(null))
+        }
+        if (response.ok && recovery.sensitiveRecovery && !handedOff && Array.isArray(rawInput)) {
+          recovered.set(alias, {
+            length: rawInput.length,
+            hash: sessionHash(JSON.stringify(rawInput)),
+            omitBefore: recovery.omitBefore ?? restored.omitBefore,
+            until: Date.now() + BUDGET_TTL_MS,
+          })
+          if (recovered.size > MAX_ARCHIVED_PREFIXES) recovered.delete(recovered.keys().next().value)
+        }
+        return inspected.response
+      }
+      if (inspected.response?.body) await inspected.response.body.cancel().catch(() => {})
+      const kind = inspected.limit
 
-        if (kind === "vault_invalid") {
-          if (vaultRetries >= MAX_VAULT_RETRIES) return boundaryResponse(kind)
-          vaultRetries++
-          recovery.vaultRecovery = true
-        } else if (kind === "reasoning_incomplete") {
-          if (reasoningRetries >= MAX_REASONING_RETRIES) return boundaryResponse(kind)
-          reasoningRetries++
-          recovery.vaultRecovery = true
-        } else if (kind === "compaction_unsupported") {
-          if (compactionRetries >= MAX_COMPACTION_RETRIES) return boundaryResponse(kind)
-          compactionRetries++
-          clearTurnState = true
-        } else if (kind === "sensitive_blocked") {
-          const sessionBlocked = Boolean(inspected.sessionBlocked)
-          if (sessionBlocked) {
-            sawSensitiveSessionBlock = true
-            const alreadyRedacted = Boolean(recovery.sensitiveRecovery)
-            const nextPrepared = retrySensitiveSession(original, recovery)
-            const changed = !isDeepStrictEqual(nextPrepared, prepared)
-            const canRotate = sensitiveSessionRetries < MAX_SENSITIVE_SESSION_RETRIES
-              && (changed || reusedSession || alreadyRedacted)
-            if (!canRotate) {
-              return sensitiveResponse(original, strongOptions, {
-                sessionBlocked: true,
-                rotated: sensitiveSessionRetries > 0,
-              })
-            }
-            const next = reserve(alias, activeHandoff, kind)
-            if (next.alias === alias) {
-              return sensitiveResponse(original, strongOptions, {
-                sessionBlocked: true,
-                rotated: sensitiveSessionRetries > 0,
-              })
-            }
-            alias = next.alias
-            guardTurns = countTurns(original.input)
-            clearTurnState = true
-            reusedSession = false
-            sensitiveSessionRetries++
-            prepared = nextPrepared
-          } else {
-            prepared = retrySensitive(original, recovery, prepared)
-            if (!prepared) {
-              return sensitiveResponse(original, strongOptions, {
-                sessionBlocked: sawSensitiveSessionBlock,
-                rotated: sensitiveSessionRetries > 0,
-              })
-            }
+      if (kind === "vault_invalid") {
+        if (vaultRetries >= MAX_VAULT_RETRIES) return boundaryResponse(kind)
+        vaultRetries++
+        recovery.vaultRecovery = true
+      } else if (kind === "reasoning_incomplete") {
+        if (reasoningRetries >= MAX_REASONING_RETRIES) return boundaryResponse(kind)
+        reasoningRetries++
+        recovery.vaultRecovery = true
+      } else if (kind === "compaction_unsupported") {
+        if (compactionRetries >= MAX_COMPACTION_RETRIES) return boundaryResponse(kind)
+        compactionRetries++
+        clearTurnState = true
+      } else if (kind === "sensitive_blocked") {
+        const sessionBlocked = Boolean(inspected.sessionBlocked)
+        if (sessionBlocked) {
+          sawSensitiveSessionBlock = true
+          const alreadyRedacted = Boolean(recovery.sensitiveRecovery)
+          const nextPrepared = retrySensitiveSession(original, recovery)
+          const changed = !isDeepStrictEqual(nextPrepared, prepared)
+          const canRotate = sensitiveSessionRetries < MAX_SENSITIVE_SESSION_RETRIES
+            && (changed || reusedSession || alreadyRedacted)
+          if (!canRotate) {
+            return sensitiveResponse(original, strongOptions, {
+              sessionBlocked: true,
+              rotated: sensitiveSessionRetries > 0,
+            })
           }
-        } else if (kind === "call_100" || kind === "turn_100") {
-          if (handedOff) return boundaryResponse(kind)
-          const handoff = prepareHandoff(items, redactOptions)
-          if (!handoff) return boundaryResponse(kind)
-          const next = reserve(alias, handoff.boundary, kind)
-          if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse("handoff_mismatch")
-          original.input = Array.isArray(transcript) ? handoff.input : transcript
-          recovery.omitBefore = 0
-          activeHandoff = next.handoff
-          guardTurns = countTurns(original.input)
+          const next = reserve(alias, activeHandoff, kind)
+          if (next.alias === alias) {
+            return sensitiveResponse(original, strongOptions, {
+              sessionBlocked: true,
+              rotated: sensitiveSessionRetries > 0,
+            })
+          }
           alias = next.alias
           clearTurnState = true
           reusedSession = false
-          handedOff = true
-        } else if (kind === "context_250k") {
-          if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
-          contextRetries++
-          const learned = tightenBudget(scope, estimateTokens(prepared))
-          recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), learned))
-          recovery.forceTurns = retainedTurns
+          sensitiveSessionRetries++
+          prepared = nextPrepared
         } else {
-          return boundaryResponse(kind)
+          prepared = retrySensitive(original, recovery, prepared)
+          if (!prepared) {
+            return sensitiveResponse(original, strongOptions, {
+              sessionBlocked: sawSensitiveSessionBlock,
+              rotated: sensitiveSessionRetries > 0,
+            })
+          }
         }
-        if (kind !== "compaction_unsupported" && kind !== "sensitive_blocked") prepared = prepareBody(original, recovery)
-        current = await getAuth()
-        const authError = checkAuth(current, false)
-        if (authError) return authError
-        const retryPaused = pausedKeyResponse(current.key, sessionHash(String(current.key)), keyDisplayHint(current.key))
-        if (retryPaused) return retryPaused
-        if (pluginOptions.strictAccountBinding && sessionHash(String(current.key)) !== accountKey) {
-          return errorResponse(
-            `LongRun 会话严格绑定已拦截：重试前检测到账号从 ${keyHint} 切换到了 ${keyDisplayHint(current.key)}，已中止跨 key 重试。请保持原账号或新开会话。`,
-            400,
-            "invalid_request",
-          )
-        }
+      } else if (kind === "call_100" || kind === "turn_100") {
+        if (handedOff) return boundaryResponse(kind)
+        const handoff = prepareHandoff(items, redactOptions)
+        if (!handoff) return boundaryResponse(kind)
+        const next = reserve(alias, handoff.boundary, kind)
+        if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse("handoff_mismatch")
+        original.input = Array.isArray(transcript) ? handoff.input : transcript
+        recovery.omitBefore = 0
+        activeHandoff = next.handoff
+        alias = next.alias
+        clearTurnState = true
+        reusedSession = false
+        handedOff = true
+      } else if (kind === "context_250k") {
+        if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
+        contextRetries++
+        const learned = tightenBudget(scope, estimateTokens(prepared))
+        recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), learned))
+        recovery.forceTurns = retainedTurns
+      } else {
+        return boundaryResponse(kind)
       }
-    } finally {
-      foreground.release()
+      if (kind !== "compaction_unsupported" && kind !== "sensitive_blocked") prepared = prepareBody(original, recovery)
+      current = await getAuth()
+      const authError = checkAuth(current, false)
+      if (authError) return authError
+      const retryPaused = pausedKeyResponse(current.key, sessionHash(String(current.key)), keyDisplayHint(current.key))
+      if (retryPaused) return retryPaused
+      if (pluginOptions.strictAccountBinding && sessionHash(String(current.key)) !== accountKey) {
+        return errorResponse(
+          `LongRun 会话严格绑定已拦截：重试前检测到账号从 ${keyHint} 切换到了 ${keyDisplayHint(current.key)}，已中止跨 key 重试。请保持原账号或新开会话。`,
+          400,
+          "invalid_request",
+        )
+      }
     }
   }
 
@@ -1653,7 +1688,7 @@ export function createLoader({ store, options = {} } = {}) {
     return null
   }
 
-  return async function loader(getAuth) {
+  const loaderFn = async function loader(getAuth) {
     const auth = await getAuth()
     if (!auth || auth.type !== "api" || !nonempty(auth.key)) return {}
     const neon = isNeonAuth(auth)
@@ -1691,4 +1726,6 @@ export function createLoader({ store, options = {} } = {}) {
       },
     }
   }
+  loaderFn.cacheMetrics = cacheMetrics
+  return loaderFn
 }

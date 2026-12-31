@@ -24,31 +24,12 @@ test("默认压缩为本地模式，质量补全仅使用 Pirten 模型", () => 
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_OPTIONS.qualityRepairPrompt.trim())
   assert.equal(DEFAULT_OPTIONS.qualityRepairPromptPrefix, DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX)
   assert.equal(DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX, "[quality-repair]")
-  assert.equal(DEFAULT_OPTIONS.silentFollowupMode, "off")
-  assert.equal(DEFAULT_OPTIONS.silentFollowupIdleMs, 45_000)
-  assert.equal(DEFAULT_OPTIONS.silentFollowupMinAssistants, 1)
-  assert.equal(DEFAULT_OPTIONS.contentGuardMode, "off")
+  assert.equal(DEFAULT_OPTIONS.contentGuardMode, "redact")
   assert.deepEqual(DEFAULT_OPTIONS.contentGuardTerms, [])
   assert.deepEqual(DEFAULT_OPTIONS.contentGuardPatterns, [])
   assert.ok(DEFAULT_QUALITY_REPAIR_PROMPTS.length >= 6)
   assert.equal(new Set(DEFAULT_QUALITY_REPAIR_PROMPTS).size, DEFAULT_QUALITY_REPAIR_PROMPTS.length)
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_QUALITY_REPAIR_PROMPTS[0])
-})
-
-test("静默补轮次选项校验与归一化", () => {
-  const sub = normalizeOptions({
-    silentFollowupMode: "subagent",
-    silentFollowupIdleMs: 30_000,
-    silentFollowupMinAssistants: 15,
-  })
-  assert.equal(sub.silentFollowupMode, "subagent")
-  assert.equal(sub.silentFollowupIdleMs, 30_000)
-  assert.equal(sub.silentFollowupMinAssistants, 15)
-  assert.equal(normalizeOptions({ silentFollowupMode: "all" }).silentFollowupMode, "all")
-  assert.throws(() => normalizeOptions({ silentFollowupMode: "auto" }), /silentFollowupMode/)
-  assert.throws(() => normalizeOptions({ silentFollowupIdleMs: 5 }), /silentFollowupIdleMs/)
-  assert.throws(() => normalizeOptions({ silentFollowupMinAssistants: 0 }), /silentFollowupMinAssistants/)
-  assert.throws(() => normalizeOptions({ silentFollowupMinAssistants: 99 }), /silentFollowupMinAssistants/)
 })
 
 test("质量补全指令池与 grep 前缀归一化校验", () => {
@@ -126,9 +107,12 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.throws(() => normalizeOptions({ contentGuardTerms: "acme.internal" }), /contentGuardTerms/)
   assert.throws(() => normalizeOptions({ contentGuardPatterns: "INTERNAL" }), /contentGuardPatterns/)
   assert.equal(normalizeOptions().strictAccountBinding, true)
+  assert.equal(normalizeOptions().allowSubagents, false)
+  assert.equal(normalizeOptions({ allowSubagents: true }).allowSubagents, true)
   assert.equal(normalizeOptions().allowLegacyHandoffRecovery, false)
   assert.deepEqual(normalizeOptions().accountProfiles, {})
   assert.deepEqual(normalizeOptions().pausedKeys, [])
+  assert.throws(() => normalizeOptions({ allowSubagents: "false" }), /allowSubagents/)
   assert.throws(() => normalizeOptions({ strictAccountBinding: "true" }), /strictAccountBinding/)
   assert.throws(() => normalizeOptions({ allowLegacyHandoffRecovery: "true" }), /allowLegacyHandoffRecovery/)
   assert.deepEqual(
@@ -169,7 +153,10 @@ test("LongRun 供应商面板随插件打包，选项默认值和可选模型符
   assert.ok(pkg.files.some((entry) => entry === panel.file || entry === "panel"))
   const html = await readFile(new URL(`../${panel.file}`, import.meta.url), "utf8")
   assert.ok(html.includes('src="_magpie/bridge.js"'))
-  for (const key of ["compactionMode", "compactionModel", "silentFollowupMode", "qualityRepairModel", "qualityRepairEffort"]) {
+  assert.ok(html.includes('name="allowSubagents"'))
+  assert.ok(html.includes('id="cacheHitRate"'))
+  assert.ok(!html.includes("silentFollowup"))
+  for (const key of ["compactionMode", "compactionModel", "qualityRepairModel", "qualityRepairEffort"]) {
     const list = html.split(`<select name="${key}">`)[1]?.split("</select>")[0]
     assert.ok(list, key)
     const values = [...list.matchAll(/<option value="([^"]+)"/g)].map((match) => match[1])
@@ -193,17 +180,10 @@ async function mountSettings(options, catalog, { withKeyToggles = false } = {}) 
   const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
   const fields = []
   for (const name of ["compactionMode", "compactionModel", "customModel", "routingModel", "routingChoice",
-    "silentFollowupMode", "silentFollowupIdleMs", "silentFollowupMinAssistants", "qualityRepairModel",
-    "qualityRepairEffort", "strictAccountBinding", "accountProfiles", "pausedKeys"]) {
-    const value = name === "silentFollowupIdleMs"
-      ? 45
-      : name === "strictAccountBinding"
-        ? "true"
-        : name === "accountProfiles" || name === "pausedKeys"
-          ? ""
-          : DEFAULT_OPTIONS[name] ?? ""
+    "allowSubagents", "qualityRepairModel", "qualityRepairEffort", "strictAccountBinding", "accountProfiles", "pausedKeys"]) {
+    const value = name === "accountProfiles" || name === "pausedKeys" ? "" : DEFAULT_OPTIONS[name] ?? ""
     fields[name] = Object.assign(new EventTarget(), {
-      name, value: String(value), valueAsNumber: Number(value), reportValidity: () => true, focus() {},
+      name, value: String(value), reportValidity: () => true, focus() {},
     })
     fields.push(fields[name])
   }
@@ -319,7 +299,7 @@ test("路由组列表只提取完整引用，选定后才自动保存，重开�
   editor.change("routingChoice", "auto/vendor/flash")
   await new Promise(setImmediate)
   assert.deepEqual(stored, { compactionMode: "model", compactionModel: "auto/vendor/flash", maxInputTokens: 150000 })
-  editor.change("silentFollowupMode", "all")
+  editor.change("qualityRepairEffort", "high")
   editor.button.dispatchEvent(new Event("click"))
   await new Promise(setImmediate)
   assert.equal(editor.routingChoices.hidden, true)
@@ -469,7 +449,7 @@ test("自定义模型入口也拒绝不安全的 Magpie 路由组引用", async 
   assert.deepEqual(stored, { compactionMode: "local", compactionModel: "openkodo/flash", maxInputTokens: 150000 })
   assert.match(editor.status.textContent, /完整的 Magpie 路由组/)
 
-  editor.change("silentFollowupMode", "all")
+  editor.change("qualityRepairEffort", "high")
   editor.button.dispatchEvent(new Event("click"))
   await new Promise(setImmediate)
   assert.equal(writes, 0)
@@ -477,24 +457,24 @@ test("自定义模型入口也拒绝不安全的 Magpie 路由组引用", async 
   assert.match(editor.output.textContent, /完整的 Magpie 路由组/)
 })
 
-test("压缩下拉框自动保存，重开仍选中 OpenCode Go，保留其他选项和待保存的守卫编辑", async () => {
-  let stored = { maxInputTokens: 200000, silentFollowupMode: "subagent" }
+test("压缩下拉框自动保存，重开仍选中 OpenCode Go，保留其他选项和待保存的质量修复设置", async () => {
+  let stored = { maxInputTokens: 200000, qualityRepairEffort: "medium" }
   const writes = []
   const options = {
     get: async () => ({ ...stored }),
     set: async next => { stored = { ...next }; writes.push(stored) },
   }
   const editor = await mountSettings(options)
-  editor.change("silentFollowupMode", "off")
+  editor.change("qualityRepairEffort", "high")
   editor.change("compactionMode", "model")
   editor.change("compactionModel", "opencode-go/deepseek-v4.1-flash")
   await new Promise(setImmediate)
   assert.deepEqual(writes, [{
-    maxInputTokens: 200000, silentFollowupMode: "subagent",
+    maxInputTokens: 200000, qualityRepairEffort: "medium",
     compactionMode: "model", compactionModel: "opencode-go/deepseek-v4.1-flash",
   }])
   assert.match(editor.status.textContent, /已保存/)
-  assert.equal(editor.fields.silentFollowupMode.value, "off")
+  assert.equal(editor.fields.qualityRepairEffort.value, "high")
   assert.equal(editor.button.disabled, false)
   const reopened = await mountSettings(options)
   assert.equal(reopened.fields.compactionMode.value, "model")
@@ -531,7 +511,7 @@ test("面板重开后命中 Magpie 限频，会重新合并配置并重试一次
 })
 
 test("手动保存压缩方式和默认模型，并检查 Magpie 回读结果", async () => {
-  let stored = { silentFollowupMode: "subagent" }
+  let stored = { qualityRepairEffort: "medium" }
   const options = { get: async () => ({ ...stored }), set: async next => next }
   const { fields, panel, button, output, waits } = await mountSettings(options)
   fields.compactionMode.value = "model"
@@ -547,7 +527,7 @@ test("手动保存压缩方式和默认模型，并检查 Magpie 回读结果", 
   button.dispatchEvent(new Event("click"))
   await new Promise(setImmediate)
   assert.deepEqual(stored, {
-    silentFollowupMode: "subagent", maxInputTokens: 123456,
+    qualityRepairEffort: "medium", maxInputTokens: 123456,
     compactionMode: "model", compactionModel: DEFAULT_OPTIONS.compactionModel,
   })
   assert.equal(button.disabled, true)

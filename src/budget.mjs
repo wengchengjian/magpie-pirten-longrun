@@ -1,4 +1,4 @@
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, historyRanges, isModelItem, isPairedToolCall, recentExchanges, redactRefs, safeFoldCut } from "./continuation.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, checkpointText, historyRanges, isModelItem, isPairedToolCall, recentExchanges, redactRefs, safeFoldCut } from "./continuation.mjs"
 
 const MAX_ARCHIVE_DEPTH = 6
 const TOOL_HEAD = 250
@@ -14,13 +14,6 @@ export function estimateTokens(value) {
     if (text.charCodeAt(index) >= 0x2e80) cjk++
   }
   return Math.ceil(cjk * 1.5 + (text.length - cjk) * 0.33)
-}
-
-function isCheckpoint(item) {
-  if (!isObject(item) || item.role !== "user" || !Array.isArray(item.content) || item.content.length === 0) return false
-  const first = item.content[0]
-  return isObject(first) && first.type === "input_text" && typeof first.text === "string"
-    && first.text.startsWith(CHECKPOINT_HEADER) && first.text.endsWith(CHECKPOINT_FOOTER)
 }
 
 function isToolOutput(item) {
@@ -162,7 +155,7 @@ function crossInstructionRanges(input) {
 
 // Only the suffix after a rebuilt checkpoint already has to be sent again.
 export function planToolPreviews(input, original, protectedRanges = []) {
-  const checkpoint = input.findIndex((item, index) => item !== original[index] && isCheckpoint(item))
+  const checkpoint = input.findIndex((item, index) => item !== original[index] && checkpointText(item) !== null)
   if (checkpoint < 0) return []
   const end = safeFoldCut(input, 3)
   const protectedIndexes = new Set()
@@ -196,26 +189,28 @@ function archiveItem(copy) {
   if (type === "message") {
     const content = copy.role === "user"
       ? truncateContent(copy.content, 20000, 5000)
-      : truncateContent(copy.content, 300, 120)
+      : truncateContent(copy.content, 900, 450)
     return { type: "message", role: copy.role, content }
   }
   if (type === "agent_message") {
     return {
       type: "agent_message", author: copy.author, recipient: copy.recipient,
-      content: truncateContent(copy.content, 300, 120),
+      content: truncateContent(copy.content, 600, 240),
     }
   }
-  if (type === "function_call" || type === "custom_tool_call" || type === "local_shell_call") {
+  if (type === "function_call" || type === "custom_tool_call" || type === "local_shell_call"
+    || type === "shell_call" || type === "apply_patch_call") {
     const out = { type: copy.type, call_id: copy.call_id, name: copy.name }
-    if (typeof copy.arguments === "string") out.arguments = truncate(copy.arguments, 140, 60)
-    if (typeof copy.input === "string") out.input = truncate(copy.input, 140, 60)
-    if (copy.action !== undefined) out.action = truncate(JSON.stringify(copy.action), 160, 60)
+    if (typeof copy.arguments === "string") out.arguments = truncate(copy.arguments, 240, 100)
+    if (typeof copy.input === "string") out.input = truncate(copy.input, 240, 100)
+    if (copy.action !== undefined) out.action = truncate(JSON.stringify(copy.action), 240, 100)
     return out
   }
-  if (type === "function_call_output" || type === "custom_tool_call_output" || type === "local_shell_call_output") {
+  if (type === "function_call_output" || type === "custom_tool_call_output" || type === "local_shell_call_output"
+    || type === "shell_call_output" || type === "apply_patch_call_output") {
     const output = typeof copy.output === "string"
-      ? excerpt(copy.output, 140, 60)
-      : truncateContent(copy.output, 140, 60, "older tool output excerpted for context budget")
+      ? excerpt(copy.output, 160, 80)
+      : truncateContent(copy.output, 160, 80, "older tool output excerpted for context budget")
     return { type: copy.type, call_id: copy.call_id, output }
   }
   if (type === "tool_search_call") {
@@ -281,8 +276,8 @@ function restoreAttachments(value, attachments) {
 
 function archiveLines(item, meta = null) {
   if (!isObject(item)) return [JSON.stringify({ item })]
-  if (isCheckpoint(item)) {
-    const inner = item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length)
+  const inner = checkpointText(item)
+  if (inner !== null) {
     const lines = []
     for (const raw of inner.split("\n")) {
       try {
@@ -313,13 +308,13 @@ function flatten(items) {
   let omitted = 0
   let checkpointNumber = 0
   for (const item of items) {
-    if (!isCheckpoint(item)) {
+    const inner = checkpointText(item)
+    if (inner === null) {
       flat.push(item)
       meta.push(null)
       continue
     }
     checkpointNumber++
-    const inner = item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length)
     const attachments = item.content.slice(1)
     let recordIndex = 0
     for (const raw of inner.split("\n")) {
@@ -394,7 +389,7 @@ function compactTailItem(item) {
   if (isToolOutput(item)) {
     return { ...item, output: truncateContent(item.output, TOOL_HEAD, TOOL_TAIL, "tool output excerpted for context budget") }
   }
-  if (item.role === "assistant") return { ...item, content: truncateContent(item.content, 300, 120) }
+  if (item.role === "assistant") return { ...item, content: truncateContent(item.content, 600, 300) }
   return item
 }
 

@@ -664,6 +664,88 @@ test("全部账号门禁阻塞时持久化等待，凭据恢复后自动继续",
   assert.equal(second.state.accounts.b002.gate, null)
 })
 
+test("历史补轮复用 CLI 状态，远端通过只计一次，触限账号停止接新任务", async context => {
+  const fixture = await makeFixture(context, { taskIds: ["ready"], config: { repairPriorSessions: true } })
+  const tokenFile = join(fixture.root, "a001.token")
+  fixture.config.accounts.a001.authTokenFile = tokenFile
+  const statePath = join(fixture.root, "magpie-pirten-longrun", "quality-repair-state.json")
+  const pass = { recorded_at: new Date(NOW).toISOString(), verdict: "pass", user_turns: 2, assistant_turns: 15 }
+  await writeJson(statePath, { version: 1, records: {
+    rec: { session_id: "old", outcome: "applied", client: "codex", account_key: "a001", account_source: "Chrome/Profile 1",
+      finished_at: pass.recorded_at, final_user_turns: 2, final_assistant_turns: 15 },
+  } })
+  const calls = []
+  const repairs = []
+  const { state } = await runCampaign({
+    campaignDir: fixture.campaignDir, config: fixture.config, env: { ...testGatewayEnv, LOCALAPPDATA: fixture.root },
+    deps: {
+      now: () => NOW,
+      probeAccount: args => {
+        const probe = readyProbe(args)
+        const accountSource = args.account.id === "a001" ? "file:" + tokenFile : probe.accountSource
+        return { ...probe, accountSource, records: [{ ...pass, account_source: accountSource }] }
+      },
+      runQualityRepair: ({ account, argv }) => {
+        repairs.push([account.id, argv.includes("--state"), argv[argv.indexOf("--key") + 1]])
+        return account.id === "a001"
+          ? { exitCode: 1, report: { results: [{ status: "failed", reason: "HTTP 429", accountGate: "account_rate_limit" }] } }
+          : { exitCode: 0, report: { results: [] } }
+      },
+      spawnTaskRunner: invocation => {
+        calls.push(invocation.accountId)
+        return writeRunnerState(invocation, { ready: doneRecord })
+      },
+    },
+  })
+  assert.equal(state.summary.sessionsRecovered, 1)
+  const { records } = JSON.parse(await readFile(statePath, "utf8"))
+  assert.equal(records.rec.outcome, "confirmed")
+  assert.ok(records.rec.remote_key.endsWith("account=chrome/profile 1"))
+  assert.deepEqual(repairs, [["a001", false, "a001"], ["b002", false, "b002"]])
+  assert.deepEqual(calls, ["b002"])
+  assert.equal(state.accounts.a001.gate.kind, "account_rate_limit")
+})
+
+test("历史补轮期间收到停止请求，当前账号结束后停止派发", async context => {
+  const fixture = await makeFixture(context, { config: { repairPriorSessions: true } })
+  const calls = []
+  const { state } = await runCampaign({
+    campaignDir: fixture.campaignDir, config: fixture.config, env: testGatewayEnv,
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      runQualityRepair: async ({ account }) => {
+        calls.push(account.id)
+        await writeJson(join(fixture.campaignDir, "stop.request"), { reason: "stop repair" })
+        return { exitCode: 0, report: { results: [] } }
+      },
+      spawnTaskRunner: () => assert.fail("unexpected dispatch after stop"),
+    },
+  })
+  assert.equal(state.status, "stopped_gracefully")
+  assert.deepEqual(calls, ["a001"])
+})
+
+test("普通 403 只让当前任务失败，同账号仍可派发后续任务", async context => {
+  const { campaignDir, config } = await makeFixture(context, {
+    taskIds: ["denied", "next"], accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1, maxReplacementsPerSlot: 1 },
+  })
+  const calls = []
+  const result = await runCampaign({ campaignDir, config, env: testGatewayEnv, deps: {
+    now: () => NOW, probeAccount: readyProbe,
+    spawnTaskRunner: invocation => {
+      calls.push(...invocation.taskIds)
+      return writeRunnerState(invocation, {
+        denied: (task, inv) => doneRecord(task, inv, { status: "failed", error: "HTTP 403 Forbidden, permission_error: model unavailable" }),
+        next: doneRecord,
+      })
+    },
+  } })
+  assert.deepEqual(calls, ["denied", "next"])
+  assert.equal(result.outcome, "completed")
+})
+
 test("模型安全审核 403 暂停按给定北京时间挂临时 gate，到点自动继续", async (context) => {
   assert.equal(
     isAccountSuspensionMessage("ERROR: 本次请求未通过模型安全审核，已退回。请改一下提示词再发，或新开会话。 (HTTP 403, permission_error)"),
@@ -3391,8 +3473,9 @@ test("中断与低质量会话优先续跑：轮内原位恢复、历史轮优�
           exitCode: 0,
           report: {
             results: [
-              { status: "repaired", client: "claude", sessionId: "claude-old-1" },
-              { status: "repaired", client: "codex", sessionId: "codex-old-1" },
+              { status: "confirmed", client: "claude", sessionId: "claude-old-1" },
+              { status: "applied", client: "codex", sessionId: "codex-old-1" },
+              { status: "partial", client: "codex", sessionId: "codex-old-2" },
             ],
           },
         }
@@ -3414,7 +3497,7 @@ test("中断与低质量会话优先续跑：轮内原位恢复、历史轮优�
   assert.equal(executionOrder[1].clients, "codex,claude")
   assert.equal(executionOrder[2].phase, "task_runner")
   assert.deepEqual(executionOrder[2].taskIds, ["task-brand-new"])
-  assert.equal(resCross.state.summary.sessionsRecovered, 3, "1 campaign recovery + 2 multi-client (claude+codex) repairs")
+  assert.equal(resCross.state.summary.sessionsRecovered, 2, "1 campaign recovery + 1 remotely confirmed repair")
 })
 
 test("高并发自适应熔断：前置 baseline 失败不误触发质量熔断，且 progress.json 含实时 liveRound 进度", async (context) => {

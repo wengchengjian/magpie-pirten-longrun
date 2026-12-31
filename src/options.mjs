@@ -31,13 +31,11 @@ export const DEFAULT_OPTIONS = Object.freeze({
   qualityRepairPrompts: DEFAULT_QUALITY_REPAIR_PROMPTS,
   qualityRepairPromptPrefix: DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX,
   qualityRepairTimeoutMs: 120_000,
-  silentFollowupMode: "off",
-  silentFollowupIdleMs: 45_000,
-  silentFollowupMinAssistants: 1,
-  contentGuardMode: "off",
+  contentGuardMode: "redact",
   contentGuardTerms: Object.freeze([]),
   contentGuardPatterns: Object.freeze([]),
   strictAccountBinding: true,
+  allowSubagents: false,
   allowLegacyHandoffRecovery: false,
   accountProfiles: Object.freeze({}),
   pausedKeys: Object.freeze([]),
@@ -71,7 +69,7 @@ export function normalizeBrowserProfileName(value, field = "accountProfiles") {
   return cleaned
 }
 
-function canonicalProfileCompareKey(profile) {
+export function canonicalProfileCompareKey(profile) {
   return String(profile || "").trim().replace(/^browser:/i, "").trim().toLowerCase()
 }
 
@@ -295,12 +293,6 @@ export function normalizeOptions(raw = {}) {
   if (typeof compactionEffort !== "string" || /\s/.test(compactionEffort.trim())) {
     throw new Error("compactionEffort must be a string without whitespace, or empty to omit")
   }
-  const silentFollowupMode = source.silentFollowupMode === undefined
-    ? DEFAULT_OPTIONS.silentFollowupMode
-    : String(source.silentFollowupMode).trim()
-  if (silentFollowupMode !== "off" && silentFollowupMode !== "subagent" && silentFollowupMode !== "all") {
-    throw new Error('silentFollowupMode must be "off", "subagent", or "all"')
-  }
   if (source.redactSecrets !== undefined && typeof source.redactSecrets !== "boolean") {
     throw new Error("redactSecrets must be a boolean")
   }
@@ -323,6 +315,10 @@ export function normalizeOptions(raw = {}) {
     throw new Error("strictAccountBinding must be a boolean")
   }
   const strictAccountBinding = source.strictAccountBinding ?? DEFAULT_OPTIONS.strictAccountBinding
+  if (source.allowSubagents !== undefined && typeof source.allowSubagents !== "boolean") {
+    throw new Error("allowSubagents must be a boolean")
+  }
+  const allowSubagents = source.allowSubagents ?? DEFAULT_OPTIONS.allowSubagents
   if (source.allowLegacyHandoffRecovery !== undefined && typeof source.allowLegacyHandoffRecovery !== "boolean") {
     throw new Error("allowLegacyHandoffRecovery must be a boolean")
   }
@@ -358,25 +354,11 @@ export function normalizeOptions(raw = {}) {
       1_000,
       3_600_000,
     ),
-    silentFollowupMode,
-    silentFollowupIdleMs: positiveInteger(
-      source.silentFollowupIdleMs,
-      "silentFollowupIdleMs",
-      DEFAULT_OPTIONS.silentFollowupIdleMs,
-      10,
-      600_000,
-    ),
-    silentFollowupMinAssistants: positiveInteger(
-      source.silentFollowupMinAssistants,
-      "silentFollowupMinAssistants",
-      DEFAULT_OPTIONS.silentFollowupMinAssistants,
-      1,
-      98,
-    ),
     contentGuardMode,
     contentGuardTerms: [...contentGuardTerms],
     contentGuardPatterns: [...contentGuardPatterns],
     strictAccountBinding,
+    allowSubagents,
     allowLegacyHandoffRecovery,
     accountProfiles,
     pausedKeys,

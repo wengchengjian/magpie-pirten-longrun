@@ -1,6 +1,29 @@
-# Pirten 质量编排深入参考（按需查阅）
+# OSS Autopilot 深入参考（按需查阅）
 
-本文件收录 `SKILL.md` 之外的长尾规则、手工回退路径与完整状态/产物规范。日常单账号 / 全账号 S 档提质直接按 [`SKILL.md`](./SKILL.md) 执行即可。
+本文件收录 `SKILL.md` 之外的 `track` 产物规范、长尾规则、手工回退路径与完整状态规范。日常单仓 Issue 攻关或多仓 S 档提质直接按 [`SKILL.md`](./SKILL.md) 执行即可。
+
+---
+
+## 0. 单仓深度 `track` 目录布局与状态字段
+
+- **默认目录**：`~/pirten-quality-campaigns/track-<owner>-<repo>/`
+  - `mirror/`：上游主镜像（每轮 `git fetch origin --prune`）
+  - `worktrees/issue-<N>/`：每个 Issue 独占的 `git worktree` 与 `fix/issue-<N>-<slug>` 分支（PR 合并/关闭后自动清理）
+  - `runs/issue-<N>/`：持久化任务目录（`tasks.json` / `state.json` / `report.md` / `isolated-codex-home/`），超时后原地 `--retry-failed` 续跑
+  - `pr-drafts/`：降级本地模式下的 `.patch` 与 PR 说明 `.md`
+  - `repo-profile.json`：Monorepo 子包列表、工具链探测与 `CONTRIBUTING.md` / `AGENTS.md` / CI 检查画像
+  - `issue-queue.json`：翻页分诊与评分后的候选队列及跳过原因统计
+  - `issue-ledger.json`：跨轮 Issue 与 PR 生命周期台账（含 `pr_created`、`local_patch_bundle`、`timeout_resumable`、`already_fixed`、`not_reproducible`、`needs_info`、`skipped_manual`、`fix_failed`、`timeout_exhausted`）
+  - `tracker-state.json`：实时状态与 `activeIssues` 阶段心跳（`baseline` → `turn1_repro` → `regression_check` → `turn2_fix` → `self_correction_N` → `submit_pr` / `write_patch_bundle` → `done`）
+  - `SUMMARY.md`：每轮及 `skip/retry/stop` 后自动刷新的可读 Markdown 战报
+- **队列控制与盯盘**：
+  - `track status <repo> [--json --compact]`：实时状态快照与 `nextAction`
+  - `track watch <repo> [--until-done --compact]`：仅在状态/活跃阶段/计数变化时输出 1 行，终态或静息自动退出
+  - `track queue <repo> [--limit 20]`：查看候选队列与跳过分布
+  - `track skip <repo> <issue#,...> [--reason "..."]`：记为 `skipped_manual` 并移出当前队列
+  - `track retry <repo> <issue#,...>`：重置为 `timeout_resumable`（`resumeAttempts=0`）以便下轮 +200 最高优先级续跑
+  - `track stop <repo> [--reason "..."]`：写入 `stop.request` 优雅停止
+  - `track summary <repo>`：重新生成并打印 `SUMMARY.md`
 
 ---
 

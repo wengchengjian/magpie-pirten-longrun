@@ -6,6 +6,7 @@
   <title>LongRun 设置</title>
   <script src="_magpie/bridge.js"></script>
   <script src="routing-groups.js" defer></script>
+  <script src="cache-stats.js" defer></script>
   <script src="settings.js" defer></script>
   <style>
     body {
@@ -45,10 +46,8 @@
     }
     details[open] summary::after { transform: rotate(225deg); }
     details[open] summary span, [hidden], label:has(> [hidden]),
-    section:has(option[value="local"]:checked) .model-only,
-    section:has(option[value="off"]:checked) .followup-only { display: none; }
+    section:has(option[value="local"]:checked) .model-only { display: none; }
     label { display: grid; gap: 6px; min-width: 0; }
-    .thresholds { display: grid; gap: 12px 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9em), 1fr)); }
     @container (min-width: 31em) {
       label:not(.profiles):not(.key-toggle) { grid-template-columns: 7em minmax(0, 1fr); align-items: center; gap: 12px; }
     }
@@ -64,6 +63,10 @@
       cursor: pointer;
     }
     .key-toggle input[type="checkbox"] { width: auto; min-height: 0; margin: 0; }
+    .metric-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5em), 1fr)); }
+    .metric-card { padding: 8px 10px; border: var(--divider); border-radius: 6px; display: grid; gap: 2px; }
+    .metric-card strong { font-size: 16px; line-height: 1.25; }
+    .metric-card span { font-size: 11px; color: var(--magpie-muted); }
     input, select, textarea { min-width: 0; width: 100%; box-sizing: border-box; min-height: 34px; }
     select { text-overflow: ellipsis; }
     textarea { font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; }
@@ -120,24 +123,36 @@
       </div>
       <p class="model-only">上下文会发送给所选模型或路由组成员。失败时改用本地摘要。</p>
     </section>
-    <section aria-labelledby="guardTitle">
-      <h2 id="guardTitle">质量守卫</h2>
-      <label>空闲追问
-        <select name="silentFollowupMode">
-          <option value="off">关闭</option>
-          <option value="subagent">仅子代理和 T3 子线程</option>
-          <option value="all">所有会话</option>
+    <section aria-labelledby="sessionTitle">
+      <h2 id="sessionTitle">会话设置</h2>
+      <label>子代理支持
+        <select name="allowSubagents">
+          <option value="false">关闭（推荐：单会话连续完成，高缓存命中）</option>
+          <option value="true">开启</option>
         </select>
       </label>
-      <div class="thresholds followup-only">
-        <label>空闲时间（秒）
-          <input name="silentFollowupIdleMs" type="number" min="0.01" max="600" step="0.001" value="45" required>
-        </label>
-        <label>最少助手消息数
-          <input name="silentFollowupMinAssistants" type="number" min="1" max="98" value="1" required>
-        </label>
+      <p>关闭后将拦截子代理请求并从主会话剥离子代理工具，所有任务留在同一主会话内连续完成，避免碎片子会话并最大化 Prompt Cache 命中率。</p>
+    </section>
+    <section aria-labelledby="cacheTitle">
+      <header>
+        <h2 id="cacheTitle">缓存命中率</h2>
+        <button type="button" id="cacheRefresh">刷新统计</button>
+      </header>
+      <div class="metric-grid" aria-live="polite">
+        <div class="metric-card">
+          <strong id="cacheHitRate">--</strong>
+          <span>近 50 次续聊命中率</span>
+        </div>
+        <div class="metric-card">
+          <strong id="cachePrefixStable">--</strong>
+          <span>前缀零抖动率</span>
+        </div>
+        <div class="metric-card">
+          <strong id="cacheSavedTokens">--</strong>
+          <span>累计命中缓存 Token</span>
+        </div>
       </div>
-      <p class="followup-only">默认 1 轮：检测到单轮或短轨迹等低质量对话即在空闲后用原模型补齐一次（额外消耗额度）；调高可仅拦截长会话。</p>
+      <p id="cacheMetricsDetail" role="status" aria-live="polite">尚无续聊缓存统计；发起对话后自动记录。</p>
     </section>
     <details>
       <summary>质量补全<span id="repairSummary"></span></summary>
@@ -190,7 +205,7 @@
           <span>已暂停的 Key <small>每行或逗号分隔，填 <code>末4位</code></small></span>
           <textarea name="pausedKeys" rows="2" spellcheck="false" placeholder="182b&#10;3552"></textarea>
         </label>
-        <p>勾选或填写后，该 key 不会再向 Pirten 转发请求（返回 429 冷却由 Magpie 自动切换其他可用 key），静默追问与质量脚本也会跳过它。仅填末 4 位或 SHA-256 前缀，切勿填写完整密钥。</p>
+        <p>勾选或填写后，该 key 不会再向 Pirten 转发请求（返回 429 冷却由 Magpie 自动切换其他可用 key），质量脚本也会跳过它。仅填末 4 位或 SHA-256 前缀，切勿填写完整密钥。</p>
       </div>
     </details>
   </fieldset>

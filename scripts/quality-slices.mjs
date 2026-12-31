@@ -137,23 +137,32 @@ export function rolloutEventType(row) {
   return row.type === "event_msg" ? row.payload?.type : row.type
 }
 
+function sameResponse(previous, pending) {
+  return previous.length === pending.length && pending.every(({ payload }, index) => {
+    const prior = previous[index].payload
+    return payload.type === prior.type && callId(payload) === callId(prior)
+      && contentText(payload.content) === contentText(prior.content)
+  })
+}
+
 export function assistantTurnRows(rows) {
   const turns = new Set()
-  const seen = new Set()
+  const seen = new Map()
   const pending = []
-  let afterOutput = false
+  let responseEnded = false
   for (const row of rows) {
     const payload = row.payload
     if (!object(payload)) continue
     if (row.type === "response_item") {
       if (payload.role === "user" && !isRealUser(contentText(payload.content))) continue
+      if (payload.type === "reasoning" || (isServerSearch(payload) && payload.type === "tool_search_output")) continue
       // Usage can arrive after the tool results, but belongs to the preceding response only.
       if (isPairedToolOutput(payload)) {
-        afterOutput = true
+        responseEnded = true
         continue
       }
-      if (afterOutput) pending.length = 0
-      afterOutput = false
+      if (responseEnded) pending.length = 0
+      responseEnded = false
       if (assistantMessage(payload)) {
         turns.add(row)
         pending.push(row)
@@ -161,17 +170,23 @@ export function assistantTurnRows(rows) {
         // Normalized clients mark the first call of a tool-only assistant message.
         if (row.assistantTurn === true) turns.add(row)
         pending.push(row)
-      } else if (payload.type !== "reasoning" && !isServerSearch(payload)) {
+      } else {
         pending.length = 0
       }
     } else if (rolloutEventType(row) === "token_usage_record") {
       const id = payload.response_id
       if (pending.length && typeof id === "string" && id.trim()) {
+        const previous = seen.get(id)
+        // A late usage record alone cannot identify a replay of the response.
+        if (previous && !sameResponse(previous, pending)) continue
         for (const item of pending) turns.delete(item)
-        // Suppress a replay, but keep its rows for a fresh ID if the duplicate arrived late.
-        if (seen.has(id)) continue
+        if (previous) {
+          // A new ID can still follow for an identical reply.
+          responseEnded = true
+          continue
+        }
         turns.add(pending[0])
-        seen.add(id)
+        seen.set(id, pending.slice())
       }
       pending.length = 0
     } else if (row.type === "event_msg" && (payload.type === "task_started" || payload.type === "task_complete" || payload.type === "turn_aborted")) {

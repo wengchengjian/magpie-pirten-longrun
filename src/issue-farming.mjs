@@ -209,6 +209,7 @@ export function isIssueAlreadyHandled(ledger, fullName, number, { maxResumeAttem
     "closed",
     "local_patch_bundle",
     "skipped_existing_pr",
+    "skipped_manual",
     "repro_failed",
     "fix_failed",
     "timeout_exhausted",

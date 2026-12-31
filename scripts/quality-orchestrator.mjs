@@ -103,11 +103,18 @@ import {
   DEFAULT_TRACKER_INTERVAL_MS,
   DEFAULT_TRACKER_MAX_ACTIVE_PRS,
   DEFAULT_TRACKER_MAX_PAGES,
-  loadTrackerState,
+  DEFAULT_TRACKER_WATCH_INTERVAL_MS,
+  buildTrackerStatusSnapshot,
+  compactTrackerSnapshot,
+  formatTrackerStatusLine,
+  retryTrackedIssues,
   runIssueTrackerDaemon,
+  skipTrackedIssues,
+  watchIssueTracker,
+  writeTrackerSummary,
 } from "../src/issue-tracker.mjs"
 import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
-import { run as runQualityRepairCli } from "./quality-repair.mjs"
+import { confirmPriorRepairs, run as runQualityRepairCli } from "./quality-repair.mjs"
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const TASK_RUNNER_PATH = resolve(SCRIPT_DIR, "task-runner.mjs")
@@ -368,6 +375,7 @@ export function parseOrchestratorCli(argv = []) {
     denylistAction: "list",
     denylistTarget: "",
     denylistCategory: "manual",
+    trackAction: "run",
     trackRepo: "",
     trackOnce: false,
     trackPlan: false,
@@ -452,8 +460,25 @@ export function parseOrchestratorCli(argv = []) {
         }
       }
     } else if (options.command === "track" && argv[start] && !argv[start].startsWith("-")) {
-      options.trackRepo = argv[start].trim()
-      start++
+      const token = String(argv[start]).trim()
+      const lowerToken = token.toLowerCase()
+      if (["status", "watch", "stop", "queue", "skip", "retry", "summary"].includes(lowerToken)) {
+        options.trackAction = lowerToken
+        start++
+        if (argv[start] && !argv[start].startsWith("-")) {
+          options.trackRepo = argv[start].trim()
+          start++
+        }
+        if ((lowerToken === "skip" || lowerToken === "retry") && argv[start] && !argv[start].startsWith("-")) {
+          options.trackIssues.push(
+            ...String(argv[start]).split(",").map((s) => Number(s.trim())).filter((n) => Number.isSafeInteger(n) && n > 0),
+          )
+          start++
+        }
+      } else {
+        options.trackRepo = token
+        start++
+      }
     }
   }
   for (let index = start; index < argv.length; index++) {
@@ -594,7 +619,8 @@ export function parseOrchestratorCli(argv = []) {
   const isPrCommand = ["pr-status", "pr-promote", "pr-feedback", "pr-report"].includes(options.command)
   const isDenylistCommand = options.command === "denylist"
   const isTrackCommand = options.command === "track"
-  if (isTrackCommand && !options.trackRepo) {
+  const trackCampaignOnlyActions = new Set(["status", "watch", "stop", "queue", "summary"])
+  if (isTrackCommand && !options.trackRepo && !(options.campaign && trackCampaignOnlyActions.has(options.trackAction))) {
     throw new Error("track requires --repo <owner/repo|url> (or positional <owner/repo>)")
   }
   if (!options.campaign && !(isPrCommand && options.issueLedger) && !isDenylistCommand) {
@@ -2283,11 +2309,12 @@ function failureClassification(record, config = {}, nowMs = Date.now()) {
       /isolation=container|sandbox runtime|container engine|隔离镜像|setup-sandbox/i.test(error)) {
     return { kind: "sandbox_required" }
   }
-  if (/\b401\b|\b403\b|unauthorized|forbidden|authentication|auth_token|sign in|expired/i.test(error)) {
+  const authError = /\b401\b|unauthorized|authentication|auth_token|sign in|expired/i.test(error)
+  if (authError || /\b403\b|forbidden/i.test(error)) {
     if (/quality API|cloudflare|temporarily blocked/i.test(error)) {
       return { kind: "account_rate_limit" }
     }
-    return { kind: "account_auth" }
+    return { kind: authError ? "account_auth" : "task_failure" }
   }
   if (/\b429\b|rate[- ]?limit/i.test(error)) {
     return { kind: "account_rate_limit" }
@@ -2489,6 +2516,7 @@ export async function defaultProbeAccount({
       accountSource: auth.source || report?.auth?.source || "",
       authSource: auth.source || report?.auth?.source || "",
       expiresAt: auth.expiresAt || report?.auth?.expiresAt || null,
+      records: report.records,
       summary,
       checkedAt: new Date(now()).toISOString(),
     }
@@ -2559,6 +2587,14 @@ async function refreshAccountGates({ state, config, env, deps, now }) {
       const accountSource = String(
         result.accountSource || result.authSource || (account.profile ? `browser:${account.profile}` : ""),
       ).trim()
+      if (config.repairPriorSessions && result.records?.length) {
+        try {
+          const confirmed = confirmPriorRepairs(env, result.records, accountSource, account)
+          if (confirmed.length) recordConfirmedRepairs(state, confirmed, now)
+        } catch (error) {
+          addEvent(state, "prior_client_repair_warn", now, { errors: [sanitizeLogMessage(error)] })
+        }
+      }
       const concurrency = Number(result.concurrency)
       account.gate = null
       account.probe = {
@@ -3666,7 +3702,15 @@ function prepareRecoveryRound({ state, config, now }) {
   return round
 }
 
-async function runPriorClientSessionRepair({ state, config, env, deps, now }) {
+function recordConfirmedRepairs(state, items, now, summary = {}) {
+  const byClient = {}
+  for (const { client } of items) byClient[client] = (byClient[client] || 0) + 1
+  state.summary ||= emptySummary()
+  state.summary.sessionsRecovered = (state.summary.sessionsRecovered || 0) + items.length
+  addEvent(state, "prior_client_sessions_repaired", now, { ...summary, totalRepaired: items.length, byClient })
+}
+
+async function runPriorClientSessionRepair({ state, config, env, deps, now, shouldStop }) {
   if (!config.repairPriorSessions || state._priorClientRepairDone) return null
   if (config.qualityMode === "lenient") {
     state._priorClientRepairDone = true
@@ -3675,58 +3719,51 @@ async function runPriorClientSessionRepair({ state, config, env, deps, now }) {
   const ready = readyAccounts(state)
   if (!ready.length) return null
   state._priorClientRepairDone = true
+  const accountProfiles = Object.fromEntries(Object.values(state.accounts).map(account => [account.id, account.profile]))
   const repairRunner = deps.runQualityRepair || (async ({ argv, env: repairEnv }) => {
-    let out = ""
-    const res = await runQualityRepairCli(argv, { stdout: (text) => { out += text } }, { env: repairEnv })
-    let parsed = null
-    try { parsed = JSON.parse(out) } catch {}
-    return { exitCode: res?.exitCode ?? 0, report: parsed, raw: out }
+    const res = await runQualityRepairCli(argv, { stdout() {} }, { env: repairEnv, accountProfiles })
+    return { exitCode: res.exitCode, report: res.summary }
   })
-  const repairedSummary = { totalRepaired: 0, byClient: {}, accountsChecked: 0, errors: [] }
+  const confirmed = []
+  const errors = []
   for (const account of ready) {
+    if (shouldStop()) break
     const argv = [
       "--apply",
       "--json",
       "--client", config.repairClients || "resumable",
       "--model", config.model,
       "--effort", config.effort,
-      "--state", join(state.campaignDir, "prior-repair-state.json"),
+      "--key", account.id,
     ]
     if (account.authTokenFile) argv.push("--auth-token-file", account.authTokenFile)
-    else if (account.profile) argv.push("--browser-profile", account.profile)
     if (config.pluginOptionsFile) argv.push("--plugin-options-file", config.pluginOptionsFile)
     if (config.browserCreds) argv.push("--browser-creds")
     else argv.push("--no-browser-creds")
-    repairedSummary.accountsChecked++
+    let gate
     try {
       const outcome = await repairRunner({ account, argv, config, env: accountEnvironment(config, env) })
       const items = Array.isArray(outcome?.report?.results) ? outcome.report.results : []
-      for (const item of items) {
-        if (item?.retryAt || isAccountSuspensionMessage(item?.reason)) {
-          const retryAt = item.retryAt || parseSuspensionRetryAt(item.reason, now())
-          if (!account.gate || Date.parse(retryAt) > gateRetryMs(account.gate)) {
-            account.gate = makeGate("account_suspension", item.reason, { config, nowMs: now(), retryAt })
-            account.maxConcurrency = 0
-          }
-        }
-        if (item?.status === "applied" || item?.status === "repaired" || item?.outcome === "applied" || item?.outcome === "repaired") {
-          repairedSummary.totalRepaired++
-          const client = String(item.client || "codex")
-          repairedSummary.byClient[client] = (repairedSummary.byClient[client] || 0) + 1
-        }
+      confirmed.push(...items.filter(item => item.status === "confirmed"))
+      const blocked = items.find(item => item.accountGate || isAccountSuspensionMessage(item.reason))
+      if (blocked) {
+        const message = sanitizeLogMessage(blocked.reason || blocked.accountGate)
+        gate = { kind: blocked.accountGate || "account_suspension", message, retryAt: blocked.retryAt || parseSuspensionRetryAt(message, now()) }
       }
+      if (outcome.exitCode) errors.push(`${account.id}: repair failed or needs review`)
     } catch (error) {
-      repairedSummary.errors.push(`${account.id}: ${sanitizeLogMessage(error)}`)
+      const message = sanitizeLogMessage(error)
+      errors.push(`${account.id}: ${message}`)
+      const failure = accountProbeError(message, now()).gate
+      if (failure.kind !== "account_probe") gate = failure
+    }
+    if (gate) {
+      account.gate = makeGate(gate.kind, gate.message, { ...gate, nowMs: now(), config })
+      account.maxConcurrency = 0
     }
   }
-  if (repairedSummary.totalRepaired > 0) {
-    state.summary ||= emptySummary()
-    state.summary.sessionsRecovered = (state.summary.sessionsRecovered || 0) + repairedSummary.totalRepaired
-    addEvent(state, "prior_client_sessions_repaired", now, repairedSummary)
-  } else if (repairedSummary.errors.length) {
-    addEvent(state, "prior_client_repair_warn", now, { errors: repairedSummary.errors })
-  }
-  return repairedSummary
+  if (confirmed.length) recordConfirmedRepairs(state, confirmed, now, { accountsChecked: ready.length, errors })
+  else if (errors.length) addEvent(state, "prior_client_repair_warn", now, { errors })
 }
 
 function markSlotDone(slot, record) {
@@ -4561,7 +4598,7 @@ async function runCampaignUnlocked({
                 jobs, replacementNeeds,
               })
             } else {
-              await runPriorClientSessionRepair({ state, config, env, deps, now })
+              await runPriorClientSessionRepair(context)
               assertLockHeld(lock)
             }
           }
@@ -5290,7 +5327,8 @@ function printOrchestratorHelp() {
     Each round and manual cleanup reclaim shared Go, sccache, Zig and Node.js build caches older than cleanup.minAgeMs on the host.
   node scripts/quality-orchestrator.mjs resume --campaign <dir> [--config <campaign.json>] [--json]
   node scripts/quality-orchestrator.mjs denylist [list | add <owner/repo> | remove <owner/repo> | clear] [--repo-denylist <file>] [--reason "..."] [--json]
-  node scripts/quality-orchestrator.mjs track <owner/repo|url> [--account <key>] [--plan] [--once] [--concurrency 2] [--max-active-prs 3] [--subsystem <a,b>] [--issues <1,2>] [--auto-promote] [--allow-copyleft] [--no-submit-pr] [--json]
+  node scripts/quality-orchestrator.mjs track <owner/repo|url> [--account <key>] [--plan] [--once] [--concurrency 2] [--max-active-prs 3] [--subsystem <a,b>] [--issues <1,2>] [--auto-promote] [--allow-copyleft] [--no-submit-pr] [--json] [--compact]
+  node scripts/quality-orchestrator.mjs track [status | watch | stop | queue | skip | retry | summary] <owner/repo|url> [issue#,...] [--until-done] [--compact] [--json] [--reason "..."]
 
 Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tier + curated-pool):
   --account, --key <id>       Target single or comma-separated account key(s) (e.g. 182b)
@@ -5650,16 +5688,174 @@ export async function runTrackCommand(options, {
   deps = {},
   stdout = (s) => process.stdout.write(s),
 } = {}) {
-  const parsed = parseRepoFullName(options.trackRepo)
-  if (!parsed) throw new Error(`Invalid repository for track: ${options.trackRepo}`)
+  const action = String(options.trackAction || "run").toLowerCase()
+  const parsed = options.trackRepo ? parseRepoFullName(options.trackRepo) : null
+  if (options.trackRepo && !parsed) {
+    throw new Error(`Invalid repository for track: ${options.trackRepo}`)
+  }
   const campaignDir = resolve(options.campaign || resolveDefaultCampaignDir(options))
+  const issueLedgerFile = options.issueLedger
+    ? resolve(options.issueLedger)
+    : join(campaignDir, "issue-ledger.json")
+
+  if (action === "status") {
+    const snap = buildTrackerStatusSnapshot(campaignDir, {
+      nowMs: (deps.now || Date.now)(),
+      stallWarnMs: options.stallWarnMs,
+      issueLedgerFile,
+    })
+    if (!snap.exists) {
+      if (options.json) stdout(JSON.stringify(options.compact ? compactTrackerSnapshot(snap) : { status: "missing", campaignDir }) + "\n")
+      else stdout(`[quality-orchestrator] no track state at ${campaignDir} (run: node scripts/quality-orchestrator.mjs track ${parsed?.fullName || "<owner/repo>"} --plan)\n`)
+      return { exitCode: 1, snapshot: snap }
+    }
+    if (options.json) {
+      stdout(JSON.stringify(options.compact ? compactTrackerSnapshot(snap) : snap, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(`${formatTrackerStatusLine(snap)}\n`)
+      if (snap.activeIssues.length) {
+        for (const a of snap.activeIssues) {
+          stdout(`  active #${a.number} phase=${a.phase} elapsed=${a.elapsedSec}s ws=${a.workspace}${a.stalled ? " [STALLED]" : ""} ${a.title}\n`)
+        }
+      }
+      if (snap.openPrs.length) {
+        for (const pr of snap.openPrs) {
+          stdout(`  pr #${pr.number} -> ${pr.prUrl || `#${pr.prNumber || "?"}`} (${pr.draft ? "draft" : pr.prState}, ci=${pr.ciState})\n`)
+        }
+      }
+      if (snap.timeoutResumable.length) {
+        for (const t of snap.timeoutResumable) {
+          stdout(`  resumable #${t.number} (${t.resumeAttempts}/${t.maxResumeAttempts}) ${t.title}\n`)
+        }
+      }
+      stdout(`  summary: ${snap.summaryFile}\n`)
+      if (snap.nextAction) stdout(`  next: ${snap.nextAction}\n`)
+    }
+    return { exitCode: 0, snapshot: snap }
+  }
+
+  if (action === "watch") {
+    const watchInterval = options.intervalExplicit ? options.intervalMs : DEFAULT_TRACKER_WATCH_INTERVAL_MS
+    const watched = await watchIssueTracker({
+      campaignDir,
+      intervalMs: watchInterval,
+      stallWarnMs: options.stallWarnMs,
+      untilDone: Boolean(options.untilDone),
+      compact: Boolean(options.compact),
+      json: Boolean(options.json),
+      issueLedgerFile,
+      stdout,
+      sleepImpl: deps.sleep,
+      now: deps.now,
+      maxTicks: deps.maxTicks || 0,
+    })
+    return { exitCode: watched.exitCode, result: watched }
+  }
+
+  if (action === "stop") {
+    mkdirSync(campaignDir, { recursive: true })
+    const request = writeStopRequest(campaignDir, options.reason)
+    if (options.json) stdout(JSON.stringify({ ok: true, action: "stop", campaignDir, ...request }) + "\n")
+    else stdout(`[quality-orchestrator] track stop requested for ${parsed?.fullName || campaignDir}: ${request.reason}\n`)
+    return { exitCode: 0, request }
+  }
+
+  if (action === "queue") {
+    const queueFile = join(campaignDir, "issue-queue.json")
+    const queue = readJsonIfExists(queueFile)
+    if (!queue) {
+      if (options.json) stdout(JSON.stringify({ ok: false, status: "missing", queueFile }) + "\n")
+      else stdout(`[quality-orchestrator] no issue queue at ${queueFile} (run --plan first)\n`)
+      return { exitCode: 1, queue: null }
+    }
+    const limit = Math.max(1, Number(options.sourceLimit) || 20)
+    const items = (Array.isArray(queue.candidates) ? queue.candidates : []).slice(0, limit)
+    if (options.json) {
+      const payload = options.compact
+        ? {
+            repo: queue.fullName,
+            syncedAt: queue.syncedAt,
+            scanned: queue.totalScanned,
+            eligible: queue.eligibleCount,
+            items: items.map((c) => ({
+              number: c.number,
+              score: c.score,
+              ws: c.workspace?.relPath || ".",
+              resuming: c.resuming || undefined,
+              title: c.title,
+            })),
+            skippedSummary: queue.skippedSummary,
+          }
+        : { ...queue, candidates: items }
+      stdout(JSON.stringify(payload, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(
+        `[quality-orchestrator] track queue ${queue.fullName} eligible=${queue.eligibleCount}/${queue.totalScanned} syncedAt=${queue.syncedAt}\n`,
+      )
+      for (const c of items) {
+        const badge = c.resuming ? " [RESUMING]" : ""
+        stdout(`  #${c.number}${badge} score=${c.score} ws=${c.workspace?.relPath || "."} verify=${c.workspace?.verifyCmd || "-"} | ${c.title}\n`)
+      }
+      const skips = Object.entries(queue.skippedSummary || {}).sort((a, b) => b[1] - a[1])
+      if (skips.length) {
+        stdout(`  skipped: ${skips.map(([k, v]) => `${k}=${v}`).join(", ")}\n`)
+      }
+    }
+    return { exitCode: 0, queue }
+  }
+
+  if (action === "skip") {
+    const repoName = parsed?.fullName || buildTrackerStatusSnapshot(campaignDir, { issueLedgerFile }).fullName
+    if (!repoName) throw new Error("track skip requires <owner/repo>")
+    const res = skipTrackedIssues({
+      campaignDir,
+      repo: repoName,
+      issueNumbers: options.trackIssues,
+      issueLedgerFile,
+      reason: options.reason,
+      now: deps.now,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else stdout(`[quality-orchestrator] track skipped ${res.fullName} issues=${res.skipped.map((n) => `#${n}`).join(",")} (${res.reason})\n`)
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "retry") {
+    const repoName = parsed?.fullName || buildTrackerStatusSnapshot(campaignDir, { issueLedgerFile }).fullName
+    if (!repoName) throw new Error("track retry requires <owner/repo>")
+    const res = retryTrackedIssues({
+      campaignDir,
+      repo: repoName,
+      issueNumbers: options.trackIssues,
+      issueLedgerFile,
+      now: deps.now,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else {
+      stdout(`[quality-orchestrator] track re-queued ${res.fullName} issues=${res.retried.map((r) => `#${r.number}`).join(",")} for priority resume\n`)
+      stdout(`  next: ${res.nextCommand}\n`)
+    }
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "summary") {
+    const generated = writeTrackerSummary(campaignDir, {
+      issueLedgerFile,
+      nowMs: (deps.now || Date.now)(),
+    })
+    if (options.json) {
+      stdout(JSON.stringify({ ok: true, filePath: generated.filePath, snapshot: options.compact ? compactTrackerSnapshot(generated.snapshot) : generated.snapshot }, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(generated.markdown)
+    }
+    return { exitCode: 0, result: generated }
+  }
+
+  if (!parsed) throw new Error(`Invalid repository for track: ${options.trackRepo}`)
   mkdirSync(campaignDir, { recursive: true })
   const repoDenylistFile = resolve(
     options.repoDenylist || env?.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
   )
-  const issueLedgerFile = options.issueLedger
-    ? resolve(options.issueLedger)
-    : join(campaignDir, "issue-ledger.json")
   const concurrency = options.concurrency ?? DEFAULT_TRACKER_CONCURRENCY
   const maxActivePrsPerRepo = options.trackMaxActivePrs ?? DEFAULT_TRACKER_MAX_ACTIVE_PRS
   const intervalMs = options.intervalExplicit ? options.intervalMs : DEFAULT_TRACKER_INTERVAL_MS
@@ -5727,6 +5923,8 @@ export async function runTrackCommand(options, {
     maxActivePrsPerRepo: activeCap,
     issueLedgerFile: ledgerPath,
     repoDenylistFile: denyPath,
+    recovering,
+    onTaskPhase = () => {},
   }) => {
     const runner = deps.spawnAndWait || spawnAndWait
     const repoLedgerPath = join(campaignDir, "repo-ledger.json")
@@ -5744,6 +5942,12 @@ export async function runTrackCommand(options, {
       const shouldRetryFailed = Boolean(
         task.resuming || (priorTaskRecord && (priorTaskRecord.status === "failed" || priorTaskRecord.status === "running")),
       )
+      onTaskPhase({
+        taskId: task.id,
+        phase: shouldRetryFailed ? "resuming" : "launched",
+        statePath,
+        reportPath,
+      })
       writeJsonAtomic(manifestPath, generatedManifest([task], {
         model,
         effort,
@@ -5788,10 +5992,16 @@ export async function runTrackCommand(options, {
       const res = await runner(process.execPath, args, { env: trackEnv, cwd: campaignDir })
       const savedState = readJsonIfExists(statePath)
       const rec = savedState?.tasks?.[task.id] || null
+      onTaskPhase({
+        taskId: task.id,
+        phase: rec?.status === "done" ? "done" : (res.exitCode === 0 ? "done" : "failed"),
+        sessionId: rec?.sessionId || null,
+        statePath,
+        reportPath,
+      })
       return { exitCode: res.exitCode, manifestPath, statePath, reportPath, taskId: task.id, record: rec, resumed: shouldRetryFailed }
     }
 
-    const recovering = loadTrackerState(campaignDir)?.status === "waiting_gate"
     const workers = recovering ? 1 : Math.max(1, Math.min(concurrency, tasks.length))
     const results = []
     let cursor = 0
@@ -5879,10 +6089,43 @@ export async function runTrackCommand(options, {
     })
     const last = result.last || {}
     if (options.json) {
-      stdout(JSON.stringify(options.trackPlan || options.trackOnce ? last : result, null, 2) + "\n")
+      if (options.compact && last.status === "planned") {
+        stdout(JSON.stringify({
+          ok: true,
+          repo: last.fullName,
+          status: last.status,
+          license: last.license || null,
+          delivery: last.deliveryMode,
+          downgrade: last.deliveryDowngradeReason || undefined,
+          workspaces: (last.profile?.workspaces || []).map((w) => ({
+            path: w.relPath,
+            stack: w.stack,
+            ready: w.toolchainReady,
+            verify: w.verifyCmd || null,
+          })),
+          scanned: last.queue?.totalScanned || 0,
+          eligible: last.queue?.eligibleCount || 0,
+          openPrs: `${last.openPrCount || 0}/${last.maxActivePrsPerRepo || maxActivePrsPerRepo}`,
+          skippedSummary: last.queue?.skippedSummary || {},
+          topCandidates: (last.queue?.topCandidates || []).slice(0, 5).map((c) => ({
+            number: c.number,
+            score: c.score,
+            ws: c.workspace,
+            resuming: c.resuming || undefined,
+            title: c.title,
+          })),
+          summaryFile: last.summaryFile || null,
+          nextAction: `node scripts/quality-orchestrator.mjs track ${last.fullName} --once`,
+        }) + "\n")
+      } else if (options.compact) {
+        const snap = buildTrackerStatusSnapshot(campaignDir, { issueLedgerFile, nowMs: (deps.now || Date.now)() })
+        stdout(JSON.stringify(compactTrackerSnapshot(snap)) + "\n")
+      } else {
+        stdout(JSON.stringify(options.trackPlan || options.trackOnce ? last : result, null, 2) + "\n")
+      }
     } else if (last.status === "planned") {
       stdout(
-        `[quality-orchestrator] track plan repo=${last.fullName} delivery=${last.deliveryMode}` +
+        `[quality-orchestrator] track plan repo=${last.fullName} license=${last.license || "unknown"} delivery=${last.deliveryMode}` +
         `${last.deliveryDowngradeReason ? ` (${last.deliveryDowngradeReason})` : ""}` +
         ` workspaces=${last.profile.runnableWorkspaceCount}/${last.profile.workspaces.length}` +
         ` scanned=${last.queue.totalScanned} eligible=${last.queue.eligibleCount} activePrs=${last.openPrCount}\n`,
@@ -5891,10 +6134,13 @@ export async function runTrackCommand(options, {
         stdout(`  ws ${ws.relPath} [${ws.stack}] ready=${ws.toolchainReady} verify=${ws.verifyCmd || "-"}\n`)
       }
       for (const cand of last.queue.topCandidates) {
-        stdout(`  #${cand.number} (score=${cand.score}, ws=${cand.workspace}) ${cand.title}\n`)
+        const badge = cand.resuming ? " [RESUMING]" : ""
+        stdout(`  #${cand.number}${badge} (score=${cand.score}, ws=${cand.workspace}) ${cand.title}\n`)
       }
+      if (last.summaryFile) stdout(`  summary: ${last.summaryFile}\n`)
     } else if (!last.ok) {
       stdout(`[quality-orchestrator] track blocked repo=${last.fullName || parsed.fullName} status=${last.status}: ${last.reason}\n`)
+      if (last.summaryFile) stdout(`  summary: ${last.summaryFile}\n`)
     } else {
       stdout(
         `[quality-orchestrator] track repo=${last.fullName} status=${last.status} delivery=${last.deliveryMode}` +
@@ -5902,6 +6148,10 @@ export async function runTrackCommand(options, {
         ` promoted=${last.promoted || 0} cleanedWorktrees=${last.cleanedWorktrees || 0}` +
         ` openPrs=${last.openPrCount}/${last.maxActivePrsPerRepo}\n`,
       )
+      if (last.status === "timeout_resumable") {
+        stdout(`  resumable timeout detected; resume with: node scripts/quality-orchestrator.mjs track ${last.fullName} --once\n`)
+      }
+      if (last.summaryFile) stdout(`  summary: ${last.summaryFile}\n`)
     }
     return { exitCode: last.ok ? 0 : 1, result }
   } finally {
