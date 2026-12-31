@@ -34,7 +34,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   silentFollowupMode: "off",
   silentFollowupIdleMs: 45_000,
   silentFollowupMinAssistants: 1,
-  contentGuardMode: "off",
+  contentGuardMode: "redact",
   contentGuardTerms: Object.freeze([]),
   contentGuardPatterns: Object.freeze([]),
   strictAccountBinding: true,

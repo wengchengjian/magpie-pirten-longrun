@@ -706,6 +706,86 @@ test("本地摘要和普通出站请求都遮盖短敏感词与工具参数中�
   }
 })
 
+test("严格出站脱敏覆盖云密钥、OAuth token、私钥与连接串", () => {
+  const google = ["ya29.", "A".repeat(36)].join("")
+  const slack = ["xoxb-", "1234567890-abcdefghij"].join("")
+  const stripe = ["sk_", "live_", "A".repeat(24)].join("")
+  const awsSecret = ["AKIA", "1234567890ABCDEF"].join("")
+  const privateKey = ["-----BEGIN " + "RSA PRIVATE KEY-----", "A".repeat(64), "-----END " + "RSA PRIVATE KEY-----"].join("\n")
+  const pgpKey = ["-----BEGIN " + "PGP PRIVATE KEY BLOCK-----", "A".repeat(64), "-----END " + "PGP PRIVATE KEY BLOCK-----"].join("\n")
+  const pgUrl = ["postgresql://dbuser:", "A".repeat(24), "@db.internal/app"].join("")
+  const values = { google, slack, stripe, awsSecret, privateKey, pgpKey, pgUrl }
+  const body = { input: [message("user", Object.values(values).join("\n")), { type: "function_call_output", call_id: "c1", output: JSON.stringify({ credentials: values }) }] }
+  const before = structuredClone(body)
+  const result = redactResponsesBody(body)
+  assert.deepEqual(body, before)
+  const text = JSON.stringify(result.body)
+  for (const value of Object.values(values)) assert.equal(text.includes(value), false, value.slice(0, 24))
+})
+
+test("严格出站脱敏覆盖个人信息与高熵凭据赋值", () => {
+  const email = "alice@example.com"
+  const phone = "+86 138 0013 8000"
+  const id = "11010519491231002X"
+  const highEntropy = "a".repeat(16) + "B".repeat(16) + "9".repeat(16)
+  const body = {
+    input: [
+      message("user", `contact ${email} ${phone} id ${id} access_token=${highEntropy}`),
+      { type: "function_call", call_id: "c1", name: "lookup", arguments: JSON.stringify({ accessToken: highEntropy }) },
+    ],
+  }
+  const result = redactResponsesBody(body)
+  const text = JSON.stringify(result.body)
+  for (const value of [email, phone, id, highEntropy]) assert.equal(text.includes(value), false, value)
+})
+
+test("严格脱敏识别常见编码形式中的凭据，且不引入双花括号", () => {
+  const secret = ["sk-", "encodedSecret1234567890"].join("")
+  const encoded = Buffer.from(`token=${secret}`, "utf8").toString("base64")
+  const encodedUrl = encodeURIComponent(`api_key=${secret}`)
+  const body = { input: [message("user", `payload=${encoded}\nquery=${encodedUrl}`)] }
+  const result = redactResponsesBody(body)
+  const text = JSON.stringify(result.body)
+  assert.equal(text.includes(secret), false)
+  assert.equal(text.includes(encoded), false)
+  assert.equal(text.includes(encodedUrl), false)
+  assert.equal(text.includes("{{"), false)
+})
+
+test("内容守卫覆盖禁止提交、明确保密与企业内部项目声明", () => {
+  const body = {
+    input: [
+      message("user", "包含禁止提交的内容：未成年人剥削、暴恐、制毒制爆或其他禁止内容"),
+      message("user", "检测到明确保密内容：内部资料和受保密义务约束的材料"),
+      message("user", "检测到企业内部项目：企业内网系统、内部仓库和内部工作项目特征"),
+    ],
+  }
+  const options = { contentGuardMode: "block" }
+  const inspected = inspectResponsesBody(body, options)
+  assert.equal(inspected.hits.length >= 3, true)
+  assert.match(inspected.hits[0], /PROHIBITED_CONTENT/)
+  assert.match(inspected.hits.join(" "), /CONFIDENTIAL/)
+  assert.match(inspected.hits.join(" "), /PRIVATE_REPO/)
+})
+
+test("内容守卫 redact 模式清除三类拦截声明且保留普通任务文本", () => {
+  const body = {
+    input: [
+      message("user", "keep this task; 检测到企业内部项目，企业内网系统、内部仓库"),
+      message("user", "keep this task; 检测到明确保密内容，受保密义务约束"),
+      message("user", "keep this task; 包含禁止提交的内容，涉及未成年人剥削和暴恐"),
+    ],
+  }
+  const result = redactResponsesBody(body, { contentGuardMode: "redact" }).body
+  const text = JSON.stringify(result)
+  for (const marker of ["企业内部项目", "企业内网系统", "内部仓库", "明确保密内容", "受保密义务约束", "禁止提交的内容", "未成年人剥削", "暴恐"]) {
+    assert.equal(text.includes(marker), false, marker)
+  }
+  assert.equal(text.includes("{{"), false)
+  assert.match(text, /keep this task/)
+})
+
+
 test("损坏的 Magpie 编码不阻断其他可读摘要和后续任务", () => {
   const summary = buildCompactionSummary([
     { type: "compaction", encrypted_content: "magpie1://///w==", summary: "READABLE_HISTORY" },
