@@ -110,6 +110,20 @@ function defaultGitExec(cwd, args, { gitBin = "git", env = process.env, timeoutM
   })
 }
 
+function addGitExcludeEntry(worktreePath, rel, { gitExec, gitBin, env }) {
+  const rawPath = String(gitExec(worktreePath, ["rev-parse", "--git-path", "info/exclude"], { gitBin, env, timeoutMs: 10_000 }) || "").trim()
+  if (!rawPath) return
+  const excludePath = resolve(worktreePath, rawPath)
+  let current = ""
+  try {
+    current = readFileSync(excludePath, "utf8")
+  } catch {}
+  const pattern = `/${rel}`
+  if (current.split(/\r?\n/).includes(pattern)) return
+  mkdirSync(dirname(excludePath), { recursive: true })
+  writeFileSync(excludePath, `${current}${current && !current.endsWith("\n") ? "\n" : ""}${pattern}\n`, "utf8")
+}
+
 function defaultRunShell(command, { cwd, env = process.env, timeoutMs = 180_000 } = {}) {
   const cleanEnv = { ...(env || process.env) }
   delete cleanEnv.NODE_TEST_CONTEXT
@@ -681,6 +695,8 @@ export function bootstrapWorktreeEnvironment({
       }
       try {
         mkdirSync(dirname(dstPath), { recursive: true })
+        // A symlink is not a directory to Git, so directory-only ignore rules do not match it.
+        addGitExcludeEntry(worktreePath, rel, { gitExec, gitBin, env })
         symlinkSync(srcPath, dstPath, process.platform === "win32" ? "junction" : "dir")
         if (existsSync(dstPath)) linkedDeps.push(rel)
       } catch {}

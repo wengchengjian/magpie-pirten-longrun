@@ -1550,14 +1550,18 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
         body: rewritten.body,
         rewriteReason,
       })
-      const onComplete = payload => {
-        if (payload && !payload.error && (!payload.status || payload.status === "completed")
-          && recovery.pendingPrefix !== prefixes.get(scope) && store.current(scope) === recovery.owner) {
-          prefixes.delete(scope)
-          if (recovery.pendingPrefix) prefixes.set(scope, recovery.pendingPrefix)
-          if (prefixes.size > MAX_ARCHIVED_PREFIXES) prefixes.delete(prefixes.keys().next().value)
-        }
+      const commitPrefix = () => {
+        if (recovery.pendingPrefix === prefixes.get(scope) || store.current(scope) !== recovery.owner) return
+        prefixes.delete(scope)
+        if (recovery.pendingPrefix) prefixes.set(scope, recovery.pendingPrefix)
+        if (prefixes.size > MAX_ARCHIVED_PREFIXES) prefixes.delete(prefixes.keys().next().value)
+      }
+      const recordCompletion = payload => {
         cacheMetrics.recordTurn(cacheTurn, payload)
+      }
+      const onComplete = payload => {
+        if (payload && !payload.error && (!payload.status || payload.status === "completed")) commitPrefix()
+        recordCompletion(payload)
       }
       let response
       try {
@@ -1592,7 +1596,8 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       }
       if (!inspected.limit) {
         if (response.ok && !contentType.includes("text/event-stream")) {
-          void inspected.response.clone().json().then(onComplete, () => onComplete(null))
+          commitPrefix()
+          void inspected.response.clone().json().then(recordCompletion, () => recordCompletion(null))
         }
         if (response.ok && recovery.sensitiveRecovery && !handedOff && Array.isArray(rawInput)) {
           recovered.set(alias, {
