@@ -569,10 +569,16 @@ function normalizeCwdKey(dir) {
 
 function normalizeLocalPath(dir) {
   const abs = resolve(dir)
-  try {
-    return normalizeCwdKey(realpathSync.native(abs))
-  } catch {
-    return normalizeCwdKey(abs)
+  let current = abs
+  for (;;) {
+    try {
+      return normalizeCwdKey(join(realpathSync.native(current), relative(current, abs)))
+    } catch (error) {
+      // A local remote may not exist yet. Resolve aliases in its nearest existing parent.
+      const parent = dirname(current)
+      if (error.code !== "ENOENT" || parent === current) return normalizeCwdKey(abs)
+      current = parent
+    }
   }
 }
 
