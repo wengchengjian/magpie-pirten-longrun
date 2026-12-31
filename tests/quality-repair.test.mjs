@@ -100,14 +100,13 @@ test("多账号归属与 repair-home 解析按记录账号严格匹配", () => {
   assert.equal(accountKeyForRecord({ account_source: "browser:Chrome/Profile 4" }, profiles), "3552")
   assert.equal(accountKeyForRecord({ account_source: "browser:Chrome/Default" }, profiles), "")
   assert.equal(accountKeyForRecord({}, profiles), "")
+  const repairRoot = join(tmpdir(), "magpie-pirten-longrun", "repair-homes")
   assert.equal(
-    repairHomeForAccount("C:\\state\\magpie-pirten-longrun\\repair-homes\\182b", "3552"),
-    "C:\\state\\magpie-pirten-longrun\\repair-homes\\3552",
+    repairHomeForAccount(join(repairRoot, "182b"), "3552"),
+    join(repairRoot, "3552"),
   )
-  assert.equal(
-    repairHomeForAccount("D:\\workspace\\campaign\\isolated-codex-home", "182b"),
-    "D:\\workspace\\campaign\\isolated-codex-home",
-  )
+  const isolatedHome = join(tmpdir(), "magpie-pirten-longrun", "isolated-codex-home")
+  assert.equal(repairHomeForAccount(isolatedHome, "182b"), isolatedHome)
 })
 
 test("续审撤回优先：同键副本无论先后都只选中独立失败记录", () => {
