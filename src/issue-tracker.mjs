@@ -869,6 +869,15 @@ export async function runIssueTrackerCycle({
   mkdirSync(absCampaign, { recursive: true })
 
   const nowMs = now()
+  const waitingForAccount = (executionSummary = null) => {
+    const retryAt = readJsonIfExists(env.PIRTEN_ACCOUNT_SUSPENSION_FILE)?.retryAt
+    if (!(Date.parse(retryAt) > now())) return null
+    const report = { ok: true, status: "waiting_gate", fullName: parsed.fullName, retryAt, executionSummary }
+    saveTrackerState(absCampaign, { version: TRACKER_STATE_VERSION, ...report })
+    return report
+  }
+  const waiting = !planOnly && waitingForAccount()
+  if (waiting) return waiting
   const mirrorDir = join(absCampaign, "mirror")
   const worktreesDir = join(absCampaign, "worktrees")
   const draftDir = join(absCampaign, "pr-drafts")
@@ -994,6 +1003,8 @@ export async function runIssueTrackerCycle({
           issueLedgerFile: ledgerFile,
           repoDenylistFile,
         })
+        const paused = waitingForAccount(fbSummary)
+        if (paused) return paused
         feedbackResults = Array.isArray(fbSummary?.results) ? fbSummary.results : [fbSummary]
       }
     }
@@ -1115,6 +1126,8 @@ export async function runIssueTrackerCycle({
       issueLedgerFile: ledgerFile,
       repoDenylistFile,
     })
+    const paused = waitingForAccount(executionSummary)
+    if (paused) return paused
   }
 
   const hasResumableTimeouts = Array.isArray(executionSummary?.resumableTimeouts) && executionSummary.resumableTimeouts.length > 0
@@ -1183,7 +1196,9 @@ export async function runIssueTrackerDaemon(options = {}) {
     if (shouldStop()) {
       return { cycles, last: res, stopped: true }
     }
-    const waitMs = Math.max(100, Number(intervalMs) || DEFAULT_TRACKER_INTERVAL_MS)
+    const waitMs = res.retryAt
+      ? Math.max(100, Date.parse(res.retryAt) - (options.now || Date.now)())
+      : Math.max(100, Number(intervalMs) || DEFAULT_TRACKER_INTERVAL_MS)
     onLog(`[issue-tracker] cycle #${cycleCount} finished (${res.status}); sleeping ${Math.round(waitMs / 1000)}s before next sync`)
     const deadline = Date.now() + waitMs
     while (Date.now() < deadline) {

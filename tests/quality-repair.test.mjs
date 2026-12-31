@@ -1581,6 +1581,50 @@ test("注入用户消息计入远程轮次口径，并用于同秒完成消歧�
   assert.equal(fallback.summary.sessionId, "with-injected")
 })
 
+test("自动修复遇到账号暂停后延后余下会话，重试跳过已屏蔽的会话", async t => {
+  const { dir, file } = await fixture()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  let clock = Date.parse("2026-12-28T09:30:00Z")
+  const records = [14, 15, 16].map(minute => ({
+    recorded_at: `2026-12-28T09:${minute}:00Z`, user_turns: 1, assistant_turns: 2, reason_code: "few_user_turns", verdict: "fail",
+  }))
+  const sessions = records.map((record, index) => ({
+    ...summarizeRollout(file), sessionId: "session-" + index, metaSessionId: "session-" + index,
+    taskCompletes: [{ time: Date.parse(record.recorded_at) }],
+  }))
+  const calls = []
+  let active = 0
+  let peak = 0
+  const repair = (concurrency = "1") => run(["--apply", "--retry-failed", "--concurrency", concurrency, "--limit", "3", "--state", join(dir, "state.json")], { stdout() {} }, {
+    env: {}, now: () => clock, loadPluginOptions: () => ({}),
+    fetchQuality: () => records, scanRollouts: () => sessions,
+    ensureUnarchived: () => "", verifyNewUserTurn: () => false,
+    executeResume: async ({ summary }, opts, deps, onStderr) => {
+      calls.push(summary.sessionId)
+      peak = Math.max(peak, ++active)
+      await new Promise(resolve => setImmediate(resolve))
+      active--
+      if (calls.length === 2) {
+        onStderr("ERROR: HTTP 403, permission_error: API 调用暂")
+        onStderr("停到 17:31（北京时间）")
+      }
+      const stderr = calls.length === 1 ? "HTTP 403, session_blocked_by_cyber_policy" : "interrupted"
+      return { result: { status: 1, stderr } }
+    },
+  })
+  const first = await repair()
+  assert.equal(first.summary.deferred, 1)
+  assert.equal(calls.length, 2)
+  const blocked = calls[0]
+  await repair()
+  assert.equal(calls.length, 2)
+  clock += 60_000
+  await repair("3")
+  assert.equal(peak, 1)
+  assert.equal(calls.length, 4)
+  assert.equal(calls.slice(1).includes(blocked), false)
+})
+
 test("并发修复达到配置并发度，单个失败不影响其他任务且全部落盘", async () => {
   clearScanCaches()
   const dir = await mkdtemp(join(tmpdir(), "qr-concurrent-"))

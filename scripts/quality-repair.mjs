@@ -12,7 +12,7 @@
  * (user/assistant turn counts at `recorded_at`) and only acts on a unique match.
  */
 
-import { randomInt, randomUUID } from "node:crypto"
+import { createHash, randomInt, randomUUID } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { availableParallelism, homedir } from "node:os"
 import { basename, dirname, join, resolve, sep } from "node:path"
@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { isMainThread, MessageChannel, receiveMessageOnPort, Worker, workerData } from "node:worker_threads"
 
 import { NEON_ID } from "../src/context.mjs"
+import { isSafetyPolicyBlock } from "../src/continuity.mjs"
 import {
   DEFAULT_OPTIONS,
   DEFAULT_QUALITY_REPAIR_PROMPT,
@@ -40,7 +41,10 @@ import {
 } from "../src/agent-sessions.mjs"
 import {
   fetchQuality,
+  createSuspensionListener,
+  isAccountSuspensionMessage,
   loadAccountProfilesOption,
+  parseSuspensionRetryAt,
   resolveProfileForKey,
   resolveProfileForSession,
 } from "./pirten-quality.mjs"
@@ -272,7 +276,7 @@ function spawnCli(bin, args, options = {}) {
 
 function spawnCliAsync(bin, args, options = {}) {
   const invocation = resolveCliInvocation(bin, args, options)
-  const { encoding, timeout, maxBuffer = 1024 * 1024, ...spawnOptions } = invocation.options
+  const { encoding, timeout, maxBuffer = 1024 * 1024, onStderr, ...spawnOptions } = invocation.options
   return new Promise((resolve) => {
     const stdoutChunks = []
     const stderrChunks = []
@@ -314,7 +318,11 @@ function spawnCliAsync(bin, args, options = {}) {
       }
     }
     child.stdout?.on("data", (chunk) => append(stdoutChunks, chunk, "stdout"))
-    child.stderr?.on("data", (chunk) => append(stderrChunks, chunk, "stderr"))
+    if (onStderr) child.stderr?.setEncoding("utf8")
+    child.stderr?.on("data", (chunk) => {
+      append(stderrChunks, chunk, "stderr")
+      if (!settled) onStderr?.(chunk)
+    })
     child.on("error", (error) => {
       finish({ error, status: null, signal: null, stdout: decode(stdoutChunks), stderr: decode(stderrChunks) })
     })
@@ -2112,7 +2120,7 @@ async function ensureUnarchived(match, opts) {
   return ""
 }
 
-async function executeResume(match, opts, deps = {}) {
+async function executeResume(match, opts, deps = {}, onStderr) {
   const prompt = buildPrompt(opts, deps.random, match)
   const client = match.summary.client || "codex"
   let bin = opts.codex
@@ -2139,6 +2147,7 @@ async function executeResume(match, opts, deps = {}) {
   }
   const started = Date.now()
   const result = await spawnCliAsync(bin, args, {
+    onStderr,
     encoding: "utf8",
     timeout: opts.timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
@@ -2216,7 +2225,8 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   }
   try {
     const state = loadState(statePath)
-    const nowMs = deps.now ? deps.now() : Date.now()
+    const now = deps.now || Date.now
+    const nowMs = now()
     const realClock = !deps.now || Math.abs(nowMs - Date.now()) < 24 * 3_600_000
     const scanCachePath = opts.scanCache && !deps.scanRollouts
       ? join(dirname(statePath), "scan-cache.json")
@@ -2290,6 +2300,9 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     const results = []
     const jobs = []
     const queuedSessions = new Set()
+    const blockedSessions = new Set(Object.values(state.records)
+      .filter(record => isSafetyPolicyBlock(record.detail))
+      .map(record => record.session_id))
 
     const auditFields = (plan) => {
       if (!plan.summary) return {}
@@ -2323,6 +2336,10 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       results.push(null)
       const key = qualityRecordKey(plan.record)
       const prior = state.records[key]
+      if (plan.summary?.sessionId && blockedSessions.has(plan.summary.sessionId)) {
+        results[resultIndex] = { key, status: "skipped", reason: "session_blocked_by_cyber_policy", sessionId: plan.summary.sessionId, ...auditFields(plan) }
+        continue
+      }
       if (prior && prior.outcome !== "failed") {
         if (prior.outcome === "running" && opts.retryFailed) {
           const since = Date.parse(prior.updated_at || "")
@@ -2466,25 +2483,46 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         results[resultIndex] = { key, status: "deferred", reason: "session already scheduled in this run", sessionId: plan.summary.sessionId, ...auditFields(plan) }
         continue
       }
-      jobs.push({ plan, key, resultIndex, audit: auditFields(plan) })
+      const source = plan.accountKey || sessionBoundKey || normalizeProfileName(plan.record.account_source || opts.browserProfile)
+      const account = source || (opts.authTokenFile ? createHash("sha256").update(resolve(opts.authTokenFile)).digest("hex") : "default")
+      jobs.push({ plan, key, resultIndex, account, audit: auditFields(plan) })
     }
 
     const runRepairJob = async (job) => {
-      const { plan, key, resultIndex, audit } = job
+      const { plan, key, resultIndex, audit, account } = job
       const sessionId = plan.summary.sessionId
-      state.records[key] = appendRepairEvent(plan.record, plan.summary.sessionId, "running")
-      saveState(statePath, state)
+      const deferIfSuspended = () => {
+        const retryAt = state.suspensions?.[account]
+        if (!(Date.parse(retryAt) > now())) return false
+        results[resultIndex] = { key, status: "deferred", reason: "account_suspension", retryAt, sessionId, ...audit }
+        return true
+      }
+      if (deferIfSuspended()) return
+      const suspendAccount = retryAt => {
+        state.suspensions ||= {}
+        if (retryAt > (state.suspensions[account] || "")) state.suspensions[account] = retryAt
+      }
+      const recordSuspension = message => {
+        if (!isAccountSuspensionMessage(message)) return
+        const receivedAt = now()
+        suspendAccount(parseSuspensionRetryAt(message, receivedAt) || new Date(receivedAt + 60_000).toISOString())
+      }
       try {
         const unarchiveError = await unarchive(plan, opts)
         if (unarchiveError) throw new Error(`unarchive failed: ${unarchiveError}`)
-        const runResult = (await resume(plan, opts, deps)) || {}
+        if (deferIfSuspended()) return
+        state.records[key] = appendRepairEvent(plan.record, sessionId, "running")
+        saveState(statePath, state)
+        const runResult = (await resume(plan, opts, deps, createSuspensionListener(suspendAccount, now))) || {}
         const commandStdout = runResult.result?.stdout || ""
         const commandStderr = runResult.result?.stderr || ""
         const code = runResult.result?.status
+        const output = [commandStderr, commandStdout].join("\n")
+        if (code !== 0) recordSuspension(output)
         const verified = await verifyTurn(plan.summary, plan, opts)
         const addedUser = verified === true || verified?.added === true
         const timeout = runResult.result?.error?.code === "ETIMEDOUT" || runResult.result?.signal === "SIGTERM"
-        const errorDetail = timeout
+        const errorDetail = code !== 0 && isSafetyPolicyBlock(output) ? "session_blocked_by_cyber_policy" : timeout
           ? `timeout after ${opts.timeoutMs}ms`
           : runResult.result?.error
             ? String(runResult.result.error.message || runResult.result.error)
@@ -2512,20 +2550,34 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         }
       } catch (error) {
         const detail = String(error?.message || error)
+        recordSuspension(detail)
         state.records[key] = appendRepairEvent(plan.record, plan.summary.sessionId, "failed", detail)
         saveState(statePath, state)
         results[resultIndex] = { key, status: "failed", reason: detail, sessionId, ...audit }
+      } finally {
+        const retryAt = state.suspensions?.[account]
+        if (results[resultIndex] && Date.parse(retryAt) > now()) results[resultIndex].retryAt = retryAt
       }
     }
 
     if (jobs.length) {
       let nextJob = 0
       const laneCount = Math.min(opts.concurrency, jobs.length)
+      const recoveryProbes = new Map()
       const runLane = async () => {
         while (nextJob < jobs.length) {
           const job = jobs[nextJob++]
           try {
-            await runRepairJob(job)
+            const { account } = job
+            if (Date.parse(state.suspensions?.[account]) <= now()) {
+              delete state.suspensions[account]
+              const first = runRepairJob(job)
+              recoveryProbes.set(account, first)
+              await first
+            } else {
+              if (recoveryProbes.has(account)) await recoveryProbes.get(account)
+              await runRepairJob(job)
+            }
           } catch (error) {
             const detail = String(error?.message || error)
             try {

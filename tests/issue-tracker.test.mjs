@@ -619,7 +619,7 @@ test("超时不标记为 fix_failed：落账 timeout_resumable，下轮优先入
     "--json",
   ])
   let out = ""
-  await runTrackCommand(trackCli, {
+  const runTrack = () => runTrackCommand(trackCli, {
     stdout: (s) => { out += s },
     deps: {
       client: fakeClient,
@@ -628,13 +628,30 @@ test("超时不标记为 fix_failed：落账 timeout_resumable，下轮优先入
         const rewritten = args.map((a) => (a === "https://github.com/demo/open-lib.git" ? bareDir : a))
         return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
       },
-      spawnAndWait: async (_bin, args) => {
+      spawnAndWait: async (_bin, args, { env }) => {
         spawnedCalls.push(args)
+        if (spawnedCalls.length === 1) {
+          const retryAt = "2026-12-31T08:15:00.000Z"
+          const file = env.PIRTEN_ACCOUNT_SUSPENSION_FILE
+          await mkdir(join(file, ".."), { recursive: true })
+          await writeFile(file, JSON.stringify({ retryAt }))
+          return { exitCode: 1 }
+        }
         return { exitCode: 0, stdout: "", stderr: "" }
       },
+      now: () => clock,
     },
   })
+  let clock = Date.parse("2026-12-31T08:05:00Z")
+  const paused = await runTrack()
+  assert.equal(paused.result.last.status, "waiting_gate")
+  assert.equal(paused.result.last.retryAt, "2026-12-31T08:15:00.000Z")
+  await runTrack()
   assert.equal(spawnedCalls.length, 1)
+  clock = Date.parse(paused.result.last.retryAt)
+  out = ""
+  await runTrack()
+  assert.equal(spawnedCalls.length, 2)
   assert.ok(spawnedCalls[0].includes("--retry-failed"), "resumed issue must pass --retry-failed")
   assert.ok(spawnedCalls[0].includes(join(runDir, "state.json")), "resumed issue must reuse fixed runs/issue-42/state.json")
   const report = JSON.parse(out)
