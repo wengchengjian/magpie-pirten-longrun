@@ -38,6 +38,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   contentGuardTerms: Object.freeze([]),
   contentGuardPatterns: Object.freeze([]),
   strictAccountBinding: true,
+  allowLegacyHandoffRecovery: false,
   accountProfiles: Object.freeze({}),
 })
 
@@ -274,6 +275,10 @@ export function normalizeOptions(raw = {}) {
     throw new Error("strictAccountBinding must be a boolean")
   }
   const strictAccountBinding = source.strictAccountBinding ?? DEFAULT_OPTIONS.strictAccountBinding
+  if (source.allowLegacyHandoffRecovery !== undefined && typeof source.allowLegacyHandoffRecovery !== "boolean") {
+    throw new Error("allowLegacyHandoffRecovery must be a boolean")
+  }
+  const allowLegacyHandoffRecovery = source.allowLegacyHandoffRecovery ?? DEFAULT_OPTIONS.allowLegacyHandoffRecovery
   const accountProfiles = normalizeAccountProfiles(source.accountProfiles, "accountProfiles")
   return {
     ...source,
@@ -323,6 +328,7 @@ export function normalizeOptions(raw = {}) {
     contentGuardTerms: [...contentGuardTerms],
     contentGuardPatterns: [...contentGuardPatterns],
     strictAccountBinding,
+    allowLegacyHandoffRecovery,
     accountProfiles,
   }
 }

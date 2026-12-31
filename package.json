@@ -17,6 +17,7 @@
     "scripts/quality-slices.mjs",
     "scripts/pirten-quality.mjs",
     "scripts/quality-orchestrator.mjs",
+    "scripts/quality-trim.mjs",
     "scripts/setup-sandbox.mjs",
     "scripts/task-runner.mjs",
     "LICENSE",
@@ -81,6 +82,7 @@
       "contentGuardTerms": [],
       "contentGuardPatterns": [],
       "strictAccountBinding": true,
+      "allowLegacyHandoffRecovery": false,
       "accountProfiles": {}
     }
   },
@@ -93,6 +95,7 @@
     "score": "node scripts/score.mjs",
     "publish:npm": "node scripts/publish-npm.mjs",
     "quality-slices": "node scripts/quality-slices.mjs",
+    "quality-trim": "node scripts/quality-trim.mjs",
     "quality-orchestrator": "node scripts/quality-orchestrator.mjs",
     "pirten-quality": "node scripts/pirten-quality.mjs",
     "setup-sandbox": "node scripts/setup-sandbox.mjs",

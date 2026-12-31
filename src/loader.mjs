@@ -361,7 +361,7 @@ function toolReplayHash(prefix) {
 
 // Start with the task summary and the last complete parallel tool group. The client
 // may append more groups later, so reconstruct only through the recorded output.
-function toolHandoff(input, items, index, options, previous) {
+function toolHandoff(input, items, index, options, previous, allowLegacyRecovery = false) {
   let prefix = items.slice(0, index + 1)
   const hash = sessionHash(JSON.stringify(prefix))
   let boundary = previous
@@ -370,9 +370,12 @@ function toolHandoff(input, items, index, options, previous) {
     const replay = { index: stable.length - 1, hash: toolReplayHash(stable), taskHash: taskHash(stable) }
     boundary = { index, hash, replay }
   } else if (hash !== previous.hash) {
-    if (!previous.replay) return null
-    prefix = items.filter(replayItem).slice(0, previous.replay.index + 1)
-    if (toolReplayHash(prefix) !== previous.replay.hash) return null
+    if (previous.replay) {
+      prefix = items.filter(replayItem).slice(0, previous.replay.index + 1)
+      if (toolReplayHash(prefix) !== previous.replay.hash) return null
+    } else if (!allowLegacyRecovery || !Number.isSafeInteger(index) || index < 0 || index >= items.length) {
+      return null
+    }
   }
   if (!isPairedToolOutput(prefix.at(-1))) return null
   const safe = []
@@ -396,11 +399,13 @@ function toolHandoff(input, items, index, options, previous) {
 }
 
 // Bind the new session to both the summary and the actual request, even for repeated "continue" prompts.
-function prepareHandoff(input, options, previous) {
+function prepareHandoff(input, options, previous, allowLegacyRecovery = false) {
   const items = input.filter(item => !isSessionInstruction(item))
   const index = previous?.index ?? items.length - 1
   const request = items[index]
-  if (previous?.replay || isPairedToolOutput(request)) return toolHandoff(input, items, index, options, previous)
+  if (previous?.replay || isPairedToolOutput(request)) {
+    return toolHandoff(input, items, index, options, previous, allowLegacyRecovery)
+  }
   if (!isRealUserMessage(request)) return null
   const history = items.slice(0, index)
   if (!completeToolPairs(history)) return null
@@ -416,9 +421,9 @@ function prepareHandoff(input, options, previous) {
   return { input: [...instructions, { ...request, content }, ...input.slice(position + 1)], boundary }
 }
 
-function handoffInput(input, boundary, options) {
+function handoffInput(input, boundary, options, allowLegacyRecovery = false) {
   if (!boundary || !Array.isArray(input)) return input
-  const handoff = prepareHandoff(input, options, boundary)
+  const handoff = prepareHandoff(input, options, boundary, allowLegacyRecovery)
   if (handoff?.boundary.hash === boundary.hash) return handoff.input
   return matchingCompaction(input, boundary.summaryHash)
 }
@@ -1122,7 +1127,7 @@ export function createLoader({ store, options = {} } = {}) {
   function rememberHistory(original, scope, session, summary, summaryHash = handoffSummaryHash(summary)) {
     if (!session || !Array.isArray(original.input)) return
     const history = compactionHistoryInput(stripMediaBlocks(stripCompactionContext(original).input), compaction.prompt)
-    const current = handoffInput(history, session.handoff, redactOptions)
+    const current = handoffInput(history, session.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
     if (!current) return
     const clean = redactResponsesBody({ input: current }, redactOptions).body
     const { input, turns } = restoreHistory(clean.input, session)
@@ -1261,7 +1266,7 @@ export function createLoader({ store, options = {} } = {}) {
     try {
       const session = store.current(scope)
       const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
-      const currentInput = handoffInput(transcript, session?.handoff, redactOptions)
+      const currentInput = handoffInput(transcript, session?.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
       const { input, turns } = restoreHistory(currentInput ?? transcript, session)
       const request = items.findLast(item => !isSessionInstruction(item))
       const newRequest = isRealUserMessage(request)

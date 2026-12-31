@@ -35,7 +35,7 @@
 - 如果当前续问是第二条真实用户消息，原会话先回答它。第 70 次请求时，开启的质量守卫对范围内的单用户会话记录预警。工具执行遵循客户端的工具策略，任务自然收尾后再判断是否复核。
 - 连续工具任务按当前上游会话的累计请求数交接。已有 2 条真实提问和 15 轮助手输出时，累计 75 次请求后在下一组完整工具结果处交接。未达到该条件时，累计 90 次请求后也可在完整工具组处交接。自动审批仅在收到上限错误时尝试交接。
 - 收到 100 次调用或 100 轮上限时，尚未输出且工具配对完整的请求可交接一次。真实续问携带摘要和新问题。工具回传携带本地任务摘要和最后一组调用及结果，保留指令与并行结果顺序。摘要作为历史上下文，独立于真实提问计数。
-- 客户端重放历史时，工具交接指纹忽略 JSON 字段顺序、临时消息引用和空推理。匹配后只追加新内容。交接点失配时，若历史包含原任务、模型输出和配对完整的工具记录，且真实续问位于旧交接点之后，插件会用当前历史摘要和续问开启新段。单独的工具回传、旧压缩摘要、截短到交接点之前的历史和自动审批请求遇到失配时返回 400，并提示核对交接点。
+- 客户端重放历史时，工具交接指纹忽略 JSON 字段顺序、临时消息引用和空推理。匹配后只追加新内容。交接点失配时，若历史包含原任务、模型输出和配对完整的工具记录，且真实续问位于旧交接点之后，插件会用当前历史摘要和续问开启新段。单独的工具回传、旧压缩摘要、截短到交接点之前的历史和自动审批请求遇到失配时返回 400，并提示核对交接点。旧版状态缺少归一化 `replay` 指纹时，可显式开启 `allowLegacyHandoffRecovery`；它只放开精确 hash 字节级失配，仍要求交接下标指向完整配对的工具记录且历史含真实用户轮或摘要。
 - 同步改写 headers、`prompt_cache_key`、`client_metadata`、`metadata` 和嵌套的 `x-codex-turn-metadata`。
 - 保留独立请求 ID、`installation_id` 等无关字段；轮换时移除 `x-codex-turn-state`。
 - 并发请求同时撞限时，只有交接内容一致的请求才能复用同一个新别名。
@@ -194,10 +194,11 @@ magpie plugin options magpie-pirten-longrun off
 | `silentFollowupMode` | `"off"` | 空闲静默补第 2 轮开关：`"off"` 关闭、`"subagent"` 仅对编码子代理与 T3 Code 子线程生效、`"all"` 对全部单轮长会话生效 |
 | `silentFollowupIdleMs` | `45000` | 会话产出最终纯文本回复后的空闲等待毫秒数（10~600000）；期间若收到同会话新请求则自动取消 |
 | `silentFollowupMinAssistants` | `1` | 触发静默补轮次前（含刚完成的最终回复）所需的最少助手轮数（1~98，默认 1：检测到任意低质量单轮/短轨迹会话即在空闲后自动补齐，可按需调高） |
+| `strictAccountBinding` | `true` | 多账号严格绑定开关：同一会话锁定在发起时的 key（拒绝跨 key 路由与跨 key 重试/静默补轮次），且配置多个 key 时强制每把 key 1 对 1 映射到已登录的浏览器 Profile，缺映射或登录态缺失/过期时返回 400 拒绝路由 |
+| `allowLegacyHandoffRecovery` | `false` | 旧版工具交接状态缺少归一化 `replay` 指纹时的兼容恢复开关；仅对精确 hash 失配生效，仍校验交接索引、完整工具配对与真实用户历史，默认严格拒绝 |
 | `contentGuardMode` | `"off"` | 出站内容守卫：`"off"` 关闭；`"block"` 在发往 Pirten 前本地拦截并返回 400；`"redact"` 在发送前将命中片段替换为空格 |
 | `contentGuardTerms` | `[]` | `block` / `redact` 使用的自定义高风险字面关键词（如组织名、私有域名），不区分大小写，最多 64 项、每项最多 256 字符 |
 | `contentGuardPatterns` | `[]` | `block` / `redact` 使用的自定义正则规则，格式与 `redactPatterns` 相同（字符串或 `{pattern,flags,replacement}`），最多 32 项、模式最多 256 字符 |
-| `strictAccountBinding` | `true` | 多账号严格绑定开关：同一会话锁定在发起时的 key（拒绝跨 key 路由与跨 key 重试/静默补轮次），且配置多个 key 时强制每把 key 1 对 1 映射到已登录的浏览器 Profile，缺映射或登录态缺失/过期时返回 400 拒绝路由 |
 | `accountProfiles` | `{}` | key 末 4 位（或 SHA-256 前缀，禁止填完整 `sk-` 密钥）到浏览器 Profile 的 1 对 1 映射表，例如 `{"d124":"Chrome/Default","182b":"Chrome/Profile 3"}`；可在 LongRun 设置面板编辑，或运行 `npm run pirten-quality -- --map-accounts` 自动生成 |
 | `redactSecrets` | `true` | 出站自动脱敏开关（布尔值）；设为 `false` 仅关闭本地内置文本脱敏规则，不影响客户端模板占位符改写与上游敏感内容检查 |
 
@@ -244,34 +245,35 @@ npm run pirten-quality -- --locate --status 不计入 --judged-at "2026-12-30 00
 
 ## 质量补轮次脚本
 
-`scripts/quality-repair.mjs` 用于把 Pirten 质量页里 `few_user_turns` 的失败会话补到至少一条新的真实用户轮次。脚本默认干跑，只有 `--apply` 才会调用对应的本地 CLI（`codex` / `claude` / `opencode` / `pi`）：
+`scripts/quality-repair.mjs` 用于把 Pirten 质量页里 `few_user_turns` / `short_trajectory` 的失败会话（以及传 `--include-pending` 时原因相同的判定中会话）补到至少一条新的真实用户轮次。脚本默认干跑，只有 `--apply` 才会调用对应的本地 CLI（仅 Codex / Claude）：
 
 ```bash
 npm run quality-repair
 npm run quality-repair -- --scan-local --since-hours 24
-npm run quality-repair -- --scan-local --since-hours 24 --apply --limit 1
-npm run quality-repair -- --scan-local --any-model --client resumable
-npm run quality-repair -- --scan-local --any-model --client opencode --opencode-model-prefix magpie
+npm run quality-repair -- --scan-local --since-hours 24 --apply --limit 8 --concurrency 4
+npm run quality-repair -- --scan-local --any-model --client codex
 npm run quality-repair -- --direct --session 01a2bbd6-1da6-7d73-b79a-e13b64a12ae5
 npm run quality-repair -- --direct --session 01a2bbd6-1da6-7d73-b79a-e13b64a12ae5 --apply
-npm run quality-repair -- --apply --limit 1
+npm run quality-repair -- --apply --limit 8 --concurrency 4
 npm run quality-repair -- --provider pirten --model gpt-6.3-astra --effort medium --apply
 npm run quality-repair -- --plugin-options-file /path/to/magpie/plugins.json --apply
 npm run quality-repair -- --session 01a2bbd6-1da6-7d73-b79a-e13b64a12ae5 --recorded-at 2026-12-28T09:13:55Z --apply
 ```
 
-- **多 Agent 兼容（13 类客户端）**：通过共享适配层 `src/agent-sessions.mjs` 支持扫描 `codex`、`claude`、`opencode`（SQLite v1 + v2）、`pi`、`dsh`（多帧 `.jsonl.zstd` v0/v3/v4）、`zcode`（`~/.zcode/cli/db/db.sqlite`）、`qoder-cn`、`qoder`、`qoderwork`、`qwenwork`、`workbuddy`、`antigravity`、`gemini`。`--client` 支持 `all`、`resumable`（仅可续跑 CLI：`codex`/`claude`/`opencode`/`pi`）或逗号分隔列表，并支持 `--codex-home` / `--claude-home` / `--opencode-db` / `--pi-home` / `--dsh-home` / `--zcode-db` / `--qoder-cn-home` / `--qoder-home` / `--qoderwork-home` / `--qwenwork-home` / `--workbuddy-home` / `--antigravity-home` / `--gemini-home` 覆盖路径。只读客户端在 `--apply` 前会安全标记 `skipped (read-only)`，引导使用 `quality-slices.mjs` 导出切片。
-- **事前本地精准模式（推荐，零模糊匹配）**：`--scan-local` 不访问质量接口也不需要令牌，默认扫描全部已启用客户端中使用过 Pirten 模型的 `user` 主会话（自动排除子代理、`isSidechain`、`guardian_review`、续写页与分叉会话）。脚本会按每轮生效模型逐段统计 `pirtenUsers` / `pirtenAssistants`——**即使会话中途切换到了其他模型（例如先用 Pirten 跑 1 轮用户 + 20 轮助手，后续切去 OpenKodo/DeepSeek 发第 2 轮）也能精准检出并标出 `switched=yes`**。按最近活跃时间列出风险会话（支持 `--since-hours <H>`、`--min-assistants <N>`、`--max-assistants <N>`、`--min-users <N>`、`--max-users <N>`），并在 `--apply` 时按来源自动调用 `codex exec resume`、`claude -p --resume`、`opencode run --session`（支持 `--opencode-model-prefix` 如 `magpie`）或 `pi -p --session` 补只读追问。
-- **跨模型历史候选扫描（`--any-model`）**：配合 `--scan-local --any-model` 可放开历史模型限制，在多 Agent 历史会话中筛选默认 `1..8` 轮有意义用户、`15..99` 轮助手（确保追加 1 轮后仍 ≤100 轮）的高质量候选会话；搭配 `--client resumable` 即可聚焦所有支持原生 CLI 续跑的候选池。
+- **仅支持 Codex / Claude**：`--client` 默认为 `codex,claude`，也可传 `codex` 或 `claude`；`all` / `resumable` 仅作为二者别名，其他客户端会直接报错。路径通过 `--codex-home` / `--claude-home` 覆盖，续跑只使用 `codex exec resume` 或 `claude -p --resume`。
+- **事前本地精准模式（推荐，零模糊匹配）**：`--scan-local` 不访问质量接口也不需要令牌，默认扫描 Codex / Claude 中使用过 Pirten 模型的 `user` 主会话（自动排除子代理、`isSidechain`、`guardian_review`、续写页与分叉会话）。脚本会按每轮生效模型逐段统计 `pirtenUsers` / `pirtenAssistants`——**即使会话中途切换到了其他模型（例如先用 Pirten 跑 1 轮用户 + 20 轮助手，后续切去 OpenKodo/DeepSeek 发第 2 轮）也能精准检出并标出 `switched=yes`**。本地解析使用工作线程池、`mtime` 预剪枝、模型预筛、大块推理/工具输出快速跳过与 `scan-cache.json` 增量缓存。按最近活跃时间列出风险会话（支持 `--since-hours <H>`、`--min-assistants <N>`、`--max-assistants <N>`、`--min-users <N>`、`--max-users <N>`），并在 `--apply` 时按来源自动调用 `codex exec resume` 或 `claude -p --resume` 补只读追问。
+- **跨模型历史候选扫描（`--any-model`）**：配合 `--scan-local --any-model` 可放开历史模型限制，在 Codex / Claude 历史会话中筛选默认 `1..8` 轮有意义用户、`15..99` 轮助手（确保追加 1 轮后仍 ≤100 轮）的高质量候选会话。
 - **单会话直连模式**：`--direct --session <uuid>` 脱离质量接口直接指定任意单个本地会话，干跑核对轮次/模型/`cwd`/首句后加 `--apply` 即可单独补 1 轮随机只读追问（仍执行活跃/封禁/上下文预算/幂等锁校验）。
-- **质量接口事后模式**：`recorded_at` 与 rollout 的 `task_complete` 时间对齐（±1 秒精确匹配，兜底时间窗默认收紧到 3 分钟，传 `--exact-only` 可完全禁用兜底）；自动匹配阶段强制只考虑 `turn_context.model` 含 Pirten 模型的本地主会话，排除子代理、`guardian_review`、续写页和分叉会话；无法唯一匹配时只报告 `unmatched`/`ambiguous`，不会猜测。
+- **质量接口事后模式**：批量匹配一次构建完成时间索引与历史快照桶。每条远程记录先查 `task_complete`（±1 秒精确匹配），未命中时再查 ±5 秒近完成候选，并用真实用户轮次与包含注入消息的原始用户轮次共同消歧，候选仍不唯一时按助手轮次唯一收敛；之后按 `(user_turns, assistant_turns)` 与默认 3 分钟时间窗查历史快照。传 `--exact-only` 可禁用近完成与时间窗兜底。自动匹配阶段强制只考虑 `turn_context.model` 含 Pirten 模型的本地主会话，排除子代理、`guardian_review`、续写页和分叉会话；无法唯一匹配时只报告 `unmatched`/`ambiguous`，不会猜测。
+- **判定中会话**：传 `--include-pending` 时，仅把 `few_user_turns` / `short_trajectory` 的 `pending` 记录纳入候选；`pending/incomplete`、无原因码和其他待核记录仍只报告，不自动补轮。候选继续执行空闲、30 分钟孤立中断、工具配对和唯一匹配门禁。
+- **并发修复**：`--concurrency <N>` 控制同时续跑的异步子进程数量，默认 `4`、最大 `10`；同一批中同一会话只调度一次，其余匹配记录标为 `deferred`。单个任务失败或超时不会中断其他任务，每个任务独立写入状态文件。使用 `--codex-home <dir>` 时，续跑子进程会透传同一个 `CODEX_HOME`，可直接修复隔离目录中的会话；使用 `--all-accounts` 或 `--key` 时会按 `sessions.json` owner 校验会话归属，并在共享 repair-home 场景切换到记录所属账号的目录。
 - 干跑输出会直接展示每条命中的匹配方式（`task_complete` / `window_fallback` 及毫秒误差）、`model`、`cwd` 与首条用户消息摘要，便于 `--apply` 前逐条核对。
 - 自动匹配不唯一或需人工指定时，用 `--session <uuid> --recorded-at <ISO>` 明确指出哪条质量记录对应哪个会话。
-- 每条会话只追加一条短只读追问，默认从内置 6 条不同审查视角（风险验证、边界条件、回退影响、未证实假设、验收标准、并发/异常隐患）的只读短提示中**随机抽取**，并自动加上便于 grep 的前缀 `[quality-repair]`（如 `[quality-repair] 请基于刚才的结论...`；已有相同前缀时不重复拼接）。默认使用 `pirten-longrun/gpt-6.3-astra`、`--effort low` 和 120 秒超时。`--provider`、`--model`、`--effort`、`--prompt`（可重复传入组成随机池）、`--prompt-prefix`（传 `""` 可关闭前缀）、`--timeout-ms` 和环境变量 `QUALITY_REPAIR_PROVIDER/MODEL/EFFORT/PROMPT/PROMPT_PREFIX/TIMEOUT_MS/OPENCODE_PREFIX` 均可覆盖；模型与 provider 仍只允许 Pirten 自有项，例如 `pirten/gpt-6.3-astra`、`pirten-2/gpt-6.2-sol`。
+- 每条会话只追加一条短只读追问，默认从内置 6 条不同审查视角（风险验证、边界条件、回退影响、未证实假设、验收标准、并发/异常隐患）的只读短提示中**随机抽取**，并自动加上便于 grep 的前缀 `[quality-repair]`（如 `[quality-repair] 请基于刚才的结论...`；已有相同前缀时不重复拼接）。默认使用 `pirten-longrun/gpt-6.3-astra`、`--effort low` 和 120 秒超时。`--provider`、`--model`、`--effort`、`--prompt`（可重复传入组成随机池）、`--prompt-prefix`（传 `""` 可关闭前缀）、`--timeout-ms` 和环境变量 `QUALITY_REPAIR_PROVIDER/MODEL/EFFORT/PROMPT/PROMPT_PREFIX/TIMEOUT_MS` 均可覆盖；模型与 provider 仍只允许 Pirten 自有项，例如 `pirten/gpt-6.3-astra`、`pirten-2/gpt-6.2-sol`。
 - 模型优先级为 CLI > 环境变量 > Magpie 插件 Options > 内置默认值。脚本默认通过 `magpie data` 找到当前 Magpie 数据目录并读取 `plugins.json` 里本插件的 `options`；也可用 `--plugin-options-file` 或 `MAGPIE_PLUGINS_FILE` 显式指定选项 JSON 或 `plugins.json`。
-- 状态文件按质量记录复合键防止重复执行；运行中的锁、失败原因和已补会话都会落盘。
+- 状态文件按质量记录复合键防止重复执行；运行中的锁、失败原因和已补会话都会原子落盘，同一批的并发任务各自更新自己的记录。
 - 令牌优先从 `PIRTEN_AUTH_TOKEN`、`--auth-token-file` 或 `PIRTEN_AUTH_TOKEN_FILE` 读取；未提供时只读读取本机浏览器里 `free.pirten.com` 的 `auth_token`（复用 `scripts/pirten-quality.mjs`，不读取其它站点 JWT）。请求使用与浏览器版本匹配的完整 UA，自动沿用系统代理；登录态过期时提示重新登录。
-- 自动跳过仍在运行、残留未配对工具调用（防止 `Missing tool result`）、上下文估算超过 `--max-input-tokens`、被策略拦截以及已补过用户轮次的会话。
+- 自动跳过 30 分钟内仍有写入的未收尾会话、残留未配对工具调用（防止 `Missing tool result`）、上下文估算超过 `--max-input-tokens`、被策略拦截以及已补过用户轮次的会话；超过 30 分钟无写入且无残留工具调用的孤立中断会话按空闲处理。
 
 ## 批量高质量切片
 
@@ -337,6 +339,7 @@ npm run task-runner -- --tasks tasks.json --quality-mode lenient --apply --verif
 - **跳过 Rust**：GitHub 搜索排除主语言为 Rust 的仓库。克隆后、本地扫描和执行已有清单时，工作目录有 `Cargo.toml` 就跳过，包括同时有 `package.json` 的混合项目。GitHub 选仓按合格仓库数计算 `--limit`，从剩余候选中顺序补位。
 - **同仓串行、跨仓并行**：支持 `--concurrency 1..32`；同一仓库跨进程串行并在台账中只认首个任务，不同仓库可并行执行。原项目提交前后都检查 HEAD 与工作树，避免把并发进程或外部改动误并入提交。
 - **独立会话 + 可选双阶段复核与验收**：每个任务从全新 `codex exec` 启动；若用户在任务项里显式填写 `followUpPrompt`，第 1 轮成功后会按捕获的 `sessionId` 执行 `codex exec resume` 完成复核；若填写 `verifyCmd`（如 `npm test`），会在任务后自动验收。默认 `--effort low`，可用 `--effort none|high|...` 显式覆盖。
+- **跨仓库缓存复用**　`--isolation host` 和 `--isolation container` 下，`task-runner` 把内置预设的首轮固定规则作为 Codex `developer_instructions` 放在工作目录之前，仓库、验证命令和 Issue 内容留在用户请求里。隔离配置关闭技能列表自动注入和子代理工具。复核沿用首轮会话。
 - **质量门模式（`--quality-mode`）**　`task-runner` 默认 `strict`，也支持 `--quality-mode lenient` 及清单 `defaults.qualityMode` / `tasks[].qualityMode`。`strict` 只有远程质量接口明确 `applicable=true` 且 `status/verdict=pass` 才算质量通过；`skipped`、`missing` 不算通过，`pending`、`ambiguous`、`error` 保留待核或告警流程。`lenient` 完全不调用远程质量接口、不做远程账号探针，也不要求浏览器 Profile；本地门槛统一按 `ceil(基础门槛 × 1.5)` 计算：带复核的用户轮次与有效用户轮次 `2 → 3`、无复核 `1 → 2`、助手下限 `15 → 23`、工具调用 `1 → 2`，助手 `100` 轮上限不变，自定义助手下限同样乘 1.5（如 `20 → 30`），`minToolCalls=0` 仍为 0。`strict` 下非 Pirten 模型或远程不适用记录不能充当通过，必须使用 `lenient` 才按本地放大门槛判定。
 - **会话质量判定**　`--github-search` 和 `engineering` 任务默认开启校验，可用 `--verify-session` / `--no-verify-session` 显式控制。质量门按 `--quality-mode` 判定：默认 `strict` 只认远程 `pass`；`lenient` 跳过远程质量接口与账号探针，由本地 1.5 倍门槛决定。任务状态与报告记录 `qualityMode`、`qualityGatePassed`，轮次汇总使用 `qualityPassed`，五分钟目标统计使用当前模式的质量通过结果。
 - **远程结算（`strict`）**　`scripts/pirten-quality.mjs` 用最后一个用户段的最终 `task_complete` 匹配 `recorded_at` 前后 2 秒内的记录。只有唯一匹配、未撤回且 `applicable=true`、`status/verdict=pass` 的记录才能通过。批次结束时还会反查状态文件中的 Pirten 会话，同一条记录落在多个会话的匹配窗口内时标记为 `ambiguous`；远程接口超时记为 `error`。这两种未决情况在报告中显示 `WARN` 并保留原因，不改写已完成会话的 `done` 状态、不写 `error`、不计入 `failed`，也不计入质量通过；启用 `--commit-changes` 时同时记为 `commitStatus=deferred`，不提交代码，后续用原清单、原状态、原台账、原 `--verify-session` 与原模型重跑并在远程明确通过后提交。缺少原质量门或更换模型的续跑会被跳过而不是提交。`skipped`、`missing` 不算通过，明确的 `fail`、鉴权失败等仍阻断并标记为失败。远程结算超时由 `--remote-quality-timeout-ms` 控制，默认 60 秒。登录态依次取自 `PIRTEN_AUTH_TOKEN`、`--auth-token-file` / `PIRTEN_AUTH_TOKEN_FILE`、本机浏览器的 `free.pirten.com` 登录态。令牌过期或鉴权失败后，下次检查会重新读取。`lenient` 模式不发起远程结算，也不读取浏览器登录态。
@@ -364,7 +367,7 @@ npm run quality-orchestrator -- run --campaign F:\quality-campaign --config camp
 # 无人值守守护：daemon 持续轮询门禁；supervise 在 daemon 异常退出后重启它
 npm run quality-orchestrator -- supervise --campaign F:\quality-campaign --config campaign.json --max-restarts 0
 
-# 只读查看、优雅停止、手动回收
+# 只读查看、优雅停止、手动回收仓库与共享编译缓存
 npm run quality-orchestrator -- status --campaign F:\quality-campaign --json
 npm run quality-orchestrator -- stop --campaign F:\quality-campaign --reason "maintenance"
 npm run quality-orchestrator -- cleanup --campaign F:\quality-campaign --json
@@ -423,6 +426,7 @@ npm run quality-orchestrator -- resume --campaign F:\quality-campaign
 - **多账号隔离**：`strict` 模式下 `accounts` / `accountProfiles` 强制每个账号 ID 与一个浏览器 Profile 1 对 1；`lenient` 模式不要求 Profile，也不传 `--browser-profile`、`--auth-token-file` 或 `--expected-account-source`。每个账号仍独立使用 `CODEX_HOME`、状态/清单/报告/日志与并发额度，并剥离宿主 `PIRTEN_AUTH_TOKEN*`、`PIRTEN_BROWSER_PROFILE`、`CODEX_HOME`。多账号必须为每个账号提供独立的 `gatewayKeyFile`（每个文件只放一把 Magpie 网关 key），并在 Magpie 侧把该 key 限定到唯一 provider 账号（如 `magpie gateway-key accounts <id> <provider>/<account>` 或 `magpie gateway-key issue --accounts <provider>/<account>`）；每账号的隔离 `auth.json` 只写入自己的 key，缺失、重复 key 或 `isolation: "off"` 在启动前拒绝。`strict` 下远端质量记录与插件会话 owner 都必须与预期 Profile / `accountSource` 一致；会话 owner 解析缺失或抛错时 fail-closed 为 `account_mismatch`。
 - **优雅停止、续跑与锁**：`stop.request`、`PIRTEN_QUALITY_STOP_FILE`、`SIGINT`、`SIGTERM` 会传播到当前轮次的 `task-runner.stop`，停止派发新任务/补位/下一轮，等待在途任务走完完整流程后记录 `stopped_gracefully`、`startedTaskIds`、`notStartedTaskIds` 并归档停止请求；再次启动会清除旧停止状态并从活动轮次续跑。实例锁心跳或运行前校验发现锁被替换/删除时，会触发中止信号、向在途 worker 写停止文件并让本次运行以 `CAMPAIGN_LOCK_LOST` 失败退出，且绝不删除新持有者的锁；回收目录带唯一所有者标记，陈旧回收目录通过原子改名隔离，旧回收者恢复后不能覆盖新锁。`supervise` 发现同机存活 PID 或异主机心跳未过期的锁时会以 `lock_lost` 停止，不会反复拉起 daemon。
 - **空闲仓库与副本回收**：每轮结束自动执行，也可手动运行 `cleanup`。只处理 `repos/` 下由 GitHub 任务台账登记的直接子目录：默认清理超过 `idleMs`（24h）的成功克隆；托管目录超过 `maxRepos`（32）时，在 `minAgeMs`（1h）保护期外淘汰最旧者；活动、排队、失败/待核现场和 task-runner 持锁仓库始终保留。暂停轮、`stopped_gracefully` 轮、`retry_wait`/未结算槽位以及替换链相关仓库无论 `keepFailed` 是否开启都保留；台账 `unresolved` / `running` / `deferred` / `paused*` 状态同样受保护。`keepFailed: false` 才允许淘汰失败仓库。`tempFiles: true` 清理 campaign 与系统临时目录中超过空闲期的原子写/索引 `.tmp` 残留，并回收空锁目录；`repo-ledger.json` 与任务状态保留审计记录，不删除。
+- **共享编译缓存**随每轮收尾自动回收（`cleanup.enabled` 默认开启），也可手动执行 `cleanup`。`host` / `off` 模式清理当前用户的 Go、sccache（Rust/C/C++）、Zig 和 Node.js 编译缓存，包括其他项目共用的条目。按修改时间保护最近 `cleanup.minAgeMs`（默认 1 小时）的条目，跳过目录链接，保留 Go 模块和 Zig 依赖包。轮次重叠时，保护期从当前 campaign 最早的在途任务启动时间往前算。容器模式或在途任务缺少启动时间时，`lastCleanup.buildCachesSkipped` 记录跳过原因。`status --json` 中的 `lastCleanup.removedBuildCacheBytes` 按工具列出本次清理量，`summary.cleanedBuildCacheBytes` 记录累计字节数。
 
 ## 当前取舍
 

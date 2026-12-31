@@ -221,6 +221,8 @@ export function buildMinimalCodexConfigToml({
     `sandbox_mode = ${JSON.stringify(safeSandbox)}`,
     'forced_login_method = "api"',
     'web_search = "disabled"',
+    "agents.enabled = false",
+    "skills.include_instructions = false",
     `openai_base_url = ${JSON.stringify(`${origin}/backend-api/codex`)}`,
     "",
     "[model_providers.magpie]",

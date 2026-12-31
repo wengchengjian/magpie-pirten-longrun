@@ -123,8 +123,10 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.throws(() => normalizeOptions({ contentGuardTerms: "acme.internal" }), /contentGuardTerms/)
   assert.throws(() => normalizeOptions({ contentGuardPatterns: "INTERNAL" }), /contentGuardPatterns/)
   assert.equal(normalizeOptions().strictAccountBinding, true)
+  assert.equal(normalizeOptions().allowLegacyHandoffRecovery, false)
   assert.deepEqual(normalizeOptions().accountProfiles, {})
   assert.throws(() => normalizeOptions({ strictAccountBinding: "true" }), /strictAccountBinding/)
+  assert.throws(() => normalizeOptions({ allowLegacyHandoffRecovery: "true" }), /allowLegacyHandoffRecovery/)
   assert.deepEqual(
     normalizeOptions({
       accountProfiles: {

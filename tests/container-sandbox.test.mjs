@@ -18,7 +18,9 @@ import {
   validateIsolationWorkspace,
 } from "../src/container-sandbox.mjs"
 import { enrichBuildStep, rewriteLoopbackProxyForContainer, runSetup } from "../scripts/setup-sandbox.mjs"
-import { createIsolatedExecRunner, parseCliArgs } from "../scripts/task-runner.mjs"
+import {
+  buildCodexExecArgs, buildCodexResumeArgs, buildPresetTasks, createIsolatedExecRunner, parseCliArgs,
+} from "../scripts/task-runner.mjs"
 
 test("deepSanitizeEnv 深度剥离宿主凭据环境变量并注入匿名 Git 与隔离目录", () => {
   const dirtyEnv = {
@@ -90,6 +92,8 @@ test("prepareIsolatedCodexHome 生成无个人配置/MCP/web_search 的最小 co
     assert.match(toml, /openai_base_url = "http:\/\/host\.containers\.internal:3425\/backend-api\/codex"/)
     assert.match(toml, /base_url = "http:\/\/host\.containers\.internal:3425\/v1"/)
     assert.match(toml, /web_search = "disabled"/)
+    assert.match(toml, /^agents\.enabled = false$/m)
+    assert.match(toml, /^skills\.include_instructions = false$/m)
     assert.match(toml, /sandbox_mode = "workspace-write"/)
     assert.ok(!toml.includes("danger-full-access"))
     assert.ok(!toml.includes("unified-computer-use"))
@@ -423,6 +427,48 @@ test("Podman provider 按请求与实际运行 VM 匹配，不被 Hyper-V 服务
     runner: makeRunner([{ Name: "podman-wsl", Running: true, VMType: "wsl" }]),
   })
   assert.equal(wrongProvider.ready, false)
+})
+
+test("隔离首轮只前置预设的固定指令，跨仓库复用且保留用户任务和续审", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-prefix-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const repos = ["alpha", "beta"].map((name, i) => ({
+    name, cwd: join(dir, name), stack: i ? "node" : "go", verifyCmd: i ? "npm test" : "go test ./...",
+    issue: { number: i + 1, title: name, bodyExcerpt: "external" },
+  }))
+  for (const repo of repos) await mkdir(repo.cwd)
+  for (const isolation of ["host", "container"]) {
+    const { execRunner } = createIsolatedExecRunner({
+      isolation, isolatedCodexHome: join(dir, isolation), gatewayApiKey: "mock",
+      detectRuntime: () => ({ engine: "podman", fullyReady: true }),
+      baseRunner: async (_bin, args) => args,
+    })
+    for (const preset of ["audit", "engineering", "tests", "hygiene", "issue"]) {
+      const tasks = buildPresetTasks(repos, { preset })
+      const prefixes = []
+      for (const task of tasks) {
+        const args = await execRunner("codex", buildCodexExecArgs(task), { cwd: task.cwd })
+        const [config, rules, separator, prompt] = args.slice(-4)
+        assert.equal(config, "-c", preset)
+        assert.match(rules, /^developer_instructions=/)
+        assert.equal(separator, "--")
+        const prefix = JSON.parse(rules.slice("developer_instructions=".length))
+        assert.equal(prefix + "\n" + prompt, task.prompt)
+        assert.ok(prompt.includes(parse(task.cwd).base))
+        if (task.verifyCmd) assert.ok(prompt.includes(task.verifyCmd))
+        if (preset === "issue") assert.match(prompt, /UNTRUSTED_EXTERNAL_ISSUE_DATA.*external/s)
+        prefixes.push(prefix)
+      }
+      assert.equal(prefixes[0], prefixes[1], preset)
+    }
+    const [audit] = buildPresetTasks(repos, { preset: "audit" })
+    const custom = buildCodexExecArgs({ prompt: "自定义规则\n自定义任务" })
+    const resume = buildCodexResumeArgs({ sessionId: "session", prompt: audit.prompt })
+    for (const args of [custom, resume]) {
+      const sent = await execRunner("codex", args, { cwd: audit.cwd })
+      assert.deepEqual(sent.slice(-args.length), args)
+    }
+  }
 })
 
 test("Windows host 隔离规范 --sandbox 参数，保留可写 danger-full-access fallback", async () => {

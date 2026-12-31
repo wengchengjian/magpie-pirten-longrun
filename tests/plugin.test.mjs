@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -1135,6 +1135,49 @@ test("工具交接重放忽略字段顺序、临时引用和空推理，仍校�
     const rejected = await send(loader, [...replay, ...more])
     assert.equal(rejected.status, 400)
     assert.match((await rejected.json()).error.message, /交接/)
+    assert.equal(sent.length, 3)
+  }, {}, key)
+})
+
+test("旧工具交接缺少 replay 时默认拒绝，显式允许后按完整结构恢复", async () => {
+  const key = "legacy-tool-replay-account"
+  await withPlugin(async ({ loader, dir }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    const [task, call, result] = heavyHistory(1, 8)
+    const initial = [task, call, result]
+    assert.equal((await send(loader, initial)).status, 200)
+    assert.equal(sent.length, 2)
+    const stateFile = join(dir, "sessions.json")
+    const state = JSON.parse(await readFile(stateFile, "utf8"))
+    const [session] = Object.values(state.sessions)
+    assert.equal(session.handoff.index, 2)
+    delete session.handoff.replay
+    await writeFile(stateFile, JSON.stringify(state, null, 2))
+    const strict = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    loader = await strict.auth.loader(async () => ({ type: "api", key }))
+    const replay = [
+      { content: task.content, role: "user", id: "new-message-id" },
+      { ...call, internal_chat_message_metadata_passthrough: { turn_id: "legacy" } },
+      result,
+    ]
+    const more = heavyHistory(2, 8).slice(3, -1)
+    const rejected = await send(loader, [...replay, ...more])
+    assert.equal(rejected.status, 400)
+    assert.match((await rejected.json()).error.message, /交接/)
+    assert.equal(sent.length, 2)
+    const legacy = await MagpiePirtenLongRunPlugin({}, { stateDir: dir, allowLegacyHandoffRecovery: true })
+    loader = await legacy.auth.loader(async () => ({ type: "api", key }))
+    assert.equal((await send(loader, [...replay, ...more])).status, 200)
+    assert.equal(sent.length, 3)
+    assert.equal(sent[2].prompt_cache_key, sent[1].prompt_cache_key)
+    assert.deepEqual(sent[2].input, [...sent[1].input, ...more])
+    const broken = [...replay, ...more]
+    broken[2] = { ...result, call_id: "missing" }
+    assert.equal((await send(loader, broken)).status, 400)
     assert.equal(sent.length, 3)
   }, {}, key)
 })
