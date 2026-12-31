@@ -9,22 +9,22 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.36` |
+| 当前版本 | `0.1.37` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        feat/issue-27-neon
-版本        0.1.36
-本批新增    #27 按密钥分组提供 Gemini 4 Neon High，支持 OpenCode 和 Gemini CLI 的原生请求；并合入质量编排、会话恢复与任务验收修复。
+分支        feat/paused-keys
+版本        0.1.37
+本批新增    新增 pausedKeys 指定 key 暂停使用功能（网关 429 冷却故障转移、严格绑定提示、静默追问与质量脚本跳过、设置面板开关）。
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 16 个 |
-| `tests/` | 22 个文件 / 612 项（`node --test` 全过，含技能复查测试） |
+| `tests/` | 22 个文件 / 610 项（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 59 条 |
 

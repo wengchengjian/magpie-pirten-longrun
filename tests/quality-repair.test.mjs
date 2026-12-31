@@ -1769,3 +1769,41 @@ process.stdout.write("ok")
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("quality-repair 跳过 pausedKeys 中的账号记录", async () => {
+  const { dir, file } = await fixture()
+  const state = join(dir, "state.json")
+  const scanHome = join(dir, "repair-homes", "182b")
+  await mkdir(scanHome, { recursive: true })
+  const record = {
+    recorded_at: "2026-12-28T09:13:55Z",
+    judged_at: "",
+    user_turns: 1,
+    assistant_turns: 2,
+    reason_code: "few_user_turns",
+    verdict: "fail",
+    account_source: "browser:Chrome/Profile 3",
+  }
+  let calls = 0
+  const result = await run(
+    ["--all-accounts", "--apply", "--state", state, "--codex-home", scanHome, "--limit", "1"],
+    { stdout: () => {} },
+    {
+      loadPluginOptions: () => ({ pausedKeys: ["182b"] }),
+      env: {},
+      accountProfiles: { "182b": "Chrome/Profile 3", "3552": "Chrome/Profile 4" },
+      resolveSessionOwner: () => ({ key: "182b" }),
+      scanRollouts: () => [summarizeRollout(file)],
+      fetchQuality: () => [record],
+      ensureUnarchived: () => "",
+      executeResume: () => {
+        calls++
+        return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 10 }
+      },
+    },
+  )
+  assert.equal(calls, 0)
+  assert.equal(result.summary.applied, 0)
+  assert.equal(result.summary.skipped, 1)
+  assert.match(result.summary.results[0].reason, /paused in pausedKeys \(182b\)/)
+})

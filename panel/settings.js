@@ -10,6 +10,9 @@ const routingRefresh = document.querySelector("#routingRefresh")
 const repairSummary = document.querySelector("#repairSummary")
 const bindingSummary = document.querySelector("#bindingSummary")
 const bindingSettings = document.querySelector("#bindingSettings")
+const pauseSummary = document.querySelector("#pauseSummary")
+const pauseSettings = document.querySelector("#pauseSettings")
+const pausedKeyChoices = document.querySelector("#pausedKeyChoices")
 const compressionFields = [fields.compactionMode, fields.compactionModel, fields.customModel, fields.routingModel]
 const modelReference = /^[^/\s]+(?:\/[^/\s]+)+$/
 const routingReference = /^(?:group\/[^/\s]+|auto\/[^/\s]+(?:\/[^/\s]+)*)$/
@@ -73,6 +76,94 @@ function formatProfilesText(map) {
   return Object.entries(map).map(([k, v]) => `${k}=${v}`).join("\n")
 }
 
+function parsePausedKeysText(raw) {
+  const text = String(raw || "").trim()
+  if (!text) return []
+  const out = []
+  const seen = new Set()
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith("#")) continue
+    for (const part of trimmed.split(/[,;，、]+/)) {
+      const token = part.trim()
+      if (!token) continue
+      const key = token.replace(/^api\s*key\s*/i, "").replace(/^(?:\u2026|\.{2,})/, "").trim().toLowerCase()
+      if (!key || /^sk-/i.test(key) || !/^[a-z0-9_-]{4,64}$/.test(key)) {
+        throw new Error(`无效的 key 标识「${token}」：请只填末 4 位字符或 SHA-256 前缀，切勿填写完整 sk- 密钥。`)
+      }
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(key)
+    }
+  }
+  return out
+}
+
+function formatPausedKeysText(list) {
+  if (!Array.isArray(list)) return ""
+  return list.map(item => String(item ?? "").trim()).filter(Boolean).join("\n")
+}
+
+function renderPausedKeyChoices() {
+  if (!pausedKeyChoices || !fields.pausedKeys || typeof document.createElement !== "function") return
+  let profileMap = {}
+  if (fields.accountProfiles) {
+    try { profileMap = parseProfilesText(fields.accountProfiles.value) } catch { profileMap = {} }
+  }
+  let paused = []
+  try { paused = parsePausedKeysText(fields.pausedKeys.value) } catch { paused = [] }
+  const pausedSet = new Set(paused)
+  const keys = new Map()
+  for (const [key, profile] of Object.entries(profileMap)) keys.set(key, profile)
+  for (const key of paused) {
+    if (!keys.has(key)) keys.set(key, "")
+  }
+  if (!keys.size) {
+    pausedKeyChoices.replaceChildren?.()
+    pausedKeyChoices.hidden = true
+    return
+  }
+  const nodes = []
+  for (const [key, profile] of keys) {
+    const label = document.createElement("label")
+    const box = document.createElement("input")
+    const code = document.createElement("code")
+    if (!label || typeof label.append !== "function" || !box || !box.dataset || !code) return
+    label.className = "key-toggle"
+    box.type = "checkbox"
+    box.checked = pausedSet.has(key)
+    box.dataset.pausedKey = key
+    code.textContent = key
+    label.append(box, code)
+    if (profile) {
+      const hint = document.createElement("small")
+      if (hint) {
+        hint.textContent = profile
+        label.append(hint)
+      }
+    }
+    nodes.push(label)
+  }
+  if (typeof pausedKeyChoices.replaceChildren !== "function") return
+  pausedKeyChoices.replaceChildren(...nodes)
+  pausedKeyChoices.hidden = false
+}
+
+function togglePausedKey(key, shouldPause) {
+  if (!fields.pausedKeys) return
+  let current
+  try {
+    current = parsePausedKeysText(fields.pausedKeys.value)
+  } catch {
+    return
+  }
+  const next = shouldPause
+    ? (current.includes(key) ? current : [...current, key])
+    : current.filter(item => item !== key)
+  fields.pausedKeys.value = formatPausedKeysText(next)
+  update()
+}
+
 function sameValue(a, b) {
   if (a === b) return true
   if (a && b && typeof a === "object" && typeof b === "object") {
@@ -101,6 +192,13 @@ function values() {
       out.accountProfiles = parseProfilesText(fields.accountProfiles.value)
     } catch {
       out.accountProfiles = fields.accountProfiles.value
+    }
+  }
+  if (fields.pausedKeys) {
+    try {
+      out.pausedKeys = parsePausedKeysText(fields.pausedKeys.value)
+    } catch {
+      out.pausedKeys = fields.pausedKeys.value
     }
   }
   return out
@@ -132,6 +230,19 @@ function update() {
     fields.accountProfiles.disabled = false
     bindingSummary.textContent = fields.strictAccountBinding.value === "true" ? "严格绑定已开启" : "严格绑定已关闭"
   }
+  if (fields.pausedKeys && pauseSummary) {
+    try {
+      const paused = parsePausedKeysText(fields.pausedKeys.value)
+      pauseSummary.textContent = paused.length === 0
+        ? "全部启用"
+        : paused.length <= 3
+          ? `已暂停 ${paused.length} 个：${paused.join(", ")}`
+          : `已暂停 ${paused.length} 个`
+    } catch {
+      pauseSummary.textContent = "格式待修正"
+    }
+    renderPausedKeyChoices()
+  }
   save.disabled = saving || Object.keys(changes()).length === 0
   feedback.textContent = save.disabled ? "" : "有未保存的改动"
 }
@@ -146,6 +257,10 @@ function display(options) {
     const rawValue = options[key] ?? defaults[key]
     if (key === "accountProfiles") {
       field.value = formatProfilesText(rawValue)
+      continue
+    }
+    if (key === "pausedKeys") {
+      field.value = formatPausedKeysText(rawValue)
       continue
     }
     if (key === "strictAccountBinding") {
@@ -177,6 +292,10 @@ settings.addEventListener("input", event => {
   else update()
 })
 settings.addEventListener("change", event => {
+  if (event.target?.dataset?.pausedKey) {
+    togglePausedKey(event.target.dataset.pausedKey, Boolean(event.target.checked))
+    return
+  }
   if (event.target === fields.routingModel) return
   if (event.target === fields.routingChoice) {
     if (!fields.routingChoice.value) return
@@ -431,6 +550,16 @@ async function persist(compressionOnly) {
       status.textContent = error.message
       bindingSettings.open = true
       fields.accountProfiles.focus?.()
+      return
+    }
+  }
+  if (!compressionOnly && fields.pausedKeys) {
+    try {
+      parsePausedKeysText(fields.pausedKeys.value)
+    } catch (error) {
+      status.textContent = error.message
+      if (pauseSettings) pauseSettings.open = true
+      fields.pausedKeys.focus?.()
       return
     }
   }
