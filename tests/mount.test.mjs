@@ -13,7 +13,7 @@ test("入口只导出一个函数", () => {
   assert.equal(typeof _internal, "object")
 })
 
-test("config 声明 Responses provider、Magpie 前缀名称和静态模型", async () => {
+test("config 声明 Responses 和 Gemini 原生模型，按密钥分组提供目录", async () => {
   const plugin = await MagpiePirtenLongRunPlugin({})
   const cfg = { provider: { existing: { name: "keep" } } }
   await plugin.config(cfg)
@@ -23,8 +23,9 @@ test("config 声明 Responses provider、Magpie 前缀名称和静态模型", as
   assert.equal(provider.npm, "@ai-sdk/openai")
   assert.equal(provider.api, "https://free.pirten.com/v1")
   assert.equal(provider.passthrough, true)
-  assert.deepEqual(Object.keys(provider.models), ["gpt-6.3-astra", "gpt-6.2-sol"])
-  for (const model of Object.values(provider.models)) {
+  const { "gemini-4-neon-high": neon, ...gpt } = provider.models
+  assert.deepEqual(Object.keys(gpt), ["gpt-6.3-astra", "gpt-6.2-sol"])
+  for (const model of Object.values(gpt)) {
     assert.equal(model.api.npm, "@ai-sdk/openai")
     assert.equal(model.provider.npm, "@ai-sdk/openai")
     assert.equal(model.limit.context, 256_000)
@@ -36,6 +37,20 @@ test("config 声明 Responses provider、Magpie 前缀名称和静态模型", as
     assert.deepEqual(model.modalities, { input: ["text"], output: ["text"] })
     assert.deepEqual(model.capabilities.input, { text: true, image: false, audio: false, video: false, pdf: false })
   }
+  assert.ok(neon, "OpenCode 应可选择 Gemini 4 Neon High")
+  assert.deepEqual(neon.api, { id: "gemini-4-neon-high", npm: "@ai-sdk/google", url: "https://free.pirten.com/v1beta" })
+  assert.deepEqual(neon.provider, { npm: "@ai-sdk/google", api: neon.api.url })
+  assert.deepEqual(neon.limit, { context: 1_000_000, input: 1_000_000, output: 65_536 })
+  assert.equal(neon.capabilities.reasoning, true)
+  assert.equal(neon.capabilities.toolcall, true)
+  assert.equal(neon.capabilities.input.image, false)
+  const method = plugin.auth.methods.find(method => method.label.includes("Neon"))
+  const login = await method.authorize()
+  assert.equal(login.type, "success")
+  const auth = { type: "api", key: "test-neon", metadata: login.metadata }
+  assert.deepEqual(await plugin.provider.models({}, { auth, local: true }), { "gemini-4-neon-high": neon })
+  assert.deepEqual(await plugin.provider.models({}, { auth: { type: "api", key: "test-gpt" } }), gpt)
+  assert.equal((await plugin.auth.loader(async () => auth)).baseURL, neon.api.url)
 })
 
 test("登录只有 API key，loader 按账号返回 Responses 基址与 fetch", async () => {
@@ -45,13 +60,13 @@ test("登录只有 API key，loader 按账号返回 Responses 基址与 fetch", 
     assert.equal(plugin.auth.provider, _internal.PROVIDER)
     assert.equal(plugin.auth.icon, _internal.ICON)
     assert.ok(Number.isInteger(plugin.auth.maxConcurrency) && plugin.auth.maxConcurrency >= 1)
-    assert.deepEqual(plugin.auth.methods.map((method) => method.type), ["api"])
+    assert.deepEqual(plugin.auth.methods.map((method) => method.type), ["api", "api"])
     assert.equal(plugin.auth.methods[0].authorize, undefined)
     assert.equal(plugin.auth.methods[0].label, "Pirten API 密钥")
     assert.equal(plugin.auth.methods[0].placeholder, "粘贴 sk-…")
     assert.equal(plugin.provider.id, _internal.PROVIDER)
     assert.equal(plugin.provider.localModels, true)
-    const listed = await plugin.provider.models({}, {})
+    const listed = await plugin.provider.models({}, { auth: { type: "api", key: "sk-key" } })
     assert.deepEqual(Object.keys(listed), ["gpt-6.3-astra", "gpt-6.2-sol"])
     for (const model of Object.values(listed)) {
       assert.equal(model.limit.context, 256_000)

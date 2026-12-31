@@ -808,6 +808,7 @@ test("自动匹配排除非 Pirten 模型、子代理、续写页与分叉会话
 
   // 非 Pirten 模型、子代理、续写页、分叉会话一律排除
   assert.equal(isAutoMatchCandidate({ ...base, models: ["capy/deepseek/deepseek-v4.1-flash-1214"] }), false)
+  assert.equal(isAutoMatchCandidate({ ...base, models: ["magpie/pirten-longrun/gemini-4-neon-high"] }), false)
   assert.equal(isAutoMatchCandidate({ ...base, threadSource: "subagent" }), false)
   assert.equal(isAutoMatchCandidate({ ...base, threadSource: "guardian_review" }), false)
   assert.equal(isAutoMatchCandidate({ ...base, historyBase: "01a2bb76-0000-0000-0000-000000000000" }), false)

@@ -111,6 +111,8 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 56 | **批量质量修复重复扫描、远程轮次口径失配、误碰活跃会话或并发补同一会话** | 远程记录先一次构建完成时间与历史快照索引再逐条匹配，按真实用户轮次与包含注入消息的原始用户轮次共同消歧，支持 ±5 秒近完成候选；`--include-pending` 只纳入 `few_user_turns` / `short_trajectory` 的 pending 记录，`incomplete` 等不自动补轮。本地扫描仅覆盖 Codex / Claude 并使用工作线程池和增量缓存。并发续跑受 `--concurrency` 限制，同一会话同批只排一次，子进程异步执行且各任务独立落盘，自定义 `--codex-home` 透传为 `CODEX_HOME`；`--all-accounts` / `--key` 按 `sessions.json` owner 校验账号并切换到所属账号 repair-home。30 分钟内仍有写入的未收尾会话按活跃跳过，超时且无残留工具调用的孤立中断会话按空闲处理。运行 `node --test tests/quality-repair.test.mjs` 检查索引语义、活跃门禁、并发失败隔离、会话去重、账号归属与隔离 home 续跑。 | `scripts/quality-repair.mjs` · `tests/quality-repair.test.mjs` |
 | 57 | **旧版工具交接缺少 replay 指纹导致重放被本地拒绝** | 精确 hash 受脱敏和元数据序列化影响，只有新版状态带归一化 `replay`。旧状态需显式开启 `allowLegacyHandoffRecovery`，且必须保留交接索引、完整工具配对与真实用户历史校验，不能无条件放过 `handoff_mismatch`。运行 `node --test --test-name-pattern "旧工具交接" tests/plugin.test.mjs`。 | `src/loader.mjs` · `src/options.mjs` |
 | 58 | **Pirten 返回 400「本会话已检测到企业内部项目或版权限制内容，会话已中止」仍被当作普通错误，或企业/版权内容误触上游导致连续 fail** | 将新文案单独归类为 `restricted_content`，直接返回会话冻结提示且不轮换 alias 重试；可选 `contentGuardMode`（`block` / `redact`）在发往 Pirten 前检测常见版权/保密声明、私有仓库标记及 `contentGuardTerms`/`contentGuardPatterns`。`block` 本地返回 400 并报告命中的字段、规则与字符数；`redact` 用空格替换命中片段且不新增 `{{...}}` 占位符；默认 `off` 不改变既有出站内容。判据：`node --test tests/continuity.test.mjs tests/continuation.test.mjs tests/plugin.test.mjs tests/silent-followup.test.mjs` 相关用例通过 | `src/continuity.mjs` · `src/continuation.mjs` · `src/loader.mjs` · `src/options.mjs` · README「插件参数」 |
+| 59 | **Neon 选对模型却走了 GPT 路径或触发 GPT 的 Profile 校验** | Magpie 优先采用 loader 基址。用 Gemini 分组密钥单独登录，按账号同时选择模型目录和 `/v1beta` 基址。运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对原生路径、跨分组请求和重试。 | `src/context.mjs` · `src/loader.mjs` |
+
 
 
 ---

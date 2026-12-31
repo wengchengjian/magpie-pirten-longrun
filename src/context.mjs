@@ -11,6 +11,12 @@ export const PROVIDER_NAME = "Magpie Pirten 长程 LongRun"
 
 /** 上游 API 基址 */
 export const BASE = "https://free.pirten.com/v1"
+export const NEON_BASE = new URL("/v1beta", BASE).href
+export const NEON_ID = "gemini-4-neon-high"
+
+export function isNeonAuth(auth) {
+  return auth?.metadata?.pirtenGroup === "gemini"
+}
 
 /**
  * 决定 API 形状，别乱选：
@@ -39,33 +45,42 @@ export const ICON =
 // 实际出站输入另由 loader 按 200K 估算预算裁剪。
 
 /** [id, 显示名, 上下文窗口, 最大输出, reasoning 档位] */
-export const MODELS = [
+export const RESPONSES_MODELS = [
   ["gpt-6.3-astra", "GPT-6.3 Astra", 256_000, 128_000, ["low", "medium", "high", "xhigh", "max", "persistent"]],
   ["gpt-6.2-sol", "GPT-6.2 Sol", 256_000, 128_000, ["low", "medium", "high", "xhigh", "max"]],
 ]
 
-/** 配置和模型列表共用的静态模型表。 */
-export function staticModels() {
+export const MODELS = [
+  ...RESPONSES_MODELS,
+  [NEON_ID, "Gemini 4 Neon High", 1_000_000, 65_536, []],
+]
+
+/** 未登录时展示完整目录，登录后只列当前密钥分组。 */
+export function staticModels(auth) {
   const out = {}
   for (const [id, name, context, output, efforts] of MODELS) {
+    const neon = id === NEON_ID
+    if (auth && neon !== isNeonAuth(auth)) continue
+    const url = neon ? NEON_BASE : BASE
+    const npm = neon ? "@ai-sdk/google" : SDK
     out[id] = {
       id,
       name,
-      api: { id, url: BASE, npm: SDK },
-      provider: { npm: SDK, api: BASE },
+      api: { id, url, npm },
+      provider: { npm, api: url },
       status: "active",
       cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
       limit: { context, input: context, output },
-      reasoning: Array.isArray(efforts) && efforts.length > 0,
+      reasoning: true,
       attachment: false,
       tool_call: true,
-      multiAgentVersion: "v1",
+      ...(!neon && { multiAgentVersion: "v1" }),
       // config 钩子的静态模型走 modalities；capabilities.input 是 provider.models 路径的字段。
       // 两个都写，避免「只写 capabilities 而 config 路径读不到模态」。
       modalities: { input: ["text"], output: ["text"] },
       capabilities: {
         temperature: true,
-        reasoning: Array.isArray(efforts) && efforts.length > 0,
+        reasoning: true,
         toolcall: true,
         attachment: false,
         // HOOKS 十一之三：五个模态键必须显式写布尔（省略 image ≠ text）
