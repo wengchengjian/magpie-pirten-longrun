@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import test from "node:test"
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -164,7 +164,8 @@ test("parseManifest 校验清单结构、默认值合并与重复 ID 拦截", ()
   assert.throws(() => parseManifest({
     tasks: [{ id: "bad-commit", cwd: "/tmp", prompt: "x", commitChanges: "yes" }],
   }), /invalid commitChanges/)
-  assert.ok(createSampleManifest().tasks.length >= 2)
+  const sample = parseManifest(createSampleManifest(), { manifestDir: tmpdir() })
+  assert.deepEqual(sample.tasks.map(task => task.cwd), [join(tmpdir(), "my-repo-a"), join(tmpdir(), "my-repo-b")])
 })
 
 test("仓库身份归一化兼容 HTTPS、SSH、凭据与本地子目录", async (context) => {
@@ -211,6 +212,9 @@ test("仓库身份归一化兼容 HTTPS、SSH、凭据与本地子目录", async
   execFileSync("git", ["remote", "add", "origin", "../shared.git"], { cwd: repoA })
   execFileSync("git", ["remote", "add", "origin", "../shared.git"], { cwd: repoB })
   const sharedA = join(relativeRoot, "team-a", "shared.git")
+  const alias = join(root, "alias")
+  await symlink(relativeRoot, alias, "junction")
+  assert.equal(normalizeRepoIdentity(join(alias, "team-a", "shared.git")), normalizeRepoIdentity(sharedA))
   assert.notEqual(resolveRepoIdentity({ cwd: repoA }), resolveRepoIdentity({ cwd: repoB }))
   assert.equal(resolveRepoIdentity({ cwd: repoA }), normalizeRepoIdentity(sharedA))
   execFileSync("git", ["remote", "set-url", "origin", sharedA], { cwd: repoA })

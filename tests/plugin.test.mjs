@@ -1046,6 +1046,86 @@ test("累计 75 次请求后在下一条用户请求主动交接，重启后继�
   }, {}, key)
 })
 
+test("节点链按指定 alias 续接且不轮换当前头", async () => {
+  const key = "node-chain-test-account"
+  await withPlugin(async ({ dir, loader }) => {
+    const headers = { "x-magpie-session": "node-chain-thread" }
+    const requests = []
+    globalThis.fetch = async (_url, init) => {
+      requests.push({ body: parseBody(init), headers: new Headers(init.headers) })
+      return Response.json({ status: "completed", output: [] })
+    }
+    const history = [...conversation(15), { role: "user", content: "start phase one" }]
+    for (let i = 0; i < 75; i++) {
+      assert.equal((await send(loader, history, headers)).status, 200)
+    }
+    const nodeOneHistory = [...history, { role: "assistant", content: "phase one done" }]
+    history.push({ role: "assistant", content: "phase one done" }, { role: "user", content: "start phase two" })
+    assert.equal((await send(loader, history, headers)).status, 200)
+    assert.equal(requests.length, 76)
+    const stateBefore = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    const rowBefore = Object.values(stateBefore.sessions)[0]
+    assert.equal(rowBefore.nodes.length, 2)
+    const firstNode = rowBefore.nodes[0]
+    const secondNode = rowBefore.nodes[1]
+    assert.equal(firstNode.parentAlias, null)
+    assert.equal(firstNode.endedAt > 0, true)
+    assert.equal(secondNode.parentAlias, firstNode.alias)
+    assert.equal(rowBefore.alias, secondNode.alias)
+
+    const pinned = await send(loader, [...nodeOneHistory, { role: "user", content: "follow up node one" }], {
+      ...headers,
+      "x-pirten-longrun-node": firstNode.alias,
+    })
+    assert.equal(pinned.status, 200)
+    assert.equal(requests.length, 77)
+    assert.equal(requests[76].body.prompt_cache_key, firstNode.alias)
+    assert.equal(requests[76].headers.has("x-pirten-longrun-node"), false)
+    const stateAfterPin = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    const rowAfterPin = Object.values(stateAfterPin.sessions)[0]
+    assert.equal(rowAfterPin.alias, secondNode.alias)
+    assert.equal(rowAfterPin.nodes.length, 2)
+    assert.equal(rowAfterPin.nodes[0].count, firstNode.count + 1)
+    assert.equal(rowAfterPin.nodes[1].count, secondNode.count)
+
+    const nodeTwoHistory = [
+      ...history,
+      { role: "assistant", content: "phase two reply" },
+      { role: "user", content: "node two follow up" },
+    ]
+    const pinnedSecond = await send(loader, nodeTwoHistory, {
+      ...headers,
+      "x-pirten-longrun-node": secondNode.alias,
+    })
+    assert.equal(pinnedSecond.status, 200)
+    assert.equal(requests.at(-1).body.prompt_cache_key, secondNode.alias)
+    const stateAfterSecond = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    const rowAfterSecond = Object.values(stateAfterSecond.sessions)[0]
+    assert.equal(rowAfterSecond.alias, secondNode.alias)
+    assert.equal(rowAfterSecond.nodes.length, 2)
+    assert.equal(rowAfterSecond.nodes[1].count, secondNode.count + 1)
+
+    const mismatch = await send(loader, [{ role: "user", content: "unrelated short prompt" }], {
+      ...headers,
+      "x-pirten-longrun-node": secondNode.alias,
+    })
+    assert.equal(mismatch.status, 400)
+    assert.match(await mismatch.text(), /交接/)
+    assert.equal(requests.length, 78)
+
+    const unknown = await send(loader, nodeOneHistory, {
+      ...headers,
+      "x-pirten-longrun-node": "00000000-0000-4000-8000-000000000000",
+    })
+    assert.equal(unknown.status, 400)
+    assert.equal(requests.length, 78)
+
+    history.push({ role: "assistant", content: "phase two done" }, { role: "user", content: "normal continuation" })
+    assert.equal((await send(loader, history, headers)).status, 200)
+    assert.equal(requests.at(-1).body.prompt_cache_key, secondNode.alias)
+  }, {}, key)
+})
+
 test("连续工具请求在 75 轮折叠，跨过 70 和 80 次继续执行，第二条用户消息留在旧会话", async () => {
   const events = []
   await withPlugin(async ({ loader }) => {
@@ -1060,12 +1140,21 @@ test("连续工具请求在 75 轮折叠，跨过 70 和 80 次继续执行，�
       assert.equal((await send(loader, input, {}, { tool_choice: "auto" })).status, 200)
       assert.equal(sent[i].tool_choice, "auto")
       assert.equal(sent[i].instructions, sent[0].instructions)
-      assert.deepEqual(sent[i].input.slice(-2), input.slice(-2))
+      if (i === 49) {
+        assert.deepEqual(sent[i].input.slice(0, -1), input)
+        assert.equal(sent[i].input.at(-1).role, "developer")
+        assert.match(sent[i].input.at(-1).content, /阶段检查.*继续/)
+        assert.doesNotMatch(sent[i].input.at(-1).content, /Goal/)
+      } else {
+        assert.deepEqual(sent[i].input.slice(-2), input.slice(-2))
+      }
       assertToolPairs(sent[i].input)
     }
+    assert.equal(sent.length, 82)
     assert.equal(countModelTurns(sent[74].input), 74)
     assert.equal(countModelTurns(sent[75].input), 15)
     assert.equal(new Set(sent.map(body => body.prompt_cache_key)).size, 1)
+    assert.deepEqual(events.filter(e => e.action === "stage_check").map(e => [e.requestCount, e.userTurns]), [[50, 1]])
     assert.deepEqual(events.filter(e => e.action === "handoff_warning").map(e => [e.requestCount, e.userTurns]), [[70, 1]])
     history.push({ role: "assistant", content: "checked 81 results" }, { role: "user", content: "continue checking" })
     assert.equal((await send(loader, history)).status, 200)
@@ -1123,7 +1212,39 @@ test("交接后的压缩只接受当前会话生成的摘要，旧摘要不能�
   }, {}, key)
 })
 
-test("工具回传达到 75 次请求时交接，续问后的长任务无需等下一次提问", async () => {
+test("多轮会话达到 75 次请求后仅剩短尾工具调用时不提前交接，下一条用户提问再干净交接", async () => {
+  const events = []
+  const options = { handoffLog: event => events.push(event) }
+  await withPlugin(async ({ loader }) => {
+    const counts = new Map()
+    const input = [...conversation(11), { role: "user", content: "final verification task" }]
+    const tools = heavyHistory(90, 8).slice(1, -1)
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      const alias = body.prompt_cache_key
+      counts.set(alias, (counts.get(alias) ?? 0) + 1)
+      return Response.json({ status: "completed", output: [] })
+    }
+    // 75 requests + 7 trailing tool calls (total 82, well under TOOL_HANDOFF_DEADLINE=90)
+    for (let i = 0; i < 82; i++) {
+      if (i) input.push(...tools.splice(0, 2))
+      assert.equal((await send(loader, input)).status, 200)
+    }
+    assert.deepEqual([...counts.values()], [82])
+    assert.equal(events.filter(event => event.action === "handoff").length, 0)
+
+    // Next real user message rotates cleanly on the user boundary (>= 75 requests)
+    input.push({ role: "assistant", content: "all checks passed" }, { role: "user", content: "start next feature" })
+    assert.equal((await send(loader, input)).status, 200)
+    assert.deepEqual([...counts.values()], [82, 1])
+    assert.deepEqual(
+      events.filter(event => event.action === "handoff").map(event => [event.reason, event.requestCount]),
+      [["request_limit", 82]],
+    )
+  }, options)
+})
+
+test("工具回传统一等到 90 次请求才交接，多轮长任务跳过阶段检查并保留接续提示", async () => {
   await withPlugin(async ({ loader }) => {
     const counts = new Map()
     const input = [...conversation(6), { role: "user", content: "first phase" }]
@@ -1132,9 +1253,12 @@ test("工具回传达到 75 次请求时交接，续问后的长任务无需等�
       const body = parseBody(init)
       const alias = body.prompt_cache_key
       counts.set(alias, (counts.get(alias) ?? 0) + 1)
+      const prompts = body.input.filter(item => item.role === "developer")
+      assert.equal(prompts.length, counts.size - 1)
+      if (prompts.length) assert.match(prompts[0].content, /交接摘要.*继续/)
       if (counts.size === 2 && counts.get(alias) === 1) {
         assert.match(JSON.stringify(body.input), /first phase.*second phase/s)
-        assert.deepEqual(body.input.slice(-2), input.slice(-2))
+        assert.deepEqual(body.input.slice(-3, -1), input.slice(-2))
       }
       return Response.json({ status: "completed", output: [] })
     }
@@ -1143,8 +1267,113 @@ test("工具回传达到 75 次请求时交接，续问后的长任务无需等�
       else if (i) input.push(...tools.splice(0, 2))
       assert.equal((await send(loader, input)).status, 200)
     }
-    assert.deepEqual([...counts.values()], [75, 27])
+    assert.deepEqual([...counts.values()], [90, 12])
   })
+})
+
+test("阶段检查恰逢 75 轮折叠时，下一次追加复用整个归档前缀", async () => {
+  await withPlugin(async ({ loader }) => {
+    let body
+    globalThis.fetch = async (_url, init) => {
+      body = parseBody(init)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const history = heavyHistory(76, 8).slice(0, -1)
+    for (let turns = 26; turns <= 75; turns++) {
+      assert.equal((await send(loader, history.slice(0, 1 + 2 * turns))).status, 200)
+    }
+    assert.equal(countModelTurns(body.input), 15)
+    assert.match(body.input.at(-1).content, /阶段检查/)
+    const prefix = body.input.slice(0, -1)
+    const alias = body.prompt_cache_key
+    assert.equal((await send(loader, history)).status, 200)
+    assert.equal(body.prompt_cache_key, alias)
+    assert.deepEqual(body.input, [...prefix, ...history.slice(-2)])
+  })
+})
+
+test("第 60 次请求仍不足 15 轮助手输出时，后续工具回传不补发阶段检查", async () => {
+  await withPlugin(async ({ loader }) => {
+    const input = heavyHistory(15, 8).slice(0, -1)
+    globalThis.fetch = async (_url, init) => {
+      assert.equal(parseBody(init).input.some(item => item.role === "developer"), false)
+      return Response.json({ status: "completed", output: [] })
+    }
+    for (let request = 1; request <= 61; request++) {
+      const history = request <= 60 ? input.slice(0, -2) : input
+      assert.equal((await send(loader, history)).status, 200)
+    }
+  })
+})
+
+test("阶段检查遇到会话轮换时，重试不携带旧段的检查提示", async () => {
+  for (const limit of [CALL_LIMIT, SENSITIVE_SESSION_BLOCK]) {
+    await withPlugin(async ({ loader }) => {
+      const input = heavyHistory(15, 8).slice(0, -1)
+      const sent = []
+      globalThis.fetch = async (_url, init) => {
+        sent.push(parseBody(init))
+        return sent.length === 50 ? jsonError(limit) : Response.json({ status: "completed", output: [] })
+      }
+      for (let request = 1; request <= 50; request++) {
+        assert.equal((await send(loader, input)).status, 200)
+      }
+      assert.equal(sent.length, 51)
+      assert.match(sent[49].input.at(-1).content, /阶段检查/)
+      assert.notEqual(sent[50].prompt_cache_key, sent[49].prompt_cache_key)
+      assert.doesNotMatch(JSON.stringify(sent[50].input), /阶段检查/)
+      if (limit === CALL_LIMIT) assert.match(sent[50].input.at(-1).content, /交接摘要/)
+      assertToolPairs(sent[50].input)
+    })
+  }
+})
+
+test("Goal 阶段检查在完整工具组后每段一次，重启去重，连续工具回传按 90 次交接", async () => {
+  const events = []
+  const options = { handoffLog: event => events.push(event) }
+  const key = "goal-stage-test"
+  await withPlugin(async ({ loader, dir }) => {
+    const input = [{ role: "user", content: "验证并修复读取异常" }]
+    const tools = heavyHistory(185, 8).slice(1, -1)
+    const checks = []
+    const starts = []
+    let sent = 0
+    let body
+    globalThis.fetch = async (_url, init) => {
+      sent++
+      body = parseBody(init)
+      return Response.json({ status: "completed", output: [] })
+    }
+    for (let request = 1; request <= 181; request++) {
+      if ([55, 140, 145].includes(request)) {
+        input.push({ role: "assistant", content: "阶段验证通过" }, { role: "user", content: "核对下一批文件 " + request })
+      } else if (request > 1) input.push(...tools.splice(0, 2))
+      const metadata = { turn_trigger: "goal" }
+      const client_metadata = request <= 90 ? { "x-codex-turn-metadata": JSON.stringify(metadata) } : metadata
+      assert.equal((await send(loader, input, {}, { client_metadata, tool_choice: "auto" })).status, 200)
+      assert.equal(body.tool_choice, "auto")
+      assertToolPairs(body.input)
+      const last = body.input.at(-1)
+      if (last.role === "developer") {
+        assert.deepEqual(body.input.slice(-3, -1), input.slice(-2))
+        if (last.content.includes("阶段检查")) {
+          assert.match(last.content, /Goal/)
+          checks.push([request, countRealUserTurns(body.input)])
+        } else {
+          assert.match(last.content, /交接摘要.*继续/)
+          starts.push([request, countRealUserTurns(body.input)])
+        }
+      }
+      if (request === 50) {
+        const plugin = await MagpiePirtenLongRunPlugin({}, { ...options, stateDir: dir })
+        loader = await plugin.auth.loader(async () => ({ type: "api", key }))
+      }
+    }
+    assert.equal(sent, 181)
+    assert.deepEqual(checks, [[50, 1], [141, 1]])
+    assert.deepEqual(starts, [[91, 0], [181, 0]])
+    assert.deepEqual(events.filter(event => event.action === "handoff").map(event => [event.requestCount, event.userTurns]), [[90, 2], [90, 2]])
+  }, options, key)
 })
 
 test("合并前导环境标签的用户消息仍在工具截止前触发交接", async () => {
@@ -1192,7 +1421,8 @@ test("AGENTS 指令、环境和提问合并后，工具回传遇到 call_100 仍
     assert.equal(sent.length, 2)
     assert.notEqual(sent[1].prompt_cache_key, sent[0].prompt_cache_key)
     assert.match(JSON.stringify(sent[1].input[0]), /审查登录流程/)
-    assert.deepEqual(sent[1].input.slice(1), pair)
+    assert.deepEqual(sent[1].input.slice(1, -1), pair)
+    assert.match(sent[1].input.at(-1).content, /交接摘要/)
   })
 })
 
@@ -1213,7 +1443,14 @@ test("一条提问连续执行 205 次请求，工具回传主动交接，重启
       const response = await send(loader, input, {}, { tool_choice: "auto" })
       assert.equal(response.status, 200, await response.text())
       assert.equal(sent.tool_choice, "auto")
-      assert.deepEqual(sent.input.slice(-2), input.slice(-2))
+      const checked = i === 49 || i === 139
+      const resumed = i === 90 || i === 180
+      if (checked || resumed) {
+        assert.equal(sent.input.at(-1).role, "developer")
+        assert.match(sent.input.at(-1).content, checked ? /阶段检查/ : /交接摘要/)
+        assert.doesNotMatch(sent.input.at(-1).content, /Goal/)
+        assert.deepEqual(sent.input.slice(-3, -1), input.slice(-2))
+      } else assert.deepEqual(sent.input.slice(-2), input.slice(-2))
       assertToolPairs(sent.input)
       if (counts.size > 1 && counts.get(sent.prompt_cache_key) === 1) {
         assert.match(JSON.stringify(sent.input), /RULE keep/)
@@ -1245,7 +1482,8 @@ test("Shell 和补丁工具与函数并行时交接整组，拒绝孤立结果",
     ]
     const task = { role: "user", content: "Check the result" }
     assert.equal((await send(loader, [task, ...group])).status, 200)
-    assert.deepEqual(sent[1].input.slice(1), group)
+    assert.deepEqual(sent[1].input.slice(1, -1), group)
+    assert.match(sent[1].input.at(-1).content, /交接摘要/)
     assert.equal((await send(loader, [task, group[3]], { "x-magpie-session": "unpaired" })).status, 400)
     assert.equal(sent.length, 2)
   })
@@ -1267,15 +1505,44 @@ test("工具搜索交接保留嵌套参数结构并移除不透明引用", async
       { type: "tool_search_output", call_id: "search", tools, encrypted_content: "opaque" },
     ]
     assert.equal((await send(loader, input)).status, 200)
-    assert.deepEqual(sent[1].input.at(-1), { type: "tool_search_output", call_id: "search", tools })
+    assert.deepEqual(sent[1].input.at(-2), { type: "tool_search_output", call_id: "search", tools })
+    assert.match(sent[1].input.at(-1).content, /交接摘要/)
   })
+})
+
+test("编码子代理在窗口内首个完整工具结果检查阶段，自动审批跳过", async () => {
+  const events = []
+  await withPlugin(async ({ loader }) => {
+    const child = { "x-magpie-subagent": "child-stage" }
+    const guardian = { "x-codex-guardian": "reviewer" }
+    const input = heavyHistory(18, 8).slice(0, -1)
+    const next = heavyHistory(19, 8).slice(-3, -1)
+    let body
+    globalThis.fetch = async (_url, init) => {
+      body = parseBody(init)
+      return Response.json({ status: "completed", output: [] })
+    }
+    for (const headers of [child, guardian]) {
+      for (let request = 1; request <= 60; request++) {
+        const history = request < 50 ? input : request < 60 ? [...input, { role: "assistant", content: "检查中" }] : [...input, ...next]
+        assert.equal((await send(loader, history, headers)).status, 200)
+        if (headers === child && request === 60) {
+          assert.match(body.input.at(-1).content, /阶段检查/)
+          assert.deepEqual(body.input.slice(-3, -1), next)
+        } else assert.equal(body.input.some(item => item.role === "developer"), false)
+      }
+    }
+    assert.deepEqual(events.map(event => [event.action, event.source, event.requestCount]), [["stage_check", "subagent", 60]])
+  }, { allowSubagents: true, handoffLog: event => events.push(event) })
 })
 
 test("自动审批工具回传触限时在独立会话交接一次", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []
     globalThis.fetch = async (_url, init) => {
-      sent.push(parseBody(init).prompt_cache_key)
+      const body = parseBody(init)
+      assert.equal(body.input.some(item => item.role === "developer"), false)
+      sent.push(body.prompt_cache_key)
       return sent.length === 2 ? jsonError(TURN_LIMIT) : Response.json({ output: [] })
     }
     const input = heavyHistory(1, 5).slice(0, -1)
@@ -1313,7 +1580,9 @@ test("并行工具触限时只重试一次，交接包含原任务和完整结�
       assert.equal(sent[1].headers.has("x-codex-turn-state"), false)
       assert.match(JSON.stringify(first.input), /RULE keep.*OUT-17/s)
       assert.doesNotMatch(JSON.stringify(first.input), /private-reference/)
-      assert.deepEqual(first.input.slice(1), [...pair, rules])
+      assert.deepEqual(first.input.slice(1, -2), pair)
+      assert.match(first.input.at(-2).content, /交接摘要/)
+      assert.deepEqual(first.input.at(-1), rules)
       assert.equal(countRealUserTurns(first.input), 0)
       const more = heavyHistory(1, 10).slice(1, -1).map(item => ({ ...item, call_id: "next" }))
       assert.equal((await send(loader, [...input, ...more])).status, 200)
@@ -1479,7 +1748,8 @@ test("压缩后的工具回传遇到 SSE 首帧上限可交接一次，再次压
     assert.equal((await send(loader, input)).status, 200)
     assert.notEqual(sent[2].prompt_cache_key, sent[1].prompt_cache_key)
     assert.match(JSON.stringify(sent[2].input), /question 0/)
-    assert.deepEqual(sent[2].input.slice(-2), tools.slice(0, 2))
+    assert.deepEqual(sent[2].input.slice(-3, -1), tools.slice(0, 2))
+    assert.match(sent[2].input.at(-1).content, /交接摘要/)
     const next = [await compact(input), ...tools.slice(2, 4)]
     assert.equal((await send(loader, next)).status, 200)
     assert.equal(sent[3].prompt_cache_key, sent[2].prompt_cache_key)
@@ -2155,7 +2425,38 @@ test("批量 Codex 会话共享前置固定指令，记忆等会话上下文后�
   })
 })
 
-test("重建检查点后缩短较早的成功工具输出，追加时复用预览并按原始大小触发下一次裁剪", async () => {
+test("预算裁剪保留 15 轮后，连续追加的可复用前缀占输入至少 95%（含首包）", async () => {
+  await withPlugin(async ({ loader }) => {
+    let previous
+    let total = 0
+    let reusable = 0
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      const serialized = JSON.stringify([body.instructions, body.tools, ...body.input])
+      total += estimateTokens(serialized)
+      if (body.prompt_cache_key && body.prompt_cache_key === previous?.key && serialized.startsWith(previous.prefix)) {
+        reusable += estimateTokens(previous.prefix)
+      }
+      previous = { key: body.prompt_cache_key, prefix: serialized.slice(0, -1), input: body.input }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const history = heavyHistory(15, 13_000).slice(0, -1)
+    const failed = history.find(item => item.call_id === "c_5" && item.output)
+    failed.output = "Process exited with code 1\n" + failed.output
+    const extra = heavyHistory(30, 1_000).slice(1, -1).map(item => ({ ...item, call_id: "next_" + item.call_id }))
+    assert.equal((await send(loader, history)).status, 200)
+    assert.equal(countModelTurns(previous.input), 15)
+    assert.ok(previous.input.some(item => item.output === failed.output))
+    assert.deepEqual(previous.input.slice(-6), history.slice(-6))
+    for (let end = 2; end <= extra.length; end += 2) {
+      assert.equal((await send(loader, history.concat(extra.slice(0, end)))).status, 200)
+    }
+    assert.ok(reusable / total >= 0.95, `${reusable}/${total}`)
+    assertToolPairs(previous.input)
+  }, { maxInputTokens: 50_000 })
+})
+
+test("重建检查点后按出站预览大小判断预算，真正超限才再次裁剪", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []
     globalThis.fetch = async (_url, init) => {
@@ -2176,19 +2477,24 @@ test("重建检查点后缩短较早的成功工具输出，追加时复用预�
     const result = first.find(item => item.type === "function_call_output")
     assert.ok(result.output.length < 4000)
     assert.match(result.output, /^Process exited with code 0\nOUT-\d+:.*excerpted.*END$/s)
-    const extra = heavyHistory(10, 18000).slice(1, -1).map(item => ({ ...item, call_id: "new_" + item.call_id }))
+    const extra = heavyHistory(26, 18000).slice(1, -1).map(item => ({ ...item, call_id: "new_" + item.call_id }))
     await send(loader, input.concat(extra.slice(0, 2)))
     assert.deepEqual(sent[2].slice(0, -2), first)
-    assert.ok(estimateTokens(first.concat(extra)) < 170_000)
+    const withinBudget = extra.slice(0, 20)
+    assert.ok(estimateTokens(first.concat(withinBudget)) < 170_000)
+    await send(loader, input.concat(withinBudget))
+    assert.ok(compareOutboundPrefix(...[first, sent[3]].map(input => fingerprintOutboundPrefix({ input }))).prefixStable)
+    assert.ok(estimateTokens(first.concat(extra)) > 170_000)
     await send(loader, input.concat(extra))
-    assert.notEqual(sent[3][1].content[0].text, first[1].content[0].text)
-    assertToolPairs(sent[3])
+    assert.notEqual(sent[4][1].content[0].text, first[1].content[0].text)
+    assert.ok(estimateTokens(sent[4]) <= 170_000)
+    assertToolPairs(sent[4])
     await send(loader, input)
     const edited = input.map(item => item.call_id === result.call_id && item.output
       ? { ...item, output: item.output.replace("code 0", "code 1") } : item)
     await send(loader, edited)
-    assert.ok(sent[4].some(item => item.call_id === result.call_id && item.output?.includes("excerpted")))
-    assert.ok(sent[5].some(item => item.call_id === result.call_id && item.output === edited.find(e => e.call_id === result.call_id && e.output).output))
+    assert.ok(sent[5].some(item => item.call_id === result.call_id && item.output?.includes("excerpted")))
+    assert.ok(sent[6].some(item => item.call_id === result.call_id && item.output === edited.find(e => e.call_id === result.call_id && e.output).output))
     const sameLength = input.map(item => item.call_id === result.call_id && item.output
       ? { ...item, output: item.output.replace("OUT-", "EDT-") } : item)
     await send(loader, sameLength)
@@ -2285,6 +2591,14 @@ test("工具预览识别完整命令结果头，保留字符边界，收益不�
         assert.ok(result.includes("excerpted") && result.startsWith(header) && result.endsWith("zzz"))
         assert.ok(result.isWellFormed())
       }
+    }
+    for (const count of [4, 5]) {
+      const tools = heavyHistory(count, 8000).slice(1, -1)
+      for (const item of tools) if (item.output) item.output = header + item.output
+      await send(loader, [...conversation(80), ...tools, ...conversation(3)])
+      const results = sent.filter(item => item.type === "function_call_output")
+      assert.equal(results.length, count)
+      for (const item of results) assert.equal(item.output.includes("excerpted"), count === 5)
     }
   })
 })
@@ -2705,6 +3019,7 @@ test("接近 100 轮且超出 token 预算时，干净用户边界直接交接�
 
 test("250K 上下文错误收紧预算重试；耗尽返回不含配额关键词的 400", async () => {
   await withPlugin(async ({ loader }) => {
+    const headers = { "x-magpie-session": "context-session" }
     const bodies = []
     let calls = 0
     globalThis.fetch = async (_url, init) => {
@@ -2713,7 +3028,8 @@ test("250K 上下文错误收紧预算重试；耗尽返回不含配额关键词
       if (calls === 1) return jsonError(CONTEXT_LIMIT)
       return Response.json({ status: "completed", output: [] })
     }
-    const response = await send(loader, heavyHistory(), { "session-id": "context-session" })
+    const history = heavyHistory()
+    const response = await send(loader, history, headers)
     assert.equal(response.status, 200)
     assert.equal(bodies.length, 2)
     assert.equal(bodies[0].prompt_cache_key, bodies[1].prompt_cache_key)
@@ -2724,13 +3040,90 @@ test("250K 上下文错误收紧预算重试；耗尽返回不含配额关键词
     assert.equal(JSON.stringify(bodies[1].input).includes("LATEST continue"), true)
     assertToolPairs(bodies[1].input)
 
+    const success = globalThis.fetch
+    globalThis.fetch = async () => Response.json({ error: { message: "temporary failure" } }, { status: 503 })
+    assert.equal((await send(loader, [{ role: "user", content: "编辑任务" }], headers)).status, 503)
+    globalThis.fetch = success
+    const extra = [
+      { type: "function_call", call_id: "next", name: "read_file", arguments: "{}" },
+      { type: "function_call_output", call_id: "next", output: "x".repeat(80_000) },
+    ]
+    assert.equal((await send(loader, history.concat(extra), headers)).status, 200)
+    assert.equal(bodies.length, 3)
+    assert.equal(bodies[2].prompt_cache_key, bodies[1].prompt_cache_key)
+    assert.equal(bodies[2].input.length, bodies[1].input.length + extra.length)
+    assert.deepEqual(bodies[2].input, bodies[1].input.concat(extra))
+    assert.ok(estimateTokens(bodies[2].input) > 48_000)
+
+    const followup = heavyHistory(25, 9000)
+    assert.equal((await send(loader, followup, headers)).status, 200)
+    assert.deepEqual(bodies[3].input, followup)
+
     globalThis.fetch = async () => jsonError(CONTEXT_LIMIT)
-    const failed = await send(loader, heavyHistory(10, 7000), { "session-id": "context-fail" })
+    const failed = await send(loader, history, { "x-magpie-session": "context-fail" })
     assert.equal(failed.status, 400)
     const payload = await failed.json()
     assert.equal(payload.error.code, "invalid_request")
     assert.equal(/上限|额度|用量|\blimit\b|\bquota\b/i.test(JSON.stringify(payload)), false)
-  }, { maxInputTokens: 60_000 })
+    globalThis.fetch = success
+    assert.equal((await send(loader, history, { "x-magpie-session": "context-fail" })).status, 200)
+    assert.deepEqual(bodies.at(-1).input, history)
+  }, { maxInputTokens: 170_000 })
+})
+
+test("250K 重试只复用收到 response.completed 的流式前缀", async () => {
+  await withPlugin(async ({ loader }) => {
+    const history = heavyHistory()
+    for (const terminal of ["response.failed", "response.completed"]) {
+      const headers = { "x-magpie-session": terminal }
+      const sent = []
+      const stream = event("response.output_text.delta", { delta: "partial" }) + event(terminal, { response: {} })
+      globalThis.fetch = async (_url, init) => {
+        sent.push(parseBody(init).input)
+        if (sent.length === 1) return jsonError(CONTEXT_LIMIT)
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+      }
+      assert.equal(await (await send(loader, history, headers)).text(), stream)
+      assert.equal(await (await send(loader, history, headers)).text(), stream)
+      assert.equal(sent.length, 3)
+      assert.ok(sent[1].length < history.length)
+      const expected = terminal === "response.completed" ? sent[1] : history
+      assert.equal(sent[2].length, expected.length)
+      assert.deepEqual(sent[2], expected)
+    }
+  })
+})
+
+test("250K 重试晚于同一会话的新请求完成时，旧前缀不会覆盖新历史", async () => {
+  await withPlugin(async ({ loader }) => {
+    const initial = heavyHistory(20).slice(0, -1)
+    const newer = heavyHistory(28).slice(0, -1)
+    const latest = heavyHistory(29).slice(0, -1)
+    for (const delayed of [1, 2]) {
+      const headers = { "x-magpie-session": `late-${delayed}` }
+      const started = Promise.withResolvers()
+      const release = Promise.withResolvers()
+      const sent = []
+      globalThis.fetch = async (_url, init) => {
+        const attempt = sent.push(parseBody(init).input)
+        if (attempt === delayed) {
+          started.resolve()
+          await release.promise
+        }
+        if (attempt === 1) return jsonError(CONTEXT_LIMIT)
+        return Response.json({ status: "completed", output: [] })
+      }
+      const first = send(loader, initial, headers)
+      await started.promise
+      const second = await send(loader, newer, headers)
+      release.resolve()
+      assert.equal(second.status, 200)
+      assert.equal((await first).status, 200)
+      assert.equal((await send(loader, latest, headers)).status, 200)
+      assert.equal(sent.at(-1).length, latest.length)
+      assert.deepEqual(sent.at(-1), latest)
+    }
+  })
 })
 
 test("并发同会话同时撞 100 次上限时复用同一个新 alias", async () => {

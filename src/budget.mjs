@@ -3,6 +3,7 @@ import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, checkpointText, historyRanges, is
 const MAX_ARCHIVE_DEPTH = 6
 const TOOL_HEAD = 250
 const TOOL_TAIL = 250
+const FULL_TOOL_TURNS = 3
 const MEDIA_TYPES = new Set(["input_image", "input_file", "input_audio", "input_video"])
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -84,7 +85,7 @@ function truncateContent(content, head, tail, marker) {
   return content
 }
 
-function successfulToolText(item) {
+function plainToolText(item) {
   if (item.isError || item.error || (item.status && item.status !== "completed")) return null
   let text = item.output
   if (Array.isArray(text)) {
@@ -93,8 +94,6 @@ function successfulToolText(item) {
     text = text.map(block => block.text).join("\n")
   }
   if (typeof text !== "string") return null
-  const head = text.slice(0, 4096)
-  if (!/(?:^|\n)(?:Script completed\b|Process exited with code 0\b|Exit code: 0\b)/i.test(head)) return null
   if (/(?:^|\n)[ \t]*(?:Script failed|Script completed with errors|(?:Process exited with code|exit code:?)\s*-?[1-9]|\w*Error:|fatal:|panic:|Traceback \()/im.test(text)) return null
   if (text.includes("omitted: Pirten accepts text only]") || text.includes("pirten_ref:")) return null
   return text
@@ -102,8 +101,10 @@ function successfulToolText(item) {
 
 function previewToolOutput(item) {
   if (!isObject(item)) return null
-  const text = successfulToolText(item)
+  const text = plainToolText(item)
   if (!text) return null
+  const head = text.slice(0, 4096)
+  if (!/(?:^|\n)(?:Script completed\b|Process exited with code 0\b|Exit code: 0\b)/i.test(head)) return null
   const excerpt = truncate(text, 1500, 1000, "older tool output excerpted for context budget")
   return {
     text,
@@ -157,7 +158,7 @@ function crossInstructionRanges(input) {
 export function planToolPreviews(input, original, protectedRanges = []) {
   const checkpoint = input.findIndex((item, index) => item !== original[index] && checkpointText(item) !== null)
   if (checkpoint < 0) return []
-  const end = safeFoldCut(input, 3)
+  const end = safeFoldCut(input, FULL_TOOL_TURNS)
   const protectedIndexes = new Set()
   for (const { start, end: stop } of protectedRanges) {
     for (let index = start; index < stop; index++) protectedIndexes.add(index)
@@ -170,7 +171,7 @@ export function planToolPreviews(input, original, protectedRanges = []) {
     if (item.type !== "function_call_output" && item.type !== "custom_tool_call_output"
       && item.type !== "local_shell_call_output") continue
     const preview = previewToolOutput(item)
-    if (!preview || estimateTokens(preview.text) < 4000) continue
+    if (!preview || preview.excerpt === preview.text) continue
     const output = preview.output
     const saved = estimateTokens([item.output]) - estimateTokens([output])
     if (saved <= 0) continue
@@ -493,7 +494,8 @@ function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns) {
   let pinned = 0
   if (firstUser >= 0 && firstUser < best) pinned += lineCost(firstUser)
   if (lastUser > firstUser && lastUser < best) pinned += lineCost(lastUser)
-  if (flattened.omitted || (prefixLines[best] > pinned && fixed + prefixLines[best] > max)) {
+  const archiveCost = prefixLines[best] - pinned
+  if (flattened.omitted || (archiveCost > 0 && fixed + prefixLines[best] > targetInput)) {
     let sourceCost = 0
     for (let index = 0; index < best; index++) {
       if (meta[index]) sourceCost = Math.max(sourceCost, estimateTokens(JSON.stringify(JSON.stringify(meta[index].source))))
@@ -501,10 +503,14 @@ function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns) {
     fixed += estimateTokens(JSON.stringify(JSON.stringify(omitted))) + 2 * sourceCost
   }
   fixed += pinned
+  const recentStart = runStarts.at(-FULL_TOOL_TURNS) ?? 0
   for (const toolsFirst of [true, false]) {
-    for (let index = best; index < n && fixed > max; index++) {
+    for (let index = best; index < n; index++) {
+      const limit = toolsFirst && index < recentStart ? targetInput - archiveCost : max
+      if (fixed <= limit) break
       const savings = itemTokens[index] - compactItemTokens[index]
       if (savings <= 0 || isToolOutput(flat[index]) !== toolsFirst) continue
+      if (fixed <= max && !plainToolText(flat[index])) continue
       flat[index] = compactTailItem(flat[index])
       fixed -= savings
     }
@@ -529,6 +535,7 @@ function trimSegment(input, max, targetTokens, maxTailTurns, minTailTurns) {
     let remaining = max - fixed
     const keep = new Set([firstUser, lastUser])
     for (const user of [true, false]) {
+      if (!user) remaining -= Math.min(max - targetInput, Math.floor(remaining / 2))
       for (let index = best - 1; index >= 0; index--) {
         if (keep.has(index) || (flat[index]?.role === "user") !== user) continue
         const cost = lineCost(index)

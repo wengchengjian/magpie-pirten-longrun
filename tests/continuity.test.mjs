@@ -6,9 +6,19 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import {
-  annotateDailyQuotaReset, classifyErrorBody, classifyLimit, createAliasStore, dailyQuotaResetAt, identityKey,
-  isSafetyPolicyBlock, isSensitiveSessionBlock, isSensitiveSessionErrorBody, rewriteRequestForAlias,
+  annotateDailyQuotaReset, classifyErrorBody, classifyLimit, createAliasStore, dailyQuotaResetAt, defaultStateDir, identityKey,
+  isSafetyPolicyBlock, isSensitiveSessionBlock, isSensitiveSessionErrorBody, rewriteRequestForAlias, selectSessionNode,
 } from "../src/continuity.mjs"
+
+test("插件和工具按操作系统选择状态根目录，显式覆盖优先", () => {
+  const home = join(tmpdir(), "test home")
+  const env = { HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "local"), XDG_STATE_HOME: join(home, "state") }
+  const root = process.platform === "win32" ? env.LOCALAPPDATA : env.XDG_STATE_HOME
+  assert.equal(defaultStateDir(env), join(root, "magpie-pirten-longrun"))
+  assert.equal(defaultStateDir({ ...env, MAGPIE_PIRTEN_LONGRUN_DIR: home }), home)
+  const fallback = process.platform === "win32" ? join(home, "AppData", "Local") : join(home, ".local", "state")
+  assert.equal(defaultStateDir({ HOME: home, USERPROFILE: home, XDG_STATE_HOME: "relative" }), join(fallback, "magpie-pirten-longrun"))
+})
 
 test("三类 Pirten 限制识别准确", () => {
   assert.equal(classifyLimit("Pirten: 本会话累计调用已达 100 次上限，请新开会话继续"), "call_100")
@@ -346,9 +356,10 @@ test("别名存储在未强制时复用原别名，强制轮换并发去重且�
     clock++
     const folded = store.reserve(identity, { force: true, previousAlias: first.alias })
     assert.notEqual(folded.alias, first.alias)
-    const concurrent = store.reserve(identity, { force: true, previousAlias: first.alias })
+    const concurrent = store.reserve(identity, { force: true, previousAlias: first.alias, stageCheck: true })
     assert.equal(concurrent.alias, folded.alias)
     assert.equal(concurrent.rotated, true)
+    assert.equal(store.current(identity).stageChecked, undefined)
 
     const raw = await readFile(join(dir, "sessions.json"), "utf8")
     const state = JSON.parse(raw)
@@ -388,6 +399,65 @@ test("待交接摘要指纹持久化，轮换后清除且只保存哈希", async
     const raw = await readFile(join(dir, "sessions.json"), "utf8")
     assert.equal(raw.includes(identity), false)
     assert.equal(raw.includes(summaryHash), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("节点链保留历史 alias，指定节点续接不移动当前头", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-nodes-"))
+  try {
+    let clock = 1_000
+    const store = createAliasStore({ stateDir: dir, now: () => clock })
+    const identity = "account-hash\nnode-chain-session"
+    const first = store.reserve(identity)
+    clock = 2_000
+    const handoff = {
+      index: 3,
+      hash: "b".repeat(64),
+      replay: { index: 1, taskHash: "c".repeat(64), hash: "d".repeat(64) },
+    }
+    const second = store.reserve(identity, {
+      force: true,
+      previousAlias: first.alias,
+      handoff,
+      reason: "tool_limit",
+    })
+    assert.notEqual(second.alias, first.alias)
+    let row = store.current(identity)
+    assert.equal(row.alias, second.alias)
+    assert.equal(row.nodes.length, 2)
+    assert.equal(row.nodes[0].alias, first.alias)
+    assert.equal(row.nodes[0].endedAt, 2_000)
+    assert.equal(row.nodes[1].alias, second.alias)
+    assert.equal(row.nodes[1].parentAlias, first.alias)
+    assert.equal(row.nodes[1].index, 1)
+    assert.equal(row.nodes[1].reason, "tool_limit")
+    assert.deepEqual(row.nodes[1].handoff, handoff)
+
+    clock = 3_000
+    const pinned = store.reserve(identity, {
+      pinnedAlias: first.alias,
+      requestHash: "e".repeat(64),
+    })
+    assert.equal(pinned.alias, first.alias)
+    assert.equal(pinned.rotated, false)
+    assert.equal(pinned.pinned, true)
+    row = store.current(identity)
+    assert.equal(row.alias, second.alias)
+    assert.equal(row.count, 1)
+    assert.equal(row.nodes[0].count, 2)
+    assert.equal(row.nodes[0].lastRequestHash, "e".repeat(64))
+    assert.equal(row.nodes[1].count, 1)
+    assert.equal(selectSessionNode(row, 1_500).alias, first.alias)
+    assert.equal(selectSessionNode(row, 2_500).alias, second.alias)
+
+    const reopened = createAliasStore({ stateDir: dir, now: () => 3_500 })
+    assert.equal(reopened.node(identity, first.alias)?.alias, first.alias)
+    const pinnedHead = reopened.reserve(identity, { pinnedAlias: second.alias })
+    assert.equal(pinnedHead.alias, second.alias)
+    assert.equal(reopened.current(identity).count, 2)
+    assert.equal(reopened.current(identity).nodes[1].count, 2)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

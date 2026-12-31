@@ -6,13 +6,11 @@ import {
 } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 
-import { detectBrowserUserAgent, readAllBrowserAuthTokens } from "./browser-local-storage.mjs"
+import { buildBrowserUserAgent, detectBrowserUserAgent, readAllBrowserAuthTokens } from "./browser-local-storage.mjs"
 import { normalizeAccountKeyId, normalizeAccountProfiles, normalizeBrowserProfileName } from "./options.mjs"
 import { resolveProxyEnv } from "./proxy.mjs"
 
 export const QUALITY_API_URL = "https://free.pirten.com/contribute/quality"
-export const OFFICIAL_BROWSER_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 const BINDINGS_FILE = "account-bindings.json"
 const HTTP_STATUS_MARKER = "\n__PIRTEN_BIND_HTTP__"
@@ -337,7 +335,7 @@ async function fetchQualityTimestampsWithCurl(auth, {
 } = {}) {
   const ua = nonempty(auth.userAgent)
     ? auth.userAgent
-    : detectBrowserUserAgent({ env, platform })?.userAgent || OFFICIAL_BROWSER_UA
+    : detectBrowserUserAgent({ env, platform })?.userAgent || buildBrowserUserAgent({ platform, version: "131" })
   const safeToken = String(auth.token || "").replace(/[\r\n"\\]/g, "")
   if (!safeToken) return []
   const timestamps = []

@@ -12,22 +12,29 @@
  */
 
 import { createHash, randomInt, randomUUID } from "node:crypto"
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
-import { availableParallelism, homedir } from "node:os"
-import { basename, dirname, join, resolve, sep } from "node:path"
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { availableParallelism, tmpdir } from "node:os"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { isDeepStrictEqual } from "node:util"
 import { isMainThread, MessageChannel, receiveMessageOnPort, Worker, workerData } from "node:worker_threads"
 
 import { NEON_ID, RESPONSES_MODELS } from "../src/context.mjs"
-import { isSafetyPolicyBlock } from "../src/continuity.mjs"
+import {
+  createAliasStore,
+  defaultStateDir,
+  isSafetyPolicyBlock,
+  selectSessionNode,
+  sessionHash,
+} from "../src/continuity.mjs"
 import {
   DEFAULT_OPTIONS,
   DEFAULT_QUALITY_REPAIR_PROMPT,
   canonicalProfileCompareKey as normalizeProfileName,
   formatQualityRepairPrompt,
   isAccountKeyPaused,
+  matchAccountProfile,
   normalizeOptions,
   normalizePirtenEffort,
   normalizePromptPrefix,
@@ -75,9 +82,11 @@ const MAX_ASSISTANT_TURNS = 100
 const MAX_APPLY_PER_RUN = 10
 const DEFAULT_REPAIR_CONCURRENCY = 4
 const STATE_VERSION = 1
-const SCAN_CACHE_VERSION = 5
+const SCAN_CACHE_VERSION = 6
 const SCAN_CACHE_MAX_ENTRIES = 8192
 const PLUGIN_OPTION_KEYS = new Set(Object.keys(DEFAULT_OPTIONS))
+const SNAPSHOT_TEMPLATE_FILES = ["config.toml", "auth.json", "magpie-models.json"]
+const NODE_HEADER = "x-pirten-longrun-node"
 export const REPAIRABLE_REASON_CODES = Object.freeze(new Set(["few_user_turns", "short_trajectory"]))
 export const DEFAULT_SHORT_TRAJECTORY_PROMPTS = Object.freeze([
   "请结合刚才的改动或结论，进一步核查最容易漏测的 2 个边界分支与调用链上下文，运行或核对对应的最小验证命令并汇报具体文件与行号结论（不要提交或推送）。",
@@ -86,6 +95,7 @@ export const DEFAULT_SHORT_TRAJECTORY_PROMPTS = Object.freeze([
 ])
 const CODEX_HAS_MODEL_RE = /"type"\s*:\s*"turn_context"|"model"\s*:/
 const CODEX_PIRTEN_MODEL_RE = /(?:pirten|gpt-6(?:[.-]3[.-]astra|[.-]2[.-]sol))/i
+const CODEX_PAGINATED_RE = /"history_mode"\s*:\s*"paginated"/
 const CODEX_SCAN_WORKER_THRESHOLD = 16
 const CODEX_SCAN_WORKER_MAX = 12
 const CODEX_SUMMARY_CACHE = new Map()
@@ -230,7 +240,7 @@ function resolveExecutable(bin) {
     candidates.push(raw)
     if (!/\.[a-z0-9]+$/i.test(raw)) candidates.push(`${raw}.exe`, `${raw}.cmd`, `${raw}.bat`)
   } else {
-    const found = spawnSync("where.exe", [raw], { encoding: "utf8", timeout: 5_000 })
+    const found = spawnSync("where.exe", [raw], { encoding: "utf8", timeout: 5_000, windowsHide: true })
     if (found.status === 0 && found.stdout) {
       candidates.push(...found.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))
     }
@@ -263,13 +273,13 @@ function resolveCliInvocation(bin, args, options = {}) {
     return {
       bin: comspec,
       args: ["/d", "/s", "/c", `"${cmdLine}"`],
-      options: { ...options, env, windowsVerbatimArguments: true },
+      options: { ...options, env, windowsHide: true, windowsVerbatimArguments: true },
     }
   }
   return {
     bin: resolved.bin,
     args: [...resolved.prefixArgs, ...args],
-    options: { ...options, env },
+    options: { ...options, env, windowsHide: true },
   }
 }
 
@@ -459,6 +469,7 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     maxInputTokens: DEFAULT_MAX_INPUT_TOKENS,
     session: "",
     recordedAt: "",
+    rewindAt: "",
     retryFailed: false,
     proxy: env.HTTPS_PROXY || env.HTTP_PROXY || "",
     authToken: env.PIRTEN_AUTH_TOKEN || "",
@@ -528,6 +539,7 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
       case "--max-input-tokens": opts.maxInputTokens = positiveInt(next(), "--max-input-tokens"); break
       case "--session": opts.session = next(); break
       case "--recorded-at": opts.recordedAt = next(); break
+      case "--rewind-at": opts.rewindAt = parseTimestamp(next(), "--rewind-at"); break
       case "--proxy": opts.proxy = next(); break
       case "--auth-token-file": {
         const file = resolve(next())
@@ -581,6 +593,15 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
   if ((opts.scanLocal || opts.direct) && (opts.qualityFile || opts.recordedAt)) {
     throw new Error("--scan-local/--direct do not use --quality-file or --recorded-at")
   }
+  if (opts.rewindAt && opts.scanLocal) {
+    throw new Error("--rewind-at cannot be combined with --scan-local")
+  }
+  if (opts.rewindAt && !opts.session) {
+    throw new Error("--rewind-at requires --session <uuid>")
+  }
+  if (opts.rewindAt && !opts.clients.includes("codex")) {
+    throw new Error("--rewind-at supports only Codex sessions")
+  }
   if (cliPrompts.length) {
     opts.prompts = cliPrompts
     opts.prompt = cliPrompts[0]
@@ -628,6 +649,12 @@ function positiveNumber(value, name) {
   return n
 }
 
+function parseTimestamp(value, name) {
+  const ms = Date.parse(String(value || ""))
+  if (!Number.isFinite(ms)) throw new Error(`${name} must be a valid timestamp`)
+  return new Date(ms).toISOString()
+}
+
 function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(line)) {
   const config = normalizeOptions(configured)
   const model = parsePirtenModel(config.qualityRepairModel, { field: "qualityRepairModel" })
@@ -652,6 +679,7 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --quality-api <url>     质量接口地址
   --recorded-at <ISO>     只处理指定 recorded_at
   --session <id>          限定候选会话，远程模式仍须匹配历史记录
+  --rewind-at <ISO>       仅 Codex 且需配合 --session：在截止点前最近 task_complete 处 fork，并沿该节点原 alias 续跑
   --state <path>          幂等状态文件
   --codex <path>          codex 可执行文件
   --claude <path>         claude 可执行文件
@@ -678,7 +706,8 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   -h, --help              显示帮助
 
 Pirten 登录态：优先 PIRTEN_AUTH_TOKEN 或 --auth-token-file；未提供时读取本机浏览器里 free.pirten.com 的 auth_token。
-模型优先级：CLI > QUALITY_REPAIR_* 环境变量 > Magpie 插件 Options > 内置默认值；只接受 Pirten 自有模型。`)
+模型优先级：CLI > QUALITY_REPAIR_* 环境变量 > Magpie 插件 Options > 内置默认值；只接受 Pirten 自有模型。
+Codex 节点链：按 recorded_at 或 --rewind-at 从 sessions.json 选择 alias 节点，在临时 CODEX_HOME 续跑，不改原 rollout 与当前头。`)
 }
 
 function sessionIdentity(client, sessionId) {
@@ -744,6 +773,96 @@ export function repairHomeForAccount(scannedHome, accountKey) {
     : resolved
 }
 
+function findAliasSession(store, sessionId, { accountProfiles = {}, accountKey = "" } = {}) {
+  const sid = String(sessionId || "").trim()
+  if (!sid || !store) return null
+  const accounts = new Map()
+  for (const account of store.knownAccounts?.() || []) {
+    if (typeof account?.accountKey === "string") {
+      accounts.set(account.accountKey, account.keyHint || "")
+    }
+  }
+  const owner = store.ownerOf?.(sid)
+  if (owner?.accountKey) {
+    accounts.set(owner.accountKey, owner.keyHint || accounts.get(owner.accountKey) || "")
+  }
+  for (const key of Object.keys(accountProfiles || {})) {
+    if (/^[a-f0-9]{64}$/.test(key) && !accounts.has(key)) accounts.set(key, "")
+  }
+  const candidates = []
+  for (const [fullKey, keyHint] of accounts) {
+    const row = store.current?.(`${fullKey}\0${sid}`)
+    if (!row) continue
+    const matched = matchAccountProfile(keyHint, fullKey, accountProfiles)
+    const key = matched && !matched.conflict && matched.id
+      ? matched.id
+      : String(keyHint || "").replace(/^(?:\u2026|\.{2,})/, "").trim().toLowerCase() || fullKey.slice(-4)
+    candidates.push({
+      accountKey: fullKey,
+      keyHint,
+      row,
+      key,
+      profile: matched && !matched.conflict ? matched.profile : "",
+    })
+  }
+  if (!candidates.length) return null
+  const wanted = String(accountKey || "").trim().toLowerCase()
+  if (wanted) {
+    const matched = candidates.filter((item) =>
+      item.key === wanted
+      || item.accountKey === wanted
+      || (wanted.length >= 12 && item.accountKey.startsWith(wanted))
+      || item.keyHint.replace(/^(?:\u2026|\.{2,})/, "").toLowerCase() === wanted)
+    return matched.length === 1 ? matched[0] : null
+  }
+  return candidates.length === 1 ? candidates[0] : null
+}
+
+function aliasOwner(sessionId, aliasSession) {
+  if (!aliasSession) return null
+  return {
+    sessionId,
+    key: aliasSession.key,
+    keyHint: aliasSession.keyHint || "",
+    profile: aliasSession.profile || "",
+  }
+}
+
+function attachPlanNode(plan, opts, store, accountProfiles) {
+  if ((plan.summary?.client || "codex") !== "codex") return
+  const aliasSession = findAliasSession(store, plan.summary.sessionId, {
+    accountProfiles,
+    accountKey: plan.accountKey || opts.accountKey || "",
+  })
+  if (!aliasSession) return
+  const at = opts.direct
+    ? (opts.rewindAt || plan.record?.recorded_at || plan.summary.lastActivityAt || "")
+    : (plan.record?.recorded_at || opts.rewindAt || plan.summary.lastActivityAt || "")
+  const node = selectSessionNode(aliasSession.row, at)
+  if (!node) return
+  plan.node = {
+    alias: node.alias,
+    index: node.index,
+    parentAlias: node.parentAlias ?? null,
+    createdAt: node.createdAt || undefined,
+    endedAt: node.endedAt ?? undefined,
+    count: node.count,
+    current: node.alias === aliasSession.row.alias,
+    hasHandoff: Boolean(node.handoff),
+  }
+}
+
+function nodeRepairGuard(plan) {
+  if (!plan.node) return ""
+  if (!plan.node.current && !plan.rewind) return "historical node repair requires --rewind-at <ISO>"
+  if (!plan.rewind || !plan.node.createdAt) return ""
+  const taskAt = Date.parse(plan.rewind.taskCompleteAt || plan.rewind.at || "")
+  if (!Number.isFinite(taskAt)) return ""
+  if (taskAt < plan.node.createdAt) return "rewind boundary is before the selected node"
+  if (plan.node.endedAt && taskAt >= plan.node.endedAt) return "rewind boundary is after the selected node"
+  return ""
+}
+
 function parseJsonLines(file) {
   let text
   try {
@@ -767,7 +886,6 @@ function parseJsonLines(file) {
 export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
   if (!summary) return false
   if (summary.threadSource && summary.threadSource !== "user") return false
-  if (summary.historyBase) return false
   if (summary.forkedFrom) return false
   // 自动补全使用 Responses，不能接管 Gemini 分组的会话。
   const lastModel = summary.lastModel || summary.models?.at(-1)
@@ -778,14 +896,19 @@ export function isAutoMatchCandidate(summary, { anyModel = false } = {}) {
   })
 }
 
-export function summarizeRollout(file, { pirtenOnly = false } = {}) {
+export function summarizeRollout(file, { pirtenOnly = false, rawText: providedText = null } = {}) {
   let rawText = ""
-  try {
-    rawText = readFileSync(file).toString("latin1")
-  } catch {
-    rawText = ""
+  if (providedText !== null && providedText !== undefined) {
+    rawText = providedText
+  } else {
+    try {
+      rawText = readFileSync(file).toString("latin1")
+    } catch {
+      rawText = ""
+    }
   }
-  if (pirtenOnly && rawText && CODEX_HAS_MODEL_RE.test(rawText) && !CODEX_PIRTEN_MODEL_RE.test(rawText)) {
+  if (pirtenOnly && rawText && CODEX_HAS_MODEL_RE.test(rawText) && !CODEX_PIRTEN_MODEL_RE.test(rawText)
+      && !CODEX_PAGINATED_RE.test(rawText)) {
     return null
   }
   const rows = []
@@ -853,6 +976,7 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
   let threadSource = ""
   let ownThreadSource = ""
   let historyBase = ""
+  let historyMode = ""
   let forkedFrom = ""
   let startedAt = ""
   let cwd = ""
@@ -894,6 +1018,7 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
         if (fileSessionId && rowId === fileSessionId) ownThreadSource = String(payload.thread_source)
       }
       if (payload.history_base?.thread_id) historyBase ||= String(payload.history_base.thread_id)
+      if (payload.history_mode) historyMode ||= String(payload.history_mode)
       if (payload.forked_from_id) forkedFrom ||= String(payload.forked_from_id)
       if (payload.model) {
         currentModel = String(payload.model).trim()
@@ -963,14 +1088,18 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
     events.push({ role, text, time: eventTime })
     if (role === "assistant") lastAssistantAt = ts || lastAssistantAt
   }
-  sessionId = fileSessionId || metaSessionId
+  const pageId = fileSessionId
+  const paginated = historyMode === "paginated" || Boolean(historyBase)
+  sessionId = metaSessionId && (fileSessionId === metaSessionId || paginated)
+    ? metaSessionId
+    : (fileSessionId || metaSessionId)
   const firstUserEvent = events.find((event) => event.role === "user")
   const firstUser = firstUserEvent
     ? firstUserEvent.text.replace(/\s+/g, " ").trim().slice(0, 80)
     : ""
   const models = [...modelSet].filter(Boolean)
   const pirtenModels = models.filter(isPirtenModelRef)
-  if (pirtenOnly && models.length > 0 && pirtenModels.length === 0) return null
+  if (pirtenOnly && models.length > 0 && pirtenModels.length === 0 && !paginated) return null
   const pairing = toolPairing(rows, { ignoreUnpaired: true })
   const usageByResponse = new Map()
   for (const row of rows) {
@@ -986,6 +1115,8 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
     file,
     sessionId,
     metaSessionId,
+    pageId,
+    historyMode,
     threadSource: ownThreadSource || threadSource,
     historyBase,
     forkedFrom,
@@ -1017,6 +1148,101 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
   }
 }
 
+function rewindRolloutSummary(file, cutoffMs) {
+  const cutoff = Number(cutoffMs)
+  if (!Number.isFinite(cutoff)) return null
+  let buffer
+  try {
+    buffer = readFileSync(file)
+  } catch {
+    return null
+  }
+  let start = 0
+  let boundary = 0
+  let boundaryMs = 0
+  while (start < buffer.length) {
+    const newline = buffer.indexOf(0x0a, start)
+    const end = newline < 0 ? buffer.length : newline
+    const next = newline < 0 ? buffer.length : newline + 1
+    if (buffer.subarray(start, end).includes("task_complete")) {
+      let row = null
+      try {
+        row = JSON.parse(buffer.subarray(start, end).toString("utf8"))
+      } catch {}
+      if (row?.type === "event_msg" && row.payload?.type === "task_complete") {
+        const time = Date.parse(row.timestamp || "")
+        if (Number.isFinite(time) && time <= cutoff) {
+          boundary = next
+          boundaryMs = time
+        }
+      }
+    }
+    start = next
+  }
+  if (!boundary) return null
+  const raw = buffer.subarray(0, boundary)
+  const summary = summarizeRollout(file, { rawText: raw.toString("latin1") })
+  if (!summary) return null
+  return {
+    summary,
+    raw,
+    bytes: raw.length,
+    taskCompleteAt: new Date(boundaryMs).toISOString(),
+  }
+}
+
+function rewindRolloutLineage(summary, cutoffMs) {
+  const cutoff = Number(cutoffMs)
+  if (!Number.isFinite(cutoff)) return null
+  const pages = Array.isArray(summary?.matchPages) && summary.matchPages.length
+    ? summary.matchPages
+    : (summary?.file ? [summary] : [])
+  if (!pages.length) return null
+  const ordered = orderLineagePages(pages)
+  let selected = null
+  for (const page of ordered) {
+    if (!page?.file || !existsSync(page.file)) continue
+    const rewound = rewindRolloutSummary(page.file, cutoff)
+    if (rewound) selected = { page, ...rewound }
+  }
+  if (!selected) return null
+  const chosenIndex = ordered.indexOf(selected.page)
+  const effectivePages = []
+  const files = []
+  let totalBytes = 0
+  for (let index = 0; index < chosenIndex; index++) {
+    const page = ordered[index]
+    if (!page?.file || !existsSync(page.file)) return null
+    const fresh = summarizeRollout(page.file)
+    if (!fresh) return null
+    effectivePages.push(fresh)
+    files.push(page.file)
+    try { totalBytes += lstatSync(page.file).size } catch {}
+  }
+  const truncated = { ...selected.summary, file: selected.page.file }
+  effectivePages.push(truncated)
+  files.push(selected.page.file)
+  totalBytes += selected.raw.length
+  const merged = effectivePages.length > 1
+    ? mergeRolloutLineage(effectivePages)
+    : {
+        ...truncated,
+        files: [selected.page.file],
+        pageIds: [truncated.pageId || truncated.sessionId].filter(Boolean),
+        pageCount: 1,
+        matchPages: [truncated],
+      }
+  merged.files = files
+  return {
+    summary: merged,
+    raw: selected.raw,
+    bytes: totalBytes,
+    sourceFile: selected.page.file,
+    taskCompleteAt: selected.taskCompleteAt,
+    files,
+  }
+}
+
 export function summarizeClaudeRollout(file) {
   return summarizeClaudeLikeRollout(file, "claude")
 }
@@ -1032,12 +1258,131 @@ function walkJsonl(dir) {
   return out
 }
 
-function fileNameSessionId(file) {
-  return basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1] || ""
-}
-
 function eventsDigest(summary) {
   return summary.eventsDigest || createHash("sha256").update(JSON.stringify(summary.events)).digest("hex")
+}
+
+function fileNameSessionIds(file) {
+  return basename(file).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) || []
+}
+
+function orderLineagePages(pages) {
+  const byPageId = new Map()
+  for (const page of pages) {
+    const id = String(page.pageId || page.sessionId || "")
+    if (id && !byPageId.has(id)) byPageId.set(id, page)
+  }
+  const nextPage = new Map()
+  for (const page of pages) {
+    const base = String(page.historyBase || "")
+    if (base && byPageId.has(base) && !nextPage.has(base)) nextPage.set(base, page)
+  }
+  const roots = pages
+    .filter((page) => !page.historyBase || !byPageId.has(String(page.historyBase)))
+    .sort((left, right) =>
+      String(left.startedAt || "").localeCompare(String(right.startedAt || ""))
+      || String(left.file || "").localeCompare(String(right.file || "")))
+  const ordered = []
+  const seen = new Set()
+  for (const root of roots) {
+    let current = root
+    while (current && !seen.has(current)) {
+      seen.add(current)
+      ordered.push(current)
+      current = nextPage.get(String(current.pageId || current.sessionId || ""))
+    }
+  }
+  for (const page of pages) {
+    if (!seen.has(page)) ordered.push(page)
+  }
+  return ordered
+}
+
+function mergeRolloutLineage(pages) {
+  if (!pages?.length) return null
+  if (pages.length === 1) return pages[0]
+  const ordered = orderLineagePages(pages)
+  if (ordered.length === 1) return ordered[0]
+  const first = ordered[0]
+  const last = ordered.at(-1)
+  const unique = (values) => [...new Set(values.filter(Boolean))]
+  const sum = (key) => ordered.reduce((total, page) => total + (Number(page[key]) || 0), 0)
+  const maxIso = (key) => ordered
+    .map((page) => String(page[key] || ""))
+    .filter(Boolean)
+    .sort()
+    .at(-1) || ""
+  const models = unique(ordered.flatMap((page) => page.models || []))
+  const pirtenModels = unique(ordered.flatMap((page) => page.pirtenModels || []))
+  const pageDigests = ordered.map((page) => eventsDigest(page))
+  return {
+    client: first.client || "codex",
+    resumable: ordered.every((page) => page.resumable !== false),
+    file: last.file,
+    files: unique(ordered.map((page) => page.file)).filter(Boolean),
+    pageIds: unique(ordered.map((page) => page.pageId || page.sessionId)).filter(Boolean),
+    sessionId: first.sessionId,
+    metaSessionId: first.metaSessionId || first.sessionId,
+    pageId: last.pageId || "",
+    historyMode: ordered.some((page) => page.historyMode === "paginated")
+      ? "paginated"
+      : (first.historyMode || ""),
+    historyBase: "",
+    forkedFrom: ordered.map((page) => page.forkedFrom).find(Boolean) || "",
+    threadSource: ordered.map((page) => page.threadSource).find((value) => value && value !== "user")
+      || first.threadSource
+      || "",
+    models,
+    pirtenModels,
+    lastModel: last.lastModel || models.at(-1) || "",
+    switchedModels: models.length > 1 || ordered.some((page) => page.switchedModels),
+    firstUser: ordered.map((page) => page.firstUser).find(Boolean) || "",
+    realUserTurns: sum("realUserTurns"),
+    meaningfulUserTurns: sum("meaningfulUserTurns"),
+    assistantTurns: sum("assistantTurns"),
+    pirtenRealUserTurns: sum("pirtenRealUserTurns"),
+    pirtenMeaningfulUserTurns: sum("pirtenMeaningfulUserTurns"),
+    pirtenAssistantTurns: sum("pirtenAssistantTurns"),
+    startedAt: ordered.map((page) => String(page.startedAt || "")).filter(Boolean).sort()[0] || "",
+    cwd: ordered.map((page) => page.cwd).find(Boolean) || "",
+    originator: ordered.map((page) => page.originator).find(Boolean) || "",
+    events: ordered.flatMap((page) => page.events || []),
+    rawUserEvents: ordered.flatMap((page) => page.rawUserEvents || []),
+    usageTimes: ordered.flatMap((page) => page.usageTimes || [])
+      .map(Number)
+      .filter(Number.isFinite)
+      .sort((left, right) => left - right),
+    taskCompletes: ordered.flatMap((page) => page.taskCompletes || [])
+      .sort((left, right) => Number(left?.time) - Number(right?.time)),
+    lastAssistantAt: maxIso("lastAssistantAt"),
+    lastActivityAt: maxIso("lastActivityAt"),
+    lastInputTokens: Math.max(0, ...ordered.map((page) => Number(page.lastInputTokens) || 0)),
+    unmatchedToolCalls: sum("unmatchedToolCalls"),
+    orphanToolOutputs: sum("orphanToolOutputs"),
+    taskOpen: Boolean(last.taskOpen),
+    blocked: ordered.some((page) => Boolean(page.blocked)),
+    pageCount: ordered.length,
+    matchPages: ordered,
+    eventsDigest: createHash("sha256").update(JSON.stringify(pageDigests)).digest("hex"),
+  }
+}
+
+function groupCodexRollouts(summaries) {
+  const groups = new Map()
+  for (const summary of summaries) {
+    if (!summary?.sessionId) continue
+    const key = summary.sessionId
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(summary)
+  }
+  const results = []
+  for (const pages of groups.values()) {
+    const paginated = pages.length > 1
+      && pages.some((page) => page.historyMode === "paginated" || page.historyBase)
+    if (paginated) results.push(mergeRolloutLineage(pages))
+    else results.push(...pages)
+  }
+  return results
 }
 
 function compactSummaryForCache(summary) {
@@ -1194,6 +1539,7 @@ export function scanRollouts(codexHome, {
   pirtenOnly = false,
   stats = null,
   cache = null,
+  fresh = false,
 } = {}) {
   const selectedClients = qualityRepairClients(Array.isArray(clients) && clients.length ? clients : client)
   const locations = {
@@ -1222,17 +1568,18 @@ export function scanRollouts(codexHome, {
     }
     return undefined
   }
-  const queueFile = (client, file, items, allowPirtenPrune) => {
+  const queueFile = (client, file, items, allowPirtenPrune, skipMtimePrune = false) => {
     bump("filesChecked")
     let st = null
     try { st = lstatSync(file) } catch { return }
-    if (minMtimeMs > 0 && !sessionId && st.mtimeMs < minMtimeMs) {
+    if (!skipMtimePrune && minMtimeMs > 0 && !sessionId && st.mtimeMs < minMtimeMs) {
       bump("mtimePruned")
       return
     }
     const cacheKey = `${client}\0${file}`
-    let summary = findCached(cache?.get?.(cacheKey), st, allowPirtenPrune)
-    if (summary === undefined) summary = findCached(CODEX_SUMMARY_CACHE.get(cacheKey), st, allowPirtenPrune)
+    let summary
+    if (!fresh) summary = findCached(cache?.get?.(cacheKey), st, allowPirtenPrune)
+    if (!fresh && summary === undefined) summary = findCached(CODEX_SUMMARY_CACHE.get(cacheKey), st, allowPirtenPrune)
     if (summary !== undefined) {
       items.push({ summary })
       return
@@ -1251,8 +1598,24 @@ export function scanRollouts(codexHome, {
   if (selectedClients.includes("codex") && locations.codex) {
     const roots = [join(locations.codex, "sessions"), join(locations.codex, "archived_sessions")]
     const files = [...new Set(roots.flatMap(walkJsonl))]
-    const matchingFiles = sessionId ? files.filter((file) => fileNameSessionId(file) === sessionId) : files
-    for (const file of matchingFiles) queueFile("codex", file, codexItems, !sessionId)
+    const wanted = String(sessionId || "").toLowerCase()
+    const matchingFiles = wanted
+      ? files.filter((file) => fileNameSessionIds(file).some((id) => id.toLowerCase() === wanted))
+      : files
+    const recentLineageRoots = new Set()
+    if (minMtimeMs > 0 && !wanted) {
+      for (const file of matchingFiles) {
+        const root = fileNameSessionIds(file)[0]
+        if (!root) continue
+        try {
+          if (lstatSync(file).mtimeMs >= minMtimeMs) recentLineageRoots.add(root)
+        } catch {}
+      }
+    }
+    for (const file of matchingFiles) {
+      const root = fileNameSessionIds(file)[0]
+      queueFile("codex", file, codexItems, !sessionId, Boolean(root && recentLineageRoots.has(root)))
+    }
   }
   const claudeItems = []
   if (selectedClients.includes("claude") && locations.claude) {
@@ -1280,6 +1643,8 @@ export function scanRollouts(codexHome, {
           ? Boolean(
             (summary.pirtenModels?.length > 0)
             || (summary.pirtenAssistantTurns > 0)
+            || summary.historyMode === "paginated"
+            || Boolean(summary.historyBase)
             || !(summary.models?.length > 0),
           )
           : false
@@ -1298,9 +1663,15 @@ export function scanRollouts(codexHome, {
     finalize(codexItems)
     finalize(claudeItems)
   }
-  for (const item of codexItems) {
-    const summary = item.summary
-    if (summary?.sessionId && (!sessionId || summary.sessionId === sessionId)) results.push(summary)
+  const codexResults = groupCodexRollouts(codexItems.map((item) => item.summary).filter(Boolean))
+  const wanted = String(sessionId || "").toLowerCase()
+  for (const summary of codexResults) {
+    if (!summary?.sessionId) continue
+    if (!wanted
+        || summary.sessionId.toLowerCase() === wanted
+        || (summary.pageIds || []).some((id) => String(id).toLowerCase() === wanted)) {
+      results.push(summary)
+    }
   }
   for (const item of claudeItems) {
     const summary = item.summary
@@ -1448,17 +1819,26 @@ function createMatchIndex(rollouts) {
   const eligible = []
   const completionEntries = []
   for (const summary of rollouts || []) {
-    if (!isAutoMatchCandidate(summary)) continue
+    const views = Array.isArray(summary?.matchPages) && summary.matchPages.length
+      ? summary.matchPages
+      : [summary]
+    const eligibleViews = views.filter((view) => view === summary
+      ? isAutoMatchCandidate(summary)
+      : isAutoMatchCandidate(view))
+    if (!eligibleViews.length) continue
     eligible.push(summary)
-    for (const completion of summary.taskCompletes || []) {
-      const time = Number(completion?.time)
-      if (!Number.isFinite(time)) continue
-      completionEntries.push({
-        time,
-        summary,
-        completion,
-        order: completionEntries.length,
-      })
+    for (const view of eligibleViews) {
+      for (const completion of view.taskCompletes || []) {
+        const time = Number(completion?.time)
+        if (!Number.isFinite(time)) continue
+        completionEntries.push({
+          time,
+          summary,
+          view,
+          completion,
+          order: completionEntries.length,
+        })
+      }
     }
   }
   completionEntries.sort((left, right) => left.time - right.time || left.order - right.order)
@@ -1492,32 +1872,38 @@ function getFallbackBuckets(index, completed = false) {
   const buckets = new Map()
   for (let order = 0; order < index.eligible.length; order++) {
     const summary = index.eligible[order]
-    const timeline = getRolloutTimeline(index, summary, completed)
-    for (let stateIndex = 1; stateIndex < timeline.times.length; stateIndex++) {
-      const lastAssistantMs = timeline.lastAssistants[stateIndex]
-      const lastUserMs = timeline.lastUsers[stateIndex]
-      if (!lastAssistantMs && !(completed && lastUserMs)) continue
-      const previousIndex = stateIndex - 1
-      const assistantsChanged = timeline.assistants[stateIndex] !== timeline.assistants[previousIndex]
-      const usersChanged = timeline.users[stateIndex] !== timeline.users[previousIndex] || assistantsChanged
-      const rawUsersChanged = timeline.rawUsers[stateIndex] !== timeline.rawUsers[previousIndex] || assistantsChanged
-      const push = (userTurns) => {
-        const key = `${userTurns}|${timeline.assistants[stateIndex]}`
-        let bucket = buckets.get(key)
-        if (!bucket) {
-          bucket = []
-          buckets.set(key, bucket)
+    const views = Array.isArray(summary.matchPages) && summary.matchPages.length
+      ? summary.matchPages.filter((view) => isAutoMatchCandidate(view))
+      : [summary]
+    for (const view of views) {
+      const timeline = getRolloutTimeline(index, view, completed)
+      for (let stateIndex = 1; stateIndex < timeline.times.length; stateIndex++) {
+        const lastAssistantMs = timeline.lastAssistants[stateIndex]
+        const lastUserMs = timeline.lastUsers[stateIndex]
+        if (!lastAssistantMs && !(completed && lastUserMs)) continue
+        const previousIndex = stateIndex - 1
+        const assistantsChanged = timeline.assistants[stateIndex] !== timeline.assistants[previousIndex]
+        const usersChanged = timeline.users[stateIndex] !== timeline.users[previousIndex] || assistantsChanged
+        const rawUsersChanged = timeline.rawUsers[stateIndex] !== timeline.rawUsers[previousIndex] || assistantsChanged
+        const push = (userTurns) => {
+          const key = `${userTurns}|${timeline.assistants[stateIndex]}`
+          let bucket = buckets.get(key)
+          if (!bucket) {
+            bucket = []
+            buckets.set(key, bucket)
+          }
+          bucket.push({
+            summary,
+            view,
+            lastAssistantMs,
+            lastUserMs,
+            validUntil: timeline.times[stateIndex + 1] ?? Infinity,
+            order,
+          })
         }
-        bucket.push({
-          summary,
-          lastAssistantMs,
-          lastUserMs,
-          validUntil: timeline.times[stateIndex + 1] ?? Infinity,
-          order,
-        })
+        if (usersChanged) push(timeline.users[stateIndex])
+        if (timeline.rawUsers[stateIndex] !== timeline.users[stateIndex] && rawUsersChanged) push(timeline.rawUsers[stateIndex])
       }
-      if (usersChanged) push(timeline.users[stateIndex])
-      if (timeline.rawUsers[stateIndex] !== timeline.users[stateIndex] && rawUsersChanged) push(timeline.rawUsers[stateIndex])
     }
   }
   for (const bucket of buckets.values()) {
@@ -1538,6 +1924,7 @@ function completionMatchesFor(index, recordedMs, toleranceMs = DEFAULT_COMPLETIO
       order: entries[i].order,
       match: {
         summary: entries[i].summary,
+        view: entries[i].view,
         completion: entries[i].completion,
         deltaMs: Math.abs(entries[i].time - recordedMs),
       },
@@ -1560,6 +1947,32 @@ function meetsQualityThreshold({ users, assistants }) {
   return users >= 2 && assistants >= SHORT_TRAJECTORY_THRESHOLD && assistants <= MAX_ASSISTANT_TURNS
 }
 
+function recordQualityTurns(record) {
+  if (!record) return null
+  const users = Number(record.user_turns)
+  const assistants = Number(record.assistant_turns)
+  return Number.isInteger(users) && Number.isInteger(assistants)
+    ? { users, assistants }
+    : null
+}
+
+function repairFinalTurns(plan, before, after, opts) {
+  const localTurns = qualityTurns(before, opts.anyModel)
+  const recordTurns = recordQualityTurns(plan.record)
+  const aggregated = Number(before?.pageCount) > 1
+  const baseline = recordTurns && (aggregated || localTurns.assistants > MAX_ASSISTANT_TURNS)
+    ? recordTurns
+    : localTurns
+  const added = after.events.slice(before.events.length)
+  const addedUsers = added.filter((event) => event.role === "user").length
+  const addedAssistants = added.filter((event) => event.role === "assistant").length
+  return {
+    baseline,
+    users: baseline.users + addedUsers,
+    assistants: baseline.assistants + addedAssistants,
+  }
+}
+
 function hasLaterCompletedUser(summary, recordedMs, timeline) {
   if (summary.taskOpen || !meetsQualityThreshold(qualityTurns(summary))) return false
   const completion = summary.taskCompletes?.at(-1)?.time
@@ -1575,12 +1988,27 @@ function matchesUserTurns(snapshot, expected) {
   return snapshot.userTurns === expected || snapshot.rawUserTurns === expected
 }
 
+function matchesMeaningfulUserTurns(summary, expected) {
+  return Number.isInteger(summary?.meaningfulUserTurns) && summary.meaningfulUserTurns === expected
+}
+
+function summaryMatchesSessionId(summary, sessionId) {
+  if (!sessionId) return true
+  const wanted = String(sessionId).toLowerCase()
+  if (String(summary?.sessionId || "").toLowerCase() === wanted) return true
+  return (summary?.pageIds || []).some((id) => String(id).toLowerCase() === wanted)
+}
+
 function resolveCompletionCandidates(index, matches, recordedMs, targetUsers, targetAssistants) {
   const resolved = matches.map((match) => {
-    const timeline = getRolloutTimeline(index, match.summary)
+    const view = match.view || match.summary
+    const timeline = getRolloutTimeline(index, view)
     return { match, timeline, snapshot: snapshotFromTimeline(timeline, recordedMs) }
   })
-  let chosen = resolved.filter((item) => matchesUserTurns(item.snapshot, targetUsers))
+  let chosen = resolved.filter((item) =>
+    matchesUserTurns(item.snapshot, targetUsers)
+    || matchesMeaningfulUserTurns(item.match.view || item.match.summary, targetUsers)
+    || matchesMeaningfulUserTurns(item.match.summary, targetUsers))
   if (chosen.length > 1) {
     const assistantMatches = chosen.filter((item) => item.snapshot.assistantTurns === targetAssistants)
     if (assistantMatches.length === 1) chosen = assistantMatches
@@ -1613,14 +2041,17 @@ function findFallbackMatches(index, record, recordedMs, targetUsers, targetAssis
     // are timestamped while the task may still be active; their assistant
     // count comes from completed responses, and a 0-assistant snapshot is
     // anchored by recent user activity instead.
-    const snapshot = snapshotAt(index, entry.summary, recordedMs, completed)
-    if (!matchesUserTurns(snapshot, targetUsers)) continue
+    const view = entry.view || entry.summary
+    const snapshot = snapshotAt(index, view, recordedMs, completed)
+    if (!matchesUserTurns(snapshot, targetUsers)
+        && !matchesMeaningfulUserTurns(view, targetUsers)
+        && !matchesMeaningfulUserTurns(entry.summary, targetUsers)) continue
     if (snapshot.assistantTurns !== targetAssistants) continue
     const anchorMs = zeroAssistantPending ? snapshot.lastUserMs : snapshot.lastAssistantMs
     if (!anchorMs) continue
     const delta = Math.abs(anchorMs - recordedMs)
     if (delta > toleranceMs) continue
-    matches.push({ summary: entry.summary, snapshot, deltaMs: delta })
+    matches.push({ summary: entry.summary, view, snapshot, deltaMs: delta })
   }
   return matches.sort((left, right) => left.deltaMs - right.deltaMs)
 }
@@ -1632,7 +2063,7 @@ function matchRecordWithIndex(record, index, {
   accountKey,
 } = {}) {
   const restrict = (matches) => {
-    if (record.session_id) matches = matches.filter(item => item.summary.sessionId === record.session_id)
+    if (record.session_id) matches = matches.filter(item => summaryMatchesSessionId(item.summary, record.session_id))
     if (!accountKey || !ownerKey || matches.length < 2) return matches
     return matches.filter(item => ownerKey(item.summary.sessionId) === accountKey)
   }
@@ -1736,8 +2167,7 @@ export function saveState(path, state) {
 }
 
 function defaultStatePath(env) {
-  const base = env.LOCALAPPDATA || process.env.LOCALAPPDATA || join(homedir(), ".local", "state")
-  return join(base, "magpie-pirten-longrun", "quality-repair-state.json")
+  return join(defaultStateDir(env), "quality-repair-state.json")
 }
 
 function acquireLock(path) {
@@ -1840,6 +2270,10 @@ function repairEvent(plan, outcome, detail = "") {
     client: summary.client || "codex",
     account_key: plan.accountKey || undefined,
     account_source: record.account_source || plan.accountSource || undefined,
+    node_alias: plan.node?.alias || undefined,
+    node_index: Number.isSafeInteger(plan.node?.index) ? plan.node.index : undefined,
+    rewind_at: plan.rewind?.at || undefined,
+    rewind_task_complete_at: plan.rewind?.taskCompleteAt || undefined,
     outcome,
     detail: String(detail || "").slice(0, 240),
     updated_at: new Date().toISOString(),
@@ -1916,7 +2350,24 @@ export function planRepairs(records, rollouts, opts) {
 
 function matchSelectedRecords(selected, rollouts, opts, records) {
   if (!selected.length) return []
-  const index = createMatchIndex(rollouts)
+  const cutoffMs = opts.rewindAt ? Date.parse(opts.rewindAt) : Number.NaN
+  const candidates = Number.isFinite(cutoffMs)
+    ? (rollouts || []).flatMap((summary) => {
+        if ((summary.client || "codex") !== "codex") return []
+        const rewound = rewindRolloutLineage(summary, cutoffMs)
+        if (!rewound) return []
+        return [{
+          ...rewound.summary,
+          rewind: {
+            at: new Date(cutoffMs).toISOString(),
+            taskCompleteAt: rewound.taskCompleteAt,
+            sourceFile: rewound.sourceFile,
+            bytes: rewound.bytes,
+          },
+        }]
+      })
+    : rollouts
+  const index = createMatchIndex(candidates)
   const accountFor = record => accountKeyForRecord(record, opts.accountProfiles) || opts.accountKey
   const revoked = new Set()
   const identity = (record, summary) => `${normalizeProfileName(record.account_source)}|${sessionIdentity(summary.client, summary.sessionId)}`
@@ -1940,13 +2391,21 @@ function matchSelectedRecords(selected, rollouts, opts, records) {
         || (opts.session && accountKey && opts.ownerKey && opts.ownerKey(match.summary.sessionId) !== accountKey))) {
       return { record, status: "unmatched", summary: null, candidates: [] }
     }
-    return { record, summary: null, ...match }
+    const plan = { record, summary: null, ...match }
+    if (plan.summary?.rewind) plan.rewind = plan.summary.rewind
+    return plan
   })
   if (!opts.session) return plans
-  const matched = plans.filter(plan => plan.summary?.sessionId === opts.session)
+  const matched = plans.filter(plan => summaryMatchesSessionId(plan.summary, opts.session))
   if (matched.length > 1) throw new Error(`--session matches ${matched.length} quality records; pass --recorded-at <ISO>`)
   if (matched.length) return matched
-  return [{ record: selected[0], status: "unmatched", candidates: [], summary: null }]
+  return [{
+    record: selected[0],
+    status: "unmatched",
+    candidates: [],
+    summary: null,
+    ...(opts.rewindAt ? { rewindError: `no unique rollout match at or before ${opts.rewindAt}` } : {}),
+  }]
 }
 
 export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
@@ -1960,7 +2419,7 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
   const sinceCutoff = opts.sinceHours > 0 ? nowMs - opts.sinceHours * 60 * 60 * 1000 : 0
   const candidates = (rollouts || []).filter((summary) => {
     if (!isAutoMatchCandidate(summary, { anyModel })) return false
-    if (opts.session && summary.sessionId !== opts.session) return false
+    if (opts.session && !summaryMatchesSessionId(summary, opts.session)) return false
     if (!(summary.taskCompletes?.length > 0)) return false
     const { users: effectiveUsers, assistants: effectiveAssistants } = qualityTurns(summary, anyModel)
     if (effectiveAssistants < minAssistants || effectiveAssistants > maxAssistants) return false
@@ -2005,27 +2464,42 @@ export function planLocalScans(rollouts, opts = {}, nowMs = Date.now()) {
 }
 
 export function planDirectRepair(rollouts, opts = {}) {
-  const summary = (rollouts || []).find((item) => item.sessionId === opts.session)
-  if (!summary) {
-    return [{
-      record: {
-        recorded_at: "",
-        judged_at: "",
-        reason_code: "direct",
-        user_turns: 0,
-        assistant_turns: 0,
-        session_id: opts.session || "",
-      },
-      status: "unmatched",
-      summary: null,
-      matchType: "direct",
-      deltaMs: 0,
-      candidates: [],
-    }]
+  const unmatched = (rewindError = "") => [{
+    record: {
+      recorded_at: "",
+      judged_at: "",
+      reason_code: "direct",
+      user_turns: 0,
+      assistant_turns: 0,
+      session_id: opts.session || "",
+    },
+    status: "unmatched",
+    summary: null,
+    matchType: "direct",
+    deltaMs: 0,
+    candidates: [],
+    ...(rewindError ? { rewindError } : {}),
+  }]
+  const original = (rollouts || []).find((item) => summaryMatchesSessionId(item, opts.session))
+  if (!original) return unmatched()
+  let summary = original
+  let rewind = null
+  if (opts.rewindAt) {
+    if ((original.client || "codex") !== "codex") return unmatched("--rewind-at supports only Codex sessions")
+    const cutoffMs = Date.parse(opts.rewindAt)
+    const rewound = rewindRolloutLineage(original, cutoffMs)
+    if (!rewound) return unmatched(`no task_complete at or before ${opts.rewindAt}`)
+    summary = rewound.summary
+    rewind = {
+      at: new Date(cutoffMs).toISOString(),
+      taskCompleteAt: rewound.taskCompleteAt,
+      sourceFile: rewound.sourceFile,
+      bytes: rewound.bytes,
+    }
   }
   const users = summary.meaningfulUserTurns ?? summary.events.filter((event) => event.role === "user").length
   const assistants = summary.assistantTurns ?? summary.events.filter((event) => event.role === "assistant").length
-  return [{
+  const plan = {
     record: {
       recorded_at: summary.lastActivityAt || summary.lastAssistantAt || "",
       judged_at: "",
@@ -2040,20 +2514,26 @@ export function planDirectRepair(rollouts, opts = {}) {
     matchType: "direct",
     deltaMs: 0,
     candidates: [{ summary }],
-  }]
+  }
+  if (rewind) plan.rewind = rewind
+  return [plan]
 }
 
 function preflight(match, opts) {
   const summary = match.summary
   if (!summary) return "no matching rollout"
   const client = summary.client || "codex"
+  if (opts.rewindAt && client !== "codex") return "--rewind-at supports only Codex sessions"
   if (hasCargoManifest(summary.cwd)) return "Rust project (Cargo.toml)"
   if (client !== "codex" && client !== "claude") return `client "${client}" is unsupported`
   const turns = qualityTurns(summary, opts.anyModel)
-  if (!opts.direct && (turns.assistants >= MAX_ASSISTANT_TURNS || Number(match.record?.assistant_turns) >= MAX_ASSISTANT_TURNS)) {
+  const recordTurns = recordQualityTurns(match.record)
+  const scopeTurns = recordTurns && !opts.scanLocal ? recordTurns : turns
+  if (!opts.direct && scopeTurns.assistants >= MAX_ASSISTANT_TURNS) {
     return "session exceeds assistant turn limit"
   }
-  if (!opts.direct && !opts.scanLocal && meetsQualityThreshold(turns)) {
+  if (!opts.direct && !opts.scanLocal
+      && (meetsQualityThreshold(turns) || (recordTurns && meetsQualityThreshold(recordTurns)))) {
     return "local session already meets quality thresholds"
   }
   const isShortTrajectory = match.record?.reason_code === "short_trajectory"
@@ -2085,7 +2565,9 @@ function preflight(match, opts) {
   if (!info.isFile() || info.isSymbolicLink()) return "rollout is not a regular file"
   const tokens = summary.lastInputTokens > 0
     ? summary.lastInputTokens
-    : estimateInputTokens(summary.file)
+    : Number(match.rewind?.bytes) > 0
+      ? Math.ceil(Number(match.rewind.bytes) / 4)
+      : estimateInputTokens(summary.file)
   if (tokens > opts.maxInputTokens) return `estimated context ${tokens} exceeds limit ${opts.maxInputTokens}`
   return ""
 }
@@ -2148,6 +2630,126 @@ async function ensureUnarchived(match, opts) {
   return ""
 }
 
+function tomlKey(value) {
+  const text = String(value || "")
+  return /^[A-Za-z0-9_-]+$/.test(text) ? text : JSON.stringify(text)
+}
+
+function mergeNodeHeader(inner, alias) {
+  const entry = `"${NODE_HEADER}" = ${JSON.stringify(alias)}`
+  const existing = /["']x-pirten-longrun-node["']\s*=\s*["'][^"']*["']/
+  if (existing.test(inner)) return inner.replace(existing, entry)
+  const trimmed = inner.trim().replace(/,\s*$/, "")
+  return trimmed ? `${trimmed}, ${entry}` : entry
+}
+
+export function withCodexNodeHeader(configText, alias) {
+  const value = String(alias || "").trim()
+  if (!/^[0-9a-f-]{36}$/i.test(value)) throw new Error("node alias must be a UUID")
+  const lines = String(configText || "").replace(/\r\n/g, "\n").split("\n")
+  while (lines.length && lines.at(-1) === "") lines.pop()
+  let provider = "magpie"
+  let firstSection = lines.findIndex((line) => /^\s*\[/.test(line))
+  if (firstSection < 0) firstSection = lines.length
+  for (let index = 0; index < firstSection; index++) {
+    const match = /^\s*model_provider\s*=\s*(["'])([^"']+)\1\s*(?:#.*)?$/.exec(lines[index])
+    if (match) {
+      provider = match[2]
+      break
+    }
+  }
+  let sectionStart = -1
+  for (let index = 0; index < lines.length; index++) {
+    const match = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(lines[index])
+    if (!match || !match[1].trim().startsWith("model_providers.")) continue
+    const rawName = match[1].trim().slice("model_providers.".length).trim()
+    const name = /^(["'])(.*)\1$/.exec(rawName)?.[2] ?? rawName
+    if (name === provider) {
+      sectionStart = index
+      break
+    }
+  }
+  const entry = `"${NODE_HEADER}" = ${JSON.stringify(value)}`
+  if (sectionStart < 0) {
+    if (lines.length) lines.push("")
+    lines.push(`[model_providers.${tomlKey(provider)}]`, `http_headers = { ${entry} }`)
+    return `${lines.join("\n")}\n`
+  }
+  let sectionEnd = lines.length
+  for (let index = sectionStart + 1; index < lines.length; index++) {
+    if (/^\s*\[/.test(lines[index])) {
+      sectionEnd = index
+      break
+    }
+  }
+  let headerLine = -1
+  for (let index = sectionStart + 1; index < sectionEnd; index++) {
+    if (/^\s*http_headers\s*=/.test(lines[index])) {
+      headerLine = index
+      break
+    }
+  }
+  if (headerLine < 0) {
+    lines.splice(sectionStart + 1, 0, `http_headers = { ${entry} }`)
+  } else {
+    const match = /^\s*http_headers\s*=\s*\{(.*)\}\s*(?:#.*)?$/.exec(lines[headerLine])
+    if (!match) throw new Error("cannot merge node header into multi-line http_headers")
+    lines[headerLine] = `http_headers = { ${mergeNodeHeader(match[1], value)} }`
+  }
+  return `${lines.join("\n")}\n`
+}
+
+function createRepairSnapshot(plan, opts, raw, sourceFile, lineageFiles = null) {
+  const home = mkdtempSync(join(tmpdir(), "quality-repair-snapshot-"))
+  try {
+    const templateHomes = [...new Set([plan.codexHome, opts.sessionsDir].filter(Boolean))]
+    for (const name of SNAPSHOT_TEMPLATE_FILES) {
+      const source = templateHomes.map((dir) => join(dir, name)).find((file) => existsSync(file))
+      if (source) copyFileSync(source, join(home, name))
+    }
+    if (plan.node?.alias) {
+      const configFile = join(home, "config.toml")
+      if (!existsSync(configFile)) throw new Error("cannot prepare node snapshot without config.toml")
+      writeFileSync(configFile, withCodexNodeHeader(readFileSync(configFile, "utf8"), plan.node.alias), "utf8")
+    }
+    const resolvedSource = resolve(sourceFile)
+    const scanHome = resolve(opts.sessionsDir || dirname(resolvedSource))
+    const snapshotPath = (file) => {
+      const resolved = resolve(file)
+      let rel = relative(scanHome, resolved)
+      if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.includes(`..${sep}`)) {
+        rel = join("sessions", basename(resolved))
+      } else {
+        const parts = rel.split(sep)
+        const top = parts[0].toLowerCase()
+        if (top === "archived_sessions") rel = join("sessions", ...parts.slice(1))
+        else if (top !== "sessions") rel = join("sessions", rel)
+      }
+      return join(home, rel)
+    }
+    const lineage = Array.isArray(lineageFiles) && lineageFiles.length
+      ? [...new Set(lineageFiles.map((file) => resolve(file)))]
+      : Array.isArray(plan.summary?.files) && plan.summary.files.length
+        ? [...new Set(plan.summary.files.map((file) => resolve(file)))]
+        : [resolvedSource]
+    if (!lineage.includes(resolvedSource)) lineage.push(resolvedSource)
+    const copied = []
+    let file = ""
+    for (const source of lineage) {
+      const target = snapshotPath(source)
+      mkdirSync(dirname(target), { recursive: true })
+      if (source === resolvedSource) writeFileSync(target, raw)
+      else copyFileSync(source, target)
+      copied.push(target)
+      if (source === resolvedSource) file = target
+    }
+    return { home, file: file || copied.at(-1), files: copied }
+  } catch (error) {
+    try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {}
+    throw error
+  }
+}
+
 async function executeResume(match, opts, onStderr) {
   const { prompt } = match
   const client = match.summary.client || "codex"
@@ -2187,11 +2789,12 @@ async function executeResume(match, opts, onStderr) {
 
 function currentRollout(plan, opts, scan) {
   const { client, file, sessionId } = plan.summary
-  if (existsSync(file) && (!plan.codexHome || plan.codexHome === opts.sessionsDir || client === "claude")) {
+  const hasLineage = Array.isArray(plan.summary.files) && plan.summary.files.length > 1
+  if (!hasLineage && existsSync(file) && (!plan.codexHome || plan.codexHome === opts.sessionsDir || client === "claude")) {
     return runScanJob({ kind: client, client, file })
   }
   const matches = scan(plan.codexHome || opts.sessionsDir, {
-    claudeHome: opts.claudeHome, clients: [client || "codex"], sessionId,
+    claudeHome: opts.claudeHome, clients: [client || "codex"], sessionId, fresh: true,
   })
   if (matches.length === 1) return matches[0]
   return null
@@ -2212,8 +2815,11 @@ function verifyRepair(plan, after, opts) {
       || !completion.lastAgentLength || completion.time < replies.at(-1).time || replies[0].time < user.time) {
     return "no completed assistant response to the follow-up"
   }
-  const turns = qualityTurns(after, opts.anyModel)
-  if (!meetsQualityThreshold(turns)) return `quality threshold not met (users=${turns.users}, assistants=${turns.assistants})`
+  const turns = repairFinalTurns(plan, before, after, opts)
+  const withinLimit = turns.baseline.assistants > MAX_ASSISTANT_TURNS || turns.assistants <= MAX_ASSISTANT_TURNS
+  if (turns.users < 2 || turns.assistants < SHORT_TRAJECTORY_THRESHOLD || !withinLimit) {
+    return `quality threshold not met (users=${turns.users}, assistants=${turns.assistants})`
+  }
   return ""
 }
 
@@ -2258,11 +2864,24 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const scan = deps.scanRollouts || scanRollouts
   const unarchive = deps.ensureUnarchived || ensureUnarchived
   const resume = deps.executeResume || executeResume
-  const resolveOwner = deps.resolveSessionOwner || ((sessionId) => resolveProfileForSession(sessionId, {
-    accountProfiles,
-    pluginOptionsFile: opts.pluginOptionsFile || "",
-    env,
-  }))
+  const pluginStateDir = deps.pluginStateDir || defaultStateDir(env)
+  let aliasStoreCache = null
+  const aliasStore = () => {
+    if (!aliasStoreCache) aliasStoreCache = createAliasStore({ stateDir: pluginStateDir, persist: true })
+    return aliasStoreCache
+  }
+  const resolveOwner = deps.resolveSessionOwner || ((sessionId) => {
+    const mapped = resolveProfileForSession(sessionId, {
+      accountProfiles,
+      pluginOptionsFile: opts.pluginOptionsFile || "",
+      env,
+    })
+    if (mapped?.key) return mapped
+    return aliasOwner(sessionId, findAliasSession(aliasStore(), sessionId, {
+      accountProfiles,
+      accountKey: opts.accountKey || sessionBoundKey,
+    }))
+  })
   const owners = new Map()
   const ownerKey = (sessionId) => {
     if (!owners.has(sessionId)) owners.set(sessionId, resolveOwner(sessionId))
@@ -2387,6 +3006,10 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         assistantTurns: plan.summary.assistantTurns,
         pirtenAssistantTurns: plan.summary.pirtenAssistantTurns,
         accountKey: plan.accountKey || undefined,
+        nodeAlias: plan.node?.alias || undefined,
+        nodeIndex: Number.isSafeInteger(plan.node?.index) ? plan.node.index : undefined,
+        rewindAt: plan.rewind?.at,
+        rewindTaskCompleteAt: plan.rewind?.taskCompleteAt,
       }
     }
 
@@ -2420,11 +3043,13 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         continue
       }
       if (plan.status !== "matched") {
-        const reason = plan.status === "already_remediated"
-          ? "already has a completed user follow-up after recorded_at"
-          : plan.status === "ambiguous"
-            ? "mapping has multiple candidates; pass --session <uuid> --recorded-at <ISO>"
-            : "no unique rollout match; pass --session <uuid> --recorded-at <ISO>"
+        const reason = plan.rewindError || (
+          plan.status === "already_remediated"
+            ? "already has a completed user follow-up after recorded_at"
+            : plan.status === "ambiguous"
+              ? "mapping has multiple candidates; pass --session <uuid> --recorded-at <ISO>"
+              : "no unique rollout match; pass --session <uuid> --recorded-at <ISO>"
+        )
         results[resultIndex] = {
           key,
           status: plan.status,
@@ -2465,6 +3090,12 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       plan.accountKey = owner
       plan.accountSource = accountProfiles?.[owner] || owners.get(plan.summary.sessionId)?.profile || accountSource
       if (owner && opts.sessionsDir) plan.codexHome = repairHomeForAccount(opts.sessionsDir, owner)
+      attachPlanNode(plan, opts, aliasStore(), accountProfiles)
+      const nodeBlock = nodeRepairGuard(plan)
+      if (nodeBlock) {
+        results[resultIndex] = { key, status: "skipped", reason: nodeBlock, sessionId: plan.summary.sessionId, ...auditFields(plan) }
+        continue
+      }
       const block = preflight(plan, opts)
       if (block) {
         results[resultIndex] = { key, status: plan.status === "matched" ? "skipped" : plan.status, reason: block, sessionId: plan.summary?.sessionId || "", ...auditFields(plan) }
@@ -2513,12 +3144,31 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       }
       let outcome = "failed"
       let detail = ""
+      let before = null
       let after
+      let snapshotHome = ""
       try {
-        const unarchiveError = await unarchive(plan, opts)
-        if (unarchiveError) throw new Error(`unarchive failed: ${unarchiveError}`)
+        if (plan.rewind) {
+          const fresh = rewindRolloutLineage(plan.summary, Date.parse(plan.rewind.at))
+          if (!fresh || fresh.summary.sessionId !== plan.summary.sessionId
+              || fresh.summary.lastActivityAt !== plan.summary.lastActivityAt
+              || fresh.summary.taskOpen !== plan.summary.taskOpen
+              || fresh.summary.lastModel !== plan.summary.lastModel
+              || !isDeepStrictEqual(fresh.summary.taskCompletes, plan.summary.taskCompletes)
+              || eventsDigest(fresh.summary) !== eventsDigest(plan.summary)) {
+            report("skipped", "session changed while queued")
+            return
+          }
+          const snapshot = createRepairSnapshot(plan, opts, fresh.raw, fresh.sourceFile, fresh.files)
+          snapshotHome = snapshot.home
+          plan.codexHome = snapshot.home
+          plan.summary = { ...fresh.summary, file: snapshot.file, files: snapshot.files }
+        } else {
+          const unarchiveError = await unarchive(plan, opts)
+          if (unarchiveError) throw new Error(`unarchive failed: ${unarchiveError}`)
+        }
         if (deferIfPaused()) return
-        const before = currentRollout(plan, opts, scan)
+        before = currentRollout(plan, opts, scan)
         if (!before || before.sessionId !== sessionId || before.lastActivityAt !== plan.summary.lastActivityAt
             || before.taskOpen !== plan.summary.taskOpen || before.lastModel !== plan.summary.lastModel
             || !isDeepStrictEqual(before.taskCompletes, plan.summary.taskCompletes)
@@ -2531,6 +3181,12 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         if (block) {
           report("skipped", block)
           return
+        }
+        if (!plan.rewind && plan.node?.alias) {
+          const snapshot = createRepairSnapshot(plan, opts, readFileSync(before.file), before.file)
+          snapshotHome = snapshot.home
+          plan.codexHome = snapshot.home
+          plan.summary = { ...before, file: snapshot.file, files: snapshot.files }
         }
         plan.prompt = buildPrompt(opts, deps.random, plan)
         state.records[key] = repairEvent(plan, "running")
@@ -2566,10 +3222,14 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         }
       } catch (error) {
         detail = String(error?.message || error)
+      } finally {
+        if (snapshotHome) {
+          try { rmSync(snapshotHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {}
+        }
       }
       const entry = repairEvent(plan, outcome, detail)
       if (outcome === "applied") {
-        const { users, assistants } = qualityTurns(after, opts.anyModel)
+        const { users, assistants } = repairFinalTurns(plan, before || plan.summary, after, opts)
         entry.finished_at = new Date(after.taskCompletes.at(-1).time).toISOString()
         entry.final_user_turns = users
         entry.final_assistant_turns = assistants
@@ -2615,6 +3275,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       promptPoolSize: opts.prompts.length,
       exactOnly: opts.exactOnly,
       matchToleranceMs: opts.matchToleranceMs,
+      rewindAt: opts.rewindAt || undefined,
       timeoutMs: opts.timeoutMs,
       concurrency: opts.concurrency,
       scanMs,
@@ -2656,6 +3317,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           meta.push(`u=${item.meaningfulUserTurns}${pu} a=${item.assistantTurns}${pa}`)
         }
         if (item.switchedModels) meta.push("switched=yes")
+        if (item.rewindTaskCompleteAt) meta.push(`rewind=${item.rewindTaskCompleteAt}`)
         if (item.models?.length) meta.push(`model=${item.models.join(",")}`)
         if (item.cwd) meta.push(`cwd=${item.cwd}`)
         const tag = meta.length ? ` [${meta.join(" ")}]` : ""

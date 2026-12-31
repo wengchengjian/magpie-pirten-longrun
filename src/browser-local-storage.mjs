@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, isAbsolute, join } from "node:path"
 import * as zlib from "node:zlib"
 
 const TABLE_MAGIC = Buffer.from([0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb])
@@ -10,7 +10,7 @@ const MAX_SNAPPY_OUTPUT = 64 * 1024 * 1024
 export function browserRoots({
   platform = process.platform,
   env = process.env,
-  home = homedir(),
+  home = (platform === "win32" ? env.USERPROFILE : env.HOME) || homedir(),
 } = {}) {
   if (platform === "win32") {
     const local = env.LOCALAPPDATA || join(home, "AppData", "Local")
@@ -31,16 +31,17 @@ export function browserRoots({
       { browser: "Vivaldi", root: join(home, "Library", "Application Support", "Vivaldi") },
     ]
   }
+  const config = isAbsolute(env.XDG_CONFIG_HOME || "") ? env.XDG_CONFIG_HOME : join(home, ".config")
   return [
-    { browser: "Chrome", root: join(home, ".config", "google-chrome") },
-    { browser: "Edge", root: join(home, ".config", "microsoft-edge") },
-    { browser: "Brave", root: join(home, ".config", "BraveSoftware", "Brave-Browser") },
-    { browser: "Chromium", root: join(home, ".config", "chromium") },
-    { browser: "Vivaldi", root: join(home, ".config", "vivaldi") },
+    { browser: "Chrome", root: join(config, "google-chrome") },
+    { browser: "Edge", root: join(config, "microsoft-edge") },
+    { browser: "Brave", root: join(config, "BraveSoftware", "Brave-Browser") },
+    { browser: "Chromium", root: join(config, "chromium") },
+    { browser: "Vivaldi", root: join(config, "vivaldi") },
   ]
 }
 
-export function buildBrowserUserAgent({ browser = "Chrome", version = "", platform = process.platform } = {}) {
+export function buildBrowserUserAgent({ browser = "Chrome", version = "159", platform = process.platform } = {}) {
   const major = /^(\d+)/.exec(String(version || "").trim())?.[1]
   if (!major) return ""
   const osPart = platform === "win32"

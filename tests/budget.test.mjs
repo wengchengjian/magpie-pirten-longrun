@@ -203,6 +203,35 @@ test("预算归档压缩 tool_search_output 并识别重复 developer", () => {
   assert.equal(text.includes("mcp__magpie"), true)
 })
 
+test("长归档保留用户任务和最新工具结果，追加四轮后仍在预算内", () => {
+  const options = { maxTokens: 50_000, overheadTokens: 15_000 }
+  const input = heavy(15, 6000)
+  const records = Array.from({ length: 80 }, (_, index) => JSON.stringify({
+    item: { role: index === 40 ? "user" : "assistant", content: `任务记录 ${index} ` + "x".repeat(1400) },
+  }))
+  input.splice(1, 0, {
+    role: "user", type: "message",
+    content: [{ type: "input_text", text: CHECKPOINT_HEADER + records.join("\n") + CHECKPOINT_FOOTER }],
+  })
+  const result = enforceTokenBudget(input, options)
+  assert.equal(countModelTurns(result.input), 15)
+  assert.deepEqual(result.input.slice(-7), input.slice(-7))
+  const archive = result.input.find(item => Array.isArray(item.content)).content[0].text
+  assert.match(archive, /任务记录 40 /)
+  assert.match(archive, /任务记录 79 /)
+  assert.match(archive, /omitted_records/)
+  const appended = result.input.concat(heavy(19, 6000).slice(-9, -1))
+  assertPairs(appended)
+  assert.equal(enforceTokenBudget(appended, options).changed, false)
+
+  for (const item of input.slice(-7)) {
+    if (item.output) item.output = item.output.repeat(4)
+  }
+  const tight = enforceTokenBudget(input, options)
+  assert.deepEqual(tight.input.slice(-7), input.slice(-7))
+  assert.match(tight.input.find(item => Array.isArray(item.content)).content[0].text, /任务记录 79 /)
+})
+
 test("预算重写保留检查点来源并给被丢弃的记录留下范围标记", () => {
   const huge = "x".repeat(8000)
   const records = []

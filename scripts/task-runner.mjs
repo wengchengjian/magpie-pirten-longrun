@@ -569,10 +569,16 @@ function normalizeCwdKey(dir) {
 
 function normalizeLocalPath(dir) {
   const abs = resolve(dir)
-  try {
-    return normalizeCwdKey(realpathSync.native(abs))
-  } catch {
-    return normalizeCwdKey(abs)
+  let current = abs
+  for (;;) {
+    try {
+      return normalizeCwdKey(join(realpathSync.native(current), relative(current, abs)))
+    } catch (error) {
+      // A local remote may not exist yet. Resolve aliases in its nearest existing parent.
+      const parent = dirname(current)
+      if (error.code !== "ENOENT" || parent === current) return normalizeCwdKey(abs)
+      current = parent
+    }
   }
 }
 
@@ -603,6 +609,7 @@ function runGitSync(cwd, args, gitBin = "git", env = process.env) {
     timeout: 10_000,
     stdio: ["ignore", "pipe", "pipe"],
     env: sanitizedCodexEnv(env),
+    windowsHide: true,
   })
 }
 
@@ -1790,7 +1797,7 @@ export function resolveExecutable(bin) {
     candidates.push(raw)
     if (!/\.[a-z0-9]+$/i.test(raw)) candidates.push(`${raw}.exe`, `${raw}.cmd`, `${raw}.bat`)
   } else {
-    const found = spawnSync("where.exe", [raw], { encoding: "utf8", timeout: 5_000 })
+    const found = spawnSync("where.exe", [raw], { encoding: "utf8", timeout: 5_000, windowsHide: true })
     if (found.status === 0 && found.stdout) {
       candidates.push(...found.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))
     }
@@ -2483,6 +2490,7 @@ function captureGitDiffStat(cwd) {
     encoding: "utf8",
     timeout: 10_000,
     stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
   })
   if (result.status !== 0) return ""
   return String(result.stdout || "").trim()
@@ -2490,7 +2498,7 @@ function captureGitDiffStat(cwd) {
 
 function checkEngineeringRevision({ cwd, commit }) {
   if (!commit) return
-  const head = spawnSync("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 10_000 })
+  const head = spawnSync("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 10_000, windowsHide: true })
   if (head.status !== 0 || head.stdout.trim() !== commit) {
     throw new Error("engineering task HEAD differs from manifest commit: " + commit)
   }
@@ -2505,6 +2513,7 @@ function readGitStatusChanges(cwd, gitBin = "git") {
     encoding: "utf8",
     timeout: 10_000,
     stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
   })
   if (result.status !== 0) throw new Error("engineering task could not read git status")
   const entries = result.stdout.split("\0").filter(Boolean)
@@ -2856,6 +2865,7 @@ function resolveGithubToken(explicitToken, env = process.env) {
     timeout: 5_000,
     stdio: ["ignore", "pipe", "ignore"],
     env,
+    windowsHide: true,
   })
   const token = found.status === 0 ? String(found.stdout || "").trim() : ""
   if (env === process.env) {
@@ -4031,14 +4041,14 @@ export function createSampleManifest() {
     tasks: [
       {
         id: "repo-a-unit-tests",
-        cwd: "D:\\workspace\\my-repo-a",
+        cwd: "./my-repo-a",
         prompt: "检查当前仓库核心模块的边界条件，补齐缺失的单元测试并运行测试确认通过。",
         followUpPrompt: "请复核刚才新增的测试与代码改动，总结最值得关注的回归风险；如发现问题直接修复并重跑测试。",
         verifyCmd: "npm test",
       },
       {
         id: "repo-b-refactor",
-        cwd: "D:\\workspace\\my-repo-b",
+        cwd: "./my-repo-b",
         prompt: "排查并修复构建或类型检查中的告警，保持行为不变并运行全量验证。",
         verifyCmd: "npm test",
       },
@@ -6624,7 +6634,7 @@ export function createIsolatedExecRunner({
     }
   }
 
-  const runtime = detectRuntime({ preferred: containerEngine, image: containerImage, env })
+  const runtime = detectRuntime({ preferred: containerEngine, image: containerImage, env, platform })
   if (!runtime.fullyReady) {
     const reason = !runtime.ready
       ? `容器引擎 (${runtime.engine || containerEngine}) 未就绪`
@@ -6637,7 +6647,7 @@ export function createIsolatedExecRunner({
 
   const engine = runtime.engine
   const gatewayHost = gatewayHostForEngine(engine)
-  const engineEnv = engine === "podman" && !env?.CONTAINERS_MACHINE_PROVIDER
+  const engineEnv = platform === "win32" && engine === "podman" && !env?.CONTAINERS_MACHINE_PROVIDER
     && (runtime.podman?.provider || (runtime.hypervRunning && runtime.wslDisabled ? "hyperv" : ""))
     ? { ...env, CONTAINERS_MACHINE_PROVIDER: runtime.podman?.provider || "hyperv" }
     : env

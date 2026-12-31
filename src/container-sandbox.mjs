@@ -2,9 +2,11 @@ import { spawnSync } from "node:child_process"
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { freemem, homedir } from "node:os"
 import { dirname, join, parse, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { resolveProxyEnv } from "./proxy.mjs"
 
 export const DEFAULT_SANDBOX_IMAGE = "pirten-longrun-sandbox:latest"
+export const DEFAULT_DOCKERFILE = fileURLToPath(new URL("../docker/pirten-sandbox.Dockerfile", import.meta.url))
 export const CONTAINER_WORKDIR = "/workspace"
 export const CONTAINER_CODEX_HOME = "/home/sandbox/.codex"
 export const ISOLATION_MODES = Object.freeze(["container", "host", "off"])
@@ -61,9 +63,18 @@ const DANGEROUS_WORKSPACE_FILES = [
   "id_ed25519",
   ".npmrc",
 ]
+const NPMRC_AUTH_RE = /(?:^|\n)\s*(?:(?:\/\/[^\s=]+:)?(?:_authToken|_auth|username|password|email)\s*=)|:\/\/[^/\s:@]+:[^/\s@]+@/i
 
 function nonempty(value) {
   return typeof value === "string" && value.trim().length > 0
+}
+
+function isSensitiveNpmrc(filePath) {
+  try {
+    return NPMRC_AUTH_RE.test(readFileSync(filePath, "utf8"))
+  } catch {
+    return true
+  }
 }
 
 export function normalizeIsolationMode(value, fallback = "off") {
@@ -136,7 +147,8 @@ export function validateIsolationWorkspace(cwd, { allowSensitiveFiles = false } 
   }
   if (!allowSensitiveFiles && existsSync(abs)) {
     for (const file of DANGEROUS_WORKSPACE_FILES) {
-      if (existsSync(join(abs, file))) {
+      const filePath = join(abs, file)
+      if (existsSync(filePath) && !(file === ".npmrc" && !isSensitiveNpmrc(filePath))) {
         throw new Error(
           `Refusing to run isolated Pirten task in "${abs}": found potentially sensitive file "${file}". ` +
           `Use a clean public repository directory.`,
@@ -248,6 +260,24 @@ function readHostMagpieApiKey(hostCodexHome) {
   }
 }
 
+export function readGatewayApiKeyFile(filePath) {
+  const rawPath = String(filePath || "").trim()
+  if (!rawPath) return ""
+  const abs = resolve(rawPath)
+  if (!existsSync(abs)) throw new Error(`gateway api key file not found: ${abs}`)
+  const key = readFileSync(abs, "utf8").trim()
+  if (!key || /\s/.test(key)) {
+    throw new Error(`gateway api key file must contain exactly one non-empty key: ${abs}`)
+  }
+  return key
+}
+
+export function normalizeHostSandboxMode(sandbox, { platform = process.platform, isolation = "host" } = {}) {
+  return platform === "win32" && isolation !== "off" && sandbox === "workspace-write"
+    ? "danger-full-access"
+    : sandbox
+}
+
 export function prepareIsolatedCodexHome({
   dir,
   gatewayBaseOrigin,
@@ -329,6 +359,11 @@ export function buildContainerRunArgs({
     `--memory=${memory || DEFAULT_MEMORY}`,
     `--cpus=${cpus || DEFAULT_CPUS}`,
   ]
+  if (platform === "linux" && process.getuid?.() > 0) {
+    // Match the owner of the mounted workspace and private CODEX_HOME files.
+    if (engine === "podman") args.push("--userns=keep-id:uid=1000,gid=1000")
+    else args.push("--user", `${process.getuid()}:${process.getgid()}`)
+  }
   if (engine === "docker") {
     args.push("--add-host=host.docker.internal:host-gateway")
   }
@@ -498,7 +533,8 @@ export function detectContainerRuntime({
   const checkPodman = () => {
     const ver = runner("podman", ["--version"], { env: podmanEnv })
     if (!ver.ok) return { installed: false, ready: false, version: "", imageExists: false, machines: [], detail: ver.stderr || "podman not installed" }
-    const info = runner("podman", ["info", "--format", "{{.Host.RemoteSocket.Exists}}"], { env: podmanEnv })
+    const infoArgs = platform === "linux" ? ["info"] : ["info", "--format", "{{.Host.RemoteSocket.Exists}}"]
+    const info = runner("podman", infoArgs, { env: podmanEnv })
     const machinesRaw = platform === "win32" || platform === "darwin"
       ? runner("podman", ["machine", "list", "--format", "json"], { env: podmanEnv })
       : { ok: true, stdout: "[]" }
@@ -524,7 +560,9 @@ export function detectContainerRuntime({
         version: ver.stdout,
         imageExists: false,
         machines,
-        detail: machines.length ? "podman machine exists but is stopped" : "podman machine not initialized",
+        provider: requestedProvider,
+        detail: platform === "linux" ? info.stderr || "podman info failed"
+          : machines.length ? "podman machine exists but is stopped" : "podman machine not initialized",
       }
     }
     const img = runner("podman", ["image", "exists", image], { env: podmanEnv })
@@ -599,78 +637,68 @@ export function buildInstallPlan(status, {
   provider = "auto",
   image = DEFAULT_SANDBOX_IMAGE,
   vmMemoryMb = null,
-  dockerfile = resolve(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "docker", "pirten-sandbox.Dockerfile"),
+  dockerfile = DEFAULT_DOCKERFILE,
 } = {}) {
+  const platform = status.platform || process.platform
+  const windows = platform === "win32"
   const chosenEngine = engine !== "auto"
     ? engine
     : (status.engine || (status.podman?.installed ? "podman" : "docker"))
-  const chosenProvider = provider !== "auto"
-    ? provider
-    : (status.podman?.provider || (status.hypervRunning && status.wslDisabled ? "hyperv" : "wsl"))
-  const memMb = Number.isSafeInteger(vmMemoryMb) && vmMemoryMb >= 512 ? vmMemoryMb : recommendedVmMemoryMb()
+  const runtime = status[chosenEngine]
+  const podman = chosenEngine === "podman"
+  let chosenProvider = "auto"
+  if (windows && podman) {
+    chosenProvider = provider !== "auto" ? provider
+      : runtime?.provider || (status.hypervRunning && status.wslDisabled ? "hyperv" : "wsl")
+  }
+  const env = chosenProvider === "auto" ? undefined : { CONTAINERS_MACHINE_PROVIDER: chosenProvider }
   const steps = []
+  let blocked = ""
+  if (!windows && !runtime?.installed) {
+    blocked = `请先安装 ${chosenEngine} 并确认当前用户可运行 ${chosenEngine} --version，再重新执行初始化。`
+  } else if (!runtime?.installed) {
+    steps.push({
+      id: `install_${chosenEngine}`,
+      title: podman ? "Install Podman CLI via winget" : "Install Docker Desktop via winget",
+      requiresAdmin: true,
+      command: "winget",
+      args: ["install", "--id", podman ? "RedHat.Podman" : "Docker.DockerDesktop", "-e", "--accept-source-agreements", "--accept-package-agreements"],
+    })
+  } else if (!runtime.ready && (!podman || platform === "linux")) {
+    blocked = `请先确认当前用户可运行 ${chosenEngine} info，再重新执行初始化。`
+  }
 
-  if (chosenEngine === "podman") {
-    if (!status.podman?.installed) {
+  if (!blocked && podman && !runtime?.ready && (windows || platform === "darwin")) {
+    const machine = runtime?.machines?.find(m => !env || !m.VMType || m.VMType.toLowerCase() === chosenProvider)
+    if (!machine) {
+      const memMb = Number.isSafeInteger(vmMemoryMb) && vmMemoryMb >= 512 ? vmMemoryMb : recommendedVmMemoryMb()
       steps.push({
-        id: "install_podman",
-        title: "Install Podman CLI via winget",
-        requiresAdmin: true,
-        command: "winget",
-        args: ["install", "--id", "RedHat.Podman", "-e", "--accept-source-agreements", "--accept-package-agreements"],
-      })
-    }
-    const machines = status.podman?.machines || []
-    const matchingMachines = machines.filter((m) => !m?.VMType || String(m.VMType).toLowerCase() === chosenProvider)
-    if (!status.podman?.ready) {
-      if (!matchingMachines.length) {
-        steps.push({
-          id: "podman_machine_init",
-          title: `Initialize Podman VM (${chosenProvider} backend, ${memMb}MB RAM, 2 CPUs)`,
-          requiresAdmin: chosenProvider === "hyperv",
-          env: { CONTAINERS_MACHINE_PROVIDER: chosenProvider },
-          command: "podman",
-          args: ["machine", "init", "--cpus", "2", "--memory", String(memMb), "--disk-size", "25"],
-        })
-      }
-      steps.push({
-        id: "podman_machine_start",
-        title: "Start Podman VM",
+        id: "podman_machine_init",
+        title: `Initialize Podman VM (${chosenProvider} backend, ${memMb}MB RAM, 2 CPUs)`,
         requiresAdmin: chosenProvider === "hyperv",
-        env: { CONTAINERS_MACHINE_PROVIDER: chosenProvider },
+        env,
         command: "podman",
-        args: ["machine", "start"],
+        args: ["machine", "init", "--cpus", "2", "--memory", String(memMb), "--disk-size", "25"],
       })
     }
-    if (!status.podman?.imageExists) {
-      steps.push({
-        id: "build_sandbox_image",
-        title: `Build isolated sandbox image (${image}, ~1.2GB multi-language toolchain)`,
-        requiresAdmin: false,
-        env: { CONTAINERS_MACHINE_PROVIDER: chosenProvider },
-        command: "podman",
-        args: ["build", "-t", image, "-f", dockerfile, dirname(dockerfile)],
-      })
-    }
-  } else {
-    if (!status.docker?.installed) {
-      steps.push({
-        id: "install_docker",
-        title: "Install Docker Desktop via winget",
-        requiresAdmin: true,
-        command: "winget",
-        args: ["install", "--id", "Docker.DockerDesktop", "-e", "--accept-source-agreements", "--accept-package-agreements"],
-      })
-    }
-    if (!status.docker?.imageExists) {
-      steps.push({
-        id: "build_sandbox_image",
-        title: `Build isolated sandbox image (${image}, ~1.2GB multi-language toolchain)`,
-        requiresAdmin: false,
-        command: "docker",
-        args: ["build", "-t", image, "-f", dockerfile, dirname(dockerfile)],
-      })
-    }
+    steps.push({
+      id: "podman_machine_start",
+      title: "Start Podman VM",
+      requiresAdmin: chosenProvider === "hyperv",
+      env,
+      command: "podman",
+      args: machine?.Name ? ["machine", "start", machine.Name] : ["machine", "start"],
+    })
+  }
+  if (!blocked && !runtime?.imageExists) {
+    steps.push({
+      id: "build_sandbox_image",
+      title: `Build isolated sandbox image (${image}, ~1.2GB multi-language toolchain)`,
+      requiresAdmin: false,
+      env,
+      command: chosenEngine,
+      args: ["build", "-t", image, "-f", dockerfile, dirname(dockerfile)],
+    })
   }
 
   return {
@@ -678,7 +706,8 @@ export function buildInstallPlan(status, {
     provider: chosenProvider,
     image,
     dockerfile,
-    needsAction: steps.length > 0,
+    blocked,
+    needsAction: Boolean(blocked) || steps.length > 0,
     requiresAdmin: steps.some((s) => s.requiresAdmin),
     steps,
   }

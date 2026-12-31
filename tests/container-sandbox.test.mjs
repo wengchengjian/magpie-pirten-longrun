@@ -13,6 +13,7 @@ import {
   deepSanitizeEnv,
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
+  normalizeHostSandboxMode,
   prepareIsolatedCodexHome,
   recommendedVmMemoryMb,
   validateIsolationWorkspace,
@@ -70,6 +71,12 @@ test("validateIsolationWorkspace 拒绝根目录、家目录、敏感配置目�
 
     await writeFile(join(dir, ".env"), "SECRET=1\n", "utf8")
     assert.throws(() => validateIsolationWorkspace(dir), /potentially sensitive file "\.env"/)
+    await rm(join(dir, ".env"))
+
+    await writeFile(join(dir, ".npmrc"), "package-lock=false\n", "utf8")
+    assert.equal(validateIsolationWorkspace(dir), dir)
+    await writeFile(join(dir, ".npmrc"), "//registry.npmjs.org/:_authToken=secret\n", "utf8")
+    assert.throws(() => validateIsolationWorkspace(dir), /potentially sensitive file "\.npmrc"/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -149,6 +156,13 @@ test("隔离 CODEX_HOME 使用显式账号网关 Key 而不是宿主 auth.json",
   }
 })
 
+test("Windows 隔离 host 首轮沙箱参数规范为 danger-full-access", () => {
+  assert.equal(normalizeHostSandboxMode("workspace-write", { platform: "win32", isolation: "host" }), "danger-full-access")
+  assert.equal(normalizeHostSandboxMode("workspace-write", { platform: "linux", isolation: "host" }), "workspace-write")
+  assert.equal(normalizeHostSandboxMode("workspace-write", { platform: "win32", isolation: "off" }), "workspace-write")
+  assert.equal(normalizeHostSandboxMode("read-only", { platform: "win32", isolation: "host" }), "read-only")
+})
+
 test("buildContainerRunArgs 为 Podman/Docker 注入非特权隔离参数与最小白名单挂载", () => {
   const podmanArgs = buildContainerRunArgs({
     engine: "podman",
@@ -180,6 +194,71 @@ test("buildContainerRunArgs 为 Podman/Docker 注入非特权隔离参数与最�
   })
   assert.ok(dockerArgs.includes("--add-host=host.docker.internal:host-gateway"))
   assert.ok(dockerArgs.includes("/tmp/repo:/workspace:rw"))
+})
+
+test("Linux 原生 Podman 只构建镜像，构建后立即重新检测", async () => {
+  const commands = []
+  let built = false
+  const result = await runSetup(["--authorized", "--engine", "podman"], {
+    stdout() {},
+    env: {},
+    detect: options => detectContainerRuntime({
+      ...options, platform: "linux",
+      runner(command, args) {
+        commands.push([command, ...args])
+        if (args[0] === "image") return { ok: built && options.cacheTtlMs === 0 }
+        return { ok: true, stdout: "" }
+      },
+    }),
+    execStep(step) {
+      assert.equal(step.id, "build_sandbox_image")
+      assert.equal(step.env?.CONTAINERS_MACHINE_PROVIDER, undefined)
+      built = true
+      return { status: 0 }
+    },
+  })
+  assert.equal(result.exitCode, 0)
+  assert.ok(commands.every(([cmd, action]) => cmd === "podman" && action !== "machine"))
+  assert.ok(commands.some(args => args.join(" ") === "podman info"))
+})
+
+test("Linux 普通用户挂载工作区时映射文件所有者，保留路径中的空格", () => {
+  const input = { platform: "linux", cwd: "/tmp/test repo", codexHomeDir: "/tmp/codex" }
+  const args = buildContainerRunArgs({ ...input, engine: "podman" })
+  assert.equal(args.includes("--userns=keep-id:uid=1000,gid=1000"), process.getuid?.() > 0)
+  assert.ok(args.includes("/tmp/test repo:/workspace:rw"))
+  if (process.platform === "linux" && process.getuid() > 0) {
+    const docker = buildContainerRunArgs({ ...input, engine: "docker" })
+    assert.equal(docker[docker.indexOf("--user") + 1], process.getuid() + ":" + process.getgid())
+  }
+})
+
+test("非 Windows 容器引擎缺失或 Linux 原生引擎不可用时给出操作提示", async () => {
+  for (const platform of ["linux", "darwin"]) {
+    for (const engine of ["docker", "podman"]) {
+      const status = { platform, engine, [engine]: { installed: false, ready: false } }
+      const chunks = []
+      const result = await runSetup(["--json", "--authorized"], {
+        stdout: text => chunks.push(text), env: {}, detect: () => status,
+        execStep: () => assert.fail("missing engine"),
+      })
+      assert.equal(result.exitCode, 1)
+      assert.match(JSON.parse(chunks.join("")).plan.blocked, new RegExp(engine, "i"))
+    }
+  }
+  const plan = buildInstallPlan({ platform: "linux", engine: "podman", podman: { installed: true, ready: false } })
+  assert.match(plan.blocked, /podman info/)
+  assert.deepEqual(plan.steps, [])
+})
+
+test("macOS 交给 Podman 选择虚拟机后端并复用已存在的机器", () => {
+  const podman = { installed: true, ready: false, machines: [] }
+  const status = { platform: "darwin", engine: "podman", podman }
+  const plan = buildInstallPlan(status)
+  assert.deepEqual(plan.steps.map(s => s.id), ["podman_machine_init", "podman_machine_start", "build_sandbox_image"])
+  assert.ok(plan.steps.every(s => s.env?.CONTAINERS_MACHINE_PROVIDER === undefined))
+  podman.machines.push({ Name: "dev", VMType: "applehv", Running: false })
+  assert.deepEqual(buildInstallPlan(status).steps[0].args, ["machine", "start", "dev"])
 })
 
 test("setup-sandbox 未获得用户同意与授权时严格中止（0 系统变更），获授权后按序执行并改写回环代理", async () => {
@@ -300,6 +379,7 @@ test("task-runner --isolation container 未就绪时拒绝裸跑，就绪时以�
 
 test("setup-sandbox --json 在授权执行、拒绝授权时 stdout 都是单个合法 JSON", async () => {
   const notReady = () => ({
+    platform: "win32",
     engine: "podman",
     ready: false,
     imageExists: false,
@@ -359,6 +439,7 @@ test("setup-sandbox --json 默认执行器把子进程输出导到 stderr，stdo
       detects++
       if (detects === 1) {
         return {
+          platform: "win32",
           engine: "podman",
           ready: false,
           imageExists: false,

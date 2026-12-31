@@ -18,7 +18,7 @@ import { pathToFileURL } from "node:url"
 
 import { createBindingCache, mergeEffectiveProfiles } from "../src/account-binding.mjs"
 import { contentText, isPirtenModelRef, isRealUser } from "../src/agent-sessions.mjs"
-import { detectBrowserUserAgent, readAllBrowserAuthTokens, readBrowserAuthToken } from "../src/browser-local-storage.mjs"
+import { buildBrowserUserAgent, detectBrowserUserAgent, readAllBrowserAuthTokens, readBrowserAuthToken } from "../src/browser-local-storage.mjs"
 import { createAliasStore, defaultStateDir } from "../src/continuity.mjs"
 import {
   canonicalProfileCompareKey, matchAccountProfile, normalizeAccountKeyId, normalizeAccountProfiles, normalizePausedKeys,
@@ -33,8 +33,7 @@ export const DEFAULT_BROWSER_AUTH_KEY = "auth_token"
 export const DEFAULT_REMOTE_MATCH_TOLERANCE_MS = 2_000
 export const DEFAULT_REMOTE_WAIT_MS = 60_000
 export const DEFAULT_REMOTE_POLL_MS = 3_000
-export const FALLBACK_BROWSER_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+export const FALLBACK_BROWSER_USER_AGENT = buildBrowserUserAgent()
 
 const HTTP_STATUS_MARKER = "\n__PIRTEN_QUALITY_HTTP__"
 const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
@@ -87,6 +86,7 @@ function runMagpieSync(args, { env = process.env, timeout = 30_000 } = {}) {
       maxBuffer: 64 * 1024 * 1024,
       env,
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     })
   }
   return spawnSync(bin, args, {
@@ -95,6 +95,7 @@ function runMagpieSync(args, { env = process.env, timeout = 30_000 } = {}) {
     maxBuffer: 64 * 1024 * 1024,
     env,
     stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
   })
 }
 
@@ -137,7 +138,7 @@ function readPluginOptionsFromMagpie({ pluginOptionsFile = "", env = process.env
 }
 
 export function loadAccountProfilesOption({ pluginOptionsFile = "", stateDir = "", env = process.env } = {}) {
-  const autoDir = String(stateDir || env.MAGPIE_PIRTEN_LONGRUN_DIR || "").trim() || defaultStateDir()
+  const autoDir = String(stateDir || "").trim() || defaultStateDir(env)
   const autoProfiles = createBindingCache({ stateDir: autoDir, persist: false }).getProfiles()
   const { explicit, options } = readPluginOptionsFromMagpie({ pluginOptionsFile, env })
   let manualProfiles = {}
@@ -168,8 +169,8 @@ function magpieFilesDir(env = process.env) {
   if (explicit && existsSync(join(explicit, "caller-keys.json"))) return explicit
   const bin = env?.MAGPIE_BIN || "magpie"
   const result = process.platform === "win32" && !/[\\/]|(\.exe)$/i.test(bin)
-    ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", bin, "data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env })
-    : spawnSync(bin, ["data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env })
+    ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", bin, "data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env, windowsHide: true })
+    : spawnSync(bin, ["data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env, windowsHide: true })
   const filesDir = String(result?.stdout || "")
     .split(/\r?\n/)
     .map((line) => /^\s*files:\s*(.+)$/.exec(line)?.[1]?.trim())
@@ -233,7 +234,7 @@ export function resolveProfileForSession(sessionId, {
 } = {}) {
   const sid = String(sessionId || "").trim()
   if (!sid) return null
-  const dir = String(stateDir || env.MAGPIE_PIRTEN_LONGRUN_DIR || "").trim() || defaultStateDir()
+  const dir = String(stateDir || "").trim() || defaultStateDir(env)
   let owner = null
   try {
     const store = createAliasStore({ stateDir: dir, persist: true })
@@ -474,7 +475,7 @@ function finalizeResolvedAuth({
       || env.PIRTEN_USER_AGENT
       || browserUserAgent
       || detectBrowserUserAgent({ roots: browserRoots, platform, env })?.userAgent
-      || FALLBACK_BROWSER_USER_AGENT,
+      || buildBrowserUserAgent({ platform }),
   ).trim()
   return {
     token,

@@ -4,7 +4,7 @@ import {
   readFileSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 
 export const CALL_LIMIT_RE = /(?:本|当前|单个)?会话(?:的)?累计调用(?:次数)?已(?:达到?|超过)\s*\d+\s*次(?:上限|限制)|本会话累计调用已达\s*\d+\s*次上限/i
 export const TURN_LIMIT_RE = /(?:当前|本)?会话已达\s*\d+\s*轮\s*(?:上限|限制)|当前会话已达\s*\d+\s*轮上限/i
@@ -48,6 +48,98 @@ const TURN_METADATA_KEYS = ["x-codex-turn-metadata"]
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0
+const validAlias = (value) => typeof value === "string" && /^[0-9a-f-]{36}$/i.test(value)
+
+function validHandoff(handoff) {
+  if (handoff === undefined) return true
+  if (!isObject(handoff) || !Number.isSafeInteger(handoff.index) || handoff.index < 0
+    || !/^[a-f0-9]{64}$/.test(handoff.hash)) return false
+  if (handoff.replay !== undefined && (
+    !isObject(handoff.replay)
+    || !Number.isSafeInteger(handoff.replay.index) || handoff.replay.index < 0 || handoff.replay.index > handoff.index
+    || !/^[a-f0-9]{64}$/.test(handoff.replay.taskHash)
+    || !/^[a-f0-9]{64}$/.test(handoff.replay.hash)
+  )) return false
+  if (handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(handoff.summaryHash)) return false
+  return true
+}
+
+function copyHandoff(handoff) {
+  if (!isObject(handoff)) return undefined
+  return {
+    ...handoff,
+    ...(isObject(handoff.replay) ? { replay: { ...handoff.replay } } : {}),
+  }
+}
+
+function copyNode(node) {
+  return {
+    ...node,
+    ...(node.handoff ? { handoff: copyHandoff(node.handoff) } : {}),
+  }
+}
+
+function validNodes(nodes, row) {
+  if (nodes === undefined) return true
+  if (!Array.isArray(nodes) || !nodes.length) return false
+  const seen = new Set()
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index]
+    if (!isObject(node) || !validAlias(node.alias) || node.index !== index
+      || !Number.isFinite(node.createdAt) || node.createdAt < 0
+      || !Number.isFinite(node.lastSeen) || node.lastSeen < 0
+      || !Number.isSafeInteger(node.count) || node.count < 0
+      || (node.parentAlias !== undefined && node.parentAlias !== null && !validAlias(node.parentAlias))
+      || (node.endedAt !== undefined && node.endedAt !== null
+        && (!Number.isFinite(node.endedAt) || node.endedAt < node.createdAt))
+      || !validHandoff(node.handoff)
+      || (node.reason !== undefined && (typeof node.reason !== "string" || node.reason.length > 64))
+      || (node.lastRequestHash !== undefined && !/^[a-f0-9]{64}$/.test(node.lastRequestHash))) {
+      return false
+    }
+    if (seen.has(node.alias)) return false
+    seen.add(node.alias)
+    if (index === 0) {
+      if (node.parentAlias !== undefined && node.parentAlias !== null) return false
+    } else if (node.parentAlias !== nodes[index - 1].alias) {
+      return false
+    }
+    if (index < nodes.length - 1 && (node.endedAt === undefined || node.endedAt === null)) return false
+  }
+  return nodes.at(-1).alias === row.alias
+}
+
+export function sessionNodes(row) {
+  if (!isObject(row) || !validAlias(row.alias)) return []
+  if (Array.isArray(row.nodes) && row.nodes.length) return row.nodes.map(copyNode)
+  return [{
+    alias: row.alias,
+    index: 0,
+    parentAlias: null,
+    createdAt: 0,
+    lastSeen: Number.isFinite(row.lastSeen) && row.lastSeen >= 0 ? row.lastSeen : 0,
+    count: Number.isSafeInteger(row.count) && row.count >= 0 ? row.count : 0,
+    ...(row.handoff ? { handoff: copyHandoff(row.handoff) } : {}),
+    ...(row.lastRequestHash ? { lastRequestHash: row.lastRequestHash } : {}),
+    reason: "legacy",
+  }]
+}
+
+export function selectSessionNode(row, at) {
+  const nodes = sessionNodes(row)
+  if (!nodes.length) return null
+  const ms = typeof at === "number" ? at : Date.parse(at || "")
+  if (Number.isFinite(ms)) {
+    const active = nodes.find((node, index) => {
+      const endedAt = node.endedAt ?? (index === nodes.length - 1 ? Infinity : Number.NaN)
+      return node.createdAt <= ms && ms < endedAt
+    })
+    if (active) return active
+    const started = [...nodes].reverse().find(node => node.createdAt <= ms)
+    if (started) return started
+  }
+  return nodes.at(-1)
+}
 
 export function stringifyHeaderJson(value) {
   return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (character) => {
@@ -329,12 +421,13 @@ export function rewriteRequestForAlias({ headers, body, alias, clearTurnState = 
   return { headers: outgoing, body: rewritten.body }
 }
 
-export function defaultStateDir() {
-  if (nonempty(process.env.MAGPIE_PIRTEN_LONGRUN_DIR)) return resolve(process.env.MAGPIE_PIRTEN_LONGRUN_DIR)
+export function defaultStateDir(env = process.env) {
+  if (nonempty(env.MAGPIE_PIRTEN_LONGRUN_DIR)) return resolve(env.MAGPIE_PIRTEN_LONGRUN_DIR)
   if (process.platform === "win32") {
-    return join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "magpie-pirten-longrun")
+    return join(env.LOCALAPPDATA || join(env.USERPROFILE || homedir(), "AppData", "Local"), "magpie-pirten-longrun")
   }
-  return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "magpie-pirten-longrun")
+  const base = isAbsolute(env.XDG_STATE_HOME || "") ? env.XDG_STATE_HOME : join(env.HOME || homedir(), ".local", "state")
+  return join(base, "magpie-pirten-longrun")
 }
 
 function validateState(value) {
@@ -342,16 +435,12 @@ function validateState(value) {
     throw new Error("Pirten long-run state is invalid; inspect it before removing it")
   }
   for (const [key, row] of Object.entries(value.sessions)) {
-    if (!/^[a-f0-9]{64}$/.test(key) || !isObject(row) || !/^[0-9a-f-]{36}$/i.test(row.alias)
+    if (!/^[a-f0-9]{64}$/.test(key) || !isObject(row) || !validAlias(row.alias)
       || !Number.isSafeInteger(row.count) || row.count < 0
+      || (row.stageChecked !== undefined && typeof row.stageChecked !== "boolean")
       || (row.lastRequestHash !== undefined && !/^[a-f0-9]{64}$/.test(row.lastRequestHash))
-      || (row.handoff !== undefined && (!Number.isSafeInteger(row.handoff?.index) || row.handoff.index < 0
-        || !/^[a-f0-9]{64}$/.test(row.handoff.hash)
-        || (row.handoff.replay !== undefined && (!Number.isSafeInteger(row.handoff.replay?.index)
-          || row.handoff.replay.index < 0 || row.handoff.replay.index > row.handoff.index
-          || !/^[a-f0-9]{64}$/.test(row.handoff.replay.taskHash)
-          || !/^[a-f0-9]{64}$/.test(row.handoff.replay.hash)))
-        || (row.handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(row.handoff.summaryHash))))
+      || !validHandoff(row.handoff)
+      || !validNodes(row.nodes, row)
       || (row.pendingHandoff !== undefined && !/^[a-f0-9]{64}$/.test(row.pendingHandoff))
       || (row.compactTurns !== undefined && (!row.pendingHandoff
         || !Number.isSafeInteger(row.compactTurns?.userTurns) || row.compactTurns.userTurns < 0
@@ -540,6 +629,25 @@ export function createAliasStore({
     current(identity) {
       return state.sessions[sessionHash(identity)]
     },
+    node(identity, alias) {
+      const row = state.sessions[sessionHash(identity)]
+      if (!row || !validAlias(alias)) return null
+      const node = sessionNodes(row).find(item => item.alias === alias)
+      if (!node) return null
+      const current = node.alias === row.alias
+      return {
+        alias: node.alias,
+        count: node.count,
+        handoff: current ? row.handoff : node.handoff,
+        lastRequestHash: node.lastRequestHash ?? (current ? row.lastRequestHash : undefined),
+        pendingHandoff: current ? row.pendingHandoff : undefined,
+        compactTurns: current ? row.compactTurns : undefined,
+        stageChecked: row.stageChecked,
+        current,
+        index: node.index,
+        parentAlias: node.parentAlias ?? null,
+      }
+    },
     ownerOf(identity) {
       if (!nonempty(identity) || !isObject(state.owners)) return null
       const key = sessionHash(identity)
@@ -578,23 +686,85 @@ export function createAliasStore({
     reserve(identity, {
       force = false,
       previousAlias = null,
+      pinnedAlias = null,
       handoff,
       requestHash,
+      stageCheck = false,
       sessionIdentity = "",
       ownerIdentities = null,
       accountKey = "",
       keyHint = "",
+      reason = "",
     } = {}) {
       if (!nonempty(identity)) throw new Error("cannot reserve an empty Pirten session identity")
       const key = sessionHash(identity)
       const old = state.sessions[key]
-      // Concurrent failures for one alias share the first replacement.
-      const generated = !old || (force && (!previousAlias || old.alias === previousAlias))
       const timestamp = now()
-      const row = generated
-        ? { alias: randomUUID(), count: 1, lastSeen: timestamp, handoff }
-        : { ...old, count: old.count + 1, lastSeen: timestamp }
-      if (requestHash) row.lastRequestHash = requestHash
+      let generated = false
+      let row
+      let targetNode
+      if (pinnedAlias) {
+        if (!old || !validAlias(pinnedAlias)) throw new Error("cannot pin an unknown Pirten session node")
+        const nodes = sessionNodes(old)
+        const index = nodes.findIndex(item => item.alias === pinnedAlias)
+        if (index < 0) throw new Error("cannot pin an unknown Pirten session node")
+        targetNode = {
+          ...nodes[index],
+          count: nodes[index].count + 1,
+          lastSeen: timestamp,
+          ...(requestHash ? { lastRequestHash: requestHash } : {}),
+        }
+        nodes[index] = targetNode
+        row = { ...old, lastSeen: timestamp, nodes }
+        if (index === nodes.length - 1) {
+          row.count = old.count + 1
+          if (requestHash) row.lastRequestHash = requestHash
+          if (stageCheck && !force) row.stageChecked = true
+        }
+      } else {
+        // Concurrent failures for one alias share the first replacement.
+        generated = !old || (force && (!previousAlias || old.alias === previousAlias))
+        const nodes = old ? sessionNodes(old) : []
+        if (generated) {
+          if (old) {
+            const index = nodes.length - 1
+            nodes[index] = { ...nodes[index], endedAt: timestamp }
+          }
+          const alias = randomUUID()
+          targetNode = {
+            alias,
+            index: nodes.length,
+            parentAlias: old?.alias ?? null,
+            createdAt: timestamp,
+            lastSeen: timestamp,
+            count: 1,
+            ...(handoff ? { handoff: copyHandoff(handoff) } : {}),
+            ...(requestHash ? { lastRequestHash: requestHash } : {}),
+            reason: reason || (old ? "handoff" : "initial"),
+          }
+          nodes.push(targetNode)
+          row = {
+            alias,
+            count: 1,
+            lastSeen: timestamp,
+            ...(handoff ? { handoff: copyHandoff(handoff) } : {}),
+            ...(requestHash ? { lastRequestHash: requestHash } : {}),
+            nodes,
+          }
+        } else {
+          const index = nodes.length - 1
+          targetNode = {
+            ...nodes[index],
+            count: nodes[index].count + 1,
+            lastSeen: timestamp,
+            ...(requestHash ? { lastRequestHash: requestHash } : {}),
+          }
+          nodes[index] = targetNode
+          row = { ...old, count: old.count + 1, lastSeen: timestamp, nodes }
+          if (requestHash) row.lastRequestHash = requestHash
+          if (stageCheck && !force) row.stageChecked = true
+        }
+      }
       const sessions = { ...state.sessions }
       delete sessions[key]
       sessions[key] = row
@@ -626,7 +796,23 @@ export function createAliasStore({
       prune()
       save()
       if (generated) rotations++
-      return { alias: row.alias, rotated: generated || force, handoff: row.handoff, pendingHandoff: row.pendingHandoff }
+      if (pinnedAlias) {
+        return {
+          alias: targetNode.alias,
+          rotated: false,
+          handoff: targetNode.alias === row.alias ? row.handoff : targetNode.handoff,
+          pendingHandoff: targetNode.alias === row.alias ? row.pendingHandoff : undefined,
+          pinned: true,
+          node: copyNode(targetNode),
+        }
+      }
+      return {
+        alias: row.alias,
+        rotated: generated || force,
+        handoff: row.handoff,
+        pendingHandoff: row.pendingHandoff,
+        node: copyNode(targetNode),
+      }
     },
     get rotations() { return rotations },
     get writes() { return writes },

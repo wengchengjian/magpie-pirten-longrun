@@ -304,6 +304,20 @@ test("Snappy 解压与浏览器 UA 推断正确", () => {
   assert.match(linuxRoot.root, /google-chrome$/)
 })
 
+test("浏览器按平台定位配置目录，缺少版本时 UA 仍对应本机系统", () => {
+  const home = join(tmpdir(), "home space")
+  const env = { XDG_CONFIG_HOME: join(home, "xdg"), LOCALAPPDATA: join(home, "local") }
+  for (const [platform, root, os] of [
+    ["linux", join(env.XDG_CONFIG_HOME, "google-chrome"), /X11; Linux/],
+    ["darwin", join(home, "Library", "Application Support", "Google", "Chrome"), /Macintosh/],
+    ["win32", join(env.LOCALAPPDATA, "Google", "Chrome", "User Data"), /Windows NT/],
+  ]) {
+    assert.equal(browserRoots({ platform, env, home })[0].root, root)
+    const auth = resolvePirtenAuthToken({ platform, env, browserRoots: [], authToken: makeJwt({}) })
+    assert.match(auth.userAgent, os)
+  }
+})
+
 test("Snappy 回拷、LevelDB 多块表、删除墓碑与分片日志均可正确解析", () => {
   const prefix = Buffer.from("abcdefgh")
   const typeOne = Buffer.concat([

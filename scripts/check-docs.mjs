@@ -55,7 +55,7 @@ if (!VERSION) {
 // 被跟踪的文本文件（走 git，避免扫到 node_modules / 临时文件）
 function trackedFiles() {
   try {
-    return execFileSync("git", ["ls-files"], { encoding: "utf8", cwd: ROOT })
+    return execFileSync("git", ["ls-files"], { encoding: "utf8", cwd: ROOT, windowsHide: true })
       .split("\n").map((s) => s.trim()).filter(Boolean)
   } catch {
     console.error(C.red("✗ 不是 git 仓库（或 git 不可用）—— 本脚本靠 git ls-files 定位文件"))

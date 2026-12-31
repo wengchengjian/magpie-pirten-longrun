@@ -231,6 +231,7 @@ function defaultRunGh(args, { env = process.env, timeoutMs = 30_000, cwd = undef
     env,
     cwd,
     input,
+    windowsHide: true,
   })
   return {
     ok: !res.error && res.status === 0,
@@ -1055,6 +1056,7 @@ function defaultGitExec(cwd, args, { gitBin = "git", env = process.env, timeoutM
     timeout: timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   })
 }
 
@@ -1163,6 +1165,7 @@ export function runPrePrChecks({
       encoding: "utf8",
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
     })
     const ok = !res.error && res.status === 0
     const output = String(res.stderr || res.stdout || res.error?.message || "").trim().slice(0, 400)

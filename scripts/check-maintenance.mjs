@@ -25,7 +25,7 @@ const ok = (cond, name, note, fix) => results.push({ level: cond ? "pass" : "fai
 const warn = (cond, name, note, fix) => results.push({ level: cond ? "pass" : "warn", name, note, fix })
 
 function git(args, { timeout = 30000 } = {}) {
-  const r = spawnSync("git", args, { cwd: ROOT, encoding: "utf8", timeout })
+  const r = spawnSync("git", args, { cwd: ROOT, encoding: "utf8", timeout, windowsHide: true })
   if (r.status !== 0) return null
   return (r.stdout ?? "").trim()
 }

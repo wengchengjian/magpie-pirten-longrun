@@ -10,9 +10,9 @@
  */
 
 import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
+import { defaultAgentLocations } from "../src/agent-sessions.mjs"
 
 import {
   callId, completeToolPairs, isAgentsInstruction, isDelegatedTaskNotice, isModelItem,
@@ -182,7 +182,7 @@ export function parseArgs(argv = [], env = process.env) {
   const opts = {
     session: "",
     rollout: "",
-    codexHome: join(env.USERPROFILE || homedir(), ".codex"),
+    codexHome: defaultAgentLocations(env).codex,
     out: "",
     homeOut: "",
     templateHome: "",
@@ -294,7 +294,7 @@ function printHelp(stdout) {
 选项:
   --session <uuid>        Codex 会话 ID；自动选择同 ID 中最大的主 rollout
   --rollout <file>        直接指定 rollout JSONL
-  --codex-home <dir>      源 Codex 目录（默认 ~/.codex）
+  --codex-home <dir>      源 Codex 目录（默认 CODEX_HOME 或 ~/.codex）
   --out <file>            写入裁剪后的 JSONL
   --home-out <dir>        写入只含该会话的隔离 CODEX_HOME
   --template-home <dir>   从现有修复 home 复制 config.toml / auth.json / magpie-models.json
