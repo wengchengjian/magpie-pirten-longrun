@@ -25,9 +25,11 @@ import {
   resumeCampaign,
   resolveOrchestratorAccounts,
   runCampaign,
+  runDenylistCommand,
   superviseCampaign,
   watchCampaign,
 } from "../scripts/quality-orchestrator.mjs"
+import { loadRepoDenylist, recordDeniedRepo } from "../src/repo-policy.mjs"
 import {
   createRemoteQualityInspector,
   normalizeRepoIdentity,
@@ -2827,7 +2829,7 @@ test("零配置直启支持单账号 --account、全账号 --all-accounts 与 pl
 
   const fakeProfiles = () => ({ "182b": "Chrome/Profile 1", "99aa": "Chrome/Profile 2" })
 
-  // 1. Single account quick-start defaults to S-tier + github-search
+  // 1. Single account quick-start defaults to S-tier + curated-pool (fixed high-confidence OSS pool)
   const singleCli = parseOrchestratorCli([
     "plan",
     "--campaign", campaignDir,
@@ -2847,13 +2849,26 @@ test("零配置直启支持单账号 --account、全账号 --all-accounts 与 pl
   assert.equal(singleConfig.effort, "medium")
   assert.equal(singleConfig.concurrency, 32)
   assert.equal(singleConfig.commitChanges, true)
-  assert.equal(singleConfig.source.type, "github-search")
+  assert.equal(singleConfig.source.type, "curated-pool")
+  assert.equal(singleConfig.source.includeCurated, true)
   assert.equal(singleConfig.source.allowVerifyCmd, true)
   const singlePlan = planCampaign({ config: singleConfig, env: quickEnv, deps: { loadProfiles: fakeProfiles } })
   assert.equal(singlePlan.ok, true)
   assert.equal(singlePlan.accountCount, 1)
   assert.equal(singlePlan.accounts[0].id, "182b")
   assert.equal(singlePlan.accounts[0].profile, "Chrome/Profile 1")
+  assert.ok(singlePlan.curatedPoolSize >= 50)
+  assert.ok(singlePlan.repoDenylistFile)
+
+  const explicitSearchCli = parseOrchestratorCli([
+    "plan",
+    "--campaign", campaignDir,
+    "--account", "182b",
+    "--gateway-key-file", join(keysDir, "182b.key"),
+    "--github-search",
+  ])
+  const explicitSearchConfig = buildQuickStartConfig(explicitSearchCli, { env: quickEnv, loadProfiles: fakeProfiles })
+  assert.equal(explicitSearchConfig.source.type, "github-search")
 
   // 2. All accounts quick-start auto-wires gateway keys from --gateway-keys-dir
   const allCli = parseOrchestratorCli([
@@ -3575,4 +3590,125 @@ test("pausedKeys 过滤 quality-orchestrator 账号：--all-accounts 自动跳�
     }, { env: {} }),
     /all configured accounts are paused in pausedKeys \(182b\)/,
   )
+})
+
+test("编排器支持固定/指定仓库池、denylist 子命令与运行期授权/安全失败自动拉黑并清洗队列", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-curated-deny-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const denylistFile = join(root, "global-denylist.json")
+  const fakeProfiles = () => ({ "182b": "Chrome/Profile 1" })
+
+  const pinnedCli = parseOrchestratorCli([
+    "plan",
+    "--campaign", join(root, "camp-pinned"),
+    "--account", "182b",
+    "--repos", "colinhacks/zod,pallets/click",
+    "--reuse-repos",
+    "--repo-denylist", denylistFile,
+  ])
+  const pinnedCfg = buildQuickStartConfig(pinnedCli, { env: {}, loadProfiles: fakeProfiles })
+  assert.equal(pinnedCfg.source.type, "curated-pool")
+  assert.deepEqual(pinnedCfg.source.repos, ["colinhacks/zod", "pallets/click"])
+  assert.equal(pinnedCfg.source.includeCurated, false)
+  assert.equal(pinnedCfg.source.reuseRepos, true)
+  assert.equal(pinnedCfg.repoDenylistFile, denylistFile)
+
+  const addCli = parseOrchestratorCli([
+    "denylist", "add", "acme/risky-repo",
+    "--repo-denylist", denylistFile,
+    "--category", "authorization",
+    "--reason", "unapproved in Pirten",
+    "--json",
+  ])
+  const addRes = runDenylistCommand(addCli, { stdout: () => {} })
+  assert.equal(addRes.exitCode, 0)
+  assert.equal(loadRepoDenylist(denylistFile).repos["github:acme/risky-repo"]?.category, "authorization")
+
+  const listRes = runDenylistCommand(parseOrchestratorCli(["denylist", "list", "--repo-denylist", denylistFile, "--json"]), {
+    stdout: () => {},
+  })
+  assert.equal(listRes.summary.total, 1)
+
+  const rmRes = runDenylistCommand(parseOrchestratorCli(["denylist", "remove", "acme/risky-repo", "--repo-denylist", denylistFile]), {
+    stdout: () => {},
+  })
+  assert.equal(rmRes.removed, true)
+  assert.equal(Object.keys(loadRepoDenylist(denylistFile).repos).length, 0)
+
+  const campDir = join(root, "camp-runtime")
+  const badRepoDir = join(campDir, "repos", "bad-repo")
+  const goodRepoDir = join(campDir, "repos", "good-repo")
+  await mkdir(badRepoDir, { recursive: true })
+  await mkdir(goodRepoDir, { recursive: true })
+  const manifestPath = join(root, "tasks.json")
+  await writeJson(manifestPath, {
+    defaults: { model: "pirten-longrun/gpt-6.3-astra", effort: "low", timeoutMs: 30_000, qualityMode: "lenient" },
+    tasks: [
+      { id: "bad-1", cwd: badRepoDir, repoUrl: "https://github.com/org/bad-repo.git", repoClaimKey: "github:org/bad-repo#angle=a", prompt: "audit" },
+      { id: "bad-2", cwd: badRepoDir, repoUrl: "https://github.com/org/bad-repo.git", repoClaimKey: "github:org/bad-repo#angle=b", prompt: "audit" },
+      { id: "good-1", cwd: goodRepoDir, repoUrl: "https://github.com/org/good-repo.git", prompt: "audit" },
+    ],
+  })
+
+  const executedTaskIds = []
+  const runResult = await runCampaign({
+    campaignDir: campDir,
+    config: {
+      source: { type: "manifest", manifest: manifestPath },
+      accounts: [{ id: "182b", profile: "Chrome/Profile 1" }],
+      qualityMode: "lenient",
+      isolation: "host",
+      repoDenylistFile: denylistFile,
+      maxRounds: 1,
+      tasksPerRound: 1,
+      concurrency: 1,
+      maxConcurrency: 1,
+      maxReplacementsPerSlot: 2,
+      pauseAfterFailures: 4,
+      probeSummary: false,
+      verifySession: false,
+      cleanup: { enabled: false },
+    },
+    deps: {
+      now: () => NOW,
+      sleep: async () => {},
+      spawnTaskRunner: async (invocation) => {
+        const tid = invocation.taskIds[0]
+        executedTaskIds.push(tid)
+        const stateObj = tid === "bad-1"
+          ? {
+              version: 1,
+              tasks: {
+                [tid]: {
+                  id: tid,
+                  status: "failed",
+                  error: "该开源仓库未通过授权审核 (not authorized for this repository)",
+                  finishedAt: FINISHED_AT,
+                },
+              },
+            }
+          : {
+              version: 1,
+              tasks: {
+                [tid]: {
+                  id: tid,
+                  status: "done",
+                  qualityMode: "lenient",
+                  qualityGatePassed: true,
+                  quality: { ok: true, status: "complete", assistantTurns: 25, toolCalls: 4 },
+                  finishedAt: FINISHED_AT,
+                },
+              },
+            }
+        await writeJson(invocation.statePath, stateObj)
+        return { exitCode: tid === "bad-1" ? 1 : 0, signal: null, stdout: "", stderr: "" }
+      },
+    },
+  })
+
+  assert.equal(runResult.outcome, "completed")
+  assert.deepEqual(executedTaskIds, ["bad-1", "good-1"])
+  assert.equal(runResult.state.accounts["182b"].gate, null, "repo authorization failure must NOT lock the account")
+  const persistedDeny = loadRepoDenylist(denylistFile)
+  assert.equal(persistedDeny.repos["github:org/bad-repo"]?.category, "authorization")
 })

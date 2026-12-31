@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 
 export const GITHUB_API_BASE = "https://api.github.com"
@@ -8,7 +8,14 @@ export const DEFAULT_MAX_PRS_PER_RUN = 3
 export const DEFAULT_MAX_PR_FILES = 20
 export const DEFAULT_MAX_PR_LINES = 1500
 export const DEFAULT_MAX_ACTIVE_PRS_PER_REPO = 1
+export const DEFAULT_MAX_ISSUE_RESUME_ATTEMPTS = 3
 export const ISSUE_LEDGER_VERSION = 1
+
+const RESUMABLE_ISSUE_TIMEOUT_RE = /timed out|timeout|rate-limit backoff exceeds|aborted|\bECONNRESET\b|\bETIMEDOUT\b|socket hang up/i
+
+export function isResumableIssueTimeoutError(error) {
+  return RESUMABLE_ISSUE_TIMEOUT_RE.test(String(error || ""))
+}
 
 const BLOCKED_ISSUE_LABELS = new Set([
   "question",
@@ -87,7 +94,12 @@ const SKIP_TEST_PATTERNS = [
 const TEST_FILE_PATH_RE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.go$|test_[^/]+\.py$/i
 const ASSERTION_LINE_RE = /\b(?:assert(?:\.\w+)?|expect\s*\(|should\.|t\.(?:Error|Fatal|Fail)|pytest\.raises|self\.assert\w+)\b/
 const NO_AI_PR_POLICY_RE = /\b(?:no\s+(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?|code|contributions?)|do\s+not\s+submit\s+(?:ai|llm)[- ]generated|(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?|contributions?)\s+(?:are|will\s+be)\s+(?:not\s+allowed|prohibited|forbidden|rejected|closed)|ban(?:ned|ning)?\s+(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?))\b/i
+const NO_EXTERNAL_PR_POLICY_RE = /(?:暂不接受外部\s*(?:Pull\s*Request|PR)|不接受(?:任何)?外部\s*(?:Pull\s*Request|PR)|外部\s*PR\s*会被.{0,16}自动关闭|\b(?:not\s+accepting\s+(?:any\s+)?external\s+(?:prs?|pull\s+requests?)|does\s+not\s+accept\s+(?:any\s+)?external\s+(?:prs?|pull\s+requests?)|no\s+external\s+(?:prs?|pull\s+requests?)|external\s+(?:prs?|pull\s+requests?)\s+(?:are|will\s+be)\s+(?:automatically\s+)?(?:closed|rejected|not\s+accepted))\b)/i
 const DCO_SIGNOFF_RE = /\b(?:Developer\s+Certificate\s+of\s+Origin|Signed-off-by:|git\s+commit\s+-s|--signoff)\b/i
+
+const BUG_TITLE_SIGNAL_RE = /^\s*\[(?:bug|fix|regression|crash|defect)\]|(?:报错|崩溃|闪退|卡死|死循环|无法(?:打开|恢复|连接|配对|浏览|滚动|解析)|失败|异常|不生效|无反应|\b(?:bug|fix|crash|panic|regression|fails?|broken|hangs?|leak)\b)/i
+const NON_BUG_TITLE_SIGNAL_RE = /^\s*\[(?:feature|feat|enhancement|proposal|rfc|question|docs?|discussion|idea|wish)\]|(?:二次开发申请|功能建议|功能请求|需求建议|希望支持|建议新增|能不能加)/i
+const HARDWARE_OR_MOBILE_ISSUE_RE = /(?:小米澎湃|澎湃\s*OS|HyperOS|鸿蒙本机|HarmonyOS|OpenHarmony|iOS\s*手机|iPhone\s*真机|Android\s*真机|无线调试|无障碍服务|悬浮宠物|悬浮窗|桌宠|语音通话时音乐|蓝牙(?:耳机|外设|硬件)|摄像头(?:画面|拍摄)|手势冲突|全面屏手势|刘海屏|息屏|省电策略杀后台|\b(?:ios\s+device|android\s+device|physical\s+device|accessibility\s+service|floating\s+window|bluetooth\s+hardware|camera\s+preview)\b)/i
 
 const WIP_OR_REJECT_COMMENT_RE = /\b(?:i['’]?m\s+working\s+on\s+(?:this|a\s+fix|a\s+pr)|working\s+on\s+a\s+pr|pr\s+(?:is\s+)?(?:incoming|on\s+the\s+way|opened|submitted)|opening\s+a\s+pr|already\s+fixed\s+in\s+#?\d*|closing\s+as\s+(?:won'?t\s*fix|duplicate|invalid|not\s+planned)|superseded\s+by\s+#\d+|duplicate\s+of\s+#\d+)\b/i
 
@@ -181,19 +193,29 @@ export function updateIssueLedger(filePath, key, patch) {
   return next
 }
 
-export function isIssueAlreadyHandled(ledger, fullName, number) {
+export function isIssueAlreadyHandled(ledger, fullName, number, { maxResumeAttempts = DEFAULT_MAX_ISSUE_RESUME_ATTEMPTS } = {}) {
   const entry = ledger?.issues?.[issueKey(fullName, number)]
   if (!entry) return false
+  const status = String(entry.status || "")
+  if (status === "timeout_resumable") {
+    const attempts = Number(entry.resumeAttempts || 0)
+    return attempts >= Math.max(1, Number(maxResumeAttempts) || DEFAULT_MAX_ISSUE_RESUME_ATTEMPTS)
+  }
   return [
     "pr_created",
     "submitted",
     "done",
     "merged",
     "closed",
+    "local_patch_bundle",
     "skipped_existing_pr",
     "repro_failed",
     "fix_failed",
-  ].includes(String(entry.status || ""))
+    "timeout_exhausted",
+    "not_reproducible",
+    "already_fixed",
+    "needs_info",
+  ].includes(status)
 }
 
 // ---------------------------------------------------------------------------
@@ -304,10 +326,14 @@ export function createGithubClient({
       cachedUser = { login: String(user.login), htmlUrl: String(user.html_url || "") }
       return cachedUser
     },
-    async listOpenIssues(owner, repo, { perPage = 30 } = {}) {
-      const qs = `state=open&sort=updated&direction=desc&per_page=${Math.min(100, Math.max(1, Number(perPage) || 30))}`
+    async listOpenIssues(owner, repo, { perPage = 30, page = 1 } = {}) {
+      const p = Math.max(1, Math.floor(Number(page) || 1))
+      const qs = `state=open&sort=updated&direction=desc&per_page=${Math.min(100, Math.max(1, Number(perPage) || 30))}&page=${p}`
       const rows = await restRequest("GET", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?${qs}`)
       return Array.isArray(rows) ? rows : []
+    },
+    async getIssue(owner, repo, number) {
+      return await restRequest("GET", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${Number(number)}`)
     },
     async listOpenPulls(owner, repo, { perPage = 50 } = {}) {
       const qs = `state=open&per_page=${Math.min(100, Math.max(1, Number(perPage) || 50))}`
@@ -506,8 +532,12 @@ export function collectOpenPrSignals(openPulls = [], userLogin = "") {
 export function filterAndScoreIssue(issue, {
   fullName = "",
   requiredLabels = [],
+  excludeLabels = [],
   linkedIssueNumbers = null,
   ledger = null,
+  allowHardwareIssues = false,
+  includeEnhancements = false,
+  explicitIssueNumbers = null,
   nowMs = Date.now(),
 } = {}) {
   if (!isObject(issue) || !Number.isSafeInteger(Number(issue.number))) {
@@ -516,10 +546,11 @@ export function filterAndScoreIssue(issue, {
   if (issue.pull_request) return { eligible: false, reason: "is_pull_request", score: -1 }
   if (issue.state && String(issue.state).toLowerCase() !== "open") return { eligible: false, reason: "not_open", score: -1 }
   if (issue.locked) return { eligible: false, reason: "locked", score: -1 }
-  if (issue.assignee || (Array.isArray(issue.assignees) && issue.assignees.length > 0)) {
+  const num = Number(issue.number)
+  const isExplicit = Boolean(explicitIssueNumbers?.has?.(num))
+  if (!isExplicit && (issue.assignee || (Array.isArray(issue.assignees) && issue.assignees.length > 0))) {
     return { eligible: false, reason: "already_assigned", score: -1 }
   }
-  const num = Number(issue.number)
   if (linkedIssueNumbers?.has?.(num)) {
     return { eligible: false, reason: "has_open_pr", score: -1 }
   }
@@ -531,35 +562,47 @@ export function filterAndScoreIssue(issue, {
     .map((l) => (typeof l === "string" ? l : String(l?.name || ""))).map((s) => s.trim()).filter(Boolean)
   const lowerLabels = labels.map((l) => l.toLowerCase())
 
-  for (const lbl of lowerLabels) {
-    if (BLOCKED_ISSUE_LABELS.has(lbl)) {
-      return { eligible: false, reason: `blocked_label:${lbl}`, score: -1 }
+  const extraBlocked = new Set((Array.isArray(excludeLabels) ? excludeLabels : []).map((l) => String(l).trim().toLowerCase()).filter(Boolean))
+  if (!isExplicit) {
+    for (const lbl of lowerLabels) {
+      if (BLOCKED_ISSUE_LABELS.has(lbl) || extraBlocked.has(lbl)) {
+        return { eligible: false, reason: `blocked_label:${lbl}`, score: -1 }
+      }
     }
-  }
-  if (Array.isArray(requiredLabels) && requiredLabels.length > 0) {
-    const wanted = new Set(requiredLabels.map((l) => String(l).trim().toLowerCase()).filter(Boolean))
-    if (wanted.size > 0 && !lowerLabels.some((l) => wanted.has(l))) {
-      return { eligible: false, reason: "missing_required_label", score: -1 }
+    if (Array.isArray(requiredLabels) && requiredLabels.length > 0) {
+      const wanted = new Set(requiredLabels.map((l) => String(l).trim().toLowerCase()).filter(Boolean))
+      if (wanted.size > 0 && !lowerLabels.some((l) => wanted.has(l))) {
+        return { eligible: false, reason: "missing_required_label", score: -1 }
+      }
     }
   }
 
   const title = String(issue.title || "").trim()
   const body = String(issue.body || "").trim()
   if (!title) return { eligible: false, reason: "empty_title", score: -1 }
-  if (body.length < 30) return { eligible: false, reason: "body_too_short", score: -1 }
-  if (body.length > 12_000) return { eligible: false, reason: "body_too_large", score: -1 }
 
-  let score = 50
+  const titleAndHead = `${title}\n${body.slice(0, 600)}`
+  if (!isExplicit && !includeEnhancements && NON_BUG_TITLE_SIGNAL_RE.test(title) && !BUG_TITLE_SIGNAL_RE.test(title)) {
+    return { eligible: false, reason: "non_bug_feature_or_proposal", score: -1 }
+  }
+  if (!isExplicit && !allowHardwareIssues && HARDWARE_OR_MOBILE_ISSUE_RE.test(titleAndHead)) {
+    return { eligible: false, reason: "hardware_or_device_dependent", score: -1 }
+  }
+  if (!isExplicit && body.length < 30) return { eligible: false, reason: "body_too_short", score: -1 }
+  if (!isExplicit && body.length > 12_000) return { eligible: false, reason: "body_too_large", score: -1 }
+
+  let score = isExplicit ? 120 : 50
   for (const lbl of lowerLabels) {
     if (POSITIVE_ISSUE_LABELS.has(lbl)) score += POSITIVE_ISSUE_LABELS.get(lbl)
   }
+  if (BUG_TITLE_SIGNAL_RE.test(title)) score += 16
   // Reproduction & concrete technical signals
   if (/```[\s\S]{10,}```/.test(body)) score += 18
-  if (/\b(?:TypeError|ReferenceError|RangeError|SyntaxError|Error:|Exception|Traceback|AssertionError|panic|FAIL)\b/i.test(body)) {
+  if (/\b(?:TypeError|ReferenceError|RangeError|SyntaxError|Error:|Exception|Traceback|AssertionError|panic|FAIL|CONNECTION_REPLACED)\b/i.test(body)) {
     score += 16
   }
   if (/(?:expected|actual|reproduc|steps to reproduce|复现|预期|实际)/i.test(body)) score += 12
-  if (/[A-Za-z0-9_.-]+\.(?:[cm]?[jt]sx?|py|go|rb|php|java|sh)\b/.test(body)) score += 10
+  if (/[A-Za-z0-9_.-]+\.(?:[cm]?[jt]sx?|py|go|dart|rb|php|java|sh)\b/.test(body)) score += 10
 
   const comments = Number(issue.comments || 0)
   if (comments > 15) score -= 25
@@ -656,6 +699,8 @@ export function hasOpenCrossReferencedPr(timelineEvents = []) {
 export function detectRepoPolicySignals(texts = []) {
   let noAiPrs = false
   let noAiMatch = ""
+  let noExternalPrs = false
+  let noExternalPrsMatch = ""
   let requiresDcoSignoff = false
   for (const raw of texts) {
     const text = String(raw || "")
@@ -667,25 +712,42 @@ export function detectRepoPolicySignals(texts = []) {
         noAiMatch = m[0]
       }
     }
+    if (!noExternalPrs) {
+      const ext = text.match(NO_EXTERNAL_PR_POLICY_RE)
+      if (ext) {
+        noExternalPrs = true
+        noExternalPrsMatch = ext[0]
+      }
+    }
     if (!requiresDcoSignoff && DCO_SIGNOFF_RE.test(text)) {
       requiresDcoSignoff = true
     }
   }
-  return { noAiPrs, noAiMatch, requiresDcoSignoff }
+  return { noAiPrs, noAiMatch, noExternalPrs, noExternalPrsMatch, requiresDcoSignoff }
 }
 
 export function readRepoContributionGuide(repoDir) {
   if (!repoDir || !existsSync(repoDir)) return null
   let contributingExcerpt = ""
+  let agentGuideExcerpt = ""
   const policyTexts = []
-  for (const rel of ["CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md"]) {
+  for (const rel of ["CONTRIBUTING.md", "CONTRIBUTING.en.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md"]) {
     const abs = join(repoDir, rel)
     if (existsSync(abs)) {
       try {
         const raw = readFileSync(abs, "utf8")
         policyTexts.push(raw.slice(0, 16_000))
-        contributingExcerpt = sanitizeIssueBody(raw, 650)
-        break
+        if (!contributingExcerpt) contributingExcerpt = sanitizeIssueBody(raw, 650)
+      } catch {}
+    }
+  }
+  for (const rel of ["AGENTS.md", "CLAUDE.md"]) {
+    const abs = join(repoDir, rel)
+    if (existsSync(abs)) {
+      try {
+        const raw = readFileSync(abs, "utf8")
+        policyTexts.push(raw.slice(0, 12_000))
+        if (!agentGuideExcerpt) agentGuideExcerpt = sanitizeIssueBody(raw, 900)
       } catch {}
     }
   }
@@ -705,14 +767,36 @@ export function readRepoContributionGuide(repoDir) {
       } catch {}
     }
   }
-  for (const rel of ["README.md", "readme.md"]) {
+  for (const rel of ["README.md", "readme.md", "README.zh.md", "README.en.md"]) {
     const abs = join(repoDir, rel)
     if (existsSync(abs)) {
       try {
         policyTexts.push(readFileSync(abs, "utf8").slice(0, 10_000))
-        break
       } catch {}
     }
+  }
+  const ciChecks = []
+  const workflowsDir = join(repoDir, ".github", "workflows")
+  if (existsSync(workflowsDir)) {
+    try {
+      const files = readdirSync(workflowsDir)
+        .filter((f) => /\.ya?ml$/i.test(f))
+        .slice(0, 8)
+      for (const file of files) {
+        const content = readFileSync(join(workflowsDir, file), "utf8").slice(0, 12_000)
+        if (/pr-gate/i.test(file) && /external|author_association|close/i.test(content)) {
+          policyTexts.push("external pull requests are automatically closed by pr-gate")
+        }
+        const runMatches = content.matchAll(/^\s*(?:-\s*)?run:\s*(.+)$/gm)
+        for (const m of runMatches) {
+          const cmd = String(m[1] || "").trim().replace(/^['"]|['"]$/g, "")
+          if (!cmd || cmd.startsWith("|") || cmd.startsWith(">")) continue
+          if (/\b(?:npm\s+(?:--prefix\s+\S+\s+)?(?:test|run\s+(?:test|lint|typecheck|check))|pnpm\s+(?:--filter\s+\S+\s+)?(?:test|lint|check)|go\s+(?:-C\s+\S+\s+)?test|pytest|flutter\s+test|dart\s+(?:test|analyze))\b/i.test(cmd)) {
+            if (!ciChecks.includes(cmd) && ciChecks.length < 8) ciChecks.push(cmd)
+          }
+        }
+      }
+    } catch {}
   }
   const policy = detectRepoPolicySignals(policyTexts)
   const extraChecks = []
@@ -728,15 +812,19 @@ export function readRepoContributionGuide(repoDir) {
       }
     } catch {}
   }
-  if (!contributingExcerpt && !prTemplateChecklist.length && !extraChecks.length && !policy.noAiPrs && !policy.requiresDcoSignoff) {
+  if (!contributingExcerpt && !agentGuideExcerpt && !prTemplateChecklist.length && !extraChecks.length && !ciChecks.length && !policy.noAiPrs && !policy.noExternalPrs && !policy.requiresDcoSignoff) {
     return null
   }
   return {
     contributingExcerpt,
+    agentGuideExcerpt,
     prTemplateChecklist,
     extraChecks,
+    ciChecks,
     noAiPrs: policy.noAiPrs,
     noAiMatch: policy.noAiMatch,
+    noExternalPrs: policy.noExternalPrs,
+    noExternalPrsMatch: policy.noExternalPrsMatch,
     requiresDcoSignoff: policy.requiresDcoSignoff,
   }
 }
@@ -945,7 +1033,7 @@ export function buildIssueTaskPrompts({ repo, issue, verifyCmd, repoContext = nu
 
   const followUpPrompt = [
     `失败回归测试已确认复现 Issue #${issue.number}（「${issue.title}」），现在进入第 2 阶段（修复与 PR 前自审）：`,
-    `1) 按仓库原有代码风格实施最小化、清晰的根因修复（严格保留第 1 阶段的回归测试不被弱化，不做无关重构、不改无关格式、不引入新依赖）；`,
+    `1) 按仓库原有代码风格实施最小化、清晰的根因修复（严禁修改第 1 阶段测试文件的任何内容、格式或行尾，不做无关重构、不改无关格式、不引入新依赖）；`,
     `2) ${verifyLine} ${extraCheckHint} 若验证失败，分析报错并自主纠偏直至稳定通过；`,
     `3) 检查 \`git diff\` 与 \`git status\`，确认改动完全聚焦于该 Issue、无调试残留（如 debugger / .only() / DEBUG 日志）、无敏感信息、无无关 lockfile 或构建产物；`,
     `4) 用简洁结构化格式汇总：Root Cause（根因）、Fix（改动点与文件）、Verification（验证命令与结果），供 Draft PR 正文使用。不要自行执行 git commit / git push / gh pr create。`,
@@ -1194,6 +1282,19 @@ export function writeLocalPrDraft({
   return filePath
 }
 
+export function writeLocalPatchFile({
+  draftDir,
+  issue,
+  patchText,
+}) {
+  if (!draftDir || !issue || !patchText) return null
+  mkdirSync(draftDir, { recursive: true })
+  const safeName = `${String(issue.fullName || "repo").replace(/[^a-z0-9._-]+/gi, "--")}-issue-${issue.number}.patch`
+  const filePath = join(draftDir, safeName)
+  writeFileSync(filePath, String(patchText), "utf8")
+  return filePath
+}
+
 export async function submitIssuePr({
   task,
   record,
@@ -1210,6 +1311,7 @@ export async function submitIssuePr({
   gitBin = "git",
   gitExec = defaultGitExec,
   licenseChecker = null,
+  allowCopyleft = false,
   env = process.env,
 } = {}) {
   const issue = task?.issue
@@ -1219,19 +1321,26 @@ export async function submitIssuePr({
   const fullName = issue.fullName || `${issue.owner}/${issue.repo}`
   const key = issueKey(fullName, issue.number)
 
-  // 1. Verify license gate & repo No-AI PR policy before ever creating a PR
+  // 1. Verify license gate & repo PR policy before ever creating an external PR
   if (typeof licenseChecker === "function") {
-    const lic = licenseChecker(task.cwd)
-    if (lic?.restricted) {
-      return { status: "blocked", reason: `restricted_license: ${lic.reason || lic.license || "copyleft"}` }
+    const lic = licenseChecker(task.cwd, { allowCopyleft: Boolean(allowCopyleft) })
+    const licReason = typeof lic === "string" ? lic : (lic?.restricted ? (lic.reason || lic.license || "copyleft") : "")
+    if (licReason) {
+      return { status: "blocked", reason: `restricted_license: ${licReason}` }
     }
   }
   const guide = task.contributionGuide || readRepoContributionGuide(task.cwd)
+  let policyDowngradeReason = ""
   if (guide?.noAiPrs) {
-    if (issueLedgerFile) {
-      updateIssueLedger(issueLedgerFile, key, { status: "policy_skipped", fullName, issueNumber: issue.number, reason: guide.noAiMatch })
+    policyDowngradeReason = `policy_no_ai_prs: ${guide.noAiMatch || "explicit no-AI PR policy"}`
+    if (submit && !draftDir) {
+      if (issueLedgerFile) {
+        updateIssueLedger(issueLedgerFile, key, { status: "policy_skipped", fullName, issueNumber: issue.number, reason: guide.noAiMatch })
+      }
+      return { status: "blocked", reason: policyDowngradeReason }
     }
-    return { status: "blocked", reason: `policy_no_ai_prs: ${guide.noAiMatch || "explicit no-AI PR policy"}` }
+  } else if (guide?.noExternalPrs) {
+    policyDowngradeReason = `policy_no_external_prs: ${guide.noExternalPrsMatch || "repository does not accept external pull requests"}`
   }
 
   // 2. Verify task passed tests, quality gate, and local commit
@@ -1241,7 +1350,7 @@ export async function submitIssuePr({
   if (record.verifyExitCode !== 0 && task.verifyCmd) {
     return { status: "blocked", reason: `verify_failed: exit=${record.verifyExitCode}` }
   }
-  if (record.qualityGatePassed === false) {
+  if (record.qualityGatePassed === false && (record.requiresSessionQuality !== false || record.quality || record.remoteQuality)) {
     return { status: "blocked", reason: "quality_gate_not_passed" }
   }
 
@@ -1311,12 +1420,47 @@ export async function submitIssuePr({
         commitAfter: record.commitAfter || "",
       })
     : null
+  let patchFile = null
+  if (draftDir && (!submit || policyDowngradeReason)) {
+    let patchText = diffText
+    try {
+      const formatted = String(gitExec(task.cwd, ["format-patch", "-1", record.commitAfter, "--stdout"], { gitBin, env }) || "")
+      if (formatted.trim()) patchText = formatted
+    } catch {}
+    patchFile = writeLocalPatchFile({ draftDir, issue, patchText })
+  }
 
   // Create local feature branch cleanly at commitAfter (never mutate upstream main)
   try {
     gitExec(task.cwd, ["checkout", "-B", branch, record.commitAfter], { gitBin, env })
   } catch (error) {
-    return { status: "failed", branch, draftFile, reason: `git_branch_failed: ${String(error?.message || error)}` }
+    return { status: "failed", branch, draftFile, patchFile, reason: `git_branch_failed: ${String(error?.message || error)}` }
+  }
+
+  if (policyDowngradeReason) {
+    if (issueLedgerFile) {
+      updateIssueLedger(issueLedgerFile, key, {
+        status: "local_patch_bundle",
+        fullName,
+        issueNumber: issue.number,
+        branch,
+        cwd: task.cwd,
+        verifyCmd: task.verifyCmd || "",
+        commitAfter: record.commitAfter,
+        draftFile,
+        patchFile,
+        reason: policyDowngradeReason,
+      })
+    }
+    return {
+      status: "local_patch_bundle",
+      branch,
+      title: prTitle,
+      draftFile,
+      patchFile,
+      reason: policyDowngradeReason,
+      diffCheck,
+    }
   }
 
   if (!submit) {
@@ -1326,8 +1470,11 @@ export async function submitIssuePr({
         fullName,
         issueNumber: issue.number,
         branch,
+        cwd: task.cwd,
+        verifyCmd: task.verifyCmd || "",
         commitAfter: record.commitAfter,
         draftFile,
+        patchFile,
       })
     }
     return {
@@ -1335,6 +1482,7 @@ export async function submitIssuePr({
       branch,
       title: prTitle,
       draftFile,
+      patchFile,
       diffCheck,
     }
   }

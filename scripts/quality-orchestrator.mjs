@@ -43,6 +43,7 @@ import {
   buildPrFeedbackTasks,
   DEFAULT_MAX_PRS_PER_RUN,
   inspectTrackedPrs,
+  issueKey,
   loadIssueLedger,
   parseRepoFullName,
   promoteReadyPrs,
@@ -65,6 +66,8 @@ import {
   buildPresetTasks,
   canRemoveManagedRepo,
   cloneGithubRepos,
+  detectRepoLicenseRisk,
+  discoverCuratedOrPinnedRepos,
   discoverOrReuseGithubRepos,
   generatedManifest,
   isRecoverableLowQualityRecord,
@@ -77,8 +80,29 @@ import {
   normalizeRepoIdentity,
   parseManifest,
   renderMarkdownReport,
+  repoClaimKeyFor,
   sharedQualityCooldownRetryAt,
 } from "./task-runner.mjs"
+import {
+  CURATED_OPEN_SOURCE_REPOS,
+  classifyRepoDenyReason,
+  clearRepoDenylist,
+  getDeniedRepoEntry,
+  loadRepoDenylist,
+  loadReposFromFile,
+  parseRepoListInput,
+  recordDeniedRepo,
+  removeDeniedRepo,
+  resolveDefaultRepoDenylistPath,
+  summarizeRepoDenylist,
+} from "../src/repo-policy.mjs"
+import {
+  DEFAULT_TRACKER_CONCURRENCY,
+  DEFAULT_TRACKER_INTERVAL_MS,
+  DEFAULT_TRACKER_MAX_ACTIVE_PRS,
+  DEFAULT_TRACKER_MAX_PAGES,
+  runIssueTrackerDaemon,
+} from "../src/issue-tracker.mjs"
 import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
 import { run as runQualityRepairCli } from "./quality-repair.mjs"
 
@@ -285,6 +309,14 @@ function sanitizeLogMessage(error) {
 
 export function resolveDefaultCampaignDir(options = {}, home = homedir()) {
   const root = join(home, "pirten-quality-campaigns")
+  if (options.command === "track" && options.trackRepo) {
+    const parsed = parseRepoFullName(options.trackRepo)
+    const slug = (parsed ? parsed.fullName : String(options.trackRepo))
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+    return join(root, `track-${slug || "repo"}`)
+  }
   if (options.allAccounts) return join(root, "all-accounts")
   const accounts = Array.isArray(options.accounts) ? options.accounts.filter(Boolean) : []
   if (accounts.length === 1) {
@@ -302,10 +334,14 @@ export function resolveDefaultRepoCatalogPath(home = homedir()) {
   return join(home, "pirten-quality-campaigns", "repo-catalog.json")
 }
 
+export function isDynamicRepoSource(source) {
+  return source?.type === "curated-pool" || source?.type === "github-search"
+}
+
 export function parseOrchestratorCli(argv = []) {
   const commands = new Set([
     "run", "daemon", "supervise", "plan", "status", "watch", "stop", "cleanup", "resume",
-    "pr-status", "pr-promote", "pr-feedback", "pr-report",
+    "pr-status", "pr-promote", "pr-feedback", "pr-report", "denylist", "track",
   ])
   const options = {
     command: "run",
@@ -320,6 +356,29 @@ export function parseOrchestratorCli(argv = []) {
     gatewayKeyFile: "",
     gatewayKeysDir: "",
     pluginOptionsFile: "",
+    curatedRepos: false,
+    repos: [],
+    reposFile: "",
+    includeCurated: null,
+    reuseRepos: false,
+    repoDenylist: "",
+    denylistAction: "list",
+    denylistTarget: "",
+    denylistCategory: "manual",
+    trackRepo: "",
+    trackOnce: false,
+    trackPlan: false,
+    trackIssues: [],
+    trackSubsystems: [],
+    trackExcludeLabels: [],
+    trackMaxActivePrs: null,
+    trackAutoPromote: false,
+    trackAllowCopyleft: false,
+    trackIncludeEnhancements: false,
+    trackAllowHardwareIssues: false,
+    trackMaxPages: null,
+    verifySession: null,
+    intervalExplicit: false,
     githubSearch: false,
     preset: "",
     concurrency: null,
@@ -376,6 +435,23 @@ export function parseOrchestratorCli(argv = []) {
     if (!commands.has(argv[0])) throw new Error(`Unknown command: ${argv[0]}`)
     options.command = argv[0]
     start = 1
+    if (options.command === "denylist") {
+      if (argv[start] && !argv[start].startsWith("-")) {
+        const sub = String(argv[start]).trim().toLowerCase()
+        if (!["list", "add", "remove", "rm", "clear"].includes(sub)) {
+          throw new Error(`Unknown denylist action: ${argv[start]} (expected list | add | remove | clear)`)
+        }
+        options.denylistAction = sub === "rm" ? "remove" : sub
+        start++
+        if ((options.denylistAction === "add" || options.denylistAction === "remove") && argv[start] && !argv[start].startsWith("-")) {
+          options.denylistTarget = argv[start].trim()
+          start++
+        }
+      }
+    } else if (options.command === "track" && argv[start] && !argv[start].startsWith("-")) {
+      options.trackRepo = argv[start].trim()
+      start++
+    }
   }
   for (let index = start; index < argv.length; index++) {
     const arg = argv[index]
@@ -396,6 +472,35 @@ export function parseOrchestratorCli(argv = []) {
     else if (arg === "--gateway-key-file") options.gatewayKeyFile = next()
     else if (arg === "--gateway-keys-dir") options.gatewayKeysDir = next()
     else if (arg === "--plugin-options-file") options.pluginOptionsFile = next()
+    else if (arg === "--curated-repos") options.curatedRepos = true
+    else if (arg === "--repos") {
+      options.repos.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--repos-file") options.reposFile = next()
+    else if (arg === "--include-curated") options.includeCurated = true
+    else if (arg === "--no-include-curated") options.includeCurated = false
+    else if (arg === "--reuse-repos") options.reuseRepos = true
+    else if (arg === "--repo-denylist") options.repoDenylist = next()
+    else if (arg === "--category") options.denylistCategory = next().trim()
+    else if (arg === "--repo") options.trackRepo = next().trim()
+    else if (arg === "--once") options.trackOnce = true
+    else if (arg === "--plan") options.trackPlan = true
+    else if (arg === "--issues") {
+      options.trackIssues.push(...next().split(",").map((s) => Number(s.trim())).filter((n) => Number.isSafeInteger(n) && n > 0))
+    } else if (arg === "--subsystem" || arg === "--subsystems") {
+      options.trackSubsystems.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--exclude-labels") {
+      options.trackExcludeLabels.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--max-active-prs") {
+      options.trackMaxActivePrs = integerOption(next(), "--max-active-prs", DEFAULT_TRACKER_MAX_ACTIVE_PRS, { min: 1 })
+    } else if (arg === "--auto-promote") options.trackAutoPromote = true
+    else if (arg === "--allow-copyleft") options.trackAllowCopyleft = true
+    else if (arg === "--include-enhancements") options.trackIncludeEnhancements = true
+    else if (arg === "--allow-hardware-issues") options.trackAllowHardwareIssues = true
+    else if (arg === "--verify-session") options.verifySession = true
+    else if (arg === "--no-verify-session") options.verifySession = false
+    else if (arg === "--max-pages") {
+      options.trackMaxPages = integerOption(next(), "--max-pages", DEFAULT_TRACKER_MAX_PAGES, { min: 1, max: 10 })
+    }
     else if (arg === "--github-search") options.githubSearch = true
     else if (arg === "--preset") options.preset = next().trim()
     else if (arg === "--concurrency") {
@@ -460,7 +565,10 @@ export function parseOrchestratorCli(argv = []) {
     else if (arg === "--browser-creds") options.browserCreds = true
     else if (arg === "--no-browser-creds") options.browserCreds = false
     else if (arg === "--poll-ms") options.pollMs = integerOption(next(), "--poll-ms", DEFAULT_POLL_MS, { min: 1 })
-    else if (arg === "--interval-ms") options.intervalMs = integerOption(next(), "--interval-ms", DEFAULT_WATCH_INTERVAL_MS, { min: 50 })
+    else if (arg === "--interval-ms") {
+      options.intervalMs = integerOption(next(), "--interval-ms", DEFAULT_WATCH_INTERVAL_MS, { min: 50 })
+      options.intervalExplicit = true
+    }
     else if (arg === "--stall-warn-ms") options.stallWarnMs = integerOption(next(), "--stall-warn-ms", DEFAULT_STALL_WARN_MS, { min: 1_000 })
     else if (arg === "--until-done") options.untilDone = true
     else if (arg === "--compact") options.compact = true
@@ -481,12 +589,17 @@ export function parseOrchestratorCli(argv = []) {
     if (inferred) options.campaign = inferred
   }
   const isPrCommand = ["pr-status", "pr-promote", "pr-feedback", "pr-report"].includes(options.command)
-  if (!options.campaign && !(isPrCommand && options.issueLedger)) {
+  const isDenylistCommand = options.command === "denylist"
+  const isTrackCommand = options.command === "track"
+  if (isTrackCommand && !options.trackRepo) {
+    throw new Error("track requires --repo <owner/repo|url> (or positional <owner/repo>)")
+  }
+  if (!options.campaign && !(isPrCommand && options.issueLedger) && !isDenylistCommand) {
     throw new Error("--campaign is required (or pass --account <key> / --all-accounts to auto-resolve)")
   }
-  const hasQuickStart = options.githubSearch || options.accounts.length > 0 || options.allAccounts
-  if (!["status", "watch", "stop", "cleanup", "resume", "pr-status", "pr-promote", "pr-feedback", "pr-report"].includes(options.command) && !options.config && !options.tasks && !hasQuickStart) {
-    throw new Error("run/daemon/supervise/plan requires --config, --tasks, --github-search, --account, or --all-accounts")
+  const hasQuickStart = options.githubSearch || options.curatedRepos || options.repos.length > 0 || Boolean(options.reposFile) || options.accounts.length > 0 || options.allAccounts
+  if (!["status", "watch", "stop", "cleanup", "resume", "pr-status", "pr-promote", "pr-feedback", "pr-report", "denylist", "track"].includes(options.command) && !options.config && !options.tasks && !hasQuickStart) {
+    throw new Error("run/daemon/supervise/plan requires --config, --tasks, --curated-repos, --repos, --github-search, --account, or --all-accounts")
   }
   return options
 }
@@ -502,6 +615,34 @@ function normalizeSource(raw, { baseDir, campaignDir, tier = "standard" }) {
     const manifest = String(source.manifest || "").trim()
     if (!manifest) throw new Error("manifest source requires source.manifest")
     return { type: "manifest", manifest: resolve(baseDir, manifest) }
+  }
+  if (source.type === "curated-pool") {
+    const reposFile = source.reposFile ? resolve(baseDir, String(source.reposFile)) : ""
+    const fileRepos = reposFile ? loadReposFromFile(reposFile) : []
+    const inlineRepos = parseRepoListInput(source.repos || [])
+    const deduped = []
+    const seen = new Set()
+    for (const entry of [...inlineRepos, ...fileRepos]) {
+      if (seen.has(entry.repoKey)) continue
+      seen.add(entry.repoKey)
+      deduped.push(entry.fullName)
+    }
+    const includeCurated = source.includeCurated === undefined || source.includeCurated === null
+      ? deduped.length === 0
+      : Boolean(source.includeCurated)
+    return {
+      type: "curated-pool",
+      limit: source.limit === undefined || source.limit === null || source.limit === ""
+        ? null
+        : integerOption(source.limit, "source.limit", 0, { min: 1 }),
+      repos: deduped,
+      ...(reposFile ? { reposFile } : {}),
+      includeCurated,
+      reuseRepos: Boolean(source.reuseRepos),
+      language: String(source.language || "").trim(),
+      exclude: Array.isArray(source.exclude) ? source.exclude.map(String).filter(Boolean) : [],
+      allowVerifyCmd: Boolean(source.allowVerifyCmd),
+    }
   }
   if (source.type === "github-search") {
     const isSTier = tier === "s-tier"
@@ -563,6 +704,12 @@ export function normalizeCampaignConfig(raw, {
   const repoCatalogFile = raw.repoCatalogFile
     ? resolve(configBase, String(raw.repoCatalogFile))
     : (envCatalog ? resolve(envCatalog) : join(campaign, "repo-catalog.json"))
+  const envDenylist = String(env?.PIRTEN_REPO_DENYLIST_FILE || "").trim()
+  const repoDenylistFile = raw.repoDenylistFile === false
+    ? ""
+    : (raw.repoDenylistFile
+        ? resolve(configBase, String(raw.repoDenylistFile))
+        : (envDenylist ? resolve(envDenylist) : resolveDefaultRepoDenylistPath()))
   const reposDir = raw.reposDir ? resolve(configBase, String(raw.reposDir)) : join(campaign, "repos")
   const cleanupRaw = isObject(raw.cleanup) ? raw.cleanup : {}
   const defaultIsolation = process.platform === "win32" ? "container" : "host"
@@ -595,6 +742,7 @@ export function normalizeCampaignConfig(raw, {
     pluginOptionsFile: raw.pluginOptionsFile ? resolve(configBase, String(raw.pluginOptionsFile)) : "",
     repoLedgerFile: defaultRepoLedger,
     repoCatalogFile,
+    repoDenylistFile,
     catalogTtlMs: integerOption(raw.catalogTtlMs, "catalogTtlMs", 7 * 24 * 60 * 60 * 1000, { min: 0 }),
     refreshCatalog: booleanOption(raw.refreshCatalog, false),
     reposDir,
@@ -1251,10 +1399,10 @@ function allUsedRepoKeys(state, config) {
     ...repoKeysFromLedger(config.repoLedgerFile),
   ])
   for (const round of state.rounds || []) {
-    for (const task of round.tasks || []) keys.add(task.repoKey || taskRepoKey(task))
+    for (const task of round.tasks || []) keys.add(repoClaimKeyFor(task.repoKey || taskRepoKey(task), task))
   }
   for (const round of activeRounds(state)) {
-    for (const task of round.tasks || []) keys.add(task.repoKey || taskRepoKey(task))
+    for (const task of round.tasks || []) keys.add(repoClaimKeyFor(task.repoKey || taskRepoKey(task), task))
   }
   return keys
 }
@@ -1659,10 +1807,17 @@ function allocateUniqueTaskId(task, state) {
 function consumeQueueTasks(state, config, readyAccounts, limit, now) {
   const readyIds = new Set(readyAccounts.map((account) => account.id))
   const usedRepos = allUsedRepoKeys(state, config)
+  const denylist = config.repoDenylistFile ? loadRepoDenylist(config.repoDenylistFile) : null
   const remaining = []
   const selected = []
   let dropped = 0
+  let droppedDenied = 0
   for (const original of state.queue) {
+    const key = taskRepoKey(original)
+    if (getDeniedRepoEntry(denylist, key)) {
+      droppedDenied++
+      continue
+    }
     if (selected.length >= limit) {
       remaining.push(original)
       continue
@@ -1671,8 +1826,8 @@ function consumeQueueTasks(state, config, readyAccounts, limit, now) {
       remaining.push(original)
       continue
     }
-    const key = taskRepoKey(original)
-    if (usedRepos.has(key)) {
+    const claimKey = repoClaimKeyFor(key, original)
+    if (usedRepos.has(claimKey)) {
       dropped++
       continue
     }
@@ -1682,15 +1837,16 @@ function consumeQueueTasks(state, config, readyAccounts, limit, now) {
       remaining.push(original)
       continue
     }
-    usedRepos.add(key)
+    usedRepos.add(claimKey)
     state.usedTaskIds = [...(state.usedTaskIds || []), task.id]
-    selected.push({ task, repoKey: key })
+    selected.push({ task, repoKey: key, claimKey })
   }
   state.queue = remaining
   if (selected.length) {
-    state.usedRepoKeys = [...new Set([...(state.usedRepoKeys || []), ...selected.map((item) => item.repoKey)])]
+    state.usedRepoKeys = [...new Set([...(state.usedRepoKeys || []), ...selected.map((item) => item.claimKey || item.repoKey)])]
   }
   if (dropped) addEvent(state, "queue_skip_used_repo", now, { count: dropped })
+  if (droppedDenied) addEvent(state, "queue_skip_denied_repo", now, { count: droppedDenied })
   return selected
 }
 
@@ -1725,6 +1881,8 @@ function sanitizedTask(task) {
     ...(task.requireDiff ? { requireDiff: true, requireDiffFiles: task.requireDiffFiles || 2 } : {}),
     ...(task.tier && task.tier !== "standard" ? { tier: task.tier } : {}),
     ...(task.focusAngle ? { focusAngle: task.focusAngle } : {}),
+    ...(task.archetype ? { archetype: task.archetype } : {}),
+    ...(task.repoClaimKey ? { repoClaimKey: task.repoClaimKey } : {}),
     ...(Number.isSafeInteger(task.maxSelfCorrections) && task.maxSelfCorrections > 0 ? { maxSelfCorrections: task.maxSelfCorrections } : {}),
     model: task.model,
     effort: task.effort,
@@ -2111,8 +2269,11 @@ function failureClassification(record, config = {}, nowMs = Date.now()) {
   if (isAccountSuspensionMessage(error)) {
     return { kind: "account_suspension", retryAt: parseSuspensionRetryAt(error, nowMs) }
   }
-  if (/safety policy|安全策略|请求存在安全风险|该会话已被安全策略屏蔽|模型安全审核|请改一下提示词再发/i.test(error)) {
-    return { kind: "task_failure" }
+  const denyMatch = classifyRepoDenyReason(error, {
+    reasonCode: record?.remoteQuality?.record?.reasonCode || "",
+  })
+  if (denyMatch) {
+    return { kind: "repo_denied", denyCategory: denyMatch.category, denyReason: denyMatch.reason }
   }
   if (config.isolation === "container" &&
       /isolation=container|sandbox runtime|container engine|隔离镜像|setup-sandbox/i.test(error)) {
@@ -2463,7 +2624,7 @@ function earliestWakeAt(state, config, nowMs, running = false) {
 }
 
 async function refillQueueFromSource({ state, config, env, deps, limit, now }) {
-  if (config.source.type !== "github-search" || state.source.exhausted || limit <= 0) return 0
+  if (!isDynamicRepoSource(config.source) || state.source.exhausted || limit <= 0) return 0
   let effectiveLimit = limit
   if (config.source.limit !== null && config.source.limit !== undefined) {
     const remaining = Number(config.source.limit) - (Number(state.source.generatedCount) || 0)
@@ -2515,30 +2676,24 @@ export async function defaultGenerateTasks({ limit, config, state, env, deps }) 
   mkdirSync(outDir, { recursive: true })
   const outPath = join(outDir, `manifest-${Date.now()}-${randomUUID().slice(0, 8)}.json`)
   const source = config.source
+  const isCuratedPool = source.type === "curated-pool"
   // Fast in-process path: avoid spawning a cold Node subprocess and re-parsing manifest JSON
   // when no custom spawnGenerator hook is injected.
   if (!deps?.spawnGenerator) {
-    const presetName = String(source.keywordPreset || "general").trim()
-    const presetKeywords = GITHUB_KEYWORD_PRESETS[presetName]
-    if (!presetKeywords) {
-      throw new Error(`Unknown GitHub keyword preset "${presetName}"`)
-    }
-    const keywords = Array.isArray(source.keywords) && source.keywords.length ? source.keywords : presetKeywords
     const usedRepos = { ...loadRepoLedger(config.repoLedgerFile).repos }
     for (const repoKey of allUsedRepoKeys(state, config)) {
       if (!usedRepos[repoKey]) usedRepos[repoKey] = { repoKey, status: "campaign-used" }
     }
-    const discoverCandidates = deps?.discoverOrReuseGithubRepos || discoverOrReuseGithubRepos
-    const refreshCatalog = Boolean(config.refreshCatalog && !state._catalogRefreshed)
-    if (refreshCatalog) state._catalogRefreshed = true
     const preset = String(config.preset || "audit")
     const allowRepoVerify = Boolean(source.allowVerifyCmd || preset === "engineering" || preset === "issue")
     let cloned
     try {
       if (preset === "issue" && Array.isArray(config.issueRepos) && config.issueRepos.length) {
+        const denylist = config.repoDenylistFile ? loadRepoDenylist(config.repoDenylistFile) : null
         const explicitCandidates = config.issueRepos
           .map((raw) => parseRepoFullName(raw))
           .filter(Boolean)
+          .filter((parsed) => !getDeniedRepoEntry(denylist, `github:${parsed.fullName.toLowerCase()}`))
           .map((parsed) => ({
             fullName: parsed.fullName,
             cloneUrl: `https://github.com/${parsed.fullName}.git`,
@@ -2551,11 +2706,38 @@ export async function defaultGenerateTasks({ limit, config, state, env, deps }) 
           requireVerify: true,
           cloneConcurrency: config.cloneConcurrency,
         })
+      } else if (isCuratedPool) {
+        const discoverPool = deps?.discoverCuratedOrPinnedRepos || discoverCuratedOrPinnedRepos
+        cloned = await discoverPool({
+          repos: source.repos || [],
+          includeCurated: source.includeCurated,
+          denylistFile: config.repoDenylistFile || "",
+          catalogFile: config.repoCatalogFile,
+          usedRepos,
+          reuseRepos: Boolean(source.reuseRepos),
+          limit: preset === "issue" ? Math.max(limit * 2, limit + 4) : limit,
+          language: source.language || "",
+          exclude: source.exclude || [],
+          workDir: config.reposDir,
+          requireVerify: preset === "engineering" || preset === "issue",
+          minSourceFiles: config.tier === "s-tier" ? DEFAULT_S_TIER_MIN_SOURCE_FILES : 0,
+          cloneConcurrency: config.cloneConcurrency,
+        })
       } else {
+        const presetName = String(source.keywordPreset || "general").trim()
+        const presetKeywords = GITHUB_KEYWORD_PRESETS[presetName]
+        if (!presetKeywords) {
+          throw new Error(`Unknown GitHub keyword preset "${presetName}"`)
+        }
+        const keywords = Array.isArray(source.keywords) && source.keywords.length ? source.keywords : presetKeywords
+        const discoverCandidates = deps?.discoverOrReuseGithubRepos || discoverOrReuseGithubRepos
+        const refreshCatalog = Boolean(config.refreshCatalog && !state._catalogRefreshed)
+        if (refreshCatalog) state._catalogRefreshed = true
         cloned = await discoverCandidates({
           catalogFile: config.repoCatalogFile,
           catalogTtlMs: config.catalogTtlMs ?? 7 * 24 * 60 * 60 * 1000,
           refreshCatalog,
+          denylistFile: config.repoDenylistFile || "",
           usedRepos,
           limit: preset === "issue" ? Math.max(limit * 2, limit + 4) : limit,
           keywords,
@@ -2575,7 +2757,7 @@ export async function defaultGenerateTasks({ limit, config, state, env, deps }) 
       }
     } catch (error) {
       const detail = sanitizeLogMessage(error)
-      if (/all eligible github repositories|no eligible repositories|returned no eligible/i.test(detail)) {
+      if (/all eligible (?:github|curated\/pinned) repositories|no eligible repositories|returned no eligible/i.test(detail)) {
         return { tasks: [], exhausted: true, error: detail }
       }
       throw error
@@ -2643,34 +2825,45 @@ export async function defaultGenerateTasks({ limit, config, state, env, deps }) 
   }
   const args = [
     TASK_RUNNER_PATH,
-    "--github-search",
+    ...(isCuratedPool
+      ? (source.repos?.length
+          ? ["--repos", source.repos.join(","), ...(source.includeCurated ? ["--include-curated"] : [])]
+          : ["--curated-repos"])
+      : ["--github-search"]),
     "--out", outPath,
     "--limit", String(limit),
     "--preset", String(config.preset || "audit"),
     "--model", config.model,
     "--effort", config.effort,
     "--timeout-ms", String(config.timeoutMs),
-    "--github-keyword-preset", source.keywordPreset,
-    "--github-per-keyword", String(source.perKeyword),
-    "--github-min-stars", String(source.minStars),
-    "--github-updated-days", String(source.updatedDays),
-    "--github-max-size-kb", String(source.maxSizeKb),
     "--github-workdir", config.reposDir,
     "--repo-ledger", config.repoLedgerFile,
     "--repo-catalog", config.repoCatalogFile,
-    "--catalog-ttl-ms", String(config.catalogTtlMs ?? 7 * 24 * 60 * 60 * 1000),
+    ...(config.repoDenylistFile ? ["--repo-denylist", config.repoDenylistFile] : []),
   ]
-  if (config.refreshCatalog && !state._catalogRefreshed) {
-    args.push("--refresh-catalog")
-    state._catalogRefreshed = true
+  if (isCuratedPool) {
+    if (source.reuseRepos) args.push("--reuse-repos")
+  } else {
+    args.push(
+      "--github-keyword-preset", source.keywordPreset,
+      "--github-per-keyword", String(source.perKeyword),
+      "--github-min-stars", String(source.minStars),
+      "--github-updated-days", String(source.updatedDays),
+      "--github-max-size-kb", String(source.maxSizeKb),
+      "--catalog-ttl-ms", String(config.catalogTtlMs ?? 7 * 24 * 60 * 60 * 1000),
+    )
+    if (config.refreshCatalog && !state._catalogRefreshed) {
+      args.push("--refresh-catalog")
+      state._catalogRefreshed = true
+    }
+    if (source.minSizeKb > 0) args.push("--github-min-size-kb", String(source.minSizeKb))
+    if (source.keywords?.length) args.push("--github-keywords", source.keywords.join(","))
   }
-  if (source.minSizeKb > 0) args.push("--github-min-size-kb", String(source.minSizeKb))
   if (config.cloneConcurrency) args.push("--clone-concurrency", String(config.cloneConcurrency))
   if (config.tier && config.tier !== "standard") args.push("--tier", config.tier)
   if (Number.isSafeInteger(config.maxSelfCorrections)) {
     args.push("--max-self-corrections", String(config.maxSelfCorrections))
   }
-  if (source.keywords.length) args.push("--github-keywords", source.keywords.join(","))
   if (source.language) args.push("--github-language", source.language)
   if (source.exclude.length) args.push("--exclude", source.exclude.join(","))
   if (source.allowVerifyCmd) args.push("--allow-github-verify-cmd")
@@ -2691,8 +2884,8 @@ export async function defaultGenerateTasks({ limit, config, state, env, deps }) 
     cwd: config.baseDir || config.campaignDir,
   })
   if (child.exitCode !== 0) {
-    const detail = String(child.stderr || child.stdout || "github manifest generation failed").trim()
-    if (/all eligible github repositories|no eligible repositories|returned no eligible/i.test(detail)) {
+    const detail = String(child.stderr || child.stdout || "manifest generation failed").trim()
+    if (/all eligible (?:github|curated\/pinned) repositories|no eligible repositories|returned no eligible/i.test(detail)) {
       return { tasks: [], exhausted: true, error: detail }
     }
     throw new Error(detail)
@@ -2713,13 +2906,13 @@ async function prepareRound({ state, config, env, deps, now, shouldStop }) {
   // enabled and an empty queue, prepare 1x concurrency for the first wave so agents launch twice as fast
   // while the streaming scheduler opens the next wave in parallel.
   const coldStartSingleWave = config.tasksPerRound === 0
-    && config.source.type === "github-search"
+    && isDynamicRepoSource(config.source)
     && config.prefetchNextRound !== false
     && state.queue.length === 0
   const desired = config.tasksPerRound > 0
     ? config.tasksPerRound
     : Math.max(1, coldStartSingleWave ? totalConcurrency : 2 * totalConcurrency)
-  if (config.source.type === "github-search" && state.queue.length < desired) {
+  if (isDynamicRepoSource(config.source) && state.queue.length < desired) {
     await refillQueueFromSource({
       state,
       config,
@@ -2733,7 +2926,7 @@ async function prepareRound({ state, config, env, deps, now, shouldStop }) {
   const selected = consumeQueueTasks(state, config, ready, desired, now)
   if (!selected.length) {
     if (state.queue.length) return { kind: "waiting" }
-    if (config.source.type === "github-search" && !state.source.exhausted) {
+    if (isDynamicRepoSource(config.source) && !state.source.exhausted) {
       return { kind: "waiting" }
     }
     return { kind: state.rounds.length ? "done" : "no_tasks" }
@@ -2839,6 +3032,7 @@ function buildAccountInvocation({
     "--report", reportPath,
     "--repo-ledger", config.repoLedgerFile,
     ...(config.repoCatalogFile ? ["--repo-catalog", config.repoCatalogFile] : []),
+    ...(config.repoDenylistFile ? ["--repo-denylist", config.repoDenylistFile] : []),
     "--isolation", config.isolation,
     "--codex-home", isolatedCodexHome,
     "--concurrency", "1",
@@ -3134,7 +3328,7 @@ function updateFailureState(round, slot, record, now) {
 async function takeReplacementTask({ state, config, env, deps, ready, now, shouldStop }) {
   const selected = consumeQueueTasks(state, config, ready, 1, now)
   if (selected.length) return selected[0]
-  if (config.source.type === "github-search" && !state.source.exhausted) {
+  if (isDynamicRepoSource(config.source) && !state.source.exhausted) {
     await refillQueueFromSource({ state, config, env, deps, limit: 1, now })
     if (shouldStop()) return { stopped: true }
     if (state.gates.source) return { error: state.gates.source.message }
@@ -3142,6 +3336,41 @@ async function takeReplacementTask({ state, config, env, deps, ready, now, shoul
     if (retried.length) return retried[0]
   }
   return null
+}
+
+function recordDeniedRepositoryFromFailure({ state, round, slot, record, config, now }) {
+  const denyMatch = classifyRepoDenyReason(record?.error || "", {
+    reasonCode: record?.remoteQuality?.record?.reasonCode || "",
+  })
+  if (!denyMatch) return null
+  const failedTask = (round.tasks || []).find((task) => task.id === slot.currentTaskId)
+  const repoKey = failedTask?.repoKey || (failedTask ? taskRepoKey(failedTask) : "")
+  if (!repoKey) return null
+  if (config.repoDenylistFile) {
+    try {
+      recordDeniedRepo(config.repoDenylistFile, {
+        repoKey,
+        repoUrl: failedTask?.repoUrl || "",
+        category: denyMatch.category,
+        reason: denyMatch.reason,
+        source: "runtime",
+        taskId: slot.currentTaskId,
+        accountId: slot.accountId,
+        now,
+      })
+    } catch {}
+  }
+  const before = state.queue.length
+  state.queue = state.queue.filter((task) => taskRepoKey(task) !== repoKey)
+  const purged = before - state.queue.length
+  addEvent(state, "repo_denied", now, {
+    repoKey,
+    category: denyMatch.category,
+    taskId: slot.currentTaskId,
+    accountId: slot.accountId,
+    purgedQueuedTasks: purged,
+  })
+  return { repoKey, ...denyMatch, purgedQueuedTasks: purged }
 }
 
 function slotTerminalFailed(slot, reason) {
@@ -4229,7 +4458,7 @@ async function runCampaignUnlocked({
     }
     return total < config.maxConcurrency && ready.some((account) => hasCapacity(account) &&
       (state.queue.some((task) => !task.accountId || task.accountId === account.id) ||
-       (config.source.type === "github-search" && !state.source.exhausted)))
+       (isDynamicRepoSource(config.source) && !state.source.exhausted)))
   }
   try {
     for (;;) {
@@ -4273,6 +4502,14 @@ async function runCampaignUnlocked({
           for (const need of replacementNeeds) {
             if (watcher.check()) break
             const { round, slot, record } = need
+            recordDeniedRepositoryFromFailure({
+              state,
+              round,
+              slot,
+              record,
+              config: configForRound(context.config, round),
+              now,
+            })
             updateFailureState(round, slot, record, now)
             const result = await applyReplacement({ ...context, ...need, ready: readyAccounts(state) })
             assertLockHeld(lock)
@@ -4711,11 +4948,12 @@ export function buildQuickStartConfig(options, {
     baseDir = dirname(configPath)
   }
   const hasQuickAccount = (Array.isArray(options.accounts) && options.accounts.length > 0) || Boolean(options.allAccounts)
-  const zeroConfigQuickStart = hasQuickAccount && !options.config
+  const hasCuratedCli = Boolean(options.curatedRepos) || (Array.isArray(options.repos) && options.repos.length > 0) || Boolean(options.reposFile)
+  const zeroConfigQuickStart = (hasQuickAccount || hasCuratedCli) && !options.config
   if (options.pluginOptionsFile) raw = { ...raw, pluginOptionsFile: resolve(options.pluginOptionsFile) }
   if (options.tasks) {
     raw = { ...raw, source: { type: "manifest", manifest: resolve(options.tasks) } }
-  } else if (options.githubSearch || (hasQuickAccount && !raw.source && !raw.tasks)) {
+  } else if (options.githubSearch) {
     const existingSource = isObject(raw.source) && raw.source.type === "github-search" ? raw.source : {}
     const allowVerify = options.allowGithubVerifyCmd || (zeroConfigQuickStart && existingSource.allowVerifyCmd === undefined)
     raw = {
@@ -4725,6 +4963,34 @@ export function buildQuickStartConfig(options, {
         type: "github-search",
         ...(options.keywordPreset ? { keywordPreset: options.keywordPreset } : {}),
         ...(options.keywords?.length ? { keywords: options.keywords } : {}),
+        ...(options.language ? { language: options.language } : {}),
+        ...(options.sourceLimit !== null && options.sourceLimit !== undefined ? { limit: options.sourceLimit } : {}),
+        ...(allowVerify ? { allowVerifyCmd: true } : {}),
+      },
+    }
+  } else if (hasCuratedCli || (hasQuickAccount && !raw.source && !raw.tasks)) {
+    const existingSource = isObject(raw.source) && raw.source.type === "curated-pool" ? raw.source : {}
+    const allowVerify = options.allowGithubVerifyCmd || (zeroConfigQuickStart && existingSource.allowVerifyCmd === undefined)
+    const cliRepos = Array.isArray(options.repos) && options.repos.length ? options.repos : null
+    const mergedRepos = cliRepos
+      ? [...(Array.isArray(existingSource.repos) ? existingSource.repos : []), ...cliRepos]
+      : (Array.isArray(existingSource.repos) ? existingSource.repos : [])
+    const includeCurated = options.includeCurated !== null && options.includeCurated !== undefined
+      ? Boolean(options.includeCurated)
+      : (options.curatedRepos
+          ? true
+          : (existingSource.includeCurated !== undefined
+              ? existingSource.includeCurated
+              : (mergedRepos.length === 0 && !options.reposFile && !existingSource.reposFile)))
+    raw = {
+      ...raw,
+      source: {
+        ...existingSource,
+        type: "curated-pool",
+        ...(mergedRepos.length ? { repos: mergedRepos } : {}),
+        ...(options.reposFile ? { reposFile: resolve(options.reposFile) } : {}),
+        includeCurated,
+        ...(options.reuseRepos ? { reuseRepos: true } : {}),
         ...(options.language ? { language: options.language } : {}),
         ...(options.sourceLimit !== null && options.sourceLimit !== undefined ? { limit: options.sourceLimit } : {}),
         ...(allowVerify ? { allowVerifyCmd: true } : {}),
@@ -4865,6 +5131,7 @@ export function buildQuickStartConfig(options, {
   else if (zeroConfigQuickStart && !raw.repoCatalogFile && !env?.PIRTEN_REPO_CATALOG_FILE) {
     raw = { ...raw, repoCatalogFile: resolveDefaultRepoCatalogPath() }
   }
+  if (options.repoDenylist) raw = { ...raw, repoDenylistFile: resolve(options.repoDenylist) }
   if (options.refreshCatalog) raw = { ...raw, refreshCatalog: true }
   if (options.catalogTtlMs !== null && options.catalogTtlMs !== undefined) {
     raw = { ...raw, catalogTtlMs: options.catalogTtlMs }
@@ -4872,7 +5139,7 @@ export function buildQuickStartConfig(options, {
   if (options.qualityModeExplicit) raw = { ...raw, qualityMode: options.qualityMode }
   if (options.tierExplicit) {
     raw = { ...raw, tier: options.tier }
-  } else if ((hasQuickAccount || options.githubSearch) && !options.config && !raw.tier) {
+  } else if ((hasQuickAccount || options.githubSearch || hasCuratedCli) && !options.config && !raw.tier) {
     raw = { ...raw, tier: "s-tier" }
   }
   if (options.prefetchNextRound !== null) raw = { ...raw, prefetchNextRound: options.prefetchNextRound }
@@ -4934,6 +5201,8 @@ export function planCampaign({ config, env = process.env, deps = {} } = {}) {
     candidate: catalogEntries.filter((e) => !e?.status || e.status === "candidate").length,
     rejected: catalogEntries.filter((e) => e?.status === "rejected").length,
   }
+  const denylistData = config.repoDenylistFile ? loadRepoDenylist(config.repoDenylistFile) : { repos: {} }
+  const denylistStats = summarizeRepoDenylist(denylistData, config.repoDenylistFile)
   return {
     ok: errors.length === 0,
     mode: "plan",
@@ -4973,6 +5242,9 @@ export function planCampaign({ config, env = process.env, deps = {} } = {}) {
     repairClients: config.repairClients,
     repoCatalogFile: config.repoCatalogFile,
     catalog: catalogStats,
+    repoDenylistFile: config.repoDenylistFile || null,
+    denylist: denylistStats,
+    curatedPoolSize: CURATED_OPEN_SOURCE_REPOS.length,
     source: config.source,
     accountCount: accounts.length,
     accounts: accounts.map((a) => ({
@@ -5003,8 +5275,10 @@ function printOrchestratorHelp() {
   node scripts/quality-orchestrator.mjs cleanup --campaign <dir> [--config <campaign.json>] [--json]
     Each round and manual cleanup reclaim shared Go, sccache, Zig and Node.js build caches older than cleanup.minAgeMs on the host.
   node scripts/quality-orchestrator.mjs resume --campaign <dir> [--config <campaign.json>] [--json]
+  node scripts/quality-orchestrator.mjs denylist [list | add <owner/repo> | remove <owner/repo> | clear] [--repo-denylist <file>] [--reason "..."] [--json]
+  node scripts/quality-orchestrator.mjs track <owner/repo|url> [--account <key>] [--plan] [--once] [--concurrency 2] [--max-active-prs 3] [--subsystem <a,b>] [--issues <1,2>] [--auto-promote] [--allow-copyleft] [--no-submit-pr] [--json]
 
-Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tier):
+Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tier + curated-pool):
   --account, --key <id>       Target single or comma-separated account key(s) (e.g. 182b)
   --all-accounts              Target all mapped accounts from accountProfiles / auto-binding cache
   --browser-profile <name>    Explicit browser profile for single --account
@@ -5012,7 +5286,13 @@ Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tie
   --gateway-key-file <file>   Explicit Magpie gateway key file for single --account
   --gateway-keys-dir <dir>    Directory containing per-account <id>.key / <id>.txt gateway keys (multi-account)
   --plugin-options-file <p>   Path to Magpie plugins.json or plugin options JSON
-  --github-search             Use GitHub OSS discovery source without a campaign.json
+  --curated-repos             Use built-in high-confidence permissive OSS pool (default for quick-start)
+  --repos <a/b,c/d>           Pin explicit GitHub repositories (owner/repo or URL; skips built-in pool unless --include-curated)
+  --repos-file <file>         Load pinned repositories from text (1/line) or JSON array file
+  --include-curated           Merge built-in curated pool after explicit --repos / --repos-file
+  --reuse-repos               Allow reusing fixed repositories across distinct engineering focus angles
+  --repo-denylist <file>      Global persistent repository denylist JSON (default: ~/pirten-quality-campaigns/repo-denylist.json)
+  --github-search             Opt in to dynamic GitHub OSS discovery instead of the fixed curated pool
   --preset <name>             Task preset: engineering | audit | tests | hygiene (s-tier defaults to engineering)
   --concurrency <n>           Per-account concurrency target (1..${MAX_CONCURRENCY})
   --model <ref>               Override Codex model
@@ -5301,11 +5581,328 @@ export async function runPrLifecycleCommand(options, {
   return { exitCode: 0, tasks, manifest }
 }
 
+export function runDenylistCommand(options, {
+  env = process.env,
+  stdout = (s) => process.stdout.write(s),
+} = {}) {
+  const filePath = resolve(
+    options.repoDenylist || env?.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
+  )
+  const action = String(options.denylistAction || "list").toLowerCase()
+  if (action === "list") {
+    const denylist = loadRepoDenylist(filePath)
+    const entries = Object.values(denylist.repos || {})
+    const summary = summarizeRepoDenylist(denylist, filePath)
+    if (options.json) {
+      stdout(JSON.stringify({ ...summary, repos: entries }, null, 2) + "\n")
+    } else {
+      stdout(`[quality-orchestrator] denylist file=${filePath} total=${summary.total}\n`)
+      for (const entry of entries) {
+        stdout(`  - ${entry.fullName || entry.repoKey} [${entry.category}] (${entry.source || "manual"}, hits=${entry.hits || 1}) :: ${entry.reason}\n`)
+      }
+    }
+    return { exitCode: 0, file: filePath, summary, repos: entries }
+  }
+  if (action === "add") {
+    if (!options.denylistTarget) throw new Error("denylist add requires <owner/repo> or repoKey")
+    const entry = recordDeniedRepo(filePath, {
+      fullName: options.denylistTarget,
+      category: options.denylistCategory || "manual",
+      reason: options.reason === "stop requested by operator" ? "added manually by operator" : options.reason,
+      source: "manual",
+    })
+    if (options.json) stdout(JSON.stringify({ action: "add", file: filePath, entry }, null, 2) + "\n")
+    else stdout(`[quality-orchestrator] denied ${entry.fullName || entry.repoKey} [${entry.category}] -> ${filePath}\n`)
+    return { exitCode: 0, file: filePath, entry }
+  }
+  if (action === "remove") {
+    if (!options.denylistTarget) throw new Error("denylist remove requires <owner/repo> or repoKey")
+    const res = removeDeniedRepo(filePath, options.denylistTarget)
+    if (options.json) stdout(JSON.stringify({ action: "remove", file: filePath, ...res }, null, 2) + "\n")
+    else stdout(`[quality-orchestrator] denylist remove ${res.repoKey}: ${res.removed ? "removed" : "not found"}\n`)
+    return { exitCode: 0, file: filePath, ...res }
+  }
+  if (action === "clear") {
+    const res = clearRepoDenylist(filePath)
+    if (options.json) stdout(JSON.stringify({ action: "clear", file: filePath, ...res }, null, 2) + "\n")
+    else stdout(`[quality-orchestrator] denylist cleared (${res.cleared} entries) -> ${filePath}\n`)
+    return { exitCode: 0, file: filePath, ...res }
+  }
+  throw new Error(`Unknown denylist action: ${action}`)
+}
+
+export async function runTrackCommand(options, {
+  env = process.env,
+  deps = {},
+  stdout = (s) => process.stdout.write(s),
+} = {}) {
+  const parsed = parseRepoFullName(options.trackRepo)
+  if (!parsed) throw new Error(`Invalid repository for track: ${options.trackRepo}`)
+  const campaignDir = resolve(options.campaign || resolveDefaultCampaignDir(options))
+  mkdirSync(campaignDir, { recursive: true })
+  const repoDenylistFile = resolve(
+    options.repoDenylist || env?.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
+  )
+  const issueLedgerFile = options.issueLedger
+    ? resolve(options.issueLedger)
+    : join(campaignDir, "issue-ledger.json")
+  const concurrency = options.concurrency ?? DEFAULT_TRACKER_CONCURRENCY
+  const maxActivePrsPerRepo = options.trackMaxActivePrs ?? DEFAULT_TRACKER_MAX_ACTIVE_PRS
+  const intervalMs = options.intervalExplicit ? options.intervalMs : DEFAULT_TRACKER_INTERVAL_MS
+  const submitPr = options.submitPr !== null && options.submitPr !== undefined ? Boolean(options.submitPr) : true
+  const prDraft = !Boolean(options.prReady)
+  const qualityMode = options.qualityModeExplicit ? options.qualityMode : "strict"
+  const model = options.model || DEFAULT_OPTIONS.qualityRepairModel
+  const effort = options.effort || "high"
+  const timeoutMs = options.timeoutMs || 30 * 60 * 1000
+  const maxSelfCorrections = options.maxSelfCorrections ?? 5
+  const isolation = options.isolation || "host"
+  const shouldVerifySession = options.verifySession !== null && options.verifySession !== undefined
+    ? Boolean(options.verifySession)
+    : isPirtenModelRef(model)
+
+  // Resolve optional account profile & pausedKeys guard if --account / --all-accounts is supplied
+  let selectedAccount = null
+  const hasAccounts = (Array.isArray(options.accounts) && options.accounts.length > 0) || Boolean(options.allAccounts)
+  if (hasAccounts) {
+    const loadProfiles = deps.loadProfiles || loadAccountProfilesOption
+    const discovered = loadProfiles({ pluginOptionsFile: options.pluginOptionsFile || "", env }) || {}
+    const pausedKeys = resolveEffectivePausedKeys(
+      { pluginOptionsFile: options.pluginOptionsFile || "" },
+      { env, loadProfiles, loadPausedKeys: deps.loadPausedKeys, allowAutoDiscovery: true },
+    )
+    if (options.allAccounts) {
+      const entries = Object.entries(discovered).filter(([id]) => !isAccountKeyPaused(id, pausedKeys))
+      if (!entries.length) {
+        throw new Error("no active (non-paused) mapped accounts available for track")
+      }
+      const [id, profile] = entries[0]
+      selectedAccount = {
+        id,
+        profile,
+        gatewayKeyFile: findGatewayKeyInDir(options.gatewayKeysDir, id) || "",
+      }
+    } else {
+      const resolved = resolveProfileEntryFromMap(options.accounts[0], discovered)
+      const pausedMatch = isAccountKeyPaused(resolved.id, pausedKeys)
+      if (pausedMatch) {
+        throw new Error(`account "${resolved.id}" is paused in pausedKeys (${pausedMatch}); unpause it before running`)
+      }
+      selectedAccount = {
+        id: resolved.id,
+        profile: options.browserProfile || resolved.profile || "",
+        authTokenFile: options.authTokenFile ? resolve(options.authTokenFile) : "",
+        gatewayKeyFile: options.gatewayKeyFile
+          ? resolve(options.gatewayKeyFile)
+          : (findGatewayKeyInDir(options.gatewayKeysDir, resolved.id) || ""),
+      }
+    }
+  }
+
+  let cycleSeq = 0
+  const defaultExecuteTasks = async ({
+    tasks,
+    mode,
+    submitPr: effectiveSubmitPr,
+    prDraft: effectiveDraft,
+    runPrePrChecks,
+    allowCopyleft,
+    maxActivePrsPerRepo: activeCap,
+    issueLedgerFile: ledgerPath,
+    repoDenylistFile: denyPath,
+  }) => {
+    const runner = deps.spawnAndWait || spawnAndWait
+    const repoLedgerPath = join(campaignDir, "repo-ledger.json")
+    const runSingleTask = async (task) => {
+      const issueNum = task.issue?.number || task.prFeedback?.prNumber || ++cycleSeq
+      const runDir = mode === "pr-feedback"
+        ? join(campaignDir, "runs", `pr-${issueNum}-feedback`)
+        : join(campaignDir, "runs", `issue-${issueNum}`)
+      mkdirSync(runDir, { recursive: true })
+      const manifestPath = join(runDir, "tasks.json")
+      const statePath = join(runDir, "state.json")
+      const reportPath = join(runDir, "report.md")
+      const priorState = readJsonIfExists(statePath)
+      const priorTaskRecord = priorState?.tasks?.[task.id]
+      const shouldRetryFailed = Boolean(
+        task.resuming || (priorTaskRecord && (priorTaskRecord.status === "failed" || priorTaskRecord.status === "running")),
+      )
+      writeJsonAtomic(manifestPath, generatedManifest([task], {
+        model,
+        effort,
+        timeoutMs,
+        qualityMode,
+        tier: "s-tier",
+      }))
+      const args = [
+        TASK_RUNNER_PATH,
+        "--apply",
+        "--tasks", manifestPath,
+        "--state", statePath,
+        "--report", reportPath,
+        "--repo-ledger", repoLedgerPath,
+        "--repo-denylist", denyPath,
+        "--issue-ledger", ledgerPath,
+        "--concurrency", "1",
+        "--isolation", isolation,
+        "--codex-home", join(runDir, "isolated-codex-home"),
+        "--stop-file", join(campaignDir, STOP_FILE),
+        "--timeout-ms", String(timeoutMs),
+        "--github-quality-time-budget-ms", "0",
+        "--max-self-corrections", String(maxSelfCorrections),
+        "--model", model,
+        "--effort", effort,
+        "--quality-mode", qualityMode,
+        "--tier", "s-tier",
+        "--commit-changes",
+        "--max-prs", String(activeCap),
+        "--max-active-prs", String(activeCap),
+        ...(shouldVerifySession ? ["--verify-session"] : ["--no-verify-session"]),
+      ]
+      if (shouldRetryFailed) args.push("--retry-failed")
+      if (effectiveSubmitPr) args.push("--submit-pr")
+      if (!effectiveDraft) args.push("--pr-ready")
+      if (runPrePrChecks) args.push("--run-pre-pr-checks")
+      if (allowCopyleft) args.push("--allow-copyleft")
+      if (qualityMode !== "lenient" && selectedAccount?.profile) args.push("--browser-profile", selectedAccount.profile)
+      if (qualityMode !== "lenient" && selectedAccount?.authTokenFile) args.push("--auth-token-file", selectedAccount.authTokenFile)
+      if (selectedAccount?.gatewayKeyFile) args.push("--gateway-api-key-file", selectedAccount.gatewayKeyFile)
+      if (options.pluginOptionsFile) args.push("--plugin-options-file", resolve(options.pluginOptionsFile))
+      const res = await runner(process.execPath, args, { env, cwd: campaignDir })
+      const savedState = readJsonIfExists(statePath)
+      const rec = savedState?.tasks?.[task.id] || null
+      return { exitCode: res.exitCode, manifestPath, statePath, reportPath, taskId: task.id, record: rec, resumed: shouldRetryFailed }
+    }
+
+    const workers = Math.max(1, Math.min(concurrency, tasks.length))
+    const results = new Array(tasks.length)
+    let cursor = 0
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (cursor < tasks.length) {
+        const idx = cursor++
+        results[idx] = await runSingleTask(tasks[idx])
+      }
+    }))
+
+    const records = results.map((r) => r.record).filter(Boolean)
+    const done = records.filter((r) => r.status === "done").length
+    const failed = records.filter((r) => r.status === "failed").length
+    const anyFailed = results.some((r) => r.exitCode !== 0)
+    const ledgerNow = loadIssueLedger(ledgerPath)
+    const resumableTimeouts = tasks.filter((t) => {
+      const fn = t.issue?.fullName
+      const num = t.issue?.number
+      return fn && num && ledgerNow.issues?.[issueKey(fn, num)]?.status === "timeout_resumable"
+    }).map((t) => t.issue.number)
+
+    return {
+      exitCode: anyFailed && done === 0 ? 1 : 0,
+      done,
+      failed,
+      resumableTimeouts,
+      prs: records.filter((r) => r.pr).map((r) => ({
+        taskId: r.id,
+        status: r.pr.status,
+        url: r.pr.url || null,
+        number: r.pr.number || null,
+        branch: r.pr.branch || null,
+        draftFile: r.pr.draftFile || null,
+        patchFile: r.pr.patchFile || null,
+        reason: r.pr.reason || null,
+      })),
+      errors: records.filter((r) => r.status === "failed" && r.error).map((r) => ({ taskId: r.id, error: r.error })),
+      runs: results.map(({ taskId, statePath, reportPath, resumed, exitCode }) => ({ taskId, statePath, reportPath, resumed, exitCode })),
+      taskIds: tasks.map((t) => t.id),
+    }
+  }
+
+  const removeStopHandlers = installStopSignalHandlers(campaignDir, env)
+  try {
+    const result = await runIssueTrackerDaemon({
+      repo: parsed.fullName,
+      campaignDir,
+      once: Boolean(options.trackOnce),
+      planOnly: Boolean(options.trackPlan),
+      intervalMs,
+      maxCycles: deps.maxCycles || 0,
+      submitPr,
+      prDraft,
+      autoPromote: Boolean(options.trackAutoPromote),
+      runPrePrChecks: Boolean(options.runPrePrChecks),
+      allowCopyleft: Boolean(options.trackAllowCopyleft),
+      concurrency,
+      maxActivePrsPerRepo,
+      requiredLabels: options.issueLabels || [],
+      excludeLabels: options.trackExcludeLabels || [],
+      subsystems: options.trackSubsystems || [],
+      explicitIssues: options.trackIssues || [],
+      includeEnhancements: Boolean(options.trackIncludeEnhancements),
+      allowHardwareIssues: Boolean(options.trackAllowHardwareIssues),
+      maxPages: options.trackMaxPages ?? DEFAULT_TRACKER_MAX_PAGES,
+      repoDenylistFile,
+      issueLedgerFile,
+      model,
+      effort,
+      timeoutMs,
+      maxSelfCorrections,
+      qualityMode,
+      tier: "s-tier",
+      client: deps.client || null,
+      licenseChecker: deps.licenseChecker || detectRepoLicenseRisk,
+      checkBinary: deps.checkBinary,
+      gitExec: deps.gitExec,
+      executeTasks: deps.executeTasks || defaultExecuteTasks,
+      shouldStop: () => Boolean(readStopRequest(campaignDir, env) || deps.shouldStop?.()),
+      sleepImpl: deps.sleep,
+      now: deps.now,
+      env,
+      onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+    })
+    const last = result.last || {}
+    if (options.json) {
+      stdout(JSON.stringify(options.trackPlan || options.trackOnce ? last : result, null, 2) + "\n")
+    } else if (last.status === "planned") {
+      stdout(
+        `[quality-orchestrator] track plan repo=${last.fullName} delivery=${last.deliveryMode}` +
+        `${last.deliveryDowngradeReason ? ` (${last.deliveryDowngradeReason})` : ""}` +
+        ` workspaces=${last.profile.runnableWorkspaceCount}/${last.profile.workspaces.length}` +
+        ` scanned=${last.queue.totalScanned} eligible=${last.queue.eligibleCount} activePrs=${last.openPrCount}\n`,
+      )
+      for (const ws of last.profile.workspaces) {
+        stdout(`  ws ${ws.relPath} [${ws.stack}] ready=${ws.toolchainReady} verify=${ws.verifyCmd || "-"}\n`)
+      }
+      for (const cand of last.queue.topCandidates) {
+        stdout(`  #${cand.number} (score=${cand.score}, ws=${cand.workspace}) ${cand.title}\n`)
+      }
+    } else if (!last.ok) {
+      stdout(`[quality-orchestrator] track blocked repo=${last.fullName || parsed.fullName} status=${last.status}: ${last.reason}\n`)
+    } else {
+      stdout(
+        `[quality-orchestrator] track repo=${last.fullName} status=${last.status} delivery=${last.deliveryMode}` +
+        ` dispatched=${last.dispatchedIssues?.length || 0} feedback=${last.feedbackDispatched || 0}` +
+        ` promoted=${last.promoted || 0} cleanedWorktrees=${last.cleanedWorktrees || 0}` +
+        ` openPrs=${last.openPrCount}/${last.maxActivePrsPerRepo}\n`,
+      )
+    }
+    return { exitCode: last.ok ? 0 : 1, result }
+  } finally {
+    removeStopHandlers()
+  }
+}
+
 async function main(argv = process.argv.slice(2)) {
   const options = parseOrchestratorCli(argv)
   if (options.help) {
     printOrchestratorHelp()
     return 0
+  }
+  if (options.command === "denylist") {
+    const res = runDenylistCommand(options)
+    return res.exitCode
+  }
+  if (options.command === "track") {
+    const res = await runTrackCommand(options)
+    return res.exitCode
   }
   if (options.command === "pr-status" || options.command === "pr-promote" || options.command === "pr-feedback" || options.command === "pr-report") {
     const res = await runPrLifecycleCommand(options)
