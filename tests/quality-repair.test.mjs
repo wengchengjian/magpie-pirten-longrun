@@ -655,6 +655,8 @@ test("--all-accounts 校验会话归属，并把 repair-home 切换到记录所�
   let calls = 0
   let captured
   const deps = {
+    loadPluginOptions: () => ({}),
+    env: {},
     accountProfiles: { "182b": "Chrome/Profile 3", "3552": "Chrome/Profile 4" },
     resolveSessionOwner: () => ({ key: ownerKey }),
     scanRollouts: () => [summarizeRollout(file)],

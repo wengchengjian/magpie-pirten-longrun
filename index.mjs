@@ -1,9 +1,11 @@
 import { BASE, ICON, MODELS, PROVIDER, PROVIDER_NAME, SDK, staticModels } from "./src/context.mjs"
-import { createAliasStore } from "./src/continuity.mjs"
+import { createAliasStore, sessionHash } from "./src/continuity.mjs"
 import { chooseUserAgent, createLoader } from "./src/loader.mjs"
+import { matchPausedKey, normalizeOptions } from "./src/options.mjs"
 import { createRoutingGroupCatalog } from "./src/routing-groups.mjs"
 
 export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
+  const pluginOptions = normalizeOptions(options)
   const stateDir = typeof options?.stateDir === "string" && options.stateDir.trim() ? options.stateDir : undefined
   const store = createAliasStore({ stateDir })
   const loader = createLoader({ store, options })
@@ -46,6 +48,29 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
           authorize: () => ({ type: "success", metadata: { pirtenGroup: "gemini" } }),
         },
       ],
+      async usage(getAuth) {
+        if (!pluginOptions.pausedKeys.length) return null
+        const auth = typeof getAuth === "function" ? await getAuth() : getAuth
+        if (!auth || auth.type !== "api" || typeof auth.key !== "string" || !auth.key.trim()) return null
+        const matched = matchPausedKey(auth.key, sessionHash(auth.key), pluginOptions.pausedKeys)
+        if (matched) {
+          return {
+            plan: "已暂停",
+            windows: [{
+              name: "账号状态",
+              used: 100,
+              display: `已暂停（pausedKeys: ${matched}）`,
+            }],
+          }
+        }
+        return {
+          windows: [{
+            name: "账号状态",
+            used: 0,
+            display: "启用中",
+          }],
+        }
+      },
       loader,
     },
 

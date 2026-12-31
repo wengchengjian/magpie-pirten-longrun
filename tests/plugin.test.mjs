@@ -3883,13 +3883,38 @@ test("pausedKeys 暂停指定 key：返回 429 冷却供故障转移且零出站
       "session-id": "fresh-sess",
     })
     assert.equal(resPaused.status, 429)
-    assert.equal(Number(resPaused.headers.get("retry-after")), 60)
+    assert.equal(Number(resPaused.headers.get("retry-after")), 600)
     const pausedBody = await resPaused.json()
     assert.equal(pausedBody.error.code, "rate_limited")
-    assert.equal(pausedBody.error.resets_in_seconds, 60)
+    assert.equal(pausedBody.error.resets_in_seconds, 600)
     assert.ok(Number.isSafeInteger(pausedBody.error.resets_at) && pausedBody.error.resets_at > Math.floor(Date.now() / 1000))
     assert.match(pausedBody.error.message, /已暂停使用账号/)
     assert.equal(upstreamCalls, 1)
+
+    // 2a-bg. Background request (e.g. thread_title) on paused Key A also returns 429 before background 400
+    const bgOnPaused = await pausedA.fetch(`${BASE}/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: MODEL,
+        instructions: "title",
+        input: [{ role: "user", content: "title" }],
+        metadata: { thread_source: "thread_title" },
+      }),
+    })
+    assert.equal(bgOnPaused.status, 429)
+    assert.equal((await bgOnPaused.json()).error.code, "rate_limited")
+    assert.equal(upstreamCalls, 1)
+
+    // 2a-usage. auth.usage reports used:100 for paused key (sink to bottom) and used:0 for active key; null when no keys paused
+    assert.equal(await activePlugin.auth.usage(async () => ({ type: "api", key: "sk-pirten-key-1111" })), null)
+    const pausedUsage = await pausedPlugin.auth.usage(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
+    assert.equal(pausedUsage.plan, "已暂停")
+    assert.equal(pausedUsage.windows[0].used, 100)
+    assert.match(pausedUsage.windows[0].display, /已暂停/)
+    const activeUsage = await pausedPlugin.auth.usage(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+    assert.equal(activeUsage.windows[0].used, 0)
+    assert.equal(activeUsage.windows[0].display, "启用中")
 
     // 2b. Failover of fresh-sess to active Key B succeeds cleanly
     const resFailoverB = await send(activeB, [{ role: "user", content: "new task" }], {
