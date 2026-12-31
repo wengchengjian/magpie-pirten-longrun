@@ -13,6 +13,11 @@ const bindingSettings = document.querySelector("#bindingSettings")
 const pauseSummary = document.querySelector("#pauseSummary")
 const pauseSettings = document.querySelector("#pauseSettings")
 const pausedKeyChoices = document.querySelector("#pausedKeyChoices")
+const cacheHitRate = document.querySelector("#cacheHitRate")
+const cachePrefixStable = document.querySelector("#cachePrefixStable")
+const cacheSavedTokens = document.querySelector("#cacheSavedTokens")
+const cacheMetricsDetail = document.querySelector("#cacheMetricsDetail")
+const cacheRefresh = document.querySelector("#cacheRefresh")
 const compressionFields = [fields.compactionMode, fields.compactionModel, fields.customModel, fields.routingModel]
 const modelReference = /^[^/\s]+(?:\/[^/\s]+)+$/
 const routingReference = /^(?:group\/[^/\s]+|auto\/[^/\s]+(?:\/[^/\s]+)*)$/
@@ -187,6 +192,9 @@ function values() {
   if (fields.strictAccountBinding) {
     out.strictAccountBinding = fields.strictAccountBinding.value !== "false"
   }
+  if (fields.allowSubagents) {
+    out.allowSubagents = fields.allowSubagents.value === "true"
+  }
   if (fields.accountProfiles) {
     try {
       out.accountProfiles = parseProfilesText(fields.accountProfiles.value)
@@ -267,6 +275,10 @@ function display(options) {
       field.value = rawValue === false ? "false" : "true"
       continue
     }
+    if (key === "allowSubagents") {
+      field.value = rawValue === true ? "true" : "false"
+      continue
+    }
     const value = String(rawValue).trim()
     field.value = value
     if (key === "compactionModel" && isSafeRoutingReference(value)) {
@@ -280,6 +292,7 @@ function display(options) {
     if (key === "qualityRepairModel" && !field.value) field.value = "pirten-longrun/" + value
   }
   showRoutingCatalog()
+  showCacheStats()
   scheduleRoutingCatalogReload()
   confirmedRoutingModel = fields.routingModel.value
   initial = values()
@@ -490,7 +503,67 @@ fields.routingModel.addEventListener("paste", event => {
     : "粘贴的内容里没有可用的路由组 ID。"
 })
 
+function formatCompactTokens(tokens) {
+  const n = Number(tokens)
+  if (!Number.isFinite(n) || n <= 0) return "0"
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + "M"
+  if (n >= 1_000) return (n / 1_000).toFixed(1) + "K"
+  return String(Math.floor(n))
+}
+
+function showCacheStats() {
+  if (!cacheHitRate && !cacheMetricsDetail) return
+  const payload = globalThis.__LONGRUN_CACHE_STATS__
+  const summary = payload?.version === 1 && payload?.summary ? payload.summary : null
+  if (!summary || !summary.totalRequests) {
+    if (cacheHitRate) cacheHitRate.textContent = "--"
+    if (cachePrefixStable) cachePrefixStable.textContent = "--"
+    if (cacheSavedTokens) cacheSavedTokens.textContent = "0"
+    if (cacheMetricsDetail) {
+      cacheMetricsDetail.textContent = "尚无续聊缓存统计；发起对话后自动记录，或运行 npm run cache-metrics 查看历史基线。"
+    }
+    return
+  }
+  const r50 = summary.recent50Continuation || {}
+  const ps = summary.prefixStability || {}
+  const overall = summary.overall || {}
+  const hitVal = r50.hitRatePct ?? overall.hitRatePct
+  if (cacheHitRate) cacheHitRate.textContent = hitVal === null || hitVal === undefined ? "--" : `${Number(hitVal).toFixed(1)}%`
+  if (cachePrefixStable) cachePrefixStable.textContent = ps.stablePct === null || ps.stablePct === undefined ? "--" : `${Number(ps.stablePct).toFixed(1)}%`
+  if (cacheSavedTokens) cacheSavedTokens.textContent = formatCompactTokens(overall.cachedTokens)
+  if (cacheMetricsDetail) {
+    const parts = [
+      `总请求 ${summary.totalRequests}（续聊 ${summary.continuationRequests}）`,
+      overall.hitRatePct !== null && overall.hitRatePct !== undefined ? `全量命中 ${Number(overall.hitRatePct).toFixed(1)}%` : null,
+      summary.cacheDrops?.total ? `骤降 ${summary.cacheDrops.total} 次` : null,
+    ].filter(Boolean)
+    const drifts = Object.entries(ps.driftCauses || {}).map(([k, v]) => `${k}×${v}`).join("、")
+    if (drifts) parts.push(`漂移：${drifts}`)
+    cacheMetricsDetail.textContent = parts.join(" · ")
+  }
+}
+
+function reloadCacheStats() {
+  if (typeof document.createElement !== "function" || !document.head) {
+    showCacheStats()
+    return
+  }
+  if (cacheMetricsDetail) cacheMetricsDetail.textContent = "正在刷新缓存统计…"
+  const script = document.createElement("script")
+  script.src = "cache-stats.js?t=" + Date.now()
+  script.onload = () => {
+    script.remove()
+    showCacheStats()
+  }
+  script.onerror = () => {
+    script.remove()
+    showCacheStats()
+  }
+  document.head.append(script)
+}
+
 routingRefresh?.addEventListener("click", () => reloadRoutingCatalog())
+cacheRefresh?.addEventListener("click", () => reloadCacheStats())
 
 function scheduleCompression(modeChanged = false) {
   clearTimeout(saveTimer)

@@ -6,6 +6,7 @@
   <title>LongRun 设置</title>
   <script src="_magpie/bridge.js"></script>
   <script src="routing-groups.js" defer></script>
+  <script src="cache-stats.js" defer></script>
   <script src="settings.js" defer></script>
   <style>
     body {
@@ -64,6 +65,10 @@
       cursor: pointer;
     }
     .key-toggle input[type="checkbox"] { width: auto; min-height: 0; margin: 0; }
+    .metric-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5em), 1fr)); }
+    .metric-card { padding: 8px 10px; border: var(--divider); border-radius: 6px; display: grid; gap: 2px; }
+    .metric-card strong { font-size: 16px; line-height: 1.25; }
+    .metric-card span { font-size: 11px; color: var(--magpie-muted); }
     input, select, textarea { min-width: 0; width: 100%; box-sizing: border-box; min-height: 34px; }
     select { text-overflow: ellipsis; }
     textarea { font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; }
@@ -121,7 +126,14 @@
       <p class="model-only">上下文会发送给所选模型或路由组成员。失败时改用本地摘要。</p>
     </section>
     <section aria-labelledby="guardTitle">
-      <h2 id="guardTitle">质量守卫</h2>
+      <h2 id="guardTitle">会话与质量守卫</h2>
+      <label>子代理支持
+        <select name="allowSubagents">
+          <option value="false">关闭（推荐：单会话连续完成，高缓存命中）</option>
+          <option value="true">开启</option>
+        </select>
+      </label>
+      <p>关闭后将拦截子代理请求并从主会话剥离子代理工具，所有任务留在同一主会话内连续完成，避免碎片子会话并最大化 Prompt Cache 命中率。</p>
       <label>空闲追问
         <select name="silentFollowupMode">
           <option value="off">关闭</option>
@@ -138,6 +150,27 @@
         </label>
       </div>
       <p class="followup-only">默认 1 轮：检测到单轮或短轨迹等低质量对话即在空闲后用原模型补齐一次（额外消耗额度）；调高可仅拦截长会话。</p>
+    </section>
+    <section aria-labelledby="cacheTitle">
+      <header>
+        <h2 id="cacheTitle">缓存命中率</h2>
+        <button type="button" id="cacheRefresh">刷新统计</button>
+      </header>
+      <div class="metric-grid" aria-live="polite">
+        <div class="metric-card">
+          <strong id="cacheHitRate">--</strong>
+          <span>近 50 次续聊命中率</span>
+        </div>
+        <div class="metric-card">
+          <strong id="cachePrefixStable">--</strong>
+          <span>前缀零抖动率</span>
+        </div>
+        <div class="metric-card">
+          <strong id="cacheSavedTokens">--</strong>
+          <span>累计命中缓存 Token</span>
+        </div>
+      </div>
+      <p id="cacheMetricsDetail" role="status" aria-live="polite">尚无续聊缓存统计；发起对话后自动记录。</p>
     </section>
     <details>
       <summary>质量补全<span id="repairSummary"></span></summary>

@@ -18,13 +18,22 @@ import {
 import {
   buildDeepIssueTask,
   buildRepoProfile,
+  buildTrackerStatusSnapshot,
   cleanupIssueWorktree,
+  compactTrackerSnapshot,
   ensureIssueWorktree,
   ensureRepoMirror,
+  formatTrackerStatusLine,
   parseIssueTriageMarker,
+  renderTrackerSummaryMarkdown,
+  retryTrackedIssues,
   routeIssueToWorkspace,
   runIssueTrackerCycle,
+  saveTrackerState,
+  skipTrackedIssues,
   syncRepoIssueQueue,
+  watchIssueTracker,
+  writeTrackerSummary,
 } from "../src/issue-tracker.mjs"
 import { detectRepoLicenseRisk, runTasks } from "../scripts/task-runner.mjs"
 import { parseOrchestratorCli, resolveDefaultCampaignDir, runTrackCommand } from "../scripts/quality-orchestrator.mjs"
@@ -639,4 +648,325 @@ test("超时不标记为 fix_failed：落账 timeout_resumable，下轮优先入
   assert.ok(spawnedCalls[0].includes(join(runDir, "state.json")), "resumed issue must reuse fixed runs/issue-42/state.json")
   const report = JSON.parse(out)
   assert.equal(report.dispatchedIssues[0].number, 42, "timeout_resumable issue #42 must be prioritized ahead of new #43")
+})
+
+test("track UX: live phase heartbeats, buildTrackerStatusSnapshot, and auto-generated SUMMARY.md", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tracker-ux-live-"))
+  t.after(async () => rm(root, { recursive: true, force: true }))
+  const { bareDir } = await createUpstreamBareRepo(root)
+  const campaignDir = join(root, "campaign")
+  const ledgerFile = join(campaignDir, "issue-ledger.json")
+  const denylistFile = join(root, "denylist.json")
+
+  // Seed diverse ledger entries so SUMMARY.md covers PRs, local patches, timeouts, and triage
+  updateIssueLedger(ledgerFile, issueKey("demo/open-lib", 1), {
+    issueNumber: 1,
+    issueTitle: "Open draft PR issue",
+    status: "pr_created",
+    prNumber: 101,
+    prUrl: "https://github.com/demo/open-lib/pull/101",
+    draft: true,
+    ciState: "success",
+    branch: "fix/issue-1-open",
+  })
+  updateIssueLedger(ledgerFile, issueKey("demo/open-lib", 2), {
+    issueNumber: 2,
+    issueTitle: "Local patch downgrade issue",
+    status: "local_patch_bundle",
+    patchFile: join(campaignDir, "pr-drafts", "issue-2.patch"),
+    draftFile: join(campaignDir, "pr-drafts", "issue-2.md"),
+    reason: "policy_no_external_prs",
+  })
+  updateIssueLedger(ledgerFile, issueKey("demo/open-lib", 3), {
+    issueNumber: 3,
+    issueTitle: "Timed out midway",
+    status: "timeout_resumable",
+    resumeAttempts: 1,
+    stage: "turn1_done",
+  })
+  updateIssueLedger(ledgerFile, issueKey("demo/open-lib", 4), {
+    issueNumber: 4,
+    issueTitle: "Already fixed upstream",
+    status: "already_fixed",
+    triageDetail: "Fixed in commit abc123 at index.js:12",
+  })
+
+  const fakeClient = {
+    hasAuth: () => true,
+    getAuthenticatedUser: async () => ({ login: "me" }),
+    getRepo: async () => ({ default_branch: "main", license: { spdx_id: "MIT" } }),
+    listOpenPulls: async () => [],
+    listOpenIssues: async (_o, _r, { page }) => (page === 1
+      ? [
+          {
+            number: 10, state: "open", title: "[Bug] add() rejects string input",
+            body: "Steps to reproduce: calling add('1', 2) in index.js returns '12' instead of throwing",
+            labels: [{ name: "bug" }], comments: 0, assignees: [], updated_at: "2026-12-30T10:00:00Z",
+          },
+        ]
+      : []),
+    listIssueTimeline: async () => [],
+    listIssueComments: async () => [],
+  }
+
+  let observedLiveSnapshot = null
+  const heartbeats = []
+  const cycleRes = await runIssueTrackerCycle({
+    repo: "demo/open-lib",
+    campaignDir,
+    repoDenylistFile: denylistFile,
+    issueLedgerFile: ledgerFile,
+    concurrency: 1,
+    heartbeatPollMs: 0,
+    client: fakeClient,
+    licenseChecker: detectRepoLicenseRisk,
+    checkBinary: () => true,
+    gitExec: (cwd, args, opts) => {
+      const rewritten = args.map((a) => (a === "https://github.com/demo/open-lib.git" ? bareDir : a))
+      return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
+    },
+    onLog: (line) => { if (line.includes("phase=")) heartbeats.push(line) },
+    executeTasks: async ({ tasks, onTaskPhase }) => {
+      const task = tasks[0]
+      const runStatePath = join(campaignDir, "runs", `issue-${task.issue.number}`, "state.json")
+      await mkdir(join(campaignDir, "runs", `issue-${task.issue.number}`), { recursive: true })
+      await writeFile(runStatePath, JSON.stringify({
+        version: 1,
+        tasks: {
+          [task.id]: {
+            id: task.id,
+            status: "running",
+            livePhase: "turn2_fix",
+            livePhaseUpdatedAt: new Date().toISOString(),
+            sessionId: "sess-live-10",
+          },
+        },
+      }), "utf8")
+      onTaskPhase({ taskId: task.id, phase: "turn2_fix", sessionId: "sess-live-10", statePath: runStatePath })
+      observedLiveSnapshot = buildTrackerStatusSnapshot(campaignDir)
+      return { exitCode: 0, done: 1, failed: 0, resumableTimeouts: [] }
+    },
+  })
+
+  assert.equal(cycleRes.ok, true)
+  assert.ok(observedLiveSnapshot, "should capture live snapshot mid-execution")
+  assert.equal(observedLiveSnapshot.status, "running")
+  assert.equal(observedLiveSnapshot.activeIssues.length, 1)
+  assert.equal(observedLiveSnapshot.activeIssues[0].phase, "turn2_fix")
+  assert.equal(observedLiveSnapshot.activeIssues[0].sessionId, "sess-live-10")
+  assert.ok(heartbeats.some((l) => l.includes("#10 phase=turn2_fix")), "should emit phase transition heartbeat")
+
+  const summaryPath = join(campaignDir, "SUMMARY.md")
+  assert.ok(existsSync(summaryPath), "SUMMARY.md must be auto-generated after cycle")
+  const summaryMd = await readFile(summaryPath, "utf8")
+  assert.match(summaryMd, /# Issue Tracker 战报 · demo\/open-lib/)
+  assert.match(summaryMd, /https:\/\/github\.com\/demo\/open-lib\/pull\/101/)
+  assert.match(summaryMd, /git apply /)
+  assert.match(summaryMd, /超时待续跑/)
+  assert.match(summaryMd, /#3/)
+  assert.match(summaryMd, /诚实分诊结论/)
+  assert.match(summaryMd, /already_fixed/)
+
+  const finalSnap = buildTrackerStatusSnapshot(campaignDir)
+  const compact = compactTrackerSnapshot(finalSnap)
+  assert.equal(compact.repo, "demo/open-lib")
+  assert.equal(compact.patches, 1)
+  assert.equal(compact.triaged, 1)
+  assert.deepEqual(compact.resumable, ["#3(1/3)"])
+  assert.match(formatTrackerStatusLine(finalSnap), /resumable=\[#3\(1\/3\)\]/)
+})
+
+test("track CLI UX: --plan --compact, status, queue, skip, retry, summary, stop", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tracker-cli-ux-"))
+  t.after(async () => rm(root, { recursive: true, force: true }))
+  const { bareDir } = await createUpstreamBareRepo(root)
+  const campaignDir = join(root, "campaign")
+  const denylistFile = join(root, "denylist.json")
+
+  const fakeClient = {
+    hasAuth: () => true,
+    getAuthenticatedUser: async () => ({ login: "me" }),
+    getRepo: async () => ({ default_branch: "main", license: { spdx_id: "MIT" } }),
+    listOpenPulls: async () => [],
+    listOpenIssues: async (_o, _r, { page }) => (page === 1
+      ? [
+          { number: 20, state: "open", title: "[Bug] Crash on null input", body: "Steps to reproduce: calling add(null, 1) crashes in index.js with TypeError", labels: [{ name: "bug" }], comments: 0, assignees: [], updated_at: "2026-12-30T10:00:00Z" },
+          { number: 21, state: "open", title: "[Bug] Wrong sign for negative zero", body: "Steps to reproduce: add(-0, -0) returns +0 instead of expected value in index.js", labels: [{ name: "bug" }], comments: 0, assignees: [], updated_at: "2026-12-30T11:00:00Z" },
+        ]
+      : []),
+    listIssueTimeline: async () => [],
+    listIssueComments: async () => [],
+  }
+
+  // 1. track --plan --json --compact
+  let planOut = ""
+  const planCli = parseOrchestratorCli([
+    "track", "demo/open-lib", "--campaign", campaignDir, "--repo-denylist", denylistFile,
+    "--plan", "--json", "--compact",
+  ])
+  const planRes = await runTrackCommand(planCli, {
+    stdout: (s) => { planOut += s },
+    deps: {
+      client: fakeClient,
+      checkBinary: () => true,
+      gitExec: (cwd, args, opts) => {
+        const rewritten = args.map((a) => (a === "https://github.com/demo/open-lib.git" ? bareDir : a))
+        return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
+      },
+    },
+  })
+  assert.equal(planRes.exitCode, 0)
+  const planCard = JSON.parse(planOut)
+  assert.equal(planCard.repo, "demo/open-lib")
+  assert.equal(planCard.license, "MIT")
+  assert.equal(planCard.delivery, "pr")
+  assert.equal(planCard.eligible, 2)
+  assert.equal(planCard.topCandidates.length, 2)
+
+  // 2. track queue
+  let queueOut = ""
+  const queueCli = parseOrchestratorCli(["track", "queue", "demo/open-lib", "--campaign", campaignDir, "--json", "--compact"])
+  assert.equal(queueCli.trackAction, "queue")
+  const queueRes = await runTrackCommand(queueCli, { stdout: (s) => { queueOut += s } })
+  assert.equal(queueRes.exitCode, 0)
+  assert.equal(JSON.parse(queueOut).items.length, 2)
+
+  // 3. track skip 20 -> removes #20 from queue and records skipped_manual in ledger
+  let skipOut = ""
+  const skipCli = parseOrchestratorCli([
+    "track", "skip", "demo/open-lib", "20", "--campaign", campaignDir, "--reason", "not needed", "--json",
+  ])
+  assert.equal(skipCli.trackAction, "skip")
+  assert.deepEqual(skipCli.trackIssues, [20])
+  const skipRes = await runTrackCommand(skipCli, { stdout: (s) => { skipOut += s } })
+  assert.equal(skipRes.exitCode, 0)
+  const ledgerAfterSkip = loadIssueLedger(join(campaignDir, "issue-ledger.json"))
+  assert.equal(ledgerAfterSkip.issues[issueKey("demo/open-lib", 20)].status, "skipped_manual")
+  const filteredSkipped = filterAndScoreIssue(
+    { number: 20, state: "open", title: "[Bug] Crash on null input", body: "Steps to reproduce crash in index.js" },
+    { fullName: "demo/open-lib", ledger: ledgerAfterSkip },
+  )
+  assert.equal(filteredSkipped.eligible, false)
+  assert.equal(filteredSkipped.reason, "already_in_ledger")
+
+  // 4. track retry 20 -> resets to timeout_resumable (resumeAttempts=0) for immediate priority resume
+  let retryOut = ""
+  const retryCli = parseOrchestratorCli(["track", "retry", "demo/open-lib", "20", "--campaign", campaignDir, "--json"])
+  const retryRes = await runTrackCommand(retryCli, { stdout: (s) => { retryOut += s } })
+  assert.equal(retryRes.exitCode, 0)
+  const retryJson = JSON.parse(retryOut)
+  assert.equal(retryJson.retried[0].previousStatus, "skipped_manual")
+  const ledgerAfterRetry = loadIssueLedger(join(campaignDir, "issue-ledger.json"))
+  assert.equal(ledgerAfterRetry.issues[issueKey("demo/open-lib", 20)].status, "timeout_resumable")
+  assert.equal(ledgerAfterRetry.issues[issueKey("demo/open-lib", 20)].resumeAttempts, 0)
+
+  // 5. track status --json --compact
+  let statusOut = ""
+  const statusCli = parseOrchestratorCli(["track", "status", "demo/open-lib", "--campaign", campaignDir, "--json", "--compact"])
+  const statusRes = await runTrackCommand(statusCli, { stdout: (s) => { statusOut += s } })
+  assert.equal(statusRes.exitCode, 0)
+  const statusJson = JSON.parse(statusOut)
+  assert.deepEqual(statusJson.resumable, ["#20(0/3)"])
+
+  // 6. track summary
+  let summaryOut = ""
+  const summaryCli = parseOrchestratorCli(["track", "summary", "demo/open-lib", "--campaign", campaignDir])
+  const summaryRes = await runTrackCommand(summaryCli, { stdout: (s) => { summaryOut += s } })
+  assert.equal(summaryRes.exitCode, 0)
+  assert.match(summaryOut, /# Issue Tracker 战报 · demo\/open-lib/)
+
+  // 7. track stop
+  let stopOut = ""
+  const stopCli = parseOrchestratorCli(["track", "stop", "demo/open-lib", "--campaign", campaignDir, "--reason", "operator pause", "--json"])
+  const stopRes = await runTrackCommand(stopCli, { stdout: (s) => { stopOut += s } })
+  assert.equal(stopRes.exitCode, 0)
+  assert.equal(JSON.parse(stopOut).reason, "operator pause")
+  assert.ok(existsSync(join(campaignDir, "stop.request")))
+})
+
+test("track watch --until-done --compact emits only on state/phase changes and exits on settled state", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tracker-watch-"))
+  t.after(async () => rm(root, { recursive: true, force: true }))
+  const campaignDir = join(root, "campaign")
+  await mkdir(campaignDir, { recursive: true })
+
+  saveTrackerState(campaignDir, {
+    version: 1,
+    fullName: "demo/watch-lib",
+    campaignDir,
+    status: "running",
+    phase: "fixing",
+    deliveryMode: "pr",
+    openPrCount: 0,
+    maxActivePrsPerRepo: 3,
+    activeIssues: [
+      { number: 7, title: "Fix race", taskId: "watch-lib-issue-7", workspace: ".", phase: "turn1_repro", startedAt: "2026-12-30T10:00:00.000Z" },
+    ],
+  })
+
+  const lines = []
+  let tick = 0
+  const res = await watchIssueTracker({
+    campaignDir,
+    intervalMs: 50,
+    untilDone: true,
+    compact: true,
+    json: true,
+    stdout: (s) => lines.push(s.trim()),
+    sleepImpl: async () => {
+      tick++
+      if (tick === 1) {
+        // No change on tick 2 -> must NOT emit duplicate line
+        return
+      }
+      if (tick === 2) {
+        // Phase advances -> must emit 2nd line
+        saveTrackerState(campaignDir, {
+          version: 1,
+          fullName: "demo/watch-lib",
+          campaignDir,
+          status: "running",
+          phase: "fixing",
+          deliveryMode: "pr",
+          openPrCount: 0,
+          maxActivePrsPerRepo: 3,
+          activeIssues: [
+            { number: 7, title: "Fix race", taskId: "watch-lib-issue-7", workspace: ".", phase: "turn2_fix", startedAt: "2026-12-30T10:00:00.000Z" },
+          ],
+        })
+        return
+      }
+      // Settled state -> emit 3rd line and exit 0
+      saveTrackerState(campaignDir, {
+        version: 1,
+        fullName: "demo/watch-lib",
+        campaignDir,
+        status: "dispatched",
+        phase: "dispatched",
+        deliveryMode: "pr",
+        openPrCount: 1,
+        maxActivePrsPerRepo: 3,
+        activeIssues: [],
+      })
+    },
+    maxTicks: 10,
+  })
+
+  assert.equal(res.exitCode, 0)
+  assert.equal(res.status, "dispatched")
+  assert.equal(lines.length, 3, `expected exactly 3 deduplicated watch lines, got ${lines.length}`)
+  assert.equal(JSON.parse(lines[0]).active[0].phase, "turn1_repro")
+  assert.equal(JSON.parse(lines[1]).active[0].phase, "turn2_fix")
+  assert.equal(JSON.parse(lines[2]).status, "dispatched")
+})
+
+test("renamed universal skill skills/oss-autopilot exists with valid frontmatter and package.json entry", async () => {
+  const skillMd = await readFile(join(process.cwd(), "skills", "oss-autopilot", "SKILL.md"), "utf8")
+  const openaiYaml = await readFile(join(process.cwd(), "skills", "oss-autopilot", "agents", "openai.yaml"), "utf8")
+  const pkg = JSON.parse(await readFile(join(process.cwd(), "package.json"), "utf8"))
+  assert.match(skillMd, /^---\r?\nname:\s*oss-autopilot\b/)
+  assert.match(skillMd, /track\s+"<owner\/repo\|url>"\s+--plan\s+--json\s+--compact/)
+  assert.match(openaiYaml, /\$oss-autopilot/)
+  assert.ok(pkg.files.includes("skills/oss-autopilot"))
+  assert.ok(!pkg.files.includes("skills/pirten-quality"))
 })

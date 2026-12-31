@@ -243,7 +243,7 @@ test("离线模拟 2: 主会话派生的子代理、Guardian、独立 session-id
   const { keys, accountProfiles, verifyBrowserProfileAuth } = fourAccountFixture()
   const [keyA, keyB] = keys
 
-  await withOfflineSimulation({ accountProfiles, verifyBrowserProfileAuth }, async ({
+  await withOfflineSimulation({ allowSubagents: true, accountProfiles, verifyBrowserProfileAuth }, async ({
     createGateway, upstreamCountFor,
   }) => {
     const gw = await createGateway()
@@ -587,7 +587,7 @@ test("离线模拟 6: Profile 严格映射门禁（漏配/未登录/过期/不�
 test("离线模拟 7: 4 账号完整 1 对 1 并发多任务隔离演练（各跑主会话+子代理，互相串 key 100% 拦截）", async () => {
   const { keys, accountProfiles, verifyBrowserProfileAuth } = fourAccountFixture()
 
-  await withOfflineSimulation({ accountProfiles, verifyBrowserProfileAuth }, async ({
+  await withOfflineSimulation({ allowSubagents: true, accountProfiles, verifyBrowserProfileAuth }, async ({
     createGateway, upstreamLog, upstreamCountFor,
   }) => {
     const gw = await createGateway()

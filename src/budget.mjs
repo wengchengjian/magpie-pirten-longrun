@@ -189,26 +189,28 @@ function archiveItem(copy) {
   if (type === "message") {
     const content = copy.role === "user"
       ? truncateContent(copy.content, 20000, 5000)
-      : truncateContent(copy.content, 300, 120)
+      : truncateContent(copy.content, 900, 450)
     return { type: "message", role: copy.role, content }
   }
   if (type === "agent_message") {
     return {
       type: "agent_message", author: copy.author, recipient: copy.recipient,
-      content: truncateContent(copy.content, 300, 120),
+      content: truncateContent(copy.content, 600, 240),
     }
   }
-  if (type === "function_call" || type === "custom_tool_call" || type === "local_shell_call") {
+  if (type === "function_call" || type === "custom_tool_call" || type === "local_shell_call"
+    || type === "shell_call" || type === "apply_patch_call") {
     const out = { type: copy.type, call_id: copy.call_id, name: copy.name }
-    if (typeof copy.arguments === "string") out.arguments = truncate(copy.arguments, 140, 60)
-    if (typeof copy.input === "string") out.input = truncate(copy.input, 140, 60)
-    if (copy.action !== undefined) out.action = truncate(JSON.stringify(copy.action), 160, 60)
+    if (typeof copy.arguments === "string") out.arguments = truncate(copy.arguments, 240, 100)
+    if (typeof copy.input === "string") out.input = truncate(copy.input, 240, 100)
+    if (copy.action !== undefined) out.action = truncate(JSON.stringify(copy.action), 240, 100)
     return out
   }
-  if (type === "function_call_output" || type === "custom_tool_call_output" || type === "local_shell_call_output") {
+  if (type === "function_call_output" || type === "custom_tool_call_output" || type === "local_shell_call_output"
+    || type === "shell_call_output" || type === "apply_patch_call_output") {
     const output = typeof copy.output === "string"
-      ? excerpt(copy.output, 140, 60)
-      : truncateContent(copy.output, 140, 60, "older tool output excerpted for context budget")
+      ? excerpt(copy.output, 160, 80)
+      : truncateContent(copy.output, 160, 80, "older tool output excerpted for context budget")
     return { type: copy.type, call_id: copy.call_id, output }
   }
   if (type === "tool_search_call") {
@@ -387,7 +389,7 @@ function compactTailItem(item) {
   if (isToolOutput(item)) {
     return { ...item, output: truncateContent(item.output, TOOL_HEAD, TOOL_TAIL, "tool output excerpted for context budget") }
   }
-  if (item.role === "assistant") return { ...item, content: truncateContent(item.content, 300, 120) }
+  if (item.role === "assistant") return { ...item, content: truncateContent(item.content, 600, 300) }
   return item
 }
 

@@ -9,22 +9,22 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.42` |
+| 当前版本 | `0.1.43` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        fix/issue-35-checkpoint-usage
-版本        0.1.42
-本批修复    #35 后续审计，统一 CRLF 检查点解析、跨块用户文本和迟到用量记录的轮数判定。
+分支        feat/issue-tracker-ux-universal-skill
+版本        0.1.43
+本批新增    跨版本工具交接防 handoff_mismatch 兼容对齐、默认关闭子代理（allowSubagents=false）与压缩防失忆加固、三层 Prompt Cache 命中率量化（在线旁路 + 面板直显 + cache-metrics CLI）、track UX 全套子命令与通用技能 skills/oss-autopilot。
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 18 个 |
-| `tests/` | 24 个文件（`node --test` 全过） |
+| `src/` 模块 | 19 个 |
+| `tests/` | 25 个文件（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 60 条 |
 

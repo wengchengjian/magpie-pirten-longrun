@@ -126,9 +126,12 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.throws(() => normalizeOptions({ contentGuardTerms: "acme.internal" }), /contentGuardTerms/)
   assert.throws(() => normalizeOptions({ contentGuardPatterns: "INTERNAL" }), /contentGuardPatterns/)
   assert.equal(normalizeOptions().strictAccountBinding, true)
+  assert.equal(normalizeOptions().allowSubagents, false)
+  assert.equal(normalizeOptions({ allowSubagents: true }).allowSubagents, true)
   assert.equal(normalizeOptions().allowLegacyHandoffRecovery, false)
   assert.deepEqual(normalizeOptions().accountProfiles, {})
   assert.deepEqual(normalizeOptions().pausedKeys, [])
+  assert.throws(() => normalizeOptions({ allowSubagents: "false" }), /allowSubagents/)
   assert.throws(() => normalizeOptions({ strictAccountBinding: "true" }), /strictAccountBinding/)
   assert.throws(() => normalizeOptions({ allowLegacyHandoffRecovery: "true" }), /allowLegacyHandoffRecovery/)
   assert.deepEqual(
@@ -193,15 +196,17 @@ async function mountSettings(options, catalog, { withKeyToggles = false } = {}) 
   const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
   const fields = []
   for (const name of ["compactionMode", "compactionModel", "customModel", "routingModel", "routingChoice",
-    "silentFollowupMode", "silentFollowupIdleMs", "silentFollowupMinAssistants", "qualityRepairModel",
+    "allowSubagents", "silentFollowupMode", "silentFollowupIdleMs", "silentFollowupMinAssistants", "qualityRepairModel",
     "qualityRepairEffort", "strictAccountBinding", "accountProfiles", "pausedKeys"]) {
     const value = name === "silentFollowupIdleMs"
       ? 45
       : name === "strictAccountBinding"
         ? "true"
-        : name === "accountProfiles" || name === "pausedKeys"
-          ? ""
-          : DEFAULT_OPTIONS[name] ?? ""
+        : name === "allowSubagents"
+          ? "false"
+          : name === "accountProfiles" || name === "pausedKeys"
+            ? ""
+            : DEFAULT_OPTIONS[name] ?? ""
     fields[name] = Object.assign(new EventTarget(), {
       name, value: String(value), valueAsNumber: Number(value), reportValidity: () => true, focus() {},
     })

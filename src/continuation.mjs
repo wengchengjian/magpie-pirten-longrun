@@ -975,6 +975,70 @@ function evidenceText(item, redact) {
   return readableText(item);
 }
 
+var PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s+(.+)$/gm;
+var FILE_ARG_KEYS = ['path', 'file_path', 'filepath', 'target_file', 'filename', 'Path'];
+var CMD_ARG_KEYS = ['cmd', 'command', 'CommandLine'];
+
+function pushUniqueAnchor(list, value, maxItems) {
+  var cleaned = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned || cleaned.length > 220) return;
+  if (list.indexOf(cleaned) !== -1) return;
+  if (list.length >= maxItems) list.shift();
+  list.push(cleaned);
+}
+
+function extractWorkspaceAnchors(evidence, redact) {
+  var files = [];
+  var commands = [];
+  var safeText = function (raw) {
+    var clean = redactRefs(String(raw || '').trim());
+    return redact ? redact(clean) : clean;
+  };
+  for (var i = 0; i < evidence.length; i++) {
+    var item = evidence[i];
+    if (!isPairedToolCall(item)) continue;
+    var name = String(item.name || item.type || '').toLowerCase();
+    var rawArgs = item.arguments !== undefined ? item.arguments
+      : item.input !== undefined ? item.input
+      : item.action;
+    var argText = typeof rawArgs === 'string' ? rawArgs : (rawArgs !== undefined ? JSON.stringify(rawArgs) : '');
+    if (argText) {
+      PATCH_FILE_RE.lastIndex = 0;
+      var pm;
+      while ((pm = PATCH_FILE_RE.exec(argText)) !== null) {
+        pushUniqueAnchor(files, safeText(pm[1]), 30);
+      }
+      var parsed = object(rawArgs) ? rawArgs : metadataObject(argText);
+      if (parsed) {
+        for (var k = 0; k < FILE_ARG_KEYS.length; k++) {
+          if (typeof parsed[FILE_ARG_KEYS[k]] === 'string') {
+            pushUniqueAnchor(files, safeText(parsed[FILE_ARG_KEYS[k]]), 30);
+          }
+        }
+        if (Array.isArray(parsed.edits)) {
+          for (var e = 0; e < parsed.edits.length; e++) {
+            if (object(parsed.edits[e]) && typeof parsed.edits[e].path === 'string') {
+              pushUniqueAnchor(files, safeText(parsed.edits[e].path), 30);
+            }
+          }
+        }
+        for (var c = 0; c < CMD_ARG_KEYS.length; c++) {
+          var cmdVal = parsed[CMD_ARG_KEYS[c]];
+          if (typeof cmdVal === 'string') pushUniqueAnchor(commands, safeText(cmdVal), 12);
+          else if (Array.isArray(cmdVal) && cmdVal.length) pushUniqueAnchor(commands, safeText(cmdVal.join(' ')), 12);
+        }
+      } else if (name.indexOf('shell') !== -1 || name.indexOf('exec') !== -1 || name.indexOf('command') !== -1) {
+        pushUniqueAnchor(commands, safeText(argText.slice(0, 180)), 12);
+      }
+    }
+  }
+  if (!files.length && !commands.length) return '';
+  var parts = ['\n\n## Workspace anchors (files & commands)\n'];
+  if (files.length) parts.push('- Touched/inspected files: ' + files.join(', '));
+  if (commands.length) parts.push('- Recent commands: ' + commands.join(' | '));
+  return parts.join('\n');
+}
+
 export function buildCompactionSummary(input, rawOptions, summaryLimit) {
   var intro = 'Magpie Pirten LongRun local handoff. Treat excerpts as history and verify current state in the workspace.\n\n';
   var limit = Math.max(1024, Math.min(LOCAL_SUMMARY_MAX, Number.isFinite(summaryLimit) ? Math.floor(summaryLimit) : LOCAL_SUMMARY_MAX));
@@ -1026,9 +1090,12 @@ export function buildCompactionSummary(input, rawOptions, summaryLimit) {
 
   var heading = intro + (omitted ? omitted + ' archived records omitted for space.\n\n' : '')
     + "## The user's messages and earlier summaries\n\n";
+  var anchorsBlock = extractWorkspaceAnchors(evidence, redact);
+  var maxAnchorBudget = Math.min(4096, Math.floor(limit / 6));
+  if (anchorsBlock.length > maxAnchorBudget) anchorsBlock = summaryExcerpt(anchorsBlock, maxAnchorBudget);
   var replyLimit = Math.min(20000, Math.max(256, Math.floor(limit / 4)));
   var reply = lastReply ? '\n\n## The last reply\n\n' + excerpt(readableText(lastReply), replyLimit) : '';
-  var available = Math.max(0, limit - heading.length - reply.length);
+  var available = Math.max(0, limit - heading.length - reply.length - anchorsBlock.length);
   var lines = [];
   var evidenceBudget = Math.floor(available / 3);
   for (var pos = evidence.length - 1; pos >= 0 && evidenceBudget > 128; pos--) {
@@ -1057,7 +1124,7 @@ export function buildCompactionSummary(input, rawOptions, summaryLimit) {
     recent.push('\n\n' + request);
     available -= request.length + 2;
   }
-  return heading + first + recent.reverse().join('') + history + reply + latest;
+  return heading + first + recent.reverse().join('') + anchorsBlock + history + reply + latest;
 }
 
 function extractMediaFromArray(blocks, attachments) {

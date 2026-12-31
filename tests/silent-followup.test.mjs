@@ -80,6 +80,7 @@ async function withLoader(options, fn) {
     const makeLoader = createLoader({
       store,
       options: {
+        allowSubagents: true,
         silentFollowupIdleMs: 30,
         silentFollowupMinAssistants: 14,
         pickSilentFollowupPrompt: () => FIXED_PROMPT,
@@ -816,6 +817,7 @@ test("连续两次 5xx/网络异常熔断该账号静默队列；不同账号间
     const makeLoader = createLoader({
       store,
       options: {
+        allowSubagents: true,
         silentFollowupMode: "subagent",
         silentFollowupIdleMs: 50,
         silentFollowupMinAssistants: 14,
@@ -1250,6 +1252,7 @@ test("静默补轮次等待期间若 getAuth 切换到其他账号 key，直接�
     const loader = createLoader({
       store,
       options: {
+        allowSubagents: true,
         silentFollowupMode: "subagent",
         silentFollowupIdleMs: 30,
         silentFollowupMinAssistants: 14,

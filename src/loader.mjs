@@ -20,6 +20,7 @@ import {
   isAccountKeyPaused, keyDisplayHint, matchAccountProfile, matchPausedKey, normalizeOptions, parseCompactionModel,
 } from "./options.mjs"
 import { readBrowserAuthToken } from "./browser-local-storage.mjs"
+import { createCacheMetricsTracker } from "./cache-metrics.mjs"
 import { createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
@@ -75,6 +76,121 @@ const nonempty = (value) => typeof value === "string" && value.trim().length > 0
 const debug = debuglog("pirten-longrun")
 
 const SUBAGENT_KINDS = new Set(["subagent", "collab_spawn", "thread_spawn", "agent_job"])
+const SUBAGENT_DISABLED_MESSAGE = "LongRun 已关闭子代理支持（allowSubagents=false），请直接在当前主会话中完成全部任务以保持上下文连贯与高缓存命中率。如需临时启用，可在 LongRun 设置中开启「子代理支持」。"
+export const SUBAGENT_TOOL_NAMES = Object.freeze(new Set([
+  "spawn_agent",
+  "send_input",
+  "wait",
+  "wait_agent",
+  "close_agent",
+  "resume_agent",
+  "list_agents",
+  "collab_spawn",
+  "spawn_agents_on_csv",
+  "invoke_subagent",
+  "define_subagent",
+  "manage_subagents",
+  "swarm",
+  "subagent",
+  "agent",
+  "task",
+  "dispatch_agent",
+  "delegate_task",
+]))
+
+export function isSubagentToolName(name) {
+  const normalized = String(name ?? "").trim().toLowerCase()
+  return Boolean(normalized && SUBAGENT_TOOL_NAMES.has(normalized))
+}
+
+// Deterministic, order-preserving tool filter so Prompt Cache prefix stays byte-stable across turns.
+export function stripSubagentTools(tools) {
+  if (!Array.isArray(tools) || !tools.length) return tools
+  let changed = false
+  const out = []
+  for (const tool of tools) {
+    if (!isObject(tool)) {
+      out.push(tool)
+      continue
+    }
+    if (tool.type === "namespace" && Array.isArray(tool.tools)) {
+      const filtered = stripSubagentTools(tool.tools)
+      if (filtered !== tool.tools) {
+        changed = true
+        if (filtered.length > 0) out.push({ ...tool, tools: filtered })
+      } else {
+        out.push(tool)
+      }
+      continue
+    }
+    if (isSubagentToolName(tool.name)) {
+      changed = true
+      continue
+    }
+    out.push(tool)
+  }
+  return changed ? out : tools
+}
+
+export function stripSubagentToolsFromBody(body) {
+  if (!isObject(body)) return body
+  let next = body
+  let changed = false
+  if (Array.isArray(body.tools)) {
+    const filtered = stripSubagentTools(body.tools)
+    if (filtered !== body.tools) {
+      next = { ...next, tools: filtered }
+      changed = true
+    }
+  }
+  if (Array.isArray(body.input)) {
+    let inputChanged = false
+    const nextInput = []
+    for (const item of body.input) {
+      if (isObject(item) && item.type === "additional_tools" && Array.isArray(item.tools)) {
+        const filtered = stripSubagentTools(item.tools)
+        if (filtered !== item.tools) {
+          inputChanged = true
+          if (filtered.length > 0) nextInput.push({ ...item, tools: filtered })
+          continue
+        }
+      }
+      nextInput.push(item)
+    }
+    if (inputChanged) {
+      next = changed ? { ...next, input: nextInput } : { ...body, input: nextInput }
+      changed = true
+    }
+  }
+  return next
+}
+
+export function stripGeminiSubagentTools(tools) {
+  if (!Array.isArray(tools) || !tools.length) return tools
+  let changed = false
+  const out = []
+  for (const tool of tools) {
+    if (!isObject(tool) || !Array.isArray(tool.functionDeclarations)) {
+      out.push(tool)
+      continue
+    }
+    const kept = tool.functionDeclarations.filter(decl => !isSubagentToolName(decl?.name))
+    if (kept.length !== tool.functionDeclarations.length) {
+      changed = true
+      if (kept.length > 0) {
+        out.push({ ...tool, functionDeclarations: kept })
+      } else {
+        const rest = { ...tool }
+        delete rest.functionDeclarations
+        if (Object.keys(rest).length > 0) out.push(rest)
+      }
+      continue
+    }
+    out.push(tool)
+  }
+  return changed ? out : tools
+}
+
 const BACKGROUND_HEADERS = ["x-openai-memgen-request", "x-openai-codex-luna-reserve"]
 const BACKGROUND_KINDS = new Set([
   "thread_sample", "thread_summary",
@@ -321,8 +437,20 @@ function messageText(item) {
   return parts.join("")
 }
 
+const LEGACY_AGENTS_INSTRUCTION_RE = /^#\s+AGENTS\.md\s+instructions(?:\s+for\s+[^\r\n]+)?(?:\r?\n|$)/
+
+function isLegacyAgentsInstruction(item) {
+  if (!isObject(item) || item.role !== "user") return false
+  const text = messageText(item).trim()
+  return LEGACY_AGENTS_INSTRUCTION_RE.test(text) && text.includes("<INSTRUCTIONS>")
+}
+
 function isSessionInstruction(item) {
   return item?.role === "system" || item?.role === "developer" || item?.type === "additional_tools" || isAgentsInstruction(item)
+}
+
+function isLegacySessionInstruction(item) {
+  return isSessionInstruction(item) || isLegacyAgentsInstruction(item)
 }
 
 // Codex may retain earlier user prompts before its summary. Never skip an assistant or tool item.
@@ -385,7 +513,18 @@ function toolHandoff(input, items, index, options, previous, allowLegacyRecovery
   } else if (hash !== previous.hash) {
     if (previous.replay) {
       prefix = items.filter(replayItem).slice(0, previous.replay.index + 1)
-      if (toolReplayHash(prefix) !== previous.replay.hash) return null
+      if (toolReplayHash(prefix) !== previous.replay.hash) {
+        // Cross-version compatibility: v0.1.39 treated merged AGENTS.md + user prompt messages as
+        // session instructions; re-verify exact SHA-256 replay hash under that legacy filter view.
+        const legacyPrefix = input
+          .filter(item => !isLegacySessionInstruction(item) && replayItem(item))
+          .slice(0, previous.replay.index + 1)
+        if (legacyPrefix.length === previous.replay.index + 1 && toolReplayHash(legacyPrefix) === previous.replay.hash) {
+          prefix = legacyPrefix
+        } else {
+          return null
+        }
+      }
     } else if (!allowLegacyRecovery || !Number.isSafeInteger(index) || index < 0 || index >= items.length) {
       return null
     }
@@ -487,12 +626,11 @@ function compactionHistoryInput(input, prompt) {
 }
 
 function outgoingCompactionPrompt(prompt) {
-  return isCompactionPrompt(prompt)
-    ? prompt.replace(
-      "You are performing a CONTEXT CHECKPOINT COMPACTION.",
-      "Create a context handoff checkpoint.",
-    )
-    : prompt
+  if (!isCompactionPrompt(prompt)) return prompt
+  return prompt.replace(
+    "You are performing a CONTEXT CHECKPOINT COMPACTION.",
+    "Create a context handoff checkpoint.",
+  ) + "\n\nPreserve exact file paths, key symbols edited or inspected, commands/tests already run with their pass/fail status, explicit user constraints or prohibitions, and exact remaining steps so the next turn does not lose context."
 }
 
 function modelCompactionBody(original, {
@@ -641,9 +779,13 @@ function stripCompactionMetadataHeaders(headers) {
   } catch {}
 }
 
-export function createLoader({ store, options = {} } = {}) {
+export function createLoader({ store, options = {}, panelDir = "" } = {}) {
   if (!store || typeof store.reserve !== "function") throw new Error("Pirten loader requires an alias store")
   const pluginOptions = normalizeOptions(options)
+  const cacheMetrics = createCacheMetricsTracker({
+    stateDir: store.dir || "",
+    panelDir: panelDir || options.panelDir || "",
+  })
   const redactOptions = normalizeConfig(pluginOptions)
   const strongOptions = { ...redactOptions, redactPatterns: [SENSITIVE_RETRY_PATTERN, ...redactOptions.redactPatterns] }
   const { triggerTurns, maxRetainedTurns: retainedTurns } = redactOptions
@@ -1000,7 +1142,8 @@ export function createLoader({ store, options = {} } = {}) {
     return input
   }
 
-  function prepareInput(input, overheadTokens, { scope, maxTokens, forceTurns, vaultRecovery, sensitiveRecovery }) {
+  function prepareInput(input, overheadTokens, recovery) {
+    const { scope, maxTokens, forceTurns, vaultRecovery, sensitiveRecovery } = recovery
     const reuse = !forceTurns && !vaultRecovery && !sensitiveRecovery
     const saved = prefixes.get(scope)
     // Whether a developer instruction is repeated depends on the original tail too.
@@ -1008,6 +1151,7 @@ export function createLoader({ store, options = {} } = {}) {
       && sessionHash(JSON.stringify(input.slice(0, saved.length))) === saved.hash) {
       const combined = saved.prefix.concat(input.slice(saved.end))
       if (countModelTurns(combined) < triggerTurns && overheadTokens + estimateTokens(combined) <= maxTokens) {
+        recovery.rewriteReason = ""
         return applyPreviews(combined, saved.previews)
       }
     }
@@ -1022,6 +1166,7 @@ export function createLoader({ store, options = {} } = {}) {
       maxTokens,
       maxTailTurns: folded ? forceTurns ?? retainedTurns : undefined,
     })
+    recovery.rewriteReason = folded ? "folded" : (budgeted.changed ? "budget_trimmed" : "")
     prefixes.delete(scope)
     if (reuse && budgeted.tokens <= maxTokens && (folded || budgeted.changed)) {
       // Only retain the rewritten prefix. The native tail always comes from the current request.
@@ -1041,7 +1186,8 @@ export function createLoader({ store, options = {} } = {}) {
   function prepareBody(original, recovery) {
     const { vaultRecovery, sensitiveRecovery } = recovery
     const redactForAttempt = sensitiveRecovery ? strongOptions : redactOptions
-    const next = { ...redactResponsesBody(original, redactForAttempt).body }
+    const filteredOriginal = pluginOptions.allowSubagents ? original : stripSubagentToolsFromBody(original)
+    const next = { ...redactResponsesBody(filteredOriginal, redactForAttempt).body }
     const stringInput = typeof next.input === "string"
     if (stringInput || Array.isArray(next.input)) {
       let input = stringInput ? [{ role: "user", content: next.input }] : next.input
@@ -1140,7 +1286,7 @@ export function createLoader({ store, options = {} } = {}) {
     return null
   }
 
-  function fetchNeon(shape, key) {
+  async function fetchNeon(shape, key) {
     const { url, headers } = shape
     if (shape.method !== "POST" || !["streamGenerateContent", "generateContent", "countTokens"]
       .some(action => url.pathname === NEON_PATH + action)) {
@@ -1152,8 +1298,19 @@ export function createLoader({ store, options = {} } = {}) {
     if (!body) return errorResponse("Gemini 请求需要有效的 JSON 对象。", 400, "invalid_request")
     const source = requestSource(headers, body)
     if (source.background) return errorResponse(MAIN_SESSION_ONLY, 400, "invalid_request")
+    if (source.subagent && !pluginOptions.allowSubagents) {
+      debug("subagent blocked (neon): allowSubagents=false")
+      return errorResponse(SUBAGENT_DISABLED_MESSAGE, 400, "invalid_request")
+    }
     const counting = url.pathname.endsWith(":countTokens")
     const request = counting && body.generateContentRequest ? body.generateContentRequest : body
+    if (!pluginOptions.allowSubagents && Array.isArray(request.tools)) {
+      const filteredTools = stripGeminiSubagentTools(request.tools)
+      if (filteredTools !== request.tools) {
+        if (filteredTools.length > 0) request.tools = filteredTools
+        else delete request.tools
+      }
+    }
     if (request.model && request.model !== NEON_ID && request.model !== "models/" + NEON_ID) {
       return errorResponse("当前分组仅提供 " + NEON_ID + "。", 404, "model_not_found")
     }
@@ -1173,6 +1330,7 @@ export function createLoader({ store, options = {} } = {}) {
     })
     const session = headers.get("x-magpie-session") || headers.get("x-opencode-session-id")
       || headers.get("x-opencode-session") || headers.get("x-session-id")
+    let neonAlias = ""
     if (session && !counting) {
       const sessionIdentity = `gemini\0${session}`
       const accountKey = sessionHash(key)
@@ -1181,12 +1339,26 @@ export function createLoader({ store, options = {} } = {}) {
       if (conflict) return conflict
       const scope = `${accountKey}\0${sessionIdentity}\0${source.threadId || ""}`
       const { alias } = store.reserve(scope, { sessionIdentity, accountKey, keyHint })
+      neonAlias = alias
       outgoing.set("x-session-id", alias)
       if (geminiUA.toLowerCase().startsWith("opencode/")) outgoing.set("x-opencode-session", alias)
     }
     url.searchParams.delete("key")
-    shape.body = JSON.stringify(redactResponsesBody(body, redactOptions).body)
-    return directFetch(shape, outgoing)
+    const redactedNeonBody = redactResponsesBody(body, redactOptions).body
+    shape.body = JSON.stringify(redactedNeonBody)
+    const neonTurn = !counting
+      ? cacheMetrics.beginTurn({ alias: neonAlias, model: NEON_ID, body: redactedNeonBody })
+      : null
+    const neonRes = await directFetch(shape, outgoing)
+    if (neonTurn && neonRes?.ok) {
+      const ct = (neonRes.headers.get("content-type") ?? "").toLowerCase()
+      if (!ct.includes("text/event-stream") && typeof neonRes.clone === "function") {
+        void neonRes.clone().json()
+          .then((payload) => cacheMetrics.recordTurn(neonTurn, payload))
+          .catch(() => cacheMetrics.recordTurn(neonTurn, null))
+      }
+    }
+    return neonRes
   }
 
   function countTurns(input, base) {
@@ -1323,6 +1495,10 @@ export function createLoader({ store, options = {} } = {}) {
       debug("background: %s", source.background)
       return errorResponse(MAIN_SESSION_ONLY + " 来源判定：" + source.background, 400, "invalid_request")
     }
+    if (source.subagent && !pluginOptions.allowSubagents) {
+      debug("subagent blocked: allowSubagents=false")
+      return errorResponse(SUBAGENT_DISABLED_MESSAGE, 400, "invalid_request")
+    }
     debug("source=%s", source.guardian ? "guardian_review" : source.subagent ? "subagent" : "main")
     const identity = identityKey(shape.headers, original, source)
     const ownerIds = bindingIdentities(shape.headers, original, source)
@@ -1343,6 +1519,9 @@ export function createLoader({ store, options = {} } = {}) {
       return compactionSummaryResponse(original, summary, { source: generated ? "model" : "local" })
     }
 
+    if (!pluginOptions.allowSubagents) {
+      original = stripSubagentToolsFromBody(original)
+    }
     const issue = requestIssue(original)
     if (issue) return errorResponse(issue, 400, "invalid_request")
     original = stripCompactionContext(original)
@@ -1385,8 +1564,10 @@ export function createLoader({ store, options = {} } = {}) {
         // An unverified replay can only start a separate segment at a fresh user request.
         const { replay, index } = session.handoff
         const history = items.filter(item => !isSessionInstruction(item) && replayItem(item))
+        const legacyHistory = items.filter(item => !isLegacySessionInstruction(item) && replayItem(item))
+        const taskMatches = !replay || replay.taskHash === taskHash(history) || replay.taskHash === taskHash(legacyHistory)
         if (!newRequest || source.guardian || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
-          || history.length - 1 <= (replay?.index ?? index) || (replay && replay.taskHash !== taskHash(history))
+          || history.length - 1 <= (replay?.index ?? index) || !taskMatches
           || history.some(item => compactedSummary(item) !== null)) {
           return boundaryResponse("handoff_mismatch")
         }
@@ -1454,6 +1635,15 @@ export function createLoader({ store, options = {} } = {}) {
         })
         stripCompactionMetadataHeaders(rewritten.headers)
         const headers = cleanHeaders(rewritten.headers, current.key, { json: true })
+        const rewriteReason = handedOff
+          ? "handoff"
+          : (recovery.sensitiveRecovery ? "sensitive_redacted" : (recovery.rewriteReason || ""))
+        const cacheTurn = cacheMetrics.beginTurn({
+          alias,
+          model: rewritten.body?.model || "",
+          body: rewritten.body,
+          rewriteReason,
+        })
         let response
         try {
           response = await globalThis.fetch(shape.url, {
@@ -1520,11 +1710,12 @@ export function createLoader({ store, options = {} } = {}) {
               input: rewritten.body.input,
               rawInput: original.input,
             }
-            const onComplete = deferredSseRecovery
-              ? (payload) => {
-                  if (payload) silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: response.status })
-                }
-              : undefined
+            const onComplete = (payload) => {
+              if (deferredSseRecovery && payload) {
+                silentFollowup.recordUpstreamOutcome(activeAccountKey, { status: response.status })
+              }
+              cacheMetrics.recordTurn(cacheTurn, payload)
+            }
             if (foreground.isCurrent() && store.current(scope)?.alias === alias && silentFollowup.shouldObserve(guardArgs)) {
               return silentFollowup.wrapResponse({
                 response: inspected.response,
@@ -1540,11 +1731,15 @@ export function createLoader({ store, options = {} } = {}) {
                 onComplete,
               })
             }
-            if (deferredSseRecovery) {
+            if (contentType.includes("text/event-stream")) {
               return silentFollowup.trackStream(observeSseCompletion(inspected.response, { onFinish: onComplete }))
             }
-            if (contentType.includes("text/event-stream")) {
-              return silentFollowup.trackStream(inspected.response)
+            if (typeof inspected.response?.clone === "function") {
+              void inspected.response.clone().json()
+                .then((payload) => cacheMetrics.recordTurn(cacheTurn, payload))
+                .catch(() => cacheMetrics.recordTurn(cacheTurn, null))
+            } else {
+              cacheMetrics.recordTurn(cacheTurn, null)
             }
           }
           return inspected.response
@@ -1653,7 +1848,7 @@ export function createLoader({ store, options = {} } = {}) {
     return null
   }
 
-  return async function loader(getAuth) {
+  const loaderFn = async function loader(getAuth) {
     const auth = await getAuth()
     if (!auth || auth.type !== "api" || !nonempty(auth.key)) return {}
     const neon = isNeonAuth(auth)
@@ -1691,4 +1886,6 @@ export function createLoader({ store, options = {} } = {}) {
       },
     }
   }
+  loaderFn.cacheMetrics = cacheMetrics
+  return loaderFn
 }

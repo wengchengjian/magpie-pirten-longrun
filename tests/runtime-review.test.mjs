@@ -153,7 +153,7 @@ test("R2 质量守卫按折叠前轮数判断，99 轮不会触发静默补轮�
 })
 
 test("R3 subagent 模式下未包装的 SSE 前台流计入 busy，结束前不派发补轮次", async () => {
-  await withLoader({ silentFollowupMode: "subagent", silentFollowupIdleMs: 120 }, async ({ loader, guardEvents }) => {
+  await withLoader({ allowSubagents: true, silentFollowupMode: "subagent", silentFollowupIdleMs: 120 }, async ({ loader, guardEvents }) => {
     let followups = 0
     let initialRequests = 0
     let mainController
