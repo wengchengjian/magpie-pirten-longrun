@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.40 — 2026-12-31
+
+- 修复 #35。合并的环境、AGENTS 指令与真实提问按一轮统计，纯包装和压缩摘要排除。工具交接、历史扫描、裁剪与切片共用包装识别逻辑。
+- 修复离线助手计数。并行工具按响应归组，处理结果先于用量记录、重复响应 ID、内建工具及其他客户端的纯工具响应。旧扫描缓存会自动重算。
+
 ## 0.1.39 — 2026-12-31
 
 - 固定开源仓库池与全局持久化拒绝列表（`src/repo-policy.mjs`）：编排器零配置快启默认切换为内置 60 个高置信度宽松许可工程仓（`source.type = "curated-pool"`），支持 `--repos` / `--repos-file` / `--include-curated` 指定或合并仓库与 `--reuse-repos` 同仓多视角复用，原动态 `--github-search` 退居显式开关；克隆、预检与运行期命中安全策略（`session_blocked_by_cyber_policy` / `audit_blocked`）、仓库授权未通过或受限/缺失许可时，自动写入全局 `~/pirten-quality-campaigns/repo-denylist.json` 并归类为 `repo_denied`（不误停账号）、同步清理同仓队列，新增 `denylist list|add|remove|clear` 子命令。

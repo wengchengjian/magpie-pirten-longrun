@@ -1,4 +1,4 @@
-import { countModelTurns, isPairedToolCall, isRealUserMessage } from "./continuation.mjs"
+import { countModelTurns, countRealUserTurns, isPairedToolCall, isServerToolCall, isSubagentLike } from "./continuation.mjs"
 import { isSafetyPolicyBlock } from "./continuity.mjs"
 
 const MAX_TRACKED_SCOPES = 1024
@@ -13,7 +13,6 @@ const MAX_COOLDOWN_DEFERRALS = 1
 const DEFAULT_COOLDOWN_MS = 60_000
 const DEFAULT_MAX_COOLDOWN_MS = 300_000
 const MAX_RETRY_AFTER_MS = 600_000
-const T3_AGENT_PREFIX = "[T3 Code: the agent in T3 thread "
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
 
@@ -32,28 +31,6 @@ function extractItemText(item) {
     else if (typeof block.refusal === "string") parts.push(block.refusal)
   }
   return parts.join("\n")
-}
-
-export function countRealUserTurns(input) {
-  if (typeof input === "string") return Number(isRealUserMessage({ role: "user", content: input }))
-  if (!Array.isArray(input)) return 0
-  let count = 0
-  for (const item of input) {
-    if (isRealUserMessage(item)) count++
-  }
-  return count
-}
-
-export function isSubagentLike(source, input) {
-  if (source?.guardian) return false
-  if (source?.subagent) return true
-  if (typeof input === "string") return input.trimStart().startsWith(T3_AGENT_PREFIX)
-  if (!Array.isArray(input)) return false
-  for (const item of input) {
-    if (!isRealUserMessage(item)) continue
-    if (extractItemText(item).trimStart().startsWith(T3_AGENT_PREFIX)) return true
-  }
-  return false
 }
 
 function isAssistantTextMessage(item) {
@@ -89,7 +66,7 @@ export function extractCompletedFinalOutput(payload) {
   if (response.status && response.status !== "completed") return null
   const output = Array.isArray(response.output) ? response.output : null
   if (!output || !output.length) return null
-  if (output.some(item => isPairedToolCall(item) || item?.type === "mcp_call")) return null
+  if (output.some(item => isPairedToolCall(item) || isServerToolCall(item))) return null
   if (!output.some(isAssistantTextMessage)) return null
   const cleaned = output.map(sanitizeOutputItem).filter(Boolean)
   return cleaned.some(isAssistantTextMessage) ? cleaned : null

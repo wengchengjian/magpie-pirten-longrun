@@ -10,17 +10,20 @@ var MODEL_ITEMS = {
   code_interpreter_call: true,
 };
 
-var CALL_OUTPUTS = {
+export var CALL_OUTPUTS = Object.freeze({
   function_call_output: 'function_call',
   custom_tool_call_output: 'custom_tool_call',
   local_shell_call_output: 'local_shell_call',
   shell_call_output: 'shell_call',
   apply_patch_call_output: 'apply_patch_call',
   tool_search_output: 'tool_search_call',
-};
+});
 
 var PAIR_CALLS = new Set(Object.values(CALL_OUTPUTS));
 var MEDIA_BLOCKS = { input_image: true, input_file: true, input_audio: true, input_video: true };
+var OMITTED_MEDIA = Object.keys(MEDIA_BLOCKS).map(function (type) {
+  return { placeholder: mediaPlaceholder({ type: type }).text, label: '[' + type.slice(6) + ' attachment]' };
+});
 var TEXT_BLOCKS = { input_text: 'text', output_text: 'text', text: 'text', refusal: 'refusal' };
 var OPAQUE_FIELDS = {
   encrypted_content: true,
@@ -189,17 +192,27 @@ function message(item) {
   return object(item) && (item.type === 'message' || (!own(item, 'type') && typeof item.role === 'string'));
 }
 
+export function isServerSearch(item) {
+  return object(item) && item.execution === 'server'
+    && (item.type === 'tool_search_call' || item.type === 'tool_search_output');
+}
+
 export function isPairedToolCall(item) {
-  return object(item) && PAIR_CALLS.has(item.type);
+  return object(item) && PAIR_CALLS.has(item.type) && !isServerSearch(item);
 }
 
 export function isPairedToolOutput(item) {
   return object(item) && own(CALL_OUTPUTS, item.type) && item.execution !== 'server';
 }
 
+export function isServerToolCall(item) {
+  return object(item) && ((item.type !== 'reasoning' && own(MODEL_ITEMS, item.type))
+    || (item.type === 'tool_search_call' && item.execution === 'server'));
+}
+
 export function isModelItem(item) {
   if (message(item)) return item.role === 'assistant';
-  return isPairedToolCall(item) || (object(item) && own(MODEL_ITEMS, item.type));
+  return isPairedToolCall(item) || isServerSearch(item) || (object(item) && own(MODEL_ITEMS, item.type));
 }
 
 function messageText(item) {
@@ -227,11 +240,21 @@ function readableText(item) {
       parts.push(block);
       continue;
     }
-    if (!object(block) || !own(TEXT_BLOCKS, block.type)) continue;
-    var text = block[TEXT_BLOCKS[block.type]];
+    if (!object(block)) continue;
+    if (item.role === 'user' && (mediaBlock(block) || block.type === 'image')) {
+      parts.push(mediaPlaceholder(block).text);
+      continue;
+    }
+    var text = block.type === 'refusal' ? block.refusal : block.text;
     if (typeof text === 'string') parts.push(text);
   }
-  return parts.join('\n');
+  return parts.join(item.role === 'user' ? '' : '\n');
+}
+
+export function messageContentText(content) {
+  var text = readableText({ role: 'user', content: content }).trim();
+  if (OMITTED_MEDIA.some(function (media) { return text.includes(media.placeholder); })) return userRequestText(text) || text;
+  return text;
 }
 
 function onlyVolatileDeveloperTags(text) {
@@ -321,14 +344,69 @@ function protectedMessage(item) {
   return message(item) && (item.role === 'system' || (item.role === 'developer' && !volatileDeveloper(item)));
 }
 
-var AGENTS_INSTRUCTION_RE = /^#\s+AGENTS\.md\s+instructions(?:\s+for\s+[^\r\n]+)?(?:\r?\n|$)/;
+var AGENTS_INSTRUCTION_RE = /^#\s+AGENTS\.md\s+instructions(?:[ \t]+for[ \t]+[^\r\n<]+)?(?:\r?\n\s*)?(?:<(INSTRUCTIONS)>|$)/i;
+var INJECTED_USER_TAG_RE = /^<(environment_context|app-context|permissions|turn_aborted|skill|skills_instructions|subagent_notification|system-reminder|task-notification|command-name|command-message|command-args|local-command-[\w-]+)(?:\s[^>]*)?\/?>/i;
+
+// Clients may concatenate several context blocks and the request into one user message.
+function parseUserContext(text) {
+  var agents = false;
+  var attachment = '';
+  text = text.trim();
+  while (text) {
+    // Only media outside an injected block belongs to the request.
+    if (text[0] === '[' || text.endsWith(']')) {
+      var media = OMITTED_MEDIA.find(function (entry) {
+        return text.startsWith(entry.placeholder) || text.endsWith(entry.placeholder);
+      });
+      if (media) {
+        attachment = media.label;
+        var length = media.placeholder.length;
+        text = text.startsWith(media.placeholder) ? text.slice(length).trimStart() : text.slice(0, -length).trimEnd();
+        continue;
+      }
+    }
+    var skill = /^\[\$[^\]]+\]\([^)]+\)\s*/.exec(text);
+    if (skill) {
+      text = text.slice(skill[0].length);
+      continue;
+    }
+    if (/^# Files (?:mentioned|pasted) by the user:/.test(text)) {
+      var marker = text.indexOf('## My request:');
+      if (marker < 0) {
+        var file = OMITTED_MEDIA.find(function (entry) { return text.includes(entry.placeholder); });
+        return { text: file ? file.label : attachment, agents: agents };
+      }
+      text = text.slice(marker + '## My request:'.length).replace(/<\/?image\b[^>]*>/gi, '').trim();
+      continue;
+    }
+    var open = INJECTED_USER_TAG_RE.exec(text) || AGENTS_INSTRUCTION_RE.exec(text);
+    if (!open) break;
+    if (!open[1]) return { text: '', agents: true };
+    var name = open[1].toLowerCase();
+    if (name === 'instructions') agents = true;
+    var tags = /<(\/?)([\w-]+)(?:\s[^<>]*)?\/?>/g;
+    tags.lastIndex = open[0].length;
+    var depth = open[0].endsWith('/>') ? 0 : 1;
+    while (depth) {
+      var tag = tags.exec(text);
+      if (!tag) return { text: '', agents: agents };
+      if (tag[2].toLowerCase() !== name || tag[0].endsWith('/>')) continue;
+      depth += tag[1] ? -1 : 1;
+    }
+    text = text.slice(tags.lastIndex).trimStart();
+  }
+  if (/^Delegated task finished(?:\.|$)/.test(text)) return { text: '', agents: agents, delegated: true };
+  return { text: text || attachment, agents: agents };
+}
+
+export function isDelegatedTaskNotice(item) {
+  return message(item) && item.role === 'user' && parseUserContext(readableText(item)).delegated === true;
+}
 
 export function isAgentsInstruction(item) {
-  if (!message(item) || item.role !== 'user' || isCheckpoint(item)) return false;
-  var text = messageText(item);
-  if (text === null) return false;
-  text = text.trim();
-  return AGENTS_INSTRUCTION_RE.test(text) && text.indexOf('<INSTRUCTIONS>') !== -1;
+  if (!message(item) || item.role !== 'user' || isCheckpoint(item) || messageText(item) === null) return false;
+  var context = parseUserContext(readableText(item));
+  return context.agents && !context.text;
 }
 
 export function agentsInstructionKey(item) {
@@ -349,20 +427,47 @@ function isCheckpoint(item) {
     && first.text.slice(-CHECKPOINT_FOOTER.length) === CHECKPOINT_FOOTER;
 }
 
-export function compactedSummary(item) {
-  if (!message(item) || item.role !== 'user') return null;
-  var text = readableText(item).trim();
+function summaryText(text) {
   if (!SUMMARY_PREFIXES.some(function (prefix) { return text.startsWith(prefix); })) return null;
-  var newline = text.indexOf('\n');
-  var summary = newline < 0 ? '' : text.slice(newline + 1).trim();
+  var start = text.startsWith(COMPACTED_PREFIX.trim()) ? COMPACTED_PREFIX.trim().length : text.indexOf('\n');
+  var summary = start < 0 ? '' : text.slice(start).trim();
   return summary === EMPTY_COMPACTION ? '' : summary;
 }
 
+export function compactedSummary(item) {
+  if (!message(item) || item.role !== 'user') return null;
+  return summaryText(parseUserContext(readableText(item)).text);
+}
+
+export function userRequestText(text) {
+  var request = parseUserContext(text).text;
+  if (matchesCompactionPrompt(request) || summaryText(request) !== null || request.startsWith(CHECKPOINT_HEADER)) return '';
+  return request;
+}
+
 export function isRealUserMessage(item) {
-  if (!message(item) || item.role !== 'user' || isCheckpoint(item) || isAgentsInstruction(item)) return false;
-  var text = readableText(item).trim();
-  return Boolean(text) && !isCompactionPrompt(text) && compactedSummary(item) === null && !text.startsWith(CHECKPOINT_HEADER)
-    && !/^<(?:environment_context>|app-context>|permissions|turn_aborted>|skill>|skills_instructions>|subagent_notification>|system-reminder|task-notification>)/.test(text);
+  if (!message(item) || item.role !== 'user') return false;
+  return Boolean(userRequestText(readableText(item)));
+}
+
+export function countRealUserTurns(input) {
+  if (typeof input === 'string') return Number(isRealUserMessage({ role: 'user', content: input }));
+  if (!Array.isArray(input)) return 0;
+  var count = 0;
+  for (var item of input) {
+    if (isRealUserMessage(item)) count++;
+  }
+  return count;
+}
+
+export function isSubagentLike(source, input) {
+  if (source && source.guardian) return false;
+  if (source && source.subagent) return true;
+  var prefix = '[T3 Code: the agent in T3 thread ';
+  if (typeof input === 'string') return userRequestText(input).startsWith(prefix);
+  return Array.isArray(input) && input.some(function (item) {
+    return message(item) && item.role === 'user' && userRequestText(readableText(item)).startsWith(prefix);
+  });
 }
 
 // Keep the last two requests and their text replies even when the recent tail is all tool calls.
@@ -415,10 +520,9 @@ function validContent(content) {
   return true;
 }
 
-function callId(item) {
-  if (typeof item.call_id === 'string' && item.call_id) return item.call_id;
-  if (typeof item.id === 'string' && item.id) return item.id;
-  return null;
+export function callId(item) {
+  var id = item.call_id || item.id;
+  return typeof id === 'string' && id.trim() ? id : null;
 }
 
 function validToolResult(item) {
@@ -436,7 +540,8 @@ function validItem(item) {
   if (message(item)) {
     return ['user', 'assistant', 'system', 'developer'].indexOf(item.role) !== -1 && validContent(item.content);
   }
-  if (isPairedToolCall(item)) return Boolean(callId(item, false));
+  if (isServerSearch(item)) return item.type === 'tool_search_call' || validToolResult(item);
+  if (isPairedToolCall(item)) return Boolean(callId(item));
   if (own(CALL_OUTPUTS, item.type)) return Boolean(callId(item)) && validToolResult(item);
   if (item.type === 'reasoning') return Array.isArray(item.summary) || typeof item.encrypted_content === 'string';
   return own(MODEL_ITEMS, item.type);
@@ -597,7 +702,7 @@ export function stripVaultReferences(input) {
       continue;
     }
     // Live tool definitions need their full schema, even when stripping stale references.
-    var liveTool = isPairedToolCall(item) || isPairedToolOutput(item) || item.type === 'additional_tools';
+    var liveTool = isPairedToolCall(item) || isPairedToolOutput(item) || isServerSearch(item) || item.type === 'additional_tools';
     var cleaned = cleanArchivedValue(item, 0, liveTool ? Infinity : MAX_ARCHIVE_DEPTH);
     if (cleaned !== item) changed = true;
     out.push(cleaned);
@@ -681,8 +786,12 @@ function hasCompactionMetadata(body, headers) {
   return false;
 }
 
+function matchesCompactionPrompt(text) {
+  return text.replace(/\r\n/g, '\n') === COMPACT_PROMPT;
+}
+
 export function isCompactionPrompt(text) {
-  return !!text && text.trim().replace(/\r\n/g, '\n') === COMPACT_PROMPT;
+  return !!text && matchesCompactionPrompt(parseUserContext(text).text);
 }
 
 export function isCompactionRequest(body, headers, path) {
@@ -841,7 +950,7 @@ function summaryExcerptWithDiagnostics(text, limit) {
 
 function evidenceText(item, redact) {
   if (item.type === 'reasoning') return reasoningText(item);
-  if (isPairedToolCall(item)) {
+  if (isPairedToolCall(item) || item.type === 'tool_search_call') {
     var args = item.arguments !== undefined ? item.arguments : item.input !== undefined ? item.input : item.action;
     if (typeof args !== 'string') {
       args = cleanArchivedValue(args, 0);
@@ -877,13 +986,15 @@ export function buildCompactionSummary(input, rawOptions, summaryLimit) {
       if (prior) asked.push(prior);
     } else if (item.role === 'user') {
       var text = readableText(item).trim();
-      if (text && !isCompactionPrompt(text)) asked.push(text);
+      // Keep the original task with its instructions, but reserve the first and last slots for requests or summaries.
+      var context = parseUserContext(text);
+      if (context.text && !matchesCompactionPrompt(context.text)) asked.push(text);
     } else if (item.role === 'assistant' || item.type === 'agent_message') {
       if (readableText(item).trim()) {
         lastReply = item;
         evidence.push(item);
       }
-    } else if (item.type === 'reasoning' || isPairedToolCall(item) || own(CALL_OUTPUTS, item.type)) {
+    } else if (item.type === 'reasoning' || isPairedToolCall(item) || isServerSearch(item) || own(CALL_OUTPUTS, item.type)) {
       evidence.push(item);
     }
   }
@@ -1040,7 +1151,7 @@ export function historyRanges(input, splitCheckpoints, exchanges) {
     // Pin the whole call group when an instruction falls between a call and its output.
     if (!pending.size) groupStart = i;
     if (isPairedToolCall(item)) pending.add(callId(item));
-    if (own(CALL_OUTPUTS, item.type)) pending.delete(callId(item));
+    if (isPairedToolOutput(item)) pending.delete(callId(item));
     var agentsKey = agentsInstructionKey(item);
     var preserveAgents = agentsKey !== null && !seenAgents[agentsKey];
     if (agentsKey !== null) seenAgents[agentsKey] = true;
@@ -1125,7 +1236,7 @@ export function completeToolPairs(input, safe) {
     var item = input[i];
     if (!object(item)) return false;
     if (safe) safe[i] = pendingCount === 0;
-    if (item.execution === 'server' && (item.type === 'tool_search_call' || item.type === 'tool_search_output')) continue;
+    if (isServerSearch(item)) continue;
     if (isPairedToolCall(item)) {
       var id = callId(item);
       if (!id || own(seen, id)) return false;

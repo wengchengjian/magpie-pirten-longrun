@@ -35,6 +35,7 @@ import {
   claudeProjectsFiles,
   defaultAgentLocations,
   isPirtenModelRef,
+  realUserText,
   summarizeClaudeLikeRollout,
 } from "../src/agent-sessions.mjs"
 import {
@@ -43,7 +44,7 @@ import {
   resolveProfileForKey,
   resolveProfileForSession,
 } from "./pirten-quality.mjs"
-import { assistantTurnRows, contentText, isMeaningfulUser, isRealUser, toolPairing } from "./quality-slices.mjs"
+import { assistantTurnRows, contentText, isMeaningfulUser, rolloutEventType, toolPairing } from "./quality-slices.mjs"
 
 export { isPirtenModelRef }
 export { fetchQuality }
@@ -66,7 +67,7 @@ const SHORT_TRAJECTORY_THRESHOLD = 15
 const MAX_APPLY_PER_RUN = 10
 const DEFAULT_REPAIR_CONCURRENCY = 4
 const STATE_VERSION = 1
-const SCAN_CACHE_VERSION = 3
+const SCAN_CACHE_VERSION = 4
 const SCAN_CACHE_MAX_ENTRIES = 8192
 const PLUGIN_OPTION_KEYS = new Set(Object.keys(DEFAULT_OPTIONS))
 export const REPAIRABLE_REASON_CODES = Object.freeze(new Set(["few_user_turns", "short_trajectory"]))
@@ -774,8 +775,7 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
   }
   const rows = []
   let skippedLastActivityAt = ""
-  const noteSkippedActivity = (head) => {
-    const timestamp = readJsonStringField(head, '"timestamp"', 0, head.length)
+  const noteSkippedActivity = (timestamp) => {
     if (timestamp && (!skippedLastActivityAt || timestamp > skippedLastActivityAt)) {
       skippedLastActivityAt = timestamp
     }
@@ -786,48 +786,32 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
       const head = line.length > 800 ? line.slice(0, 800) : line
       const payloadPosition = head.indexOf('"payload"')
       const headerEnd = payloadPosition >= 0 ? payloadPosition : head.length
-      const topType = readJsonStringField(head, '"type"', 0, headerEnd)
+      // Only skip decoding when both top-level fields precede the payload.
+      const timestamp = readJsonStringField(head, '"timestamp"', 0, headerEnd)
+      const topType = timestamp && readJsonStringField(head, '"type"', 0, headerEnd)
       const payloadType = payloadPosition >= 0
         ? readJsonStringField(head, '"type"', payloadPosition, head.length)
         : ""
-      const timestamp = readJsonStringField(head, '"timestamp"', 0, headerEnd)
       if (topType === "event_msg") {
         if (payloadType === "item_completed"
             && !head.includes('"message"') && !head.includes('"last_agent_message"')) {
-          noteSkippedActivity(head)
+          noteSkippedActivity(timestamp)
           continue
         }
       } else if (topType === "response_item") {
         if (payloadType === "reasoning") {
           if (!line.includes("session_blocked_by_cyber_policy")) {
-            noteSkippedActivity(head)
+            noteSkippedActivity(timestamp)
             continue
           }
-        } else if (payloadType === "function_call_output"
-            || payloadType === "custom_tool_call_output"
-            || payloadType === "tool_search_output") {
+        } else if (payloadType === "function_call_output" || payloadType === "custom_tool_call_output"
+            || payloadType === "function_call" || payloadType === "custom_tool_call") {
           const callId = readCallId(head, line, payloadPosition)
-          if (callId && !callId.includes("\\")) {
+          // Normalized slices carry the assistant response boundary outside the payload.
+          if (callId && !callId.includes("\\") && !line.includes('"assistantTurn"')) {
             rows.push({ timestamp, type: "response_item", payload: { type: payloadType, call_id: callId } })
             continue
           }
-        } else if (payloadType === "function_call"
-            || payloadType === "custom_tool_call"
-            || payloadType === "tool_search_call") {
-          const callId = readCallId(head, line, payloadPosition)
-          if (!callId.includes("\\")) {
-            rows.push({ timestamp, type: "response_item", payload: { type: payloadType, call_id: callId } })
-            continue
-          }
-        } else if (payloadType === "web_search_call") {
-          const callId = readCallId(head, line, payloadPosition)
-          const status = readJsonStringField(head, '"status"', payloadPosition, head.length)
-          rows.push({
-            timestamp,
-            type: "response_item",
-            payload: { type: payloadType, call_id: callId, ...(status ? { status } : {}) },
-          })
-          continue
         }
       } else if (topType === "token_usage_record") {
         const responseId = readJsonStringField(head, '"response_id"', payloadPosition >= 0 ? payloadPosition : 0, head.length)
@@ -835,8 +819,8 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
           rows.push({ timestamp, type: "token_usage_record", payload: { response_id: responseId } })
           continue
         }
-      } else if (topType !== "session_meta" && topType !== "turn_context") {
-        noteSkippedActivity(head)
+      } else if (topType && topType !== "session_meta" && topType !== "turn_context") {
+        noteSkippedActivity(timestamp)
         continue
       }
       try {
@@ -937,14 +921,15 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
     }
     if (row.type !== "response_item") continue
     const role = turns.has(row) ? "assistant" : payload.role
-    const text = contentText(payload.content)
+    let text = contentText(payload.content)
     const time = ts ? Date.parse(ts) : Number.NaN
     const eventTime = Number.isFinite(time) ? time : 0
     if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
     if (role === "user") {
       if (payload.type !== "message") continue
       if (text) rawUserEvents.push(eventTime)
-      if (!isRealUser(text)) continue
+      text = realUserText(text)
+      if (!text) continue
       const meaningful = isMeaningfulUser(text)
       realUserTurns++
       if (meaningful) meaningfulUserTurns++
@@ -972,11 +957,14 @@ export function summarizeRollout(file, { pirtenOnly = false } = {}) {
   const pirtenModels = models.filter(isPirtenModelRef)
   if (pirtenOnly && models.length > 0 && pirtenModels.length === 0) return null
   const pairing = toolPairing(rows, { ignoreUnpaired: true })
-  const usageTimes = rows
-    .filter((row) => row.type === "token_usage_record" && row.payload?.response_id)
-    .map((row) => Date.parse(row.timestamp || ""))
-    .filter(Number.isFinite)
-    .sort((left, right) => left - right)
+  const usageByResponse = new Map()
+  for (const row of rows) {
+    if (rolloutEventType(row) !== "token_usage_record") continue
+    const id = row.payload?.response_id
+    const time = Date.parse(row.timestamp || "")
+    if (typeof id === "string" && id.trim() && Number.isFinite(time) && !usageByResponse.has(id)) usageByResponse.set(id, time)
+  }
+  const usageTimes = [...usageByResponse.values()].sort((left, right) => left - right)
   return {
     client: "codex",
     resumable: true,

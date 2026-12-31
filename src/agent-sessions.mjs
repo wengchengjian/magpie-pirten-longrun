@@ -4,6 +4,7 @@ import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { basename, dirname, join, relative, resolve } from "node:path"
 import * as zlib from "node:zlib"
+import { messageContentText as contentText, userRequestText } from "./continuation.mjs"
 
 const require = createRequire(import.meta.url)
 
@@ -29,22 +30,9 @@ export const CLAUDE_FAMILY_CLIENTS = new Set(["claude", "qoder-cn", "qoder", "qo
 const PIRTEN_MODEL_RE = /(?:pirten|gpt-6(?:[.-]3[.-]astra|[.-]2[.-]sol))/i
 
 export const INJECTED_USER_PREFIXES = [
-  "# AGENTS.md",
-  "<environment_context>",
-  "<app-context>",
-  "<turn_aborted>",
-  "<subagent_notification>",
-  "<skills_instructions>",
-  "<skill>",
-  "<system-reminder",
-  "<task-notification>",
-  "<command-name>",
-  "<local-command-",
   "[T3 Code:",
   "[Historical user;",
   "Delegated task finished",
-  "Context handoff (full_thread_summary)",
-  "Another language model started to solve this problem",
   "The following is the Codex agent history whose request action you are assessing",
   "**Incomplete reasoning settings or response**",
   "**Incomplete reasoning settings",
@@ -56,19 +44,9 @@ export const INJECTED_USER_PREFIXES = [
   "Magpie Pirten 长程 LongRun:",
 ]
 
-const ATTACHMENT_PREFIXES = ["# Files mentioned by the user:", "# Files pasted by the user:"]
 const HANDOFF_PATH_RE = /^`[A-Za-z]:[\\/][^`]+\.(?:md|txt|json|jsonl|yaml|yml)`$/
 const TRIVIAL_USER_RE = /^(?:继续|continue|go\s+on|proceed|next|ok|okay|k|好的?|行|可以|嗯+|哦+|是的?|对的?|收到|了解|知道了|明白|没问题|谢谢|感谢|你好|您好|嗨|哈喽|开始吧?|做吧|改吧|跑吧|执行|下一步|同意|确认|通过|批准|不用|算了|跳过|yes|yeah|yep|yup|no|nope|sure|fine|good|great|nice|cool|thanks|thank\s+you|thx|ty|hi|hello|hey|go|run|start|do\s+it|lgtm|approved?|confirm(?:ed)?|skip|pass|done|1)[.。!！?？…~\s]*$/i
 const PUNCT_OR_DIGIT_ONLY_RE = /^[\s\p{P}\p{S}\d]+$/u
-const SKIP_USER_PREFIXES = [
-  "# AGENTS.md",
-  "<environment_context>",
-  "<app-context>",
-  "<turn_aborted>",
-  "<system-reminder",
-  "<task-notification>",
-  "Delegated task finished",
-]
 
 function object(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -80,65 +58,33 @@ export function isPirtenModelRef(model) {
 
 export function stripSystemBlocks(text) {
   let out = String(text || "")
-  out = out.replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, "")
+  if (/<system-reminder\b/i.test(out)) {
+    out = userRequestText(out).replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, "")
+  }
   out = out.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
   const userReq = out.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i)
   if (userReq) out = userReq[1]
   return out.trim()
 }
 
-export function contentText(content) {
-  if (typeof content === "string") return content.trim()
-  if (!Array.isArray(content)) return ""
-  const text = content
-    .map((part) => {
-      if (typeof part === "string") return part
-      if (object(part) && typeof part.text === "string") return part.text
-      return ""
-    })
-    .filter(Boolean)
-    .join("\n")
-    .trim()
-  const attachmentRequest = text.match(/## My request:\s*([\s\S]*)$/)
-  if (attachmentRequest && ATTACHMENT_PREFIXES.some((prefix) => text.startsWith(prefix))) {
-    const requestParts = attachmentRequest[1]
-      .replace(/<image\b[^>]*>/gi, "")
-      .replace(/<\/image>/gi, "")
-      .trim()
-    const hasImage = content.some((part) => object(part) && part.type === "input_image")
-    return hasImage && !requestParts ? "[image attachment]" : requestParts
-  }
-  if (ATTACHMENT_PREFIXES.some((prefix) => text.startsWith(prefix))) return ""
-  if (/^\[\$[^\]]+\]\([^)]+\)/.test(text)) {
-    return text.replace(/^\[\$[^\]]+\]\([^)]+\)\s*/, "").trim()
-  }
-  return text
-}
+export { contentText }
 
-function isInjectedText(text) {
-  const trimmed = String(text || "").trim()
-  if (!trimmed) return true
-  if (HANDOFF_PATH_RE.test(trimmed)) return true
-  if (INJECTED_USER_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return true
-  if (/^\[\$[^\]]*handoff[^\]]*\]\([^)]+\)$/i.test(trimmed)) return true
-  return false
+export function realUserText(text) {
+  const request = userRequestText(String(text || ""))
+  if (HANDOFF_PATH_RE.test(request)) return ""
+  if (INJECTED_USER_PREFIXES.some((prefix) => request.startsWith(prefix))) return ""
+  return request
 }
 
 export function isRealUser(text) {
-  return !isInjectedText(text)
+  return Boolean(realUserText(text))
 }
+
+export { isRealUser as isCountableUser }
 
 export function isMeaningfulUser(text) {
-  const trimmed = String(text || "").trim()
-  if (!isRealUser(trimmed)) return false
-  if (PUNCT_OR_DIGIT_ONLY_RE.test(trimmed)) return false
-  return !TRIVIAL_USER_RE.test(trimmed)
-}
-
-export function isCountableUser(text) {
-  const trimmed = String(text || "").trim()
-  if (!trimmed) return false
-  return !SKIP_USER_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
+  const request = realUserText(text)
+  return Boolean(request) && !PUNCT_OR_DIGIT_ONLY_RE.test(request) && !TRIVIAL_USER_RE.test(request)
 }
 
 export function parseClientList(raw, { defaultClients = SUPPORTED_CLIENTS } = {}) {
@@ -338,24 +284,10 @@ function hashText(text) {
 // ---------------------------------------------------------------------------
 
 function claudeUserText(content) {
-  if (typeof content === "string") return stripSystemBlocks(content)
+  if (typeof content === "string") return content.trim()
   if (!Array.isArray(content)) return ""
   const nonTool = content.filter((part) => !(object(part) && part.type === "tool_result"))
-  if (!nonTool.length) return ""
-  const text = stripSystemBlocks(
-    nonTool
-      .map((part) => {
-        if (typeof part === "string") return part
-        if (object(part) && typeof part.text === "string") return part.text
-        return ""
-      })
-      .filter(Boolean)
-      .join("\n"),
-  )
-  if (!text && nonTool.some((part) => object(part) && part.type === "image")) {
-    return "[image attachment]"
-  }
-  return text
+  return contentText(nonTool)
 }
 
 function claudeAssistantText(content) {
@@ -463,9 +395,11 @@ export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly
           }
         }
       }
-      const text = claudeUserText(msg.content)
-      if (!text) continue
+      const raw = claudeUserText(msg.content)
+      if (!raw) continue
       rawUserEvents.push(toMs(ts))
+      const text = stripSystemBlocks(raw)
+      if (!text) continue
       if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
       const real = isRealUser(text)
       const meaningful = isMeaningfulUser(text)
@@ -501,6 +435,16 @@ export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly
       const msgKey = String(msg.id || `row_${idx}`)
       const isPirten = isPirtenModelRef(model)
       let assistantEntry = assistantEntries.get(msgKey)
+      let hasTool = false
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part?.type === "tool_use" && part.id) {
+            pendingToolIds.add(String(part.id))
+            hasTool = true
+          }
+        }
+      }
+      if (!assistantEntry && !text && !hasTool) continue
       if (!assistantEntry) {
         assistantTurns++
         if (isPirten) pirtenAssistantTurns++
@@ -526,13 +470,6 @@ export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly
         pendingUser.countedForPirten = true
         if (pendingUser.real) pirtenRealUserTurns++
         if (pendingUser.meaningful) pirtenMeaningfulUserTurns++
-      }
-      if (Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (object(part) && part.type === "tool_use" && part.id) {
-            pendingToolIds.add(String(part.id))
-          }
-        }
       }
       if (msg.stop_reason === "tool_use") {
         taskOpen = true
@@ -695,9 +632,10 @@ export function normalizeClaudeLikeToCodexRows(file, client = "claude") {
           },
         })
       }
-      const userText = claudeUserText(item.content)
+      const userText = stripSystemBlocks(claudeUserText(item.content))
       if (userText) {
-        if (turnOpen && pendingToolIds.size === 0 && lastAssistantText) {
+        const real = isRealUser(userText)
+        if (real && turnOpen && pendingToolIds.size === 0 && lastAssistantText) {
           closeTurn(item.ts)
         }
         out.push({
@@ -705,7 +643,7 @@ export function normalizeClaudeLikeToCodexRows(file, client = "claude") {
           type: "response_item",
           payload: { type: "message", role: "user", content: [{ type: "input_text", text: userText }] },
         })
-        if (isRealUser(userText)) {
+        if (real) {
           out.push({ timestamp: item.ts, type: "event_msg", payload: { type: "task_started" } })
           turnOpen = true
           lastAssistantText = ""
@@ -726,6 +664,7 @@ export function normalizeClaudeLikeToCodexRows(file, client = "claude") {
         lastAssistantText = ""
         out.push({
           timestamp: item.ts,
+          assistantTurn: !text && call === item.toolCalls[0],
           type: "response_item",
           payload: {
             type: "function_call",
@@ -884,8 +823,8 @@ function buildOpenCodeSessionRecord(dbPath, meta, orderedMessages, schemaVersion
       if (real) realUserTurns++
       if (meaningful) meaningfulUserTurns++
       if (real || meaningful) pendingUser = { real, meaningful, countedForPirten: false }
-      if (isCountableUser(text)) events.push({ role: "user", text, time: toMs(item.timeCreated) })
-      if (turnOpen && lastAsstText) closeTurn(ts)
+      if (real) events.push({ role: "user", text, time: toMs(item.timeCreated) })
+      if (real && turnOpen && lastAsstText) closeTurn(ts)
       codexRows.push({
         timestamp: ts,
         type: "response_item",
@@ -928,6 +867,7 @@ function buildOpenCodeSessionRecord(dbPath, meta, orderedMessages, schemaVersion
         lastAsstText = ""
         codexRows.push({
           timestamp: ts,
+          assistantTurn: !text && tool === item.tools[0],
           type: "response_item",
           payload: {
             type: "function_call",
@@ -1477,6 +1417,7 @@ export function readDshRollout(file, { sessionId: filterSessionId = "" } = {}) {
   let turnOpen = false
   let lastAsstText = ""
   const pendingCalls = new Set()
+  const toolOnlyTurns = new Set()
   let abortedUnmatched = 0
   const closeTurn = (ts) => {
     if (!turnOpen) return
@@ -1539,8 +1480,8 @@ export function readDshRollout(file, { sessionId: filterSessionId = "" } = {}) {
       if (real) realUserTurns++
       if (meaningful) meaningfulUserTurns++
       if (real || meaningful) pendingUser = { real, meaningful, countedForPirten: false }
-      if (isCountableUser(text)) events.push({ role: "user", text, time: toMs(row.time || row.timestamp) })
-      if (turnOpen && pendingCalls.size === 0 && lastAsstText) closeTurn(ts)
+      if (real) events.push({ role: "user", text, time: toMs(row.time || row.timestamp) })
+      if (real && turnOpen && pendingCalls.size === 0 && lastAsstText) closeTurn(ts)
       codexRows.push({
         timestamp: ts,
         type: "response_item",
@@ -1561,9 +1502,10 @@ export function readDshRollout(file, { sessionId: filterSessionId = "" } = {}) {
         .map((p) => p.text)
         .join("\n")
         .trim()
-      const hasTool = parts.some((p) => object(p) && (p.type === "tool-call" || p.type === "tool_use"))
+      const firstTool = parts.find((p) => object(p) && (p.type === "tool-call" || p.type === "tool_use"))
+      if (!text && firstTool?.id) toolOnlyTurns.add(String(firstTool.id))
       if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
-      if (text || hasTool) {
+      if (text || firstTool) {
         assistantTurns++
         const isPirten = isPirtenModelRef(currentModel)
         if (isPirten) pirtenAssistantTurns++
@@ -1592,6 +1534,7 @@ export function readDshRollout(file, { sessionId: filterSessionId = "" } = {}) {
       lastAsstText = ""
       codexRows.push({
         timestamp: ts,
+        assistantTurn: toolOnlyTurns.delete(id),
         type: "response_item",
         payload: {
           type: "function_call",
@@ -1717,17 +1660,6 @@ export function readDshRollout(file, { sessionId: filterSessionId = "" } = {}) {
 // 3. WorkBuddy / CodeBuddy JSONL (~/.workbuddy/projects/**/*.jsonl)
 // ---------------------------------------------------------------------------
 
-function workBuddyText(content) {
-  if (typeof content === "string") return stripSystemBlocks(content)
-  if (!Array.isArray(content)) return ""
-  const parts = []
-  for (const part of content) {
-    if (typeof part === "string") parts.push(part)
-    else if (object(part) && typeof part.text === "string") parts.push(part.text)
-  }
-  return stripSystemBlocks(parts.join("\n"))
-}
-
 export function readWorkBuddyRollout(file) {
   const { rows, sourceHash } = readJsonLinesWithHash(file)
   const fileSessionId = basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1]
@@ -1781,7 +1713,7 @@ export function readWorkBuddyRollout(file) {
     if (pdModel) { modelSet.add(pdModel); lastModel = pdModel }
 
     if (row.type === "message" && row.role === "user") {
-      const text = workBuddyText(row.content)
+      const text = stripSystemBlocks(contentText(row.content))
       if (!text) continue
       if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
       const real = isRealUser(text)
@@ -1789,8 +1721,8 @@ export function readWorkBuddyRollout(file) {
       if (real) realUserTurns++
       if (meaningful) meaningfulUserTurns++
       if (real || meaningful) pendingUser = { real, meaningful, countedForPirten: false }
-      if (isCountableUser(text)) events.push({ role: "user", text, time: toMs(row.timestamp) })
-      if (turnOpen && pendingCalls.size === 0 && lastAsstText) closeTurn(ts)
+      if (real) events.push({ role: "user", text, time: toMs(row.timestamp) })
+      if (real && turnOpen && pendingCalls.size === 0 && lastAsstText) closeTurn(ts)
       codexRows.push({
         timestamp: ts,
         type: "response_item",
@@ -1806,7 +1738,7 @@ export function readWorkBuddyRollout(file) {
 
     if (row.type === "message" && row.role === "assistant") {
       if (row.status === "incomplete" && row.providerData?.skipRun) continue
-      const text = workBuddyText(row.content)
+      const text = stripSystemBlocks(contentText(row.content))
       if (!text) continue
       if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
       assistantTurns++
@@ -2025,8 +1957,8 @@ export function readPiRollout(file) {
       if (real) realUserTurns++
       if (meaningful) meaningfulUserTurns++
       if (real || meaningful) pendingUser = { real, meaningful, countedForPirten: false }
-      if (isCountableUser(text)) events.push({ role: "user", text, time: toMs(mTs) })
-      if (turnOpen && pendingCalls.size === 0 && lastAsstText) closeTurn(mTs)
+      if (real) events.push({ role: "user", text, time: toMs(mTs) })
+      if (real && turnOpen && pendingCalls.size === 0 && lastAsstText) closeTurn(mTs)
       codexRows.push({
         timestamp: mTs,
         type: "response_item",
@@ -2081,6 +2013,7 @@ export function readPiRollout(file) {
         lastAsstText = ""
         codexRows.push({
           timestamp: mTs,
+          assistantTurn: !text && c === calls[0],
           type: "response_item",
           payload: {
             type: "function_call",
@@ -2250,8 +2183,8 @@ export function readAntigravityRollout(file) {
       if (real) realUserTurns++
       if (meaningful) meaningfulUserTurns++
       if (real || meaningful) pendingUser = { real, meaningful, countedForPirten: false }
-      if (isCountableUser(text)) events.push({ role: "user", text, time: toMs(ts) })
-      if (turnOpen && pendingCalls.length === 0 && lastAsstText) closeTurn(lastAssistantAt || ts)
+      if (real) events.push({ role: "user", text, time: toMs(ts) })
+      if (real && turnOpen && pendingCalls.length === 0 && lastAsstText) closeTurn(lastAssistantAt || ts)
       codexRows.push({
         timestamp: ts,
         type: "response_item",
@@ -2300,6 +2233,7 @@ export function readAntigravityRollout(file) {
         lastAsstText = ""
         codexRows.push({
           timestamp: ts,
+          assistantTurn: !text && cIdx === 0,
           type: "response_item",
           payload: {
             type: "function_call",
@@ -2462,8 +2396,8 @@ export function readGeminiSession(file) {
       if (real) realUserTurns++
       if (meaningful) meaningfulUserTurns++
       if (real || meaningful) pendingUser = { real, meaningful, countedForPirten: false }
-      if (isCountableUser(text)) events.push({ role: "user", text, time: toMs(ts) })
-      if (turnOpen && lastAsstText) closeTurn(lastAssistantAt || ts)
+      if (real) events.push({ role: "user", text, time: toMs(ts) })
+      if (real && turnOpen && lastAsstText) closeTurn(lastAssistantAt || ts)
       codexRows.push({
         timestamp: ts,
         type: "response_item",
@@ -2501,6 +2435,7 @@ export function readGeminiSession(file) {
         const callId = String(tc.id || `gem_${codexRows.length}_${i}`)
         codexRows.push({
           timestamp: ts,
+          assistantTurn: !text && i === 0,
           type: "response_item",
           payload: {
             type: "function_call",

@@ -14,41 +14,16 @@ import { homedir } from "node:os"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 
-import { completeToolPairs, isAgentsInstruction, isPairedToolCall, isPairedToolOutput, stripMediaBlocks } from "../src/continuation.mjs"
+import {
+  callId, completeToolPairs, isAgentsInstruction, isDelegatedTaskNotice, isModelItem,
+  isPairedToolCall, isPairedToolOutput, isRealUserMessage, stripMediaBlocks,
+} from "../src/continuation.mjs"
 
 const TEMPLATE_FILES = ["config.toml", "auth.json", "magpie-models.json"]
-const DELEGATED_NOTICE_RE = /^Delegated task finished\./
-const MODEL_ITEM_TYPES = new Set(["reasoning", "web_search_call"])
-
-function isObject(value) {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value))
-}
-
-function contentText(item) {
-  if (typeof item?.content === "string") return item.content
-  if (!Array.isArray(item?.content)) return ""
-  return item.content.map((part) => typeof part === "string" ? part : String(part?.text ?? "")).join("")
-}
 
 function isSessionInstruction(item) {
   return item?.role === "system" || item?.role === "developer"
     || item?.type === "additional_tools" || isAgentsInstruction(item)
-}
-
-function isRealUserMessage(item) {
-  return item?.type === "message" && item.role === "user" && !isSessionInstruction(item)
-}
-
-function isDelegatedTaskNotice(item) {
-  return isRealUserMessage(item) && DELEGATED_NOTICE_RE.test(contentText(item).trim())
-}
-
-function isModelItem(item) {
-  if (!isObject(item)) return false
-  if (item.type === "message") return item.role === "assistant"
-  return MODEL_ITEM_TYPES.has(item.type)
-    || String(item.type || "").endsWith("_call")
-    || String(item.type || "").endsWith("_call_output")
 }
 
 export function conversationItems(rows) {
@@ -151,12 +126,6 @@ function removeIncompleteTail(entries) {
   }
 }
 
-function toolCallId(item) {
-  if (typeof item?.call_id === "string" && item.call_id) return item.call_id
-  if (typeof item?.id === "string" && item.id) return item.id
-  return ""
-}
-
 function removeUnmatchedToolTail(entries) {
   const pending = new Map()
   let lastUser = -1
@@ -165,9 +134,8 @@ function removeUnmatchedToolTail(entries) {
     if (row?.type !== "response_item") continue
     const item = row.payload
     if (isRealUserMessage(item)) lastUser = index
-    if (item?.execution === "server" && (item.type === "tool_search_call" || item.type === "tool_search_output")) continue
-    if (isPairedToolCall(item)) pending.set(toolCallId(item) || `missing-${index}`, index)
-    else if (isPairedToolOutput(item)) pending.delete(toolCallId(item))
+    if (isPairedToolCall(item)) pending.set(callId(item) || `missing-${index}`, index)
+    else if (isPairedToolOutput(item)) pending.delete(callId(item))
   }
   if (!pending.size) return { entries, truncatedLines: 0 }
   const cut = Math.min(...pending.values())

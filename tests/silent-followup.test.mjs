@@ -5,13 +5,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { createAliasStore } from "../src/continuity.mjs"
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER } from "../src/continuation.mjs"
 import { createLoader } from "../src/loader.mjs"
 import {
   createSilentFollowupScheduler,
-  countRealUserTurns,
   extractCompletedFinalOutput,
-  isSubagentLike,
   observeSseCompletion,
   parseRetryAfterMs,
 } from "../src/silent-followup.mjs"
@@ -120,31 +117,6 @@ async function sendRequest(fetchFn, input, headers = {}, extra = {}) {
   })
 }
 
-test("countRealUserTurns 与 isSubagentLike 准确区分真实用户与包装/T3子线程", () => {
-  const agents = {
-    type: "message",
-    role: "user",
-    content: [{ type: "input_text", text: "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nrule\n</INSTRUCTIONS>" }],
-  }
-  const env = { type: "message", role: "user", content: "<environment_context>x</environment_context>" }
-  const ckpt = {
-    type: "message",
-    role: "user",
-    content: [{ type: "input_text", text: `${CHECKPOINT_HEADER}{"item":{"role":"user","content":"old"}}${CHECKPOINT_FOOTER}` }],
-  }
-  const t3Prompt = {
-    type: "message",
-    role: "user",
-    content: [{ type: "input_text", text: '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.] 审查前端' }],
-  }
-  assert.equal(countRealUserTurns([agents, env, ckpt, t3Prompt]), 1)
-  assert.equal(countRealUserTurns([agents, t3Prompt, { role: "user", content: "第二轮追问" }]), 2)
-  assert.equal(isSubagentLike({}, [agents, t3Prompt]), true)
-  assert.equal(isSubagentLike({ subagent: true }, [{ role: "user", content: "普通子任务" }]), true)
-  assert.equal(isSubagentLike({ subagent: true, guardian: true }, [{ role: "user", content: "自动审批" }]), false)
-  assert.equal(isSubagentLike({}, [agents, { role: "user", content: "主会话任务" }]), false)
-})
-
 test("extractCompletedFinalOutput 仅接受完整纯文本收尾，拒绝工具调用与截断", () => {
   const finalPayload = {
     status: "completed",
@@ -159,7 +131,8 @@ test("extractCompletedFinalOutput 仅接受完整纯文本收尾，拒绝工具�
   assert.equal(extracted[1].role, "assistant")
 
   assert.equal(extractCompletedFinalOutput({ status: "incomplete", output: finalPayload.output }), null)
-  for (const type of ["function_call", "shell_call", "apply_patch_call", "mcp_call"]) {
+  assert.equal(extractCompletedFinalOutput({ output: [...finalPayload.output, { type: "tool_search_call", execution: "server" }] }), null)
+  for (const type of ["function_call", "shell_call", "apply_patch_call", "mcp_call", "web_search_call", "file_search_call", "image_generation_call", "code_interpreter_call"]) {
     assert.equal(extractCompletedFinalOutput({
       status: "completed",
       output: [...finalPayload.output, { type, call_id: "c1" }],

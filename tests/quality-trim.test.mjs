@@ -49,7 +49,7 @@ test("裁剪会移除 T3 委派通知并裁掉末尾无助手响应的失败轮"
       user("开始"),
       call("c1"),
       output("c1"),
-      user("Delegated task finished. Read the result"),
+      user("<environment_context>meta</environment_context>Delegated task finished. Read the result"),
       response({ type: "reasoning", summary: [{ type: "summary_text", text: "继续" }] }),
       call("c2"),
       output("c2"),
@@ -65,6 +65,14 @@ test("裁剪会移除 T3 委派通知并裁掉末尾无助手响应的失败轮"
   const items = conversationItems(result.entries.map((entry) => entry.row))
   assert.equal(items.length, 7)
   assert.equal(items[5].type, "custom_tool_call_output")
+})
+
+test("纯环境块不会触发尾部裁剪，合并的 AGENTS 和真实提问仍能识别", () => {
+  const rows = complete([user("开始")])
+  const env = "<environment_context>workspace</environment_context>"
+  assert.equal(trimRolloutEntries(entries([...rows, user(env)])).truncatedLines, 0)
+  const task = "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>rule</INSTRUCTIONS>\n" + env + "检查结果"
+  assert.equal(trimRolloutEntries(entries([...rows, user(task)])).truncatedLines, 1)
 })
 
 test("handoff 下标不是配对工具结果时拒绝输出", () => {
