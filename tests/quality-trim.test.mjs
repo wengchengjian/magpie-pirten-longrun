@@ -14,6 +14,12 @@ import {
 
 const SESSION = "01a2bb8f-50ef-7cb0-96a2-c66d651e9d8d"
 
+test("裁剪会话与其他工具共用 CODEX_HOME，显式目录优先", () => {
+  const env = { CODEX_HOME: join(tmpdir(), "custom codex") }
+  assert.equal(parseArgs(["--session", SESSION], env).codexHome, env.CODEX_HOME)
+  assert.equal(parseArgs(["--session", SESSION, "--codex-home", tmpdir()], env).codexHome, tmpdir())
+})
+
 function response(payload, timestamp = "2026-12-30T20:00:00.000Z") {
   return { timestamp, type: "response_item", payload }
 }

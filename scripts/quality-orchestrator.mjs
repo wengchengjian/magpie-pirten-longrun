@@ -25,6 +25,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 import {
+  buildInstallPlan,
+  clearContainerRuntimeCache,
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
   normalizeContainerEngine,
@@ -2323,11 +2325,13 @@ function failureClassification(record, config = {}, nowMs = Date.now()) {
 }
 
 function defaultCheckSandbox(config, env) {
-  return detectContainerRuntime({
+  const status = detectContainerRuntime({
     preferred: config.containerEngine,
     image: config.containerImage,
     env,
   })
+  if (status.fullyReady) return status
+  return { ...status, blocked: buildInstallPlan(status, { engine: config.containerEngine }).blocked }
 }
 
 async function defaultInstallSandbox(config, env) {
@@ -2337,6 +2341,7 @@ async function defaultInstallSandbox(config, env) {
     "--image", config.containerImage,
   ]
   const result = await spawnAndWait(process.execPath, [SETUP_SANDBOX_PATH, ...args], { env })
+  clearContainerRuntimeCache()
   return { ok: result.exitCode === 0, exitCode: result.exitCode }
 }
 
@@ -2366,7 +2371,7 @@ async function ensureSandboxReady({ state, config, env, deps, now }) {
     state.gates.sandbox = null
     return true
   }
-  if (config.autoInstallSandbox) {
+  if (config.autoInstallSandbox && !status?.blocked) {
     const attempts = (previous?.attempts || 0) + 1
     let installed = null
     try {
@@ -2391,7 +2396,7 @@ async function ensureSandboxReady({ state, config, env, deps, now }) {
   const attempts = (previous?.attempts || 0) + 1
   state.gates.sandbox = makeGate(
     "sandbox_install_required",
-    "container isolation is not ready; run node scripts/setup-sandbox.mjs --authorized or enable autoInstallSandbox",
+    status?.blocked || "container isolation is not ready; run node scripts/setup-sandbox.mjs --authorized or enable autoInstallSandbox",
     { nowMs, config, attempts, requiresHuman: true },
   )
   return false
@@ -5236,7 +5241,8 @@ export function planCampaign({ config, env = process.env, deps = {} } = {}) {
     try {
       const check = deps.checkSandbox || (() => defaultCheckSandbox(config, env))
       sandbox = check()
-      if (!sandbox?.fullyReady && !config.autoInstallSandbox) {
+      if (sandbox?.blocked) errors.push(sandbox.blocked)
+      else if (!sandbox?.fullyReady && !config.autoInstallSandbox) {
         errors.push("container isolation is not ready; run node scripts/setup-sandbox.mjs --check or switch to --isolation host")
       }
     } catch (error) {

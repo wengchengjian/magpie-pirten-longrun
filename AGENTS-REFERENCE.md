@@ -114,6 +114,7 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 59 | **Neon 选对模型却走了 GPT 路径或触发 GPT 的 Profile 校验** | Magpie 优先采用 loader 基址。用 Gemini 分组密钥单独登录，按账号同时选择模型目录和 `/v1beta` 基址。运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对原生路径、跨分组请求和重试。 | `src/context.mjs` · `src/loader.mjs` |
 | 60 | **前导环境块吞掉真实请求，工具交接失效或离线轮数偏差** | 按原文拼接用户文本块，再用 `userRequestText` 识别合并消息。LF 和 CRLF 检查点均按历史处理。工具结果后的推理项不截断响应，重复用量 ID 只对相同响应去重。运行 `node --test tests/continuation.test.mjs tests/plugin.test.mjs tests/quality-slices.test.mjs tests/agent-sessions.test.mjs` 检查主动交接、`call_100` 兜底和轮数。 | `src/continuation.mjs` · `scripts/quality-slices.mjs` |
 | 61 | **账号暂停 403 后并发补位造成连锁失败** | 按北京时间记录账号最晚恢复时间，每次派发和续跑前检查。会话屏蔽只禁止复用对应 ID。运行 `node --test --test-name-pattern="账号暂停|安全策略屏蔽" tests/task-runner.test.mjs tests/quality-orchestrator.test.mjs tests/quality-repair.test.mjs` 核对跨槽位暂停、重启和限并发恢复。 | `scripts/task-runner.mjs` · `scripts/quality-orchestrator.mjs` · `scripts/quality-repair.mjs` |
+| 62 | **自定义状态目录后找不到修复记录或账号归属** | 统一通过 `defaultStateDir(env)` 解析，显式目录优先于 Windows 本地应用目录和 Linux/macOS 的 XDG 目录。运行 `node --test --test-name-pattern="状态根目录|历史补轮复用" tests/continuity.test.mjs tests/quality-orchestrator.test.mjs` 检查。 | `src/continuity.mjs` · `scripts/quality-repair.mjs` · `scripts/pirten-quality.mjs` |
 
 
 

@@ -12,12 +12,13 @@
 import { spawnSync } from "node:child_process"
 import { mkdirSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { pathToFileURL } from "node:url"
 
 import {
   buildInstallPlan,
+  DEFAULT_DOCKERFILE,
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
   gatewayHostForEngine,
@@ -26,9 +27,6 @@ import {
   rewriteLoopbackProxyForContainer,
 } from "../src/container-sandbox.mjs"
 import { proxyEnvFor } from "../src/proxy.mjs"
-
-const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
-const DEFAULT_DOCKERFILE = resolve(SCRIPT_DIR, "..", "docker", "pirten-sandbox.Dockerfile")
 
 export function parseCliArgs(argv = []) {
   const opts = {
@@ -73,7 +71,7 @@ function printHelp(stdout) {
 
 Options:
   --check                  Read-only check of container engine, VM, and sandbox image status
-  --authorized, --yes      Confirm explicit user consent & authorization to execute installation steps
+  --authorized, --yes      Execute setup steps (Linux/macOS require Podman or Docker installed)
   --engine <name>          Container engine: auto | podman | docker (default: auto)
   --provider <name>        Podman VM backend on Windows: auto | hyperv | wsl (default: auto)
   --image <name>           Sandbox image tag (default: ${DEFAULT_SANDBOX_IMAGE})
@@ -115,6 +113,7 @@ function formatPlan(status, plan) {
   const lines = [
     `[setup-sandbox] engine=${plan.engine} provider=${plan.provider} ready=${status.ready} imageExists=${status.imageExists} fullyReady=${status.fullyReady}`,
   ]
+  if (plan.blocked) return lines.concat(plan.blocked, "").join("\n")
   if (!plan.needsAction) {
     lines.push("隔离容器环境已完全就绪，无需安装或构建。")
     return lines.join("\n") + "\n"
@@ -161,7 +160,7 @@ export async function runSetup(argv = process.argv.slice(2), {
     })),
   }
 
-  if (opts.check) {
+  if (opts.check || plan.blocked) {
     if (opts.json) stdout(JSON.stringify({ status, plan }, null, 2) + "\n")
     else stdout(formatPlan(status, plan))
     return { exitCode: status.fullyReady ? 0 : 1, status, plan }
@@ -238,7 +237,7 @@ export async function runSetup(argv = process.argv.slice(2), {
     completed.push(step.id)
   }
 
-  const after = detect({ preferred: plan.engine, provider: plan.provider, image: opts.image, env })
+  const after = detect({ preferred: plan.engine, provider: plan.provider, image: opts.image, env, cacheTtlMs: 0 })
   if (opts.json) {
     stdout(JSON.stringify({ ok: after.fullyReady, completed, status: after }, null, 2) + "\n")
   } else {

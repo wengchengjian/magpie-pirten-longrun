@@ -6,9 +6,19 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import {
-  annotateDailyQuotaReset, classifyErrorBody, classifyLimit, createAliasStore, dailyQuotaResetAt, identityKey,
+  annotateDailyQuotaReset, classifyErrorBody, classifyLimit, createAliasStore, dailyQuotaResetAt, defaultStateDir, identityKey,
   isSafetyPolicyBlock, isSensitiveSessionBlock, isSensitiveSessionErrorBody, rewriteRequestForAlias,
 } from "../src/continuity.mjs"
+
+test("插件和工具按操作系统选择状态根目录，显式覆盖优先", () => {
+  const home = join(tmpdir(), "test home")
+  const env = { HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "local"), XDG_STATE_HOME: join(home, "state") }
+  const root = process.platform === "win32" ? env.LOCALAPPDATA : env.XDG_STATE_HOME
+  assert.equal(defaultStateDir(env), join(root, "magpie-pirten-longrun"))
+  assert.equal(defaultStateDir({ ...env, MAGPIE_PIRTEN_LONGRUN_DIR: home }), home)
+  const fallback = process.platform === "win32" ? join(home, "AppData", "Local") : join(home, ".local", "state")
+  assert.equal(defaultStateDir({ HOME: home, USERPROFILE: home, XDG_STATE_HOME: "relative" }), join(fallback, "magpie-pirten-longrun"))
+})
 
 test("三类 Pirten 限制识别准确", () => {
   assert.equal(classifyLimit("Pirten: 本会话累计调用已达 100 次上限，请新开会话继续"), "call_100")

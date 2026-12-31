@@ -164,7 +164,8 @@ test("parseManifest 校验清单结构、默认值合并与重复 ID 拦截", ()
   assert.throws(() => parseManifest({
     tasks: [{ id: "bad-commit", cwd: "/tmp", prompt: "x", commitChanges: "yes" }],
   }), /invalid commitChanges/)
-  assert.ok(createSampleManifest().tasks.length >= 2)
+  const sample = parseManifest(createSampleManifest(), { manifestDir: tmpdir() })
+  assert.deepEqual(sample.tasks.map(task => task.cwd), [join(tmpdir(), "my-repo-a"), join(tmpdir(), "my-repo-b")])
 })
 
 test("仓库身份归一化兼容 HTTPS、SSH、凭据与本地子目录", async (context) => {

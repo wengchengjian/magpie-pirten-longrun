@@ -4,7 +4,7 @@ import {
   readFileSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 
 export const CALL_LIMIT_RE = /(?:本|当前|单个)?会话(?:的)?累计调用(?:次数)?已(?:达到?|超过)\s*\d+\s*次(?:上限|限制)|本会话累计调用已达\s*\d+\s*次上限/i
 export const TURN_LIMIT_RE = /(?:当前|本)?会话已达\s*\d+\s*轮\s*(?:上限|限制)|当前会话已达\s*\d+\s*轮上限/i
@@ -329,12 +329,13 @@ export function rewriteRequestForAlias({ headers, body, alias, clearTurnState = 
   return { headers: outgoing, body: rewritten.body }
 }
 
-export function defaultStateDir() {
-  if (nonempty(process.env.MAGPIE_PIRTEN_LONGRUN_DIR)) return resolve(process.env.MAGPIE_PIRTEN_LONGRUN_DIR)
+export function defaultStateDir(env = process.env) {
+  if (nonempty(env.MAGPIE_PIRTEN_LONGRUN_DIR)) return resolve(env.MAGPIE_PIRTEN_LONGRUN_DIR)
   if (process.platform === "win32") {
-    return join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "magpie-pirten-longrun")
+    return join(env.LOCALAPPDATA || join(env.USERPROFILE || homedir(), "AppData", "Local"), "magpie-pirten-longrun")
   }
-  return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "magpie-pirten-longrun")
+  const base = isAbsolute(env.XDG_STATE_HOME || "") ? env.XDG_STATE_HOME : join(env.HOME || homedir(), ".local", "state")
+  return join(base, "magpie-pirten-longrun")
 }
 
 function validateState(value) {

@@ -677,7 +677,8 @@ test("历史补轮复用 CLI 状态，远端通过只计一次，触限账号停
   const calls = []
   const repairs = []
   const { state } = await runCampaign({
-    campaignDir: fixture.campaignDir, config: fixture.config, env: { ...testGatewayEnv, LOCALAPPDATA: fixture.root },
+    campaignDir: fixture.campaignDir, config: fixture.config,
+    env: { ...testGatewayEnv, MAGPIE_PIRTEN_LONGRUN_DIR: join(fixture.root, "magpie-pirten-longrun") },
     deps: {
       now: () => NOW,
       probeAccount: args => {
@@ -920,6 +921,16 @@ test("容器门禁仅在显式预授权时自动安装，否则保持等待", as
     ...fixture.config,
     autoInstallSandbox: true,
   }, { campaignDir: fixture.campaignDir, baseDir: fixture.campaignDir })
+  const blocked = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: authorizedConfig,
+    env: testGatewayEnv,
+    deps: { ...mkDeps(), checkSandbox: () => ({ fullyReady: false, blocked: "请先安装 podman" }) },
+  })
+  assert.equal(blocked.state.gates.sandbox.message, "请先安装 podman")
+  assert.equal(blocked.state.gates.sandbox.requiresHuman, true)
+  assert.equal(installs, 0)
+
   const installedResult = await runCampaign({
     campaignDir: fixture.campaignDir,
     config: authorizedConfig,

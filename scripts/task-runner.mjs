@@ -4031,14 +4031,14 @@ export function createSampleManifest() {
     tasks: [
       {
         id: "repo-a-unit-tests",
-        cwd: "D:\\workspace\\my-repo-a",
+        cwd: "./my-repo-a",
         prompt: "检查当前仓库核心模块的边界条件，补齐缺失的单元测试并运行测试确认通过。",
         followUpPrompt: "请复核刚才新增的测试与代码改动，总结最值得关注的回归风险；如发现问题直接修复并重跑测试。",
         verifyCmd: "npm test",
       },
       {
         id: "repo-b-refactor",
-        cwd: "D:\\workspace\\my-repo-b",
+        cwd: "./my-repo-b",
         prompt: "排查并修复构建或类型检查中的告警，保持行为不变并运行全量验证。",
         verifyCmd: "npm test",
       },
@@ -6624,7 +6624,7 @@ export function createIsolatedExecRunner({
     }
   }
 
-  const runtime = detectRuntime({ preferred: containerEngine, image: containerImage, env })
+  const runtime = detectRuntime({ preferred: containerEngine, image: containerImage, env, platform })
   if (!runtime.fullyReady) {
     const reason = !runtime.ready
       ? `容器引擎 (${runtime.engine || containerEngine}) 未就绪`
@@ -6637,7 +6637,7 @@ export function createIsolatedExecRunner({
 
   const engine = runtime.engine
   const gatewayHost = gatewayHostForEngine(engine)
-  const engineEnv = engine === "podman" && !env?.CONTAINERS_MACHINE_PROVIDER
+  const engineEnv = platform === "win32" && engine === "podman" && !env?.CONTAINERS_MACHINE_PROVIDER
     && (runtime.podman?.provider || (runtime.hypervRunning && runtime.wslDisabled ? "hyperv" : ""))
     ? { ...env, CONTAINERS_MACHINE_PROVIDER: runtime.podman?.provider || "hyperv" }
     : env

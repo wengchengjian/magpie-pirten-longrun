@@ -13,7 +13,7 @@
 
 import { createHash, randomInt, randomUUID } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
-import { availableParallelism, homedir } from "node:os"
+import { availableParallelism } from "node:os"
 import { basename, dirname, join, resolve, sep } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -21,7 +21,7 @@ import { isDeepStrictEqual } from "node:util"
 import { isMainThread, MessageChannel, receiveMessageOnPort, Worker, workerData } from "node:worker_threads"
 
 import { NEON_ID, RESPONSES_MODELS } from "../src/context.mjs"
-import { isSafetyPolicyBlock } from "../src/continuity.mjs"
+import { defaultStateDir, isSafetyPolicyBlock } from "../src/continuity.mjs"
 import {
   DEFAULT_OPTIONS,
   DEFAULT_QUALITY_REPAIR_PROMPT,
@@ -1736,8 +1736,7 @@ export function saveState(path, state) {
 }
 
 function defaultStatePath(env) {
-  const base = env.LOCALAPPDATA || process.env.LOCALAPPDATA || join(homedir(), ".local", "state")
-  return join(base, "magpie-pirten-longrun", "quality-repair-state.json")
+  return join(defaultStateDir(env), "quality-repair-state.json")
 }
 
 function acquireLock(path) {

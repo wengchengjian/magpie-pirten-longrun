@@ -125,12 +125,16 @@ Codex 的 `approval_policy = "on-request"` 与 `approvals_reviewer = "auto_revie
 插件不写 Magpie 自己的配置或缓存目录。默认状态位置：
 
 - Windows：`%LOCALAPPDATA%\magpie-pirten-longrun\sessions.json`
-- 其他平台：`$XDG_STATE_HOME/magpie-pirten-longrun/sessions.json`，未设置时为 `~/.local/state/magpie-pirten-longrun/sessions.json`
+- Linux 和 macOS 使用 `$XDG_STATE_HOME/magpie-pirten-longrun/sessions.json`，变量为空或为相对路径时使用 `~/.local/state/magpie-pirten-longrun/sessions.json`。
 
-可用环境变量覆盖：
+插件、账号绑定和 `quality-repair-state.json` 共用该目录。可在启动 Magpie 和脚本的终端设置 `MAGPIE_PIRTEN_LONGRUN_DIR` 覆盖目录。
+
+```powershell
+$env:MAGPIE_PIRTEN_LONGRUN_DIR = Join-Path $HOME "pirten-state"
+```
 
 ```bash
-MAGPIE_PIRTEN_LONGRUN_DIR=/path/to/private/state
+export MAGPIE_PIRTEN_LONGRUN_DIR="$HOME/pirten-state"
 ```
 
 每个插件实例仅在内存中缓存最近写入的 16 份脱敏归档前缀及其校验信息。磁盘状态文件只保存以下内容。
@@ -143,6 +147,8 @@ MAGPIE_PIRTEN_LONGRUN_DIR=/path/to/private/state
 不会保存 API key、请求正文或原始 session ID。状态目录使用 `0700`、状态文件使用 `0600`，拒绝符号链接或非普通文件；写入使用短期锁文件与原子替换，最多 1024 个会话、24 小时过期。如果现有文件损坏，插件会在内存中继续工作但不会覆盖它。
 
 ## 安装与使用
+
+支持 Windows 和 Linux，macOS 仅通过模拟测试验证。脚本需要 Node.js 22.19+（22.x）或 24+。Linux 从 `$XDG_CONFIG_HOME` 或 `~/.config` 查找浏览器配置，macOS 使用 `~/Library/Application Support`。会话裁剪优先使用 `--codex-home`，其次是 `CODEX_HOME`。
 
 本地开发目录可直接加载：
 
@@ -311,18 +317,18 @@ npm run task-runner -- --tasks tasks.json
 npm run task-runner -- --tasks tasks.json --apply --concurrency 2 --model openkodo/deepseek-v4.1-flash-1214 --effort low
 
 # 方式 2：自动扫描本机自有项目根目录（无需手写 tasks.json）
-npm run task-runner -- --scan-repos D:\workspace --preset audit --exclude crawler --out tasks.json
-npm run task-runner -- --scan-repos D:\workspace --preset tests --clean-only --apply --commit-changes --repo-ledger D:\workspace\repo-ledger.json --concurrency 2
+npm run task-runner -- --scan-repos ../workspace --preset audit --exclude crawler --out tasks.json
+npm run task-runner -- --scan-repos ../workspace --preset tests --clean-only --apply --commit-changes --repo-ledger ../workspace/repo-ledger.json --concurrency 2
 
 # 方式 3：使用固定高置信度精选池或指定开源仓库（默认拒绝列表自动跨轮生效）
-npm run task-runner -- --curated-repos --limit 3 --preset engineering --allow-github-verify-cmd --github-workdir D:\workspace\repos --repo-ledger D:\workspace\repo-ledger.json --out tasks.json
+npm run task-runner -- --curated-repos --limit 3 --preset engineering --allow-github-verify-cmd --github-workdir ../workspace/repos --repo-ledger ../workspace/repo-ledger.json --out tasks.json
 npm run task-runner -- --repos colinhacks/zod,pallets/click --reuse-repos --preset engineering --allow-github-verify-cmd --apply
 
 # 方式 4：显式启用动态 GitHub 搜索并浅克隆到持久原始仓库目录（台账过滤已用同仓，自动保存 commit 与质量指标）
-npm run task-runner -- --github-search --github-keyword-preset general --limit 3 --preset audit --github-workdir D:\workspace\repos --repo-ledger D:\workspace\repo-ledger.json --out tasks.json
-npm run task-runner -- --github-search --github-keyword-preset general --limit 1 --preset engineering --model pirten-longrun/gpt-6.3-astra --effort low --github-workdir D:\workspace\repos --repo-ledger D:\workspace\repo-ledger.json --commit-changes --out engineering.json
+npm run task-runner -- --github-search --github-keyword-preset general --limit 3 --preset audit --github-workdir ../workspace/repos --repo-ledger ../workspace/repo-ledger.json --out tasks.json
+npm run task-runner -- --github-search --github-keyword-preset general --limit 1 --preset engineering --model pirten-longrun/gpt-6.3-astra --effort low --github-workdir ../workspace/repos --repo-ledger ../workspace/repo-ledger.json --commit-changes --out engineering.json
 # 核对仓库、提交和验收命令，准备好项目依赖，按需在清单里指定已知问题
-npm run task-runner -- --tasks engineering.json --repo-ledger D:\workspace\repo-ledger.json --commit-changes --apply --verify-session
+npm run task-runner -- --tasks engineering.json --repo-ledger ../workspace/repo-ledger.json --commit-changes --apply --verify-session
 
 # 方式 5：从搜索结果生成独立清单后，分批运行
 npm run task-runner -- --tasks tasks.json --only serve-audit --apply --model openkodo/deepseek-v4.1-flash-1214 --effort low --verify-session
@@ -361,25 +367,27 @@ npm run task-runner -- --tasks tasks.json --quality-mode lenient --apply --verif
 
 ## 多轮无人值守编排器
 
+容器模式先运行 `node scripts/setup-sandbox.mjs --check --json` 查看计划。Windows 支持通过 winget 安装，Podman 可选择 WSL 或 Hyper-V。Linux 和 macOS 需预装 Podman 或 Docker。Linux 直接使用本机引擎，macOS 由 Podman 选择虚拟机后端。若 `plan.blocked` 有内容，先按提示处理。确认计划后运行 `node scripts/setup-sandbox.mjs --authorized` 初始化并构建镜像。
+
 `scripts/quality-orchestrator.mjs`（`npm run quality-orchestrator`）在 `task-runner` 之上提供完整多轮状态机、门禁等待、自动重跑/替换、进程守护与磁盘回收。它不另建 worktree 或干净副本，所有任务直接使用清单里的原项目目录；GitHub 发现只浅克隆到 campaign 的 `repos/`。
 
 ```bash
 # 单次推进：遇到门禁时退出码 2，并写入 orchestrator-state.json / progress.json
-npm run quality-orchestrator -- run --campaign F:\quality-campaign --config campaign.json
+npm run quality-orchestrator -- run --campaign ../quality-campaign --config campaign.json
 
 # 宽松质量门：跳过远程质量接口与账号探针，按本地 1.5 倍门槛验收
-npm run quality-orchestrator -- run --campaign F:\quality-campaign --config campaign.json --quality-mode lenient
+npm run quality-orchestrator -- run --campaign ../quality-campaign --config campaign.json --quality-mode lenient
 
 # 无人值守守护：daemon 持续轮询门禁；supervise 在 daemon 异常退出后重启它
-npm run quality-orchestrator -- supervise --campaign F:\quality-campaign --config campaign.json --max-restarts 0
+npm run quality-orchestrator -- supervise --campaign ../quality-campaign --config campaign.json --max-restarts 0
 
 # 只读查看、优雅停止、手动回收仓库与共享编译缓存
-npm run quality-orchestrator -- status --campaign F:\quality-campaign --json
-npm run quality-orchestrator -- stop --campaign F:\quality-campaign --reason "maintenance"
-npm run quality-orchestrator -- cleanup --campaign F:\quality-campaign --json
+npm run quality-orchestrator -- status --campaign ../quality-campaign --json
+npm run quality-orchestrator -- stop --campaign ../quality-campaign --reason "maintenance"
+npm run quality-orchestrator -- cleanup --campaign ../quality-campaign --json
 
 # 人工处理完 requiresHuman 门禁后，恢复暂停轮并继续推进
-npm run quality-orchestrator -- resume --campaign F:\quality-campaign
+npm run quality-orchestrator -- resume --campaign ../quality-campaign
 
 # 查看或管理全局仓库拒绝列表（默认 ~/pirten-quality-campaigns/repo-denylist.json）
 npm run quality-orchestrator -- denylist list
@@ -420,8 +428,8 @@ npm run quality-orchestrator -- track stop owner/repo --reason "maintenance"
     "perKeyword": 100
   },
   "accounts": {
-    "182b": { "profile": "Chrome/Profile 2", "gatewayKeyFile": "D:\\keys\\gateway-182b.txt" },
-    "a1b2": { "profile": "Chrome/Profile 3", "gatewayKeyFile": "D:\\keys\\gateway-a1b2.txt" }
+    "182b": { "profile": "Chrome/Profile 2", "gatewayKeyFile": "../keys/gateway-182b.txt" },
+    "a1b2": { "profile": "Chrome/Profile 3", "gatewayKeyFile": "../keys/gateway-a1b2.txt" }
   },
   "model": "pirten-longrun/gpt-6.3-astra",
   "effort": "low",
