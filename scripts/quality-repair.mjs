@@ -25,6 +25,7 @@ import {
   DEFAULT_OPTIONS,
   DEFAULT_QUALITY_REPAIR_PROMPT,
   formatQualityRepairPrompt,
+  isAccountKeyPaused,
   normalizeOptions,
   normalizePirtenEffort,
   normalizePromptPrefix,
@@ -455,6 +456,7 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     scanCache: true,
     accountKey: "",
     allAccounts: false,
+    pausedKeys: [...config.pausedKeys],
     explicitPrompts: Boolean(env.QUALITY_REPAIR_PROMPT),
     sessionsDir: locations.codex,
     claudeHome: locations.claude,
@@ -2189,6 +2191,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       env,
     })
     : null)
+  let sessionBoundKey = ""
   if (opts.accountKey) {
     const resolved = resolveProfileForKey(opts.accountKey, {
       accountProfiles,
@@ -2204,6 +2207,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       env,
     })
     if (sessionBound?.profile) opts.browserProfile = sessionBound.profile
+    if (sessionBound?.key) sessionBoundKey = sessionBound.key
   }
   const statePath = statePathFor(opts)
   const scan = deps.scanRollouts || scanRollouts
@@ -2390,12 +2394,34 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           }
           continue
         }
+        const expectedPaused = isAccountKeyPaused(expectedKey, opts.pausedKeys)
+        if (expectedPaused) {
+          results[resultIndex] = {
+            key,
+            status: "skipped",
+            reason: `account ${expectedKey} is paused in pausedKeys (${expectedPaused})`,
+            sessionId: plan.summary?.sessionId || "",
+            ...auditFields(plan),
+          }
+          continue
+        }
         const owner = plan.summary?.sessionId ? resolveOwner(plan.summary.sessionId) : null
         if (!owner?.key) {
           results[resultIndex] = {
             key,
             status: "skipped",
             reason: `session account owner unknown (record account ${expectedKey})`,
+            sessionId: plan.summary?.sessionId || "",
+            ...auditFields(plan),
+          }
+          continue
+        }
+        const ownerPaused = isAccountKeyPaused(owner.key, opts.pausedKeys)
+        if (ownerPaused) {
+          results[resultIndex] = {
+            key,
+            status: "skipped",
+            reason: `account ${owner.key} is paused in pausedKeys (${ownerPaused})`,
             sessionId: plan.summary?.sessionId || "",
             ...auditFields(plan),
           }
@@ -2415,6 +2441,20 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         if (opts.allAccounts && opts.sessionsDir) {
           const resumeHome = repairHomeForAccount(opts.sessionsDir, owner.key)
           if (resumeHome && resumeHome !== opts.sessionsDir) plan.codexHome = resumeHome
+        }
+      } else if (opts.pausedKeys?.length) {
+        const ownerKey = sessionBoundKey
+          || (plan.summary?.sessionId ? resolveOwner(plan.summary.sessionId)?.key : "")
+        const pausedMatch = ownerKey ? isAccountKeyPaused(ownerKey, opts.pausedKeys) : null
+        if (pausedMatch) {
+          results[resultIndex] = {
+            key,
+            status: "skipped",
+            reason: `account ${ownerKey} is paused in pausedKeys (${pausedMatch})`,
+            sessionId: plan.summary?.sessionId || "",
+            ...auditFields(plan),
+          }
+          continue
         }
       }
       const block = preflight(plan, opts)

@@ -3830,3 +3830,133 @@ test("多 key 映射的 Profile 缺失、过期或撞同一网页账号时绝不
   }
 })
 
+test("pausedKeys 暂停指定 key：返回 429 冷却供故障转移且零出站，已绑定会话切备用 key 仍严格拦截，静默追问跳过暂停 key", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-paused-key-"))
+  const originalFetch = globalThis.fetch
+  try {
+    let upstreamCalls = 0
+    const seenKeys = []
+    globalThis.fetch = async (_url, init) => {
+      upstreamCalls++
+      seenKeys.push(new Headers(init?.headers).get("authorization"))
+      return Response.json({
+        id: "resp_ok",
+        object: "response",
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+      })
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+    const verifyBrowserProfileAuth = (profile) => ({
+      token: `distinct-jwt-${profile}`,
+      expired: false,
+      exp: nowSec + 3600,
+    })
+
+    // Step 1: bind a session to Key A while Key A is active
+    const activePlugin = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      accountProfiles: { "1111": "Chrome/Profile 1", "2222": "Chrome/Profile 2" },
+      verifyBrowserProfileAuth,
+    })
+    const activeA = await activePlugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
+    const boundInit = await send(activeA, [{ role: "user", content: "bind to A" }], {
+      "x-magpie-session": "paused-bound-sess",
+      "session-id": "paused-bound-sess",
+    })
+    assert.equal(boundInit.status, 200)
+    assert.equal(upstreamCalls, 1)
+
+    // Step 2: reload plugin with Key A ("1111") paused (and even without profile mapping for Key A!)
+    const pausedPlugin = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      pausedKeys: ["1111"],
+      accountProfiles: { "2222": "Chrome/Profile 2" },
+      verifyBrowserProfileAuth,
+    })
+    const pausedA = await pausedPlugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
+    const activeB = await pausedPlugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+
+    // 2a. New session routed to paused Key A -> 429 rate_limited with retry-after & resets_at, 0 upstream calls
+    const resPaused = await send(pausedA, [{ role: "user", content: "new task" }], {
+      "x-magpie-session": "fresh-sess",
+      "session-id": "fresh-sess",
+    })
+    assert.equal(resPaused.status, 429)
+    assert.equal(Number(resPaused.headers.get("retry-after")), 60)
+    const pausedBody = await resPaused.json()
+    assert.equal(pausedBody.error.code, "rate_limited")
+    assert.equal(pausedBody.error.resets_in_seconds, 60)
+    assert.ok(Number.isSafeInteger(pausedBody.error.resets_at) && pausedBody.error.resets_at > Math.floor(Date.now() / 1000))
+    assert.match(pausedBody.error.message, /已暂停使用账号/)
+    assert.equal(upstreamCalls, 1)
+
+    // 2b. Failover of fresh-sess to active Key B succeeds cleanly
+    const resFailoverB = await send(activeB, [{ role: "user", content: "new task" }], {
+      "x-magpie-session": "fresh-sess",
+      "session-id": "fresh-sess",
+    })
+    assert.equal(resFailoverB.status, 200)
+    assert.equal(upstreamCalls, 2)
+    assert.equal(seenKeys.at(-1), "Bearer sk-pirten-key-2222")
+
+    // 2c. Direct non-/responses endpoint on paused Key A also returns 429 with 0 upstream calls
+    const directRes = await pausedA.fetch(`${BASE}/models`, { method: "GET" })
+    assert.equal(directRes.status, 429)
+    assert.equal((await directRes.json()).error.code, "rate_limited")
+    assert.equal(upstreamCalls, 2)
+
+    // 2d. Session strictly bound to paused Key A: Key A returns 429, failover to Key B returns 400 mentioning paused owner
+    const boundOnPausedA = await send(pausedA, [{ role: "user", content: "continue bound" }], {
+      "x-magpie-session": "paused-bound-sess",
+      "session-id": "paused-bound-sess",
+    })
+    assert.equal(boundOnPausedA.status, 429)
+    const boundOnB = await send(activeB, [{ role: "user", content: "continue bound" }], {
+      "x-magpie-session": "paused-bound-sess",
+      "session-id": "paused-bound-sess",
+    })
+    assert.equal(boundOnB.status, 400)
+    const boundOnBBody = await boundOnB.json()
+    assert.equal(boundOnBBody.error.code, "invalid_request")
+    assert.match(boundOnBBody.error.message, /当前已暂停使用/)
+    assert.equal(upstreamCalls, 2)
+
+    // 2e. SHA-256 prefix in pausedKeys also matches and pauses
+    const hashPrefix = sessionHash("sk-pirten-key-2222").slice(0, 16)
+    const hashPausedPlugin = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      pausedKeys: [hashPrefix],
+      strictAccountBinding: false,
+    })
+    const hashPausedB = await hashPausedPlugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+    const hashRes = await send(hashPausedB, [{ role: "user", content: "via hash" }], { "session-id": "hash-sess" })
+    assert.equal(hashRes.status, 429)
+    assert.equal(upstreamCalls, 2)
+
+    // 2f. Silent followup skips paused key if key becomes paused before dispatch
+    const events = []
+    let keyNow = "sk-pirten-key-3333"
+    const followupPlugin = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      strictAccountBinding: false,
+      pausedKeys: ["4444"],
+      silentFollowupMode: "all",
+      silentFollowupIdleMs: 25,
+      silentFollowupMinAssistants: 1,
+      qualityGuardLog: (ev) => events.push(ev),
+    })
+    const followupLoader = await followupPlugin.auth.loader(async () => ({ type: "api", key: keyNow }))
+    const resFollow = await send(followupLoader, [{ role: "user", content: "trigger followup" }], { "session-id": "sf-sess" })
+    assert.equal(resFollow.status, 200)
+    assert.equal(upstreamCalls, 3)
+    keyNow = "sk-pirten-key-4444"
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(upstreamCalls, 3)
+    assert.ok(events.some((ev) => ev.action === "cancelled" || ev.action === "failed" || ev.reason === "account_changed" || ev.error === "account_paused"))
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+

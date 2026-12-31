@@ -3528,3 +3528,51 @@ test("1 条命令极速直启、--compact 精简状态、静默卡死检测与 w
   assert.equal(JSON.parse(emitted[0]).status, "running")
   assert.equal(JSON.parse(emitted[1]).status, "completed")
 })
+
+test("pausedKeys 过滤 quality-orchestrator 账号：--all-accounts 自动跳过，--account 显式指定已暂停 key 报错", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "pirten-orch-paused-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const pluginsFile = join(root, "plugins.json")
+  await writeJson(pluginsFile, {
+    plugins: [
+      {
+        spec: "magpie-pirten-longrun",
+        options: {
+          accountProfiles: { "182b": "Chrome/Profile 1", "3552": "Chrome/Profile 2" },
+          pausedKeys: ["182b"],
+        },
+      },
+    ],
+  })
+  const fakeProfiles = () => ({ "182b": "Chrome/Profile 1", "3552": "Chrome/Profile 2" })
+
+  // --all-accounts skips paused 182b and keeps 3552
+  const allCli = parseOrchestratorCli([
+    "plan", "--all-accounts", "--campaign", join(root, "all-camp"),
+    "--plugin-options-file", pluginsFile,
+  ])
+  const allCfg = buildQuickStartConfig(allCli, { env: {}, loadProfiles: fakeProfiles })
+  const resolvedAll = resolveOrchestratorAccounts(allCfg, { env: {}, loadProfiles: fakeProfiles })
+  assert.deepEqual(resolvedAll.map((a) => a.id), ["3552"])
+
+  // --account 182b fails immediately with clear pausedKeys message
+  const singleCli = parseOrchestratorCli([
+    "plan", "--account", "182b", "--campaign", join(root, "single-camp"),
+    "--plugin-options-file", pluginsFile,
+  ])
+  assert.throws(
+    () => buildQuickStartConfig(singleCli, { env: {}, loadProfiles: fakeProfiles }),
+    /paused in pausedKeys \(182b\)/,
+  )
+
+  // All accounts paused -> throws clear error
+  assert.throws(
+    () => resolveOrchestratorAccounts({
+      campaignDir: join(root, "all-paused"),
+      accountProfiles: { "182b": "Chrome/Profile 1" },
+      pausedKeys: ["182b"],
+      qualityMode: "strict",
+    }, { env: {} }),
+    /all configured accounts are paused in pausedKeys \(182b\)/,
+  )
+})

@@ -50,8 +50,20 @@
     label { display: grid; gap: 6px; min-width: 0; }
     .thresholds { display: grid; gap: 12px 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9em), 1fr)); }
     @container (min-width: 31em) {
-      label:not(.profiles) { grid-template-columns: 7em minmax(0, 1fr); align-items: center; gap: 12px; }
+      label:not(.profiles):not(.key-toggle) { grid-template-columns: 7em minmax(0, 1fr); align-items: center; gap: 12px; }
     }
+    .key-toggles { display: flex; flex-wrap: wrap; gap: 8px; }
+    .key-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border: var(--divider);
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .key-toggle input[type="checkbox"] { width: auto; min-height: 0; margin: 0; }
     input, select, textarea { min-width: 0; width: 100%; box-sizing: border-box; min-height: 34px; }
     select { text-overflow: ellipsis; }
     textarea { font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; }
@@ -168,6 +180,17 @@
           <textarea name="accountProfiles" rows="4" spellcheck="false" placeholder="d124=Chrome/Default&#10;dfee=Chrome/Profile 2&#10;182b=Chrome/Profile 3&#10;3552=Chrome/Profile 4"></textarea>
         </label>
         <p>只填 key 末 4 位，切勿填写完整密钥。可运行 <code>npm run pirten-quality -- --map-accounts</code> 自动生成映射。</p>
+      </div>
+    </details>
+    <details id="pauseSettings">
+      <summary>暂停使用 Key<span id="pauseSummary"></span></summary>
+      <div class="fields">
+        <div id="pausedKeyChoices" class="key-toggles" hidden></div>
+        <label class="profiles">
+          <span>已暂停的 Key <small>每行或逗号分隔，填 <code>末4位</code></small></span>
+          <textarea name="pausedKeys" rows="2" spellcheck="false" placeholder="182b&#10;3552"></textarea>
+        </label>
+        <p>勾选或填写后，该 key 不会再向 Pirten 转发请求（返回 429 冷却由 Magpie 自动切换其他可用 key），静默追问与质量脚本也会跳过它。仅填末 4 位或 SHA-256 前缀，切勿填写完整密钥。</p>
       </div>
     </details>
   </fieldset>

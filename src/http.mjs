@@ -20,9 +20,12 @@ export function jsonResponse(body, status = 200, headers = {}) {
 
 export function errorResponse(message, status, code, extra = {}) {
   const text = String(message ?? "").trim() || "Upstream returned no content."
-  const { signIn, ...headers } = extra
+  const { signIn, errorFields, ...headers } = extra
+  const error = errorFields && typeof errorFields === "object" && !Array.isArray(errorFields)
+    ? { message: text, type: code, code, status, ...errorFields }
+    : { message: text, type: code, code, status }
   return jsonResponse(
-    { error: { message: text, type: code, code, status } },
+    { error },
     status,
     signIn ? { "x-magpie-sign-in": signIn, ...headers } : headers,
   )

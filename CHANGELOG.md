@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.37 — 2026-12-31
+
+- 新增指定 Key 暂停使用功能（`pausedKeys`，填 key 末 4 位或 SHA-256 前缀，禁止完整 `sk-` 密钥）：命中的 key 在网关（`/responses`、`/responses/compact`、重试、直连转发与 Neon 分组）中零出站返回带 60 秒 `Retry-After` / `resets_at` 的 `429 rate_limited`，由 Magpie 自动故障转移到其他可用 key；已严格绑定到该 key 的旧会话切备用 key 仍按 400 拦截并提示原账号已暂停；静默追问与质量脚本（`quality-orchestrator`、`quality-repair`）同步跳过已暂停 key；LongRun 设置面板新增「暂停使用 Key」勾选开关与手动编辑入口。
+
 ## 0.1.36 — 2026-12-31
 
 - 支持 OpenCode 和 Gemini CLI 使用 Pirten 的 Gemini 4 Neon High（#27）。新增 Gemini 分组密钥登录，按账号提供模型目录，走 Gemini 原生接口并保留工具签名、流式响应和会话绑定。

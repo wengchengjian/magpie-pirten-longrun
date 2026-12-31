@@ -33,9 +33,11 @@ import {
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
 import {
   DEFAULT_OPTIONS,
+  isAccountKeyPaused,
   normalizeAccountKeyId,
   normalizeAccountProfiles,
   normalizeBrowserProfileName,
+  normalizePausedKeys,
 } from "../src/options.mjs"
 import {
   buildPrFeedbackTasks,
@@ -52,6 +54,7 @@ import {
 import {
   fetchPirtenQuality,
   loadAccountProfilesOption,
+  loadPausedKeysOption,
   resolveGatewayKeyBinding,
   resolvePirtenAuthToken,
 } from "./pirten-quality.mjs"
@@ -584,6 +587,9 @@ export function normalizeCampaignConfig(raw, {
     tier,
     accounts: accounts ?? null,
     accountProfiles: accountProfiles ?? null,
+    pausedKeys: raw.pausedKeys !== undefined && raw.pausedKeys !== null
+      ? normalizePausedKeys(raw.pausedKeys, "pausedKeys")
+      : null,
     accountsFile,
     accountsBaseDir,
     pluginOptionsFile: raw.pluginOptionsFile ? resolve(configBase, String(raw.pluginOptionsFile)) : "",
@@ -657,9 +663,38 @@ export function normalizeCampaignConfig(raw, {
   }
 }
 
+function resolveEffectivePausedKeys(config = {}, {
+  env = process.env,
+  loadProfiles = loadAccountProfilesOption,
+  loadPausedKeys,
+  allowAutoDiscovery = false,
+} = {}) {
+  const merged = []
+  const seen = new Set()
+  const add = (list) => {
+    for (const item of normalizePausedKeys(list, "pausedKeys")) {
+      if (seen.has(item)) continue
+      seen.add(item)
+      merged.push(item)
+    }
+  }
+  if (Array.isArray(config.pausedKeys)) add(config.pausedKeys)
+  if (typeof loadPausedKeys === "function") {
+    add(loadPausedKeys({ pluginOptionsFile: config.pluginOptionsFile || "", env }) || [])
+  } else if (
+    config.pluginOptionsFile
+    || env.MAGPIE_PLUGINS_FILE
+    || (allowAutoDiscovery && loadProfiles === loadAccountProfilesOption)
+  ) {
+    add(loadPausedKeysOption({ pluginOptionsFile: config.pluginOptionsFile || "", env }) || [])
+  }
+  return merged
+}
+
 export function resolveOrchestratorAccounts(config, {
   env = process.env,
   loadProfiles = loadAccountProfilesOption,
+  loadPausedKeys,
 } = {}) {
   const rawAccounts = config.accounts ?? config.accountProfiles
   let entries = []
@@ -691,6 +726,31 @@ export function resolveOrchestratorAccounts(config, {
   }
   if (!entries.length) {
     throw new Error("no accounts configured; set accounts/accountProfiles or run pirten-quality --map-accounts")
+  }
+  const pausedKeys = resolveEffectivePausedKeys(config, {
+    env,
+    loadProfiles,
+    loadPausedKeys,
+    allowAutoDiscovery: rawAccounts === null || rawAccounts === undefined,
+  })
+  const skippedPaused = []
+  if (pausedKeys.length) {
+    const activeEntries = []
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]
+      const id = normalizeAccountKeyId(entry.id, `accounts[${index}].id`)
+      if (isAccountKeyPaused(id, pausedKeys)) {
+        skippedPaused.push(id)
+        continue
+      }
+      activeEntries.push(entry)
+    }
+    if (!activeEntries.length) {
+      throw new Error(
+        `all configured accounts are paused in pausedKeys (${skippedPaused.join(", ")}); unpause at least one key before running`,
+      )
+    }
+    entries = activeEntries
   }
   const profileMap = {}
   for (let index = 0; index < entries.length; index++) {
@@ -3977,6 +4037,7 @@ function mergeIncomingConfig(state, rawConfig, { campaignDir, env, deps }) {
       const incomingAccounts = resolveOrchestratorAccounts(normalized, {
         env,
         loadProfiles: deps.loadProfiles,
+        loadPausedKeys: deps.loadPausedKeys,
       })
       const existingAccounts = Object.values(state.accounts || {})
       const existingById = new Map(existingAccounts.map((account) => [account.id, account]))
@@ -4084,6 +4145,7 @@ async function runCampaignUnlocked({
     accounts = resolveOrchestratorAccounts(config, {
       env,
       loadProfiles: deps.loadProfiles,
+      loadPausedKeys: deps.loadPausedKeys,
     })
   }
   validateAccountIsolation({
@@ -4637,6 +4699,7 @@ function resolveProfileEntryFromMap(requestedId, map) {
 export function buildQuickStartConfig(options, {
   env = process.env,
   loadProfiles = loadAccountProfilesOption,
+  loadPausedKeys,
 } = {}) {
   const campaignDir = resolve(options.campaign || resolveDefaultCampaignDir(options) || "")
   if (!campaignDir) throw new Error("--campaign is required")
@@ -4677,14 +4740,40 @@ export function buildQuickStartConfig(options, {
       pluginOptionsFile: raw.pluginOptionsFile || options.pluginOptionsFile || "",
       env,
     }) || {}
+    const pausedKeys = resolveEffectivePausedKeys(
+      {
+        pausedKeys: raw.pausedKeys,
+        pluginOptionsFile: raw.pluginOptionsFile || options.pluginOptionsFile || "",
+      },
+      {
+        env,
+        loadProfiles,
+        loadPausedKeys,
+        allowAutoDiscovery: true,
+      },
+    )
     if (options.allAccounts) {
-      const entries = Object.entries(discovered).map(([id, profile]) => ({
-        id,
-        profile,
-        ...(findGatewayKeyInDir(options.gatewayKeysDir, id)
-          ? { gatewayKeyFile: findGatewayKeyInDir(options.gatewayKeysDir, id) }
-          : {}),
-      }))
+      const skippedPaused = []
+      const entries = Object.entries(discovered)
+        .filter(([id]) => {
+          if (isAccountKeyPaused(id, pausedKeys)) {
+            skippedPaused.push(id)
+            return false
+          }
+          return true
+        })
+        .map(([id, profile]) => ({
+          id,
+          profile,
+          ...(findGatewayKeyInDir(options.gatewayKeysDir, id)
+            ? { gatewayKeyFile: findGatewayKeyInDir(options.gatewayKeysDir, id) }
+            : {}),
+        }))
+      if (!entries.length && skippedPaused.length && !options.accountsFile && !raw.accounts && !raw.accountProfiles) {
+        throw new Error(
+          `all mapped accounts are paused in pausedKeys (${skippedPaused.join(", ")}); unpause at least one key before running`,
+        )
+      }
       if (!entries.length && !options.accountsFile && !raw.accounts && !raw.accountProfiles) {
         throw new Error(
           'no mapped accounts found for --all-accounts; run "node scripts/pirten-quality.mjs --map-accounts" or pass --accounts-file',
@@ -4698,6 +4787,12 @@ export function buildQuickStartConfig(options, {
       const single = options.accounts.length === 1
       const entries = options.accounts.map((rawId) => {
         const resolved = resolveProfileEntryFromMap(rawId, discovered)
+        const pausedMatch = isAccountKeyPaused(resolved.id, pausedKeys)
+        if (pausedMatch) {
+          throw new Error(
+            `account "${resolved.id}" is paused in pausedKeys (${pausedMatch}); unpause it before running`,
+          )
+        }
         const profile = (single && options.browserProfile) ? options.browserProfile : resolved.profile
         if (effectiveQualityMode !== "lenient" && !profile) {
           throw new Error(
@@ -4718,6 +4813,7 @@ export function buildQuickStartConfig(options, {
       raw = { ...raw, accounts: entries }
       delete raw.accountProfiles
     }
+    if (pausedKeys.length) raw = { ...raw, pausedKeys }
   } else if (options.gatewayKeysDir && isObject(raw.accountProfiles)) {
     raw = {
       ...raw,
@@ -4800,6 +4896,7 @@ export function planCampaign({ config, env = process.env, deps = {} } = {}) {
     accounts = resolveOrchestratorAccounts(config, {
       env,
       loadProfiles: deps.loadProfiles || loadAccountProfilesOption,
+      loadPausedKeys: deps.loadPausedKeys,
     })
   } catch (error) {
     errors.push(sanitizeLogMessage(error))

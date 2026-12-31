@@ -16,7 +16,9 @@ import {
 import {
   createBindingCache, discoverAccountBindings, mergeEffectiveProfiles,
 } from "./account-binding.mjs"
-import { keyDisplayHint, matchAccountProfile, normalizeOptions, parseCompactionModel } from "./options.mjs"
+import {
+  isAccountKeyPaused, keyDisplayHint, matchAccountProfile, matchPausedKey, normalizeOptions, parseCompactionModel,
+} from "./options.mjs"
 import { readBrowserAuthToken } from "./browser-local-storage.mjs"
 import { countRealUserTurns, createSilentFollowupScheduler, observeSseCompletion } from "./silent-followup.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
@@ -46,6 +48,7 @@ const BUDGET_TTL_MS = 2 * 60 * 60 * 1000
 const BUDGET_MAX_ENTRIES = 512
 const MAX_ARCHIVED_PREFIXES = 16
 const LOCAL_ANCHORS_MAX = 12_000
+const PAUSED_KEY_COOLDOWN_SEC = 60
 const RESPONSES_PATH = `${new URL(BASE).pathname.replace(/\/+$/, "")}/responses`
 const BASE_URL = new URL(BASE)
 const NEON_PATH = new URL(NEON_BASE).pathname + "/models/" + NEON_ID + ":"
@@ -737,6 +740,26 @@ export function createLoader({ store, options = {} } = {}) {
     }
   }
 
+  const pausedKeyResponse = (apiKey, accountKey, hint) => {
+    const matched = matchPausedKey(apiKey, accountKey, pluginOptions.pausedKeys)
+    if (!matched) return null
+    const retryAfterSec = PAUSED_KEY_COOLDOWN_SEC
+    const resetsAt = Math.floor(Date.now() / 1000) + retryAfterSec
+    return errorResponse(
+      `LongRun 已暂停使用账号 ${hint}（命中 pausedKeys: ${matched}，未向 Pirten 发送请求）。` +
+      `Magpie 将自动切换到其他可用 key；如需恢复，请在 LongRun 设置面板或 plugins.json 的 pausedKeys 中取消暂停。`,
+      429,
+      "rate_limited",
+      {
+        "retry-after": String(retryAfterSec),
+        errorFields: {
+          resets_at: resetsAt,
+          resets_in_seconds: retryAfterSec,
+        },
+      },
+    )
+  }
+
   const checkProfileMapping = async (apiKey, accountKey, hint) => {
     if (!requireProfileMapping()) return null
     const suffix = String(apiKey ?? "").trim().slice(-4).toLowerCase() || "xxxx"
@@ -875,6 +898,9 @@ export function createLoader({ store, options = {} } = {}) {
       const latestAccountKey = sessionHash(String(latestAuth.key))
       if (accountKey && latestAccountKey !== accountKey) {
         return { ok: false, error: "account_changed" }
+      }
+      if (matchPausedKey(latestAuth.key, latestAccountKey, pluginOptions.pausedKeys)) {
+        return { ok: false, error: "account_paused" }
       }
       const redacted = redactResponsesBody(body, redactOptions).body
       if (contentGuardHits(redacted).length) return { ok: false, error: "content_guard_blocked" }
@@ -1099,9 +1125,13 @@ export function createLoader({ store, options = {} } = {}) {
     for (const id of ownerIds) {
       const owner = store.ownerOf?.(id)
       if (owner && owner.accountKey !== accountKey) {
+        const ownerLabel = owner.keyHint || owner.accountKey.slice(0, 6)
+        const ownerPaused = isAccountKeyPaused(owner.keyHint || "", pluginOptions.pausedKeys, owner.accountKey)
+        const pausedNote = ownerPaused
+          ? `原账号 ${ownerLabel} 当前已暂停使用（pausedKeys: ${ownerPaused}），请在 LongRun 设置取消暂停后再继续，或新开会话使用其他可用 key。`
+          : `请保持原账号继续，或新开会话后再使用其他 key。`
         return errorResponse(
-          `LongRun 会话严格绑定已拦截：该会话已绑定到账号 ${owner.keyHint || owner.accountKey.slice(0, 6)}，拒绝跨 key 路由到 ${keyHint}（防止切碎会话造成低质量记录）。` +
-          `请保持原账号继续，或新开会话后再使用其他 key。`,
+          `LongRun 会话严格绑定已拦截：该会话已绑定到账号 ${ownerLabel}，拒绝跨 key 路由到 ${keyHint}（防止切碎会话造成低质量记录）。${pausedNote}`,
           400,
           "invalid_request",
         )
@@ -1294,6 +1324,8 @@ export function createLoader({ store, options = {} } = {}) {
     const identity = identityKey(shape.headers, original, source)
     const ownerIds = bindingIdentities(shape.headers, original, source)
     const { accountKey, hint: keyHint } = registerObservedAccount(current.key)
+    const pausedError = pausedKeyResponse(current.key, accountKey, keyHint)
+    if (pausedError) return pausedError
     const profileError = await checkProfileMapping(current.key, accountKey, keyHint)
     if (profileError) return profileError
     const conflict = checkSessionOwner(ownerIds, accountKey, keyHint)
@@ -1596,6 +1628,8 @@ export function createLoader({ store, options = {} } = {}) {
         current = await getAuth()
         const authError = checkAuth(current, false)
         if (authError) return authError
+        const retryPaused = pausedKeyResponse(current.key, sessionHash(String(current.key)), keyDisplayHint(current.key))
+        if (retryPaused) return retryPaused
         if (pluginOptions.strictAccountBinding && sessionHash(String(current.key)) !== accountKey) {
           return errorResponse(
             `LongRun 会话严格绑定已拦截：重试前检测到账号从 ${keyHint} 切换到了 ${keyDisplayHint(current.key)}，已中止跨 key 重试。请保持原账号或新开会话。`,
@@ -1636,7 +1670,11 @@ export function createLoader({ store, options = {} } = {}) {
         const fresh = await getAuth()
         const authError = checkAuth(fresh, neon)
         if (authError) return authError
-        if (neon) return fetchNeon(shape, fresh.key)
+        if (neon) {
+          const neonPaused = pausedKeyResponse(fresh.key, sessionHash(String(fresh.key)), keyDisplayHint(fresh.key))
+          if (neonPaused) return neonPaused
+          return fetchNeon(shape, fresh.key)
+        }
         const path = shape.url.pathname
         if (path.startsWith("/v1beta/") || path.startsWith(BASE_URL.pathname + "/models/" + NEON_ID + ":")) {
           return errorResponse("请使用 Neon 分组密钥和 Gemini 原生接口。", 404, "model_not_found")
@@ -1645,6 +1683,8 @@ export function createLoader({ store, options = {} } = {}) {
           return fetchResponses(shape, fresh, getAuth)
         }
         const { accountKey, hint } = registerObservedAccount(fresh.key)
+        const pausedError = pausedKeyResponse(fresh.key, accountKey, hint)
+        if (pausedError) return pausedError
         const profileError = await checkProfileMapping(fresh.key, accountKey, hint)
         if (profileError) return profileError
         return directFetch(shape, cleanHeaders(shape.headers, fresh.key))

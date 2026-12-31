@@ -40,6 +40,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   strictAccountBinding: true,
   allowLegacyHandoffRecovery: false,
   accountProfiles: Object.freeze({}),
+  pausedKeys: Object.freeze([]),
 })
 
 export function keyDisplayHint(apiKey) {
@@ -93,6 +94,53 @@ export function normalizeAccountProfiles(raw, field = "accountProfiles") {
     out[key] = profile
   }
   return out
+}
+
+export function normalizePausedKeys(raw, field = "pausedKeys") {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) {
+    throw new Error(`${field} must be an array of key suffixes (e.g. ["182b"]) or SHA-256 prefixes`)
+  }
+  const out = []
+  const seen = new Set()
+  for (let index = 0; index < raw.length; index++) {
+    const item = raw[index]
+    if (typeof item !== "string") {
+      throw new Error(`${field}[${index}] must be a string`)
+    }
+    const id = normalizeAccountKeyId(item, field)
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+export function matchPausedKey(apiKey, keyHash, pausedKeys = []) {
+  const rawKey = String(apiKey ?? "").trim().toLowerCase()
+  const hashLower = String(keyHash ?? "").trim().toLowerCase()
+  if (!Array.isArray(pausedKeys) || !pausedKeys.length) return null
+  for (const id of pausedKeys) {
+    const norm = String(id || "").trim().toLowerCase()
+    if (!norm) continue
+    const suffixMatch = rawKey.length >= norm.length && rawKey.endsWith(norm)
+    const hashMatch = norm.length >= 12 && /^[a-f0-9]+$/.test(norm) && hashLower.startsWith(norm)
+    if (suffixMatch || hashMatch) return norm
+  }
+  return null
+}
+
+export function isAccountKeyPaused(accountId, pausedKeys = [], keyHash = "") {
+  if (!Array.isArray(pausedKeys) || !pausedKeys.length) return null
+  const idLower = String(accountId ?? "").trim().replace(/^api\s*key\s*/i, "").replace(/^(?:\u2026|\.{2,})/, "").trim().toLowerCase()
+  const hashLower = String(keyHash ?? "").trim().toLowerCase()
+  for (const raw of pausedKeys) {
+    const norm = String(raw || "").trim().toLowerCase()
+    if (!norm) continue
+    if (idLower && (idLower === norm || idLower.endsWith(norm) || norm.endsWith(idLower))) return norm
+    if (hashLower && norm.length >= 12 && /^[a-f0-9]+$/.test(norm) && hashLower.startsWith(norm)) return norm
+  }
+  return null
 }
 
 export function matchAccountProfile(apiKey, keyHash, accountProfiles = {}) {
@@ -280,6 +328,7 @@ export function normalizeOptions(raw = {}) {
   }
   const allowLegacyHandoffRecovery = source.allowLegacyHandoffRecovery ?? DEFAULT_OPTIONS.allowLegacyHandoffRecovery
   const accountProfiles = normalizeAccountProfiles(source.accountProfiles, "accountProfiles")
+  const pausedKeys = normalizePausedKeys(source.pausedKeys, "pausedKeys")
   return {
     ...source,
     compactionMode,
@@ -330,5 +379,6 @@ export function normalizeOptions(raw = {}) {
     strictAccountBinding,
     allowLegacyHandoffRecovery,
     accountProfiles,
+    pausedKeys,
   }
 }

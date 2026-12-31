@@ -8,6 +8,8 @@ import {
   DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX,
   DEFAULT_QUALITY_REPAIR_PROMPTS,
   formatQualityRepairPrompt,
+  isAccountKeyPaused,
+  matchPausedKey,
   normalizeOptions,
   parsePirtenModel,
 } from "../src/options.mjs"
@@ -126,6 +128,7 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.equal(normalizeOptions().strictAccountBinding, true)
   assert.equal(normalizeOptions().allowLegacyHandoffRecovery, false)
   assert.deepEqual(normalizeOptions().accountProfiles, {})
+  assert.deepEqual(normalizeOptions().pausedKeys, [])
   assert.throws(() => normalizeOptions({ strictAccountBinding: "true" }), /strictAccountBinding/)
   assert.throws(() => normalizeOptions({ allowLegacyHandoffRecovery: "true" }), /allowLegacyHandoffRecovery/)
   assert.deepEqual(
@@ -139,6 +142,19 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   )
   assert.throws(() => normalizeOptions({ accountProfiles: { "sk-realkey1234": "Chrome/Default" } }), /never a full sk-/)
   assert.throws(() => normalizeOptions({ accountProfiles: { "182b": "Chrome/Profile 3", "3552": "chrome/profile 3" } }), /1-to-1/)
+  assert.deepEqual(
+    normalizeOptions({ pausedKeys: ["API key …182B", "…3552", "182b"] }).pausedKeys,
+    ["182b", "3552"],
+  )
+  assert.throws(() => normalizeOptions({ pausedKeys: "182b" }), /pausedKeys must be an array/)
+  assert.throws(() => normalizeOptions({ pausedKeys: [182] }), /pausedKeys\[0\] must be a string/)
+  assert.throws(() => normalizeOptions({ pausedKeys: ["sk-realkey1234"] }), /never a full sk-/)
+  assert.throws(() => normalizeOptions({ pausedKeys: ["12"] }), /4-64/)
+  assert.equal(matchPausedKey("sk-pirten-test-182B", "abcdef1234567890", ["182b"]), "182b")
+  assert.equal(matchPausedKey("sk-pirten-test-9999", "abcdef1234567890", ["abcdef123456"]), "abcdef123456")
+  assert.equal(matchPausedKey("sk-pirten-test-9999", "fedcba0987654321", ["182b"]), null)
+  assert.equal(isAccountKeyPaused("…182B", ["182b"]), "182b")
+  assert.equal(isAccountKeyPaused("3552", ["182b"]), null)
 })
 
 test("package.json 的 magpie.options 与代码默认值一致", async () => {
@@ -173,17 +189,17 @@ test("LongRun 供应商面板随插件打包，选项默认值和可选模型符
   }
 })
 
-async function mountSettings(options, catalog) {
+async function mountSettings(options, catalog, { withKeyToggles = false } = {}) {
   const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
   const fields = []
   for (const name of ["compactionMode", "compactionModel", "customModel", "routingModel", "routingChoice",
     "silentFollowupMode", "silentFollowupIdleMs", "silentFollowupMinAssistants", "qualityRepairModel",
-    "qualityRepairEffort", "strictAccountBinding", "accountProfiles"]) {
+    "qualityRepairEffort", "strictAccountBinding", "accountProfiles", "pausedKeys"]) {
     const value = name === "silentFollowupIdleMs"
       ? 45
       : name === "strictAccountBinding"
         ? "true"
-        : name === "accountProfiles"
+        : name === "accountProfiles" || name === "pausedKeys"
           ? ""
           : DEFAULT_OPTIONS[name] ?? ""
     fields[name] = Object.assign(new EventTarget(), {
@@ -206,15 +222,29 @@ async function mountSettings(options, catalog) {
   const repairSummary = {}
   const bindingSummary = {}
   const bindingSettings = { open: false }
+  const pauseSummary = {}
+  const pauseSettings = { open: false }
+  const pausedKeyChoices = {
+    hidden: true,
+    children: [],
+    replaceChildren(...items) { this.children = items },
+  }
   const catalogStatus = {}
   const elements = { fieldset: panel, button, "footer button": button, output, "#compressionStatus": status,
     "#repairSummary": repairSummary, "#bindingSummary": bindingSummary, "#bindingSettings": bindingSettings,
+    "#pauseSummary": pauseSummary, "#pauseSettings": pauseSettings, "#pausedKeyChoices": pausedKeyChoices,
     "#routingSettings": { hidden: true }, "#routingChoices": { hidden: true },
     "#routingCatalogStatus": catalogStatus, "#routingRefresh": refreshButton }
   const document = { querySelector: selector => elements[selector] }
   const scripts = []
-  if (catalog) {
-    document.createElement = () => ({ remove() {} })
+  if (catalog || withKeyToggles) {
+    document.createElement = (tag) => ({
+      tag,
+      dataset: {},
+      children: [],
+      append(...nodes) { this.children.push(...nodes) },
+      remove() {},
+    })
     document.head = { append: script => scripts.push(script) }
   }
   const waits = []
@@ -235,7 +265,7 @@ async function mountSettings(options, catalog) {
     return fields.routingModel.dispatchEvent(event)
   }
   return { fields, button, refreshButton, panel, output, status, catalogStatus, waits, paste,
-    repairSummary, bindingSummary, bindingSettings, scripts,
+    repairSummary, bindingSummary, bindingSettings, pauseSummary, pauseSettings, pausedKeyChoices, scripts,
     routingChoices: elements["#routingChoices"],
     change: (name, value) => edit(name, value, "change"),
     input: (name, value) => edit(name, value, "input"),
@@ -523,4 +553,50 @@ test("手动保存压缩方式和默认模型，并检查 Magpie 回读结果", 
   assert.equal(button.disabled, true)
   assert.match(output.textContent, /已保存/)
   assert.deepEqual(waits, [1000])
+})
+
+test("面板支持勾选开关与手动编辑暂停 key，保存前拒绝完整 sk- 密钥", async () => {
+  let stored = {
+    accountProfiles: { d124: "Chrome/Default", "182b": "Chrome/Profile 3" },
+    pausedKeys: [],
+  }
+  const options = {
+    get: async () => ({ ...stored }),
+    set: async next => { normalizeOptions(next); stored = { ...next } },
+  }
+  const editor = await mountSettings(options, null, { withKeyToggles: true })
+  assert.equal(editor.pauseSummary.textContent, "全部启用")
+  assert.equal(editor.pausedKeyChoices.hidden, false)
+  assert.equal(editor.pausedKeyChoices.children.length, 2)
+
+  // Toggle checkbox for 182b -> adds 182b to pausedKeys and enables Save
+  const box182b = editor.pausedKeyChoices.children[1].children[0]
+  assert.equal(box182b.dataset.pausedKey, "182b")
+  assert.equal(box182b.checked, false)
+  box182b.checked = true
+  const toggleEvent = new Event("change")
+  Object.defineProperty(toggleEvent, "target", { value: box182b })
+  editor.panel.dispatchEvent(toggleEvent)
+  assert.equal(editor.fields.pausedKeys.value, "182b")
+  assert.match(editor.pauseSummary.textContent, /已暂停 1 个：182b/)
+  assert.equal(editor.button.disabled, false)
+
+  // Save and verify persisted pausedKeys
+  editor.button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.deepEqual([...stored.pausedKeys], ["182b"])
+  assert.match(editor.output.textContent, /已保存/)
+
+  // Invalid full sk- key is rejected and expands #pauseSettings
+  editor.input("pausedKeys", "sk-secret1234")
+  editor.button.dispatchEvent(new Event("click"))
+  assert.equal(editor.pauseSettings.open, true)
+  assert.match(editor.output.textContent, /切勿填写完整 sk- 密钥/)
+  assert.deepEqual([...stored.pausedKeys], ["182b"])
+
+  // Manual comma-separated edit normalizes & saves cleanly
+  editor.input("pausedKeys", "API key …182B, d124")
+  editor.button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.deepEqual([...stored.pausedKeys], ["182b", "d124"])
 })

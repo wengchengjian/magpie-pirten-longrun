@@ -20,7 +20,9 @@ import { createBindingCache, mergeEffectiveProfiles } from "../src/account-bindi
 import { contentText, isPirtenModelRef, isRealUser } from "../src/agent-sessions.mjs"
 import { detectBrowserUserAgent, readAllBrowserAuthTokens, readBrowserAuthToken } from "../src/browser-local-storage.mjs"
 import { createAliasStore, defaultStateDir } from "../src/continuity.mjs"
-import { matchAccountProfile, normalizeAccountKeyId, normalizeAccountProfiles } from "../src/options.mjs"
+import {
+  matchAccountProfile, normalizeAccountKeyId, normalizeAccountProfiles, normalizePausedKeys,
+} from "../src/options.mjs"
 import { resolveProxyEnv } from "../src/proxy.mjs"
 import { codexRolloutFiles, findCodexSessionFiles, inspectSessionRows, parseJsonLines, sessionIdFor } from "./quality-slices.mjs"
 
@@ -74,15 +76,11 @@ function extractPluginOptionsFromJson(raw) {
   return {}
 }
 
-export function loadAccountProfilesOption({ pluginOptionsFile = "", stateDir = "", env = process.env } = {}) {
-  const autoDir = String(stateDir || env.MAGPIE_PIRTEN_LONGRUN_DIR || "").trim() || defaultStateDir()
-  const autoProfiles = createBindingCache({ stateDir: autoDir, persist: false }).getProfiles()
+function readPluginOptionsFromMagpie({ pluginOptionsFile = "", env = process.env } = {}) {
   const explicit = String(pluginOptionsFile || env.MAGPIE_PLUGINS_FILE || "").trim()
-  let manualProfiles = {}
   if (explicit) {
     const parsed = JSON.parse(readFileSync(explicit, "utf8"))
-    manualProfiles = normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
-    return mergeEffectiveProfiles(autoProfiles, manualProfiles)
+    return { explicit: true, options: extractPluginOptionsFromJson(parsed) }
   }
   const data = runMagpieSync(["data"], { env, timeout: 5_000 })
   if (data.status === 0 && data.stdout) {
@@ -95,12 +93,39 @@ export function loadAccountProfilesOption({ pluginOptionsFile = "", stateDir = "
       if (existsSync(candidate)) {
         try {
           const parsed = JSON.parse(readFileSync(candidate, "utf8"))
-          manualProfiles = normalizeAccountProfiles(extractPluginOptionsFromJson(parsed).accountProfiles, "accountProfiles")
+          return { explicit: false, options: extractPluginOptionsFromJson(parsed) }
         } catch {}
       }
     }
   }
+  return { explicit: false, options: {} }
+}
+
+export function loadAccountProfilesOption({ pluginOptionsFile = "", stateDir = "", env = process.env } = {}) {
+  const autoDir = String(stateDir || env.MAGPIE_PIRTEN_LONGRUN_DIR || "").trim() || defaultStateDir()
+  const autoProfiles = createBindingCache({ stateDir: autoDir, persist: false }).getProfiles()
+  const { explicit, options } = readPluginOptionsFromMagpie({ pluginOptionsFile, env })
+  let manualProfiles = {}
+  if (explicit) {
+    manualProfiles = normalizeAccountProfiles(options.accountProfiles, "accountProfiles")
+    return mergeEffectiveProfiles(autoProfiles, manualProfiles)
+  }
+  try {
+    manualProfiles = normalizeAccountProfiles(options.accountProfiles, "accountProfiles")
+  } catch {}
   return mergeEffectiveProfiles(autoProfiles, manualProfiles)
+}
+
+export function loadPausedKeysOption({ pluginOptionsFile = "", env = process.env } = {}) {
+  const { explicit, options } = readPluginOptionsFromMagpie({ pluginOptionsFile, env })
+  if (explicit) {
+    return normalizePausedKeys(options.pausedKeys, "pausedKeys")
+  }
+  try {
+    return normalizePausedKeys(options.pausedKeys, "pausedKeys")
+  } catch {
+    return []
+  }
 }
 
 function magpieFilesDir(env = process.env) {
