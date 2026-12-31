@@ -9,16 +9,16 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.45` |
+| 当前版本 | `0.1.47` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        fix/quality-repair-unification
-版本        0.1.45
-本批变更    质量修复统一由 quality-repair 执行。CLI 与编排器共享会话去重、账号校验和远端验收，限流按账号暂停。长会话交接使用 session_handoff 日志。
+分支        fix/issue-39-account-suspension
+版本        0.1.47
+本批修复    #39 账号级 403 暂停在并发任务、质量修复和单仓跟踪中生效，恢复时限制并发。
 ```
 
 | 资产 | 数量 |
@@ -26,7 +26,7 @@
 | `src/` 模块 | 18 个 |
 | `tests/` | 24 个文件 |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 60 条 |
+| AGENTS-REFERENCE.md 坑表 | 61 条 |
 
 本批（`0.1.30`）合入 Issue Farming（`--preset issue`）与 PR 生命周期、跨轮 S 档质量编排、48 并发与并行账号探测、后台仓库预取、跨客户端中断会话恢复、稳定 AGENTS 指令共享前缀对齐，并保留主线 `0.1.29` 的连续工具交接与 Shell/补丁/工具搜索配对修复。
 
@@ -57,6 +57,7 @@
 
 ## 三、下一步
 
+- 调整并发调度时，使用本地模拟时钟复测 #39 的跨午夜暂停、同账号多槽位和恢复首批并发。
 - 改动消息识别或轮数统计时，回归合并消息的 90 次工具交接、调用触限兜底、跨块标签、CRLF 检查点和重复用量记录。
 - 变更分组登录或模型路由时，运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对目录、鉴权与跨分组拦截。
 - 在 Magpie 的交接模型下拉框中核对路由组刷新、选中后自动保存和重新打开后的回显。按 `UPDATING.md` 经 PR 合并到 `main`。

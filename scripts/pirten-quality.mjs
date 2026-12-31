@@ -39,6 +39,41 @@ export const FALLBACK_BROWSER_USER_AGENT =
 const HTTP_STATUS_MARKER = "\n__PIRTEN_QUALITY_HTTP__"
 const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
 
+export function isAccountSuspensionMessage(message) {
+  return /近期请求未通过模型安全审核|API\s*调用暂停|暂停到\s*\d{1,2}[:：]\d{2}|account[^\n]{0,30}suspended|status[^\n]{0,10}suspended|account_(?:paused|suspension)/i.test(String(message || ""))
+}
+
+// A CLI may keep running after reporting a 403. Act once the deadline is complete.
+export function createSuspensionListener(onSuspension, now = Date.now) {
+  let tail = ""
+  let latest = ""
+  return chunk => {
+    const lines = (tail + chunk).split(/\r?\n/)
+    tail = lines.at(-1).slice(-2048)
+    for (const line of lines) {
+      if (!/\b403\b|permission_error|^ERROR:|近期请求未通过模型安全审核/i.test(line) || !isAccountSuspensionMessage(line)) continue
+      const retryAt = parseSuspensionRetryAt(line, now())
+      if (!retryAt || retryAt <= latest) continue
+      latest = retryAt
+      onSuspension(retryAt)
+    }
+  }
+}
+
+export function parseSuspensionRetryAt(message, nowMs = Date.now()) {
+  const times = String(message || "").matchAll(/(?:暂停到|恢复(?:时间)?(?:为|至)?|until)\s*(\d{1,2})[:：](\d{2})(?!\d)/gi)
+  const shanghai = new Date(nowMs + 8 * 60 * 60 * 1000)
+  const midnight = shanghai.setUTCHours(0, 0, 0, 0) - 8 * 60 * 60 * 1000
+  let latest = null
+  for (const [, hour, minute] of times) {
+    if (Number(hour) > 23 || Number(minute) > 59) continue
+    let target = midnight + (Number(hour) * 60 + Number(minute)) * 60_000
+    if (nowMs - target > 12 * 60 * 60 * 1000) target += 24 * 60 * 60 * 1000
+    if (latest === null || target > latest) latest = target
+  }
+  return latest === null ? null : new Date(latest).toISOString()
+}
+
 function object(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
 }

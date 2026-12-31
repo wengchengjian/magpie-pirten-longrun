@@ -15,9 +15,7 @@ import {
   defaultGenerateTasks,
   defaultProbeAccount,
   formatHumanProgressLine,
-  isAccountSuspensionMessage,
   normalizeCampaignConfig,
-  parseSuspensionRetryAt,
   parseOrchestratorCli,
   planCampaign,
   resolveDefaultCampaignDir,
@@ -30,6 +28,7 @@ import {
   watchCampaign,
 } from "../scripts/quality-orchestrator.mjs"
 import { loadRepoDenylist, recordDeniedRepo } from "../src/repo-policy.mjs"
+import { isAccountSuspensionMessage, parseSuspensionRetryAt } from "../scripts/pirten-quality.mjs"
 import {
   createRemoteQualityInspector,
   normalizeRepoIdentity,
@@ -727,6 +726,26 @@ test("历史补轮期间收到停止请求，当前账号结束后停止派发",
   assert.deepEqual(calls, ["a001"])
 })
 
+test("普通 403 只让当前任务失败，同账号仍可派发后续任务", async context => {
+  const { campaignDir, config } = await makeFixture(context, {
+    taskIds: ["denied", "next"], accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 1, maxReplacementsPerSlot: 1 },
+  })
+  const calls = []
+  const result = await runCampaign({ campaignDir, config, env: testGatewayEnv, deps: {
+    now: () => NOW, probeAccount: readyProbe,
+    spawnTaskRunner: invocation => {
+      calls.push(...invocation.taskIds)
+      return writeRunnerState(invocation, {
+        denied: (task, inv) => doneRecord(task, inv, { status: "failed", error: "HTTP 403 Forbidden, permission_error: model unavailable" }),
+        next: doneRecord,
+      })
+    },
+  } })
+  assert.deepEqual(calls, ["denied", "next"])
+  assert.equal(result.outcome, "completed")
+})
+
 test("模型安全审核 403 暂停按给定北京时间挂临时 gate，到点自动继续", async (context) => {
   assert.equal(
     isAccountSuspensionMessage("ERROR: 本次请求未通过模型安全审核，已退回。请改一下提示词再发，或新开会话。 (HTTP 403, permission_error)"),
@@ -780,6 +799,91 @@ test("模型安全审核 403 暂停按给定北京时间挂临时 gate，到点�
   assert.equal(second.state.status, "completed")
   assert.equal(calls, 2)
   assert.equal(second.state.accounts.a001.gate, null)
+})
+
+test("账号暂停跨轮阻断新任务和中断会话恢复，到期后单槽成功再放开并发", async context => {
+  const { campaignDir, config } = await makeFixture(context, {
+    taskIds: ["pause", "interrupted", "next", "last"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { tasksPerRound: 1, maxRounds: 4, concurrency: 2, maxConcurrency: 2 },
+  })
+  let clock = NOW
+  const calls = []
+  const paused = Promise.withResolvers()
+  const deps = {
+    now: () => clock,
+    probeAccount: args => {
+      if (calls.length === 2) paused.resolve()
+      return { ...readyProbe(args), concurrency: 2 }
+    },
+    spawnTaskRunner: async invocation => {
+      const [id] = invocation.taskIds
+      calls.push([id, invocation.account.maxConcurrency])
+      if (id === "interrupted" && !invocation.retryFailed) await paused.promise
+      const error = id === "pause" ? "API 调用暂停到 20:01（北京时间） (HTTP 403, permission_error)" : "turn1 timed out"
+      return writeRunnerState(invocation, {
+        [id]: (task, inv) => doneRecord(task, inv, clock === NOW
+          ? { status: "failed", error, remoteQuality: null, quality: { ok: false, assistantTurns: 2 } }
+          : {}),
+      })
+    },
+  }
+  const run = () => runCampaign({ campaignDir, config, env: testGatewayEnv, deps })
+  const first = await run()
+  assert.equal(first.state.accounts.a001.gate.kind, "account_suspension")
+  assert.equal(first.state.events.some(e => e.type === "session_recovery_scheduled"), false)
+  assert.deepEqual(calls, [["pause", 2], ["interrupted", 2]])
+  clock += 60_000
+  assert.equal((await run()).outcome, "completed")
+  assert.deepEqual(calls.slice(2), [["pause", 1], ["interrupted", 2], ["next", 2], ["last", 2]])
+})
+
+test("先修复旧会话返回账号暂停时，同账号新任务等到截止时间再派发", async context => {
+  const { campaignDir, config } = await makeFixture(context, {
+    accounts: { a001: "Chrome/Profile 1" }, taskIds: ["next"], config: { repairPriorSessions: true },
+  })
+  let clock = NOW
+  const calls = []
+  const run = () => runCampaign({ campaignDir, config, env: testGatewayEnv, deps: {
+    now: () => clock, probeAccount: readyProbe,
+    runQualityRepair: () => ({ report: { results: [{ status: "failed", reason: "API 调用暂停到 20:01 (HTTP 403, permission_error)" }] } }),
+    spawnTaskRunner: invocation => {
+      calls.push(...invocation.taskIds)
+      return writeRunnerState(invocation, { next: doneRecord })
+    },
+  } })
+  assert.equal((await run()).outcome, "waiting")
+  assert.deepEqual(calls, [])
+  clock += 60_000
+  assert.equal((await run()).outcome, "completed")
+  assert.deepEqual(calls, ["next"])
+})
+
+test("宽松模式重启仍等待账号暂停到期，其他账号独立派发", async context => {
+  const { campaignDir, config, tasks, manifestPath } = await makeFixture(context, {
+    taskIds: ["pause", "waiting", "other"],
+    config: { qualityMode: "lenient", concurrency: 1, maxConcurrency: 2 },
+  })
+  for (const task of tasks) task.accountId = task.id === "other" ? "b002" : "a001"
+  await writeJson(manifestPath, { tasks })
+  const calls = []
+  const deps = {
+    now: () => NOW,
+    spawnTaskRunner: async invocation => {
+      const [id] = invocation.taskIds
+      calls.push(id)
+      return writeRunnerState(invocation, {
+        [id]: (task, inv) => doneRecord(task, inv, id === "pause" && !inv.retryFailed
+          ? { status: "failed", error: "API 调用暂停到 20:01 (HTTP 403, permission_error)" }
+          : {}),
+      })
+    },
+  }
+  const run = () => runCampaign({ campaignDir, config, env: testGatewayEnv, deps })
+  assert.equal((await run()).outcome, "waiting")
+  const again = await run()
+  assert.equal(again.state.accounts.a001.gate.retryAt, "2026-12-30T12:01:00.000Z")
+  assert.deepEqual(calls.sort(), ["other", "pause"])
 })
 
 test("容器门禁仅在显式预授权时自动安装，否则保持等待", async (context) => {

@@ -337,6 +337,8 @@ test("CLI 参数构建、session id 解析与失败分类", () => {
     "01a2c0d0-47bf-7b50-bc49-7a5d9227f823",
   )
   assert.equal(classifyFailure({ timedOut: true }), "timeout")
+  assert.equal(classifyFailure({ timedOut: true, stderr: "HTTP 403, permission_error: API 调用暂停到 16:15" }), "account_suspension")
+  assert.equal(classifyFailure({ timedOut: true, stderr: "HTTP 403, session_blocked_by_cyber_policy" }), "safety_policy")
   assert.equal(
     classifyFailure({ stderr: "ERROR: unexpected status 403 Forbidden: Magpie Pirten 长程 LongRun: 近期请求未通过模型安全审核，API 调用暂停到 06:51（北京时间），到点自动恢复。" }),
     "account_suspension",
@@ -347,6 +349,8 @@ test("CLI 参数构建、session id 解析与失败分类", () => {
   )
   assert.equal(classifyFailure({ stderr: "last status: 429 Too Many Requests" }), "rate_limit")
   assert.equal(classifyFailure({ stderr: "401 Unauthorized" }), "auth_error")
+  assert.equal(classifyFailure({ stderr: "HTTP 403, permission_error: model unavailable" }), "auth_error")
+  assert.equal(classifyFailure({ stderr: "HTTP 403, session_blocked_by_cyber_policy" }), "safety_policy")
   assert.equal(
     classifyFailure({ stderr: "ERROR: unexpected status 403 Forbidden: Magpie Pirten 长程 LongRun: 该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）" }),
     "safety_policy",
@@ -1853,6 +1857,85 @@ test("429 退避只在当前任务内重试，401/403 与安全策略失败不�
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("账号暂停在独立槽位间共享，晚到的旧响应不能缩短恢复时间", async t => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-shared-pause-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T15:59:00Z") })
+  const suspensionFile = join(root, "suspension.json")
+  const { tasks } = parseManifest({ tasks: ["late", "first", "pending"].map(id => ({
+    id, cwd: join(root, id), prompt: "work",
+  })) })
+  for (const task of tasks) await mkdir(task.cwd)
+  const run = (task, execRunner) => runTasks({
+    tasks: [task], stateFile: join(task.cwd, "state.json"), suspensionFile, apply: true, diffReader: () => "", execRunner,
+  })
+  const started = Promise.withResolvers()
+  const response = Promise.withResolvers()
+  const late = run(tasks[0], () => {
+    started.resolve()
+    return response.promise
+  })
+  await started.promise
+  const first = await run(tasks[1], () => ({ status: 1, stderr: "API 调用暂停到 00:15" }))
+  response.resolve({ status: 1, stderr: "API 调用暂停到 00:05" })
+  const last = await late
+  const pending = await run(tasks[2], () => assert.fail("暂停期间不应启动任务"))
+  assert.equal(first.retryAt, "2026-12-31T16:15:00.000Z")
+  assert.equal(last.retryAt, first.retryAt)
+  assert.equal(loadState(join(tasks[0].cwd, "state.json")).tasks.late.suspensionRetryAt, first.retryAt)
+  assert.equal(pending.startedTaskCount, 0)
+  assert.equal(pending.retryAt, first.retryAt)
+})
+
+test("账号暂停立即拦截在途任务的复核和队列补位，重启也遵守北京时间", async t => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-suspension-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T08:04:13Z") })
+  const stateFile = join(root, "state.json")
+  const { tasks } = parseManifest({ tasks: ["blocked", "busy", "pending"].map(id => ({
+    id, cwd: join(root, id), prompt: "work", followUpPrompt: id === "busy" ? "review" : "",
+  })) })
+  for (const task of tasks) await mkdir(task.cwd)
+  const calls = []
+  const busy = Promise.withResolvers()
+  const suspended = Promise.withResolvers()
+  const run = () => runTasks({
+    tasks, stateFile, apply: true, concurrency: 2, retryFailed: true,
+    diffReader: () => "",
+    execRunner: async (_bin, args, { cwd, onOutput }) => {
+      const id = basename(cwd)
+      calls.push([id, args.includes("resume")])
+      if (id === "blocked" && calls.length <= 2) {
+        await busy.promise
+        const stderr = "ERROR: unexpected status 403 Forbidden: API 调用暂停到 16:15（北京时间） (HTTP 403, permission_error)"
+        onOutput("ERROR: HTTP 403, permission_error: model unavailable\n", "stderr")
+        onOutput("ERROR: HTTP 403, permission_error: API 调用暂停到 16:10\n", "stderr")
+        onOutput(stderr.slice(0, 42), "stderr")
+        onOutput(stderr.slice(42), "stderr")
+        suspended.resolve()
+        await new Promise(resolve => setImmediate(resolve))
+        return { status: 1, stderr }
+      }
+      if (id === "busy") {
+        busy.resolve()
+        await suspended.promise
+      }
+      return { status: 0, stdout: "session id: 01a2c0d0-1111-7b50-bc49-7a5d9227f823" }
+    },
+  })
+  const first = await run()
+  assert.deepEqual(calls.sort(), [["blocked", false], ["busy", false]])
+  assert.deepEqual(first.notStartedTaskIds, ["pending"])
+  assert.equal(first.status, "waiting_gate")
+  assert.equal(first.retryAt, "2026-12-31T08:15:00.000Z")
+  assert.equal(loadState(stateFile).tasks.blocked.repoDenied, undefined)
+  assert.equal(loadState(stateFile).tasks.pending, undefined)
+  assert.equal((await run()).startedTaskCount, 0)
+  t.mock.timers.setTime(Date.parse(first.retryAt))
+  assert.equal((await run()).done, 3)
+  assert.ok(calls.some(([id, resume]) => id === "busy" && resume))
 })
 
 test("工程超时后沿用原会话，保留失败回归及未完成的源码修复", async t => {

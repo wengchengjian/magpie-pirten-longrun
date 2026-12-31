@@ -1533,6 +1533,17 @@ export async function runIssueTrackerCycle({
     })
   }
 
+  const waitingForAccount = (executionSummary = null) => {
+    const retryAt = readJsonIfExists(env.PIRTEN_ACCOUNT_SUSPENSION_FILE)?.retryAt
+    if (!(Date.parse(retryAt) > now())) return null
+    const report = { ok: true, status: "waiting_gate", fullName: parsed.fullName, retryAt, executionSummary }
+    persistLiveState({ ...report, phase: report.status, activeIssues: [], nextSyncAt: retryAt })
+    return report
+  }
+  const waiting = !planOnly && waitingForAccount()
+  if (waiting) return waiting
+  const recovering = loadTrackerState(absCampaign)?.status === "waiting_gate"
+
   // 1. Check global repository denylist before doing any work
   if (repoDenylistFile) {
     const denied = getDeniedRepoEntry(loadRepoDenylist(repoDenylistFile), repoKey)
@@ -1555,7 +1566,7 @@ export async function runIssueTrackerCycle({
   }
 
   if (!planOnly) {
-    persistLiveState({ status: "syncing", phase: "sync_mirror", activeIssues: [], reason: null, nextSyncAt: null })
+    persistLiveState({ status: "syncing", phase: "sync_mirror", retryAt: null, activeIssues: [], reason: null, nextSyncAt: null })
   }
 
   const gh = client || createGithubClient({ env })
@@ -1658,6 +1669,7 @@ export async function runIssueTrackerCycle({
         onLog(`[issue-tracker] dispatching ${fbTasks.length} PR feedback repair task(s)`)
         persistLiveState({ status: "running", phase: "pr_feedback", deliveryMode })
         const fbSummary = await executeTasks({
+          recovering,
           tasks: fbTasks,
           mode: "pr-feedback",
           submitPr: true,
@@ -1669,6 +1681,8 @@ export async function runIssueTrackerCycle({
           issueLedgerFile: ledgerFile,
           repoDenylistFile,
         })
+        const paused = waitingForAccount(fbSummary)
+        if (paused) return paused
         feedbackResults = Array.isArray(fbSummary?.results) ? fbSummary.results : [fbSummary]
       }
     }
@@ -1857,6 +1871,7 @@ export async function runIssueTrackerCycle({
     onLog(`[issue-tracker] dispatching ${builtTasks.length} issue task(s) for ${parsed.fullName} (delivery=${deliveryMode})`)
     try {
       executionSummary = await executeTasks({
+        recovering,
         tasks: builtTasks,
         mode: "issue-fix",
         submitPr: effectiveSubmitPr,
@@ -1874,6 +1889,8 @@ export async function runIssueTrackerCycle({
     } finally {
       if (heartbeatTimer) clearInterval(heartbeatTimer)
     }
+    const paused = waitingForAccount(executionSummary)
+    if (paused) return paused
   }
 
   const hasResumableTimeouts = Array.isArray(executionSummary?.resumableTimeouts) && executionSummary.resumableTimeouts.length > 0
@@ -1968,7 +1985,9 @@ export async function runIssueTrackerDaemon(options = {}) {
       markStopped()
       return { cycles, last: res, stopped: true }
     }
-    const waitMs = Math.max(100, Number(intervalMs) || DEFAULT_TRACKER_INTERVAL_MS)
+    const waitMs = res.retryAt
+      ? Math.max(100, Date.parse(res.retryAt) - now())
+      : Math.max(100, Number(intervalMs) || DEFAULT_TRACKER_INTERVAL_MS)
     const nextSyncAt = new Date(now() + waitMs).toISOString()
     if (options.campaignDir) {
       const prev = loadTrackerState(options.campaignDir)

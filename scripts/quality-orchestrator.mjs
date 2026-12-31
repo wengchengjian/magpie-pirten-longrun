@@ -54,8 +54,10 @@ import {
 } from "../src/issue-farming.mjs"
 import {
   fetchPirtenQuality,
+  isAccountSuspensionMessage,
   loadAccountProfilesOption,
   loadPausedKeysOption,
+  parseSuspensionRetryAt,
   resolveGatewayKeyBinding,
   resolvePirtenAuthToken,
 } from "./pirten-quality.mjs"
@@ -112,7 +114,7 @@ import {
   writeTrackerSummary,
 } from "../src/issue-tracker.mjs"
 import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
-import { confirmPriorRepairs, isAccountSuspensionMessage, run as runQualityRepairCli } from "./quality-repair.mjs"
+import { confirmPriorRepairs, run as runQualityRepairCli } from "./quality-repair.mjs"
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const TASK_RUNNER_PATH = resolve(SCRIPT_DIR, "task-runner.mjs")
@@ -1179,7 +1181,8 @@ function rebalanceAccountConcurrency(state, config) {
   // The campaign cap applies to live workers. Reserving it per account can
   // strand pinned work when there are fewer slots than accounts.
   for (const account of Object.values(state.accounts)) {
-    account.maxConcurrency = account.gate ? 0 : Math.min(account.demandConcurrency, config.concurrency)
+    const demand = account.resumeLimited ? 1 : account.demandConcurrency
+    account.maxConcurrency = account.gate ? 0 : Math.min(demand, config.concurrency)
   }
 }
 
@@ -2293,8 +2296,8 @@ function isUnresolvedRecord(record, config = {}, task = {}) {
 
 function failureClassification(record, config = {}, nowMs = Date.now()) {
   const error = String(record?.error || "")
-  if (isAccountSuspensionMessage(error)) {
-    return { kind: "account_suspension", retryAt: parseSuspensionRetryAt(error, nowMs) }
+  if (record?.suspensionRetryAt || isAccountSuspensionMessage(error)) {
+    return { kind: "account_suspension", retryAt: record.suspensionRetryAt || parseSuspensionRetryAt(error, nowMs) }
   }
   const denyMatch = classifyRepoDenyReason(error, {
     reasonCode: record?.remoteQuality?.record?.reasonCode || "",
@@ -2306,11 +2309,12 @@ function failureClassification(record, config = {}, nowMs = Date.now()) {
       /isolation=container|sandbox runtime|container engine|隔离镜像|setup-sandbox/i.test(error)) {
     return { kind: "sandbox_required" }
   }
-  if (/\b401\b|\b403\b|unauthorized|forbidden|authentication|auth_token|sign in|expired/i.test(error)) {
+  const authError = /\b401\b|unauthorized|authentication|auth_token|sign in|expired/i.test(error)
+  if (authError || /\b403\b|forbidden/i.test(error)) {
     if (/quality API|cloudflare|temporarily blocked/i.test(error)) {
       return { kind: "account_rate_limit" }
     }
-    return { kind: "account_auth" }
+    return { kind: authError ? "account_auth" : "task_failure" }
   }
   if (/\b429\b|rate[- ]?limit/i.test(error)) {
     return { kind: "account_rate_limit" }
@@ -2391,28 +2395,6 @@ async function ensureSandboxReady({ state, config, env, deps, now }) {
     { nowMs, config, attempts, requiresHuman: true },
   )
   return false
-}
-
-export { isAccountSuspensionMessage }
-
-export function parseSuspensionRetryAt(message, nowMs = Date.now()) {
-  const match = String(message || "").match(/(?:暂停到|恢复(?:时间)?(?:为|至)?|until)\s*(\d{1,2})[:：](\d{2})/i)
-  if (!match) return null
-  const hour = Number(match[1])
-  const minute = Number(match[2])
-  if (!Number.isFinite(hour) || !Number.isFinite(minute) || hour > 23 || minute > 59) return null
-  const shanghai = new Date(nowMs + 8 * 60 * 60 * 1000)
-  let targetMs = Date.UTC(
-    shanghai.getUTCFullYear(),
-    shanghai.getUTCMonth(),
-    shanghai.getUTCDate(),
-    hour - 8,
-    minute,
-    0,
-    0,
-  )
-  if (targetMs <= nowMs && nowMs - targetMs > 12 * 60 * 60 * 1000) targetMs += 24 * 60 * 60 * 1000
-  return new Date(targetMs).toISOString()
 }
 
 function accountProbeError(message, nowMs = Date.now()) {
@@ -2544,10 +2526,29 @@ export async function defaultProbeAccount({
   }
 }
 
+function suspensionFile(campaignDir, accountId) {
+  return join(campaignDir, "accounts", accountShardId(accountId), "suspension.json")
+}
+
+function syncAccountSuspensions(state, nowMs) {
+  for (const account of Object.values(state.accounts)) {
+    const retryAt = readJsonIfExists(suspensionFile(state.campaignDir, account.id))?.retryAt
+    if (!(Date.parse(retryAt) > nowMs)) continue
+    if (account.gate?.kind === "account_suspension" && gateRetryMs(account.gate) >= Date.parse(retryAt)) continue
+    account.gate = makeGate("account_suspension", "API 调用暂停", { nowMs, config: state.config, retryAt })
+    account.maxConcurrency = 0
+  }
+}
+
 async function refreshAccountGates({ state, config, env, deps, now }) {
   const nowMs = now()
+  syncAccountSuspensions(state, nowMs)
+  for (const account of Object.values(state.accounts)) {
+    if (account.gate?.kind === "account_suspension") account.resumeLimited = true
+  }
   if (config.qualityMode === "lenient") {
     for (const account of Object.values(state.accounts)) {
+      if (account.gate?.kind === "account_suspension" && gateRetryMs(account.gate) > nowMs) continue
       account.gate = null
       account.probe = {
         at: new Date(nowMs).toISOString(),
@@ -3129,7 +3130,7 @@ function buildAccountInvocation({
     expectedAccountSource: entry.expectedAccountSource,
     stopFile: round.stopFile,
     args,
-    env: accountEnvironment(config, env),
+    env: { ...accountEnvironment(config, env), PIRTEN_ACCOUNT_SUSPENSION_FILE: suspensionFile(state.campaignDir, accountId) },
     onSpawn,
   }
 }
@@ -3277,6 +3278,7 @@ function startWorker({ state, round, slot, env, deps, now, lock, retryFailed = f
   }
   round.inFlight[key] = info
   slot.status = "running"
+  slot.resumeProbe = Boolean(state.accounts[accountId].resumeLimited)
   if (slot.retry?.cause === "session_recovery" || slot.retry?.cause === "prior_round_recovery") {
     markSessionRecoveryDispatched({ state, round, slot, now })
   }
@@ -3307,7 +3309,7 @@ function finishWorker({ state, round, key, info, result, stopping, now }) {
   }
   writeJsonAtomic(entry.statePath, accountState)
   delete round.inFlight[key]
-  if (!stopping && incomplete.length) {
+  if (!stopping && incomplete.length && !workerState?.suspensionRetryAt) {
     markWorkerCrash({
       state, round, accountId, taskIds: incomplete, now,
       reason: result?.error || (result
@@ -3743,10 +3745,10 @@ async function runPriorClientSessionRepair({ state, config, env, deps, now, shou
       const outcome = await repairRunner({ account, argv, config, env: accountEnvironment(config, env) })
       const items = Array.isArray(outcome?.report?.results) ? outcome.report.results : []
       confirmed.push(...items.filter(item => item.status === "confirmed"))
-      const blocked = items.find(item => item.accountGate)
+      const blocked = items.find(item => item.accountGate || isAccountSuspensionMessage(item.reason))
       if (blocked) {
         const message = sanitizeLogMessage(blocked.reason || blocked.accountGate)
-        gate = { kind: blocked.accountGate, message, retryAt: parseSuspensionRetryAt(message, now()) }
+        gate = { kind: blocked.accountGate || "account_suspension", message, retryAt: blocked.retryAt || parseSuspensionRetryAt(message, now()) }
       }
       if (outcome.exitCode) errors.push(`${account.id}: repair failed or needs review`)
     } catch (error) {
@@ -3964,6 +3966,10 @@ function collectRoundWork({ state, round, config, env = process.env, now, jobs, 
         continue
       }
       if (state.gates.remote_quality?.taskId === slot.currentTaskId) delete state.gates.remote_quality
+      if (slot.resumeProbe && !account.gate) {
+        account.resumeLimited = false
+        rebalanceAccountConcurrency(state, config)
+      }
       markSlotDone(slot, record)
       continue
     }
@@ -3979,7 +3985,9 @@ function collectRoundWork({ state, round, config, env = process.env, now, jobs, 
         continue
       }
       if (classification.kind === "account_auth" || classification.kind === "account_rate_limit" || classification.kind === "account_suspension") {
-        if (!account.gate) {
+        const longerPause = classification.kind === "account_suspension" &&
+          (account.gate?.kind !== "account_suspension" || Date.parse(classification.retryAt) > gateRetryMs(account.gate))
+        if (!account.gate || longerPause) {
           const attempts = (slot.retries.account || 0) + 1
           account.gate = makeGate(classification.kind, record.error || "account gate", {
             nowMs,
@@ -4470,6 +4478,7 @@ async function runCampaignUnlocked({
   let dispatched
   const dispatch = (jobs, loads) => {
     let total = Object.values(loads).reduce((sum, count) => sum + count, 0)
+    syncAccountSuspensions(state, now())
     const ready = readyAccounts(state)
     const hasCapacity = (account) => (loads[account.id] || 0) < account.maxConcurrency
     while (total < config.maxConcurrency && jobs.length && !watcher.check()) {
@@ -5900,6 +5909,9 @@ export async function runTrackCommand(options, {
     }
   }
 
+  const pauseFile = suspensionFile(campaignDir, selectedAccount?.id || "default")
+  const trackEnv = { ...env, PIRTEN_ACCOUNT_SUSPENSION_FILE: pauseFile }
+  const now = deps.now || Date.now
   let cycleSeq = 0
   const defaultExecuteTasks = async ({
     tasks,
@@ -5911,6 +5923,7 @@ export async function runTrackCommand(options, {
     maxActivePrsPerRepo: activeCap,
     issueLedgerFile: ledgerPath,
     repoDenylistFile: denyPath,
+    recovering,
     onTaskPhase = () => {},
   }) => {
     const runner = deps.spawnAndWait || spawnAndWait
@@ -5976,7 +5989,7 @@ export async function runTrackCommand(options, {
       if (qualityMode !== "lenient" && selectedAccount?.authTokenFile) args.push("--auth-token-file", selectedAccount.authTokenFile)
       if (selectedAccount?.gatewayKeyFile) args.push("--gateway-api-key-file", selectedAccount.gatewayKeyFile)
       if (options.pluginOptionsFile) args.push("--plugin-options-file", resolve(options.pluginOptionsFile))
-      const res = await runner(process.execPath, args, { env, cwd: campaignDir })
+      const res = await runner(process.execPath, args, { env: trackEnv, cwd: campaignDir })
       const savedState = readJsonIfExists(statePath)
       const rec = savedState?.tasks?.[task.id] || null
       onTaskPhase({
@@ -5989,11 +6002,12 @@ export async function runTrackCommand(options, {
       return { exitCode: res.exitCode, manifestPath, statePath, reportPath, taskId: task.id, record: rec, resumed: shouldRetryFailed }
     }
 
-    const workers = Math.max(1, Math.min(concurrency, tasks.length))
-    const results = new Array(tasks.length)
+    const workers = recovering ? 1 : Math.max(1, Math.min(concurrency, tasks.length))
+    const results = []
     let cursor = 0
     await Promise.all(Array.from({ length: workers }, async () => {
       while (cursor < tasks.length) {
+        if (Date.parse(readJsonIfExists(pauseFile)?.retryAt) > now()) break
         const idx = cursor++
         results[idx] = await runSingleTask(tasks[idx])
       }
@@ -6069,8 +6083,8 @@ export async function runTrackCommand(options, {
       executeTasks: deps.executeTasks || defaultExecuteTasks,
       shouldStop: () => Boolean(readStopRequest(campaignDir, env) || deps.shouldStop?.()),
       sleepImpl: deps.sleep,
-      now: deps.now,
-      env,
+      now,
+      env: trackEnv,
       onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
     })
     const last = result.last || {}

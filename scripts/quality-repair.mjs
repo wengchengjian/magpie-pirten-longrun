@@ -21,6 +21,7 @@ import { isDeepStrictEqual } from "node:util"
 import { isMainThread, MessageChannel, receiveMessageOnPort, Worker, workerData } from "node:worker_threads"
 
 import { NEON_ID, RESPONSES_MODELS } from "../src/context.mjs"
+import { isSafetyPolicyBlock } from "../src/continuity.mjs"
 import {
   DEFAULT_OPTIONS,
   DEFAULT_QUALITY_REPAIR_PROMPT,
@@ -40,10 +41,13 @@ import {
   summarizeClaudeLikeRollout,
 } from "../src/agent-sessions.mjs"
 import {
+  createSuspensionListener,
   fetchPirtenQuality,
   fetchQuality,
+  isAccountSuspensionMessage,
   loadAccountProfilesOption,
   matchRemoteQualityRecord,
+  parseSuspensionRetryAt,
   resolveProfileForKey,
   resolveProfileForSession,
 } from "./pirten-quality.mjs"
@@ -276,7 +280,7 @@ function spawnCli(bin, args, options = {}) {
 
 function spawnCliAsync(bin, args, options = {}) {
   const invocation = resolveCliInvocation(bin, args, options)
-  const { encoding, timeout, maxBuffer = 1024 * 1024, ...spawnOptions } = invocation.options
+  const { encoding, timeout, maxBuffer = 1024 * 1024, onStderr, ...spawnOptions } = invocation.options
   return new Promise((resolve) => {
     const stdoutChunks = []
     const stderrChunks = []
@@ -318,7 +322,11 @@ function spawnCliAsync(bin, args, options = {}) {
       }
     }
     child.stdout?.on("data", (chunk) => append(stdoutChunks, chunk, "stdout"))
-    child.stderr?.on("data", (chunk) => append(stderrChunks, chunk, "stderr"))
+    if (onStderr) child.stderr?.setEncoding("utf8")
+    child.stderr?.on("data", (chunk) => {
+      append(stderrChunks, chunk, "stderr")
+      if (!settled) onStderr?.(chunk)
+    })
     child.on("error", (error) => {
       finish({ error, status: null, signal: null, stdout: decode(stdoutChunks), stderr: decode(stderrChunks) })
     })
@@ -2140,7 +2148,7 @@ async function ensureUnarchived(match, opts) {
   return ""
 }
 
-async function executeResume(match, opts) {
+async function executeResume(match, opts, onStderr) {
   const { prompt } = match
   const client = match.summary.client || "codex"
   let bin = opts.codex
@@ -2167,6 +2175,7 @@ async function executeResume(match, opts) {
   }
   const started = Date.now()
   const result = await spawnCliAsync(bin, args, {
+    onStderr,
     encoding: "utf8",
     timeout: opts.timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
@@ -2174,10 +2183,6 @@ async function executeResume(match, opts) {
     env: cliEnvFor(client, opts, match),
   })
   return { result, args, bin, prompt, elapsedMs: Date.now() - started }
-}
-
-export function isAccountSuspensionMessage(message) {
-  return /近期请求未通过模型安全审核|API\s*调用暂停|暂停到\s*\d{1,2}[:：]\d{2}|account[^\n]{0,30}suspended|status[^\n]{0,10}suspended|account_(?:paused|suspension)/i.test(String(message || ""))
 }
 
 function currentRollout(plan, opts, scan) {
@@ -2271,7 +2276,8 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   }
   try {
     const state = loadState(statePath)
-    const nowMs = deps.now ? deps.now() : Date.now()
+    const now = deps.now || Date.now
+    const nowMs = now()
     const realClock = !deps.now || Math.abs(nowMs - Date.now()) < 24 * 3_600_000
     const scanCachePath = opts.scanCache && !deps.scanRollouts
       ? join(dirname(statePath), "scan-cache.json")
@@ -2356,9 +2362,11 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     const jobs = []
     const queuedSessions = new Set()
     const priorBySession = new Map()
+    const blockedSessions = new Set()
     for (const entry of Object.values(state.records)) {
       if (!entry.session_id) continue
       const id = sessionIdentity(entry.client, entry.session_id)
+      if (isSafetyPolicyBlock(entry.detail)) blockedSessions.add(id)
       if (!priorBySession.has(id) || entry.outcome !== "failed") priorBySession.set(id, entry)
     }
 
@@ -2387,6 +2395,10 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       results.push(null)
       const key = qualityRecordKey(plan.record)
       const identity = plan.summary && sessionIdentity(plan.summary.client, plan.summary.sessionId)
+      if (blockedSessions.has(identity)) {
+        results[resultIndex] = { key, status: "skipped", reason: "session_blocked_by_cyber_policy", sessionId: plan.summary.sessionId, ...auditFields(plan) }
+        continue
+      }
       const prior = priorBySession.get(identity) || state.records[key]
       if (prior?.outcome === "running" && opts.retryFailed && plan.summary) {
         const since = Date.parse(prior.updated_at)
@@ -2468,7 +2480,9 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         results[resultIndex] = { key, status: "would_apply", sessionId: plan.summary.sessionId, ...auditFields(plan) }
         continue
       }
-      jobs.push({ plan, key, resultIndex, audit: auditFields(plan), account: owner || normalizeProfileName(source) })
+      let account = owner || normalizeProfileName(source)
+      if (!account && opts.authTokenFile) account = createHash("sha256").update(resolve(opts.authTokenFile)).digest("hex")
+      jobs.push({ plan, key, resultIndex, audit: auditFields(plan), account })
     }
 
     const pausedAccounts = new Set()
@@ -2477,9 +2491,25 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       const report = (status, reason) => {
         results[resultIndex] = { key, status, sessionId, ...audit, reason }
       }
-      if (pausedAccounts.has(account)) {
+      const deferIfPaused = () => {
+        const retryAt = state.suspensions?.[account]
+        if (Date.parse(retryAt) > now()) {
+          audit.accountGate = "account_suspension"
+          audit.retryAt = retryAt
+          report("deferred", "account_suspension")
+          return true
+        }
+        if (!pausedAccounts.has(account)) return false
         report("deferred", "account paused for this run after rate limit or suspension")
-        return
+        return true
+      }
+      if (deferIfPaused()) return
+      const suspend = retryAt => {
+        state.suspensions ||= {}
+        if (retryAt > (state.suspensions[account] || "")) state.suspensions[account] = retryAt
+        audit.retryAt = state.suspensions[account]
+        audit.accountGate = "account_suspension"
+        pausedAccounts.add(account)
       }
       let outcome = "failed"
       let detail = ""
@@ -2487,6 +2517,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       try {
         const unarchiveError = await unarchive(plan, opts)
         if (unarchiveError) throw new Error(`unarchive failed: ${unarchiveError}`)
+        if (deferIfPaused()) return
         const before = currentRollout(plan, opts, scan)
         if (!before || before.sessionId !== sessionId || before.lastActivityAt !== plan.summary.lastActivityAt
             || before.taskOpen !== plan.summary.taskOpen || before.lastModel !== plan.summary.lastModel
@@ -2506,7 +2537,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         saveState(statePath, state)
         let result
         try {
-          result = (await resume(plan, opts))?.result || {}
+          result = (await resume(plan, opts, createSuspensionListener(suspend, now)))?.result || {}
         } catch (error) {
           result = { error }
         }
@@ -2514,14 +2545,18 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         const message = [result.error?.message, result.stderr, result.stdout].filter(Boolean).join("\n").trim() || `exit ${result.status}`
         const failed = timeout || result.error || result.status !== 0
         if (failed) {
-          if (isAccountSuspensionMessage(message)) audit.accountGate = "account_suspension"
-          else if (/\b429\b|too many requests|rate[_ -]?limit/i.test(message)) audit.accountGate = "account_rate_limit"
-          if (audit.accountGate) pausedAccounts.add(account)
+          if (isAccountSuspensionMessage(message)) {
+            suspend(parseSuspensionRetryAt(message, now()) || audit.retryAt || new Date(now() + 60_000).toISOString())
+          } else if (!audit.accountGate && /\b429\b|too many requests|rate[_ -]?limit/i.test(message)) {
+            audit.accountGate = "account_rate_limit"
+            pausedAccounts.add(account)
+          }
         }
         outcome = "partial"
         after = currentRollout(plan, opts, scan)
         if (failed) {
           detail = timeout ? `timeout after ${opts.timeoutMs}ms` : message
+          if (isSafetyPolicyBlock(message)) detail = "session_blocked_by_cyber_policy"
           if (!timeout && after && after.events.length === before.events.length && after.lastActivityAt === before.lastActivityAt) {
             outcome = "failed"
           }
@@ -2540,6 +2575,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         entry.final_assistant_turns = assistants
       }
       state.records[key] = entry
+      if (Date.parse(state.suspensions?.[account]) <= now()) delete state.suspensions[account]
       saveState(statePath, state)
       report(outcome, entry.detail || undefined)
     }
@@ -2547,7 +2583,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     const activeAccounts = new Set()
     const runLane = async () => {
       while (jobs.length) {
-        const index = jobs.findIndex(job => !job.account || !activeAccounts.has(job.account))
+        const index = jobs.findIndex(({ account }) => !activeAccounts.has(account) || (!account && !state.suspensions?.[account]))
         if (index < 0) return
         const [job] = jobs.splice(index, 1)
         activeAccounts.add(job.account)

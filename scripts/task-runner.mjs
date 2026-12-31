@@ -79,6 +79,7 @@ import {
 } from "../src/repo-policy.mjs"
 import {
   checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, fetchPirtenQuality, parseFinishedAtMs,
+  createSuspensionListener, isAccountSuspensionMessage, parseSuspensionRetryAt,
   resolveAllPirtenAuthTokens, resolvePirtenAuthToken, resolveProfileForKey, resolveProfileForSession,
 } from "./pirten-quality.mjs"
 import {
@@ -403,7 +404,6 @@ export function qualityGatePassed(record, qualityMode = record?.qualityMode || "
 const SESSION_ID_RE = /session id:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
 const RATE_LIMIT_RE = /\b429\b|too many requests|rate[- ]?limit|503\s+service|502\s+bad gateway|upstream_unavailable/i
 const AUTH_ERROR_RE = /\b401\b|\b403\b|unauthorized|sign_in_required|invalid api key|forbidden/i
-const SUSPENSION_RE = /近期请求未通过模型安全审核|API\s*调用暂停|暂停到\s*\d{1,2}[:：]\d{2}/i
 const REQUEST_SAFETY_REJECT_RE = /本次请求未通过模型安全审核|模型安全审核[^。\n]{0,12}退回|请改一下提示词再发/i
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -1892,10 +1892,11 @@ export function runProcessAsync(bin, args, {
         try { onOutput(chunk.toString("utf8"), "stdout") } catch {}
       }
     })
+    if (onOutput) child.stderr?.setEncoding("utf8")
     child.stderr?.on("data", (chunk) => {
       stderrBuf.push(chunk)
       if (typeof onOutput === "function") {
-        try { onOutput(chunk.toString("utf8"), "stderr") } catch {}
+        try { onOutput(chunk, "stderr") } catch {}
       }
     })
     child.on("error", (error) => finish({ status: null, stdout: stdoutBuf.toString(), stderr: `${stderrBuf.toString()}\n${error.message}`.trim(), error, timedOut }))
@@ -1919,10 +1920,10 @@ export function parseSessionId(output) {
 }
 
 export function classifyFailure(result) {
-  if (result.timedOut) return "timeout"
   const combined = `${result.stdout || ""}\n${result.stderr || ""}`
+  if (isAccountSuspensionMessage(combined)) return "account_suspension"
   if (isSafetyPolicyBlock(combined) || REQUEST_SAFETY_REJECT_RE.test(combined)) return "safety_policy"
-  if (SUSPENSION_RE.test(combined)) return "account_suspension"
+  if (result.timedOut) return "timeout"
   if (AUTH_ERROR_RE.test(combined)) return "auth_error"
   if (RATE_LIMIT_RE.test(combined)) return "rate_limit"
   return "error"
@@ -4135,6 +4136,7 @@ async function runTasksUnlocked({
   onlyIds = null,
   stopFile = null,
   stopController = null,
+  suspensionFile = process.env.PIRTEN_ACCOUNT_SUSPENSION_FILE,
   codexBin = "codex",
   claudeBin = "claude",
   opencodeBin = "opencode",
@@ -4403,6 +4405,32 @@ async function runTasksUnlocked({
     }
   }
 
+  const resuming = Date.parse(state.suspensionRetryAt) <= Date.now()
+  if (resuming) delete state.suspensionRetryAt
+  const suspended = () => {
+    const shared = suspensionFile && readJsonFile(suspensionFile)?.retryAt
+    if (Date.parse(shared) > Date.now() && shared > (state.suspensionRetryAt || "")) {
+      state.suspensionRetryAt = shared
+      persist({ immediate: true })
+    }
+    return Boolean(state.suspensionRetryAt)
+  }
+  const suspendAccount = async (retryAt) => {
+    if (retryAt > (state.suspensionRetryAt || "")) state.suspensionRetryAt = retryAt
+    if (suspensionFile) {
+      // Parallel slots have separate task state files. A late response must never shorten the pause.
+      const lock = await acquireFileLock(suspensionFile + ".lock")
+      try {
+        const shared = readJsonFile(suspensionFile)?.retryAt || ""
+        if (shared > state.suspensionRetryAt) state.suspensionRetryAt = shared
+        else if (shared < state.suspensionRetryAt) writeUniqueJson(suspensionFile, { retryAt: state.suspensionRetryAt })
+      } finally {
+        lock.release()
+      }
+    }
+    persist({ immediate: true })
+    onLog(`[task-runner] account_suspension retryAt=${state.suspensionRetryAt}`)
+  }
   const maxWorkers = Math.max(1, Math.min(MAX_CONCURRENCY, Math.floor(concurrency) || 1))
   const settled = []
   let done = 0
@@ -4545,20 +4573,40 @@ async function runTasksUnlocked({
     })
     let attempt = 0
     for (;;) {
+      if (suspended()) {
+        state.tasks[taskId].suspensionRetryAt = state.suspensionRetryAt
+        throw new Error(`account_suspension until ${state.suspensionRetryAt}`)
+      }
       if (deadlineMs !== null && Date.now() >= deadlineMs) return deadlineResult()
       attempt++
       const attemptTimeoutMs = deadlineMs === null
         ? timeoutMs
         : Math.min(timeoutMs, Math.max(1, deadlineMs - Date.now()))
       onLog(`[task-runner] ${taskId} (${stage}, attempt ${attempt}) -> ${cwd}`)
-      const execOpts = onOutput
-        ? { cwd, timeoutMs: attemptTimeoutMs, onOutput }
-        : { cwd, timeoutMs: attemptTimeoutMs }
-      const result = await execRunner(bin, args, execOpts)
-      if (result.status === 0) {
+      const pauseWrites = []
+      const onStderr = createSuspensionListener(retryAt => {
+        pauseWrites.push(suspendAccount(retryAt).catch(error => onLog(`[task-runner] sharing suspension failed: ${error.message}`)))
+      })
+      const result = await execRunner(bin, args, {
+        cwd, timeoutMs: attemptTimeoutMs,
+        onOutput(chunk, stream) {
+          onOutput?.(chunk, stream)
+          if (stream === "stderr") onStderr(chunk)
+        },
+      })
+      if (pauseWrites.length) await Promise.all(pauseWrites)
+      if (result.status === 0 && !result.timedOut) {
         return result
       }
       const kind = classifyFailure(result)
+      if (kind === "account_suspension" || pauseWrites.length) {
+        if (!pauseWrites.length) {
+          const retryAt = parseSuspensionRetryAt([result.stdout, result.stderr].join("\n"))
+          await suspendAccount(retryAt || new Date(Date.now() + DEFAULT_COOLDOWN_MS).toISOString())
+        }
+        state.tasks[taskId].suspensionRetryAt = state.suspensionRetryAt
+        return result
+      }
       if (kind === "auth_error") {
         onLog(`[task-runner] ${taskId} hit auth error (401/403); failing this task only`)
         return result
@@ -4827,11 +4875,13 @@ async function runTasksUnlocked({
             onLog(`[task-runner] ${task.id} could not inspect interrupted session: ${error?.message || error}`)
           }
         }
-        if (result.timedOut) {
+        const blocked = isSafetyPolicyBlock(result.stderr) || isSafetyPolicyBlock(result.stdout)
+        if (result.timedOut && !blocked && !record.suspensionRetryAt) {
           turnTimedOut = true
           throw new Error(`${stage} timed out after ${Math.round(timeoutMs / 1000)}s`)
         }
-        const detail = (result.stderr || result.stdout || "unknown error").trim().slice(-300)
+        let detail = (result.stderr || result.stdout || "unknown error").trim().slice(-300)
+        if (blocked && !isSafetyPolicyBlock(detail)) detail = "session_blocked_by_cyber_policy"
         throw new Error(`${stage} failed (exit=${result.status}): ${detail}`)
       }
       const isUnboundedTask = Boolean(task.issue || task.prFeedback || task.unboundedBudget)
@@ -5475,7 +5525,7 @@ async function runTasksUnlocked({
           }
         }).catch(() => {})
       }
-      if (task.issue && issueLedgerFile && !isBaselineBroken) {
+      if (task.issue && issueLedgerFile && !isBaselineBroken && !record.suspensionRetryAt) {
         const fullName = task.issue.fullName || `${task.issue.owner}/${task.issue.repo}`
         const key = issueKey(fullName, task.issue.number)
         const triage = parseIssueTriageMarker(`${record.prSummary || ""}\n${record.error || ""}`)
@@ -5508,7 +5558,7 @@ async function runTasksUnlocked({
           }
         } catch {}
       }
-      if (typeof onTaskFailed === "function" && enqueueTaskHook && !gracefulStop.check()) {
+      if (typeof onTaskFailed === "function" && enqueueTaskHook && !gracefulStop.check() && !suspended()) {
         try {
           await onTaskFailed(task, record, enqueueTaskHook)
         } catch (hookError) {
@@ -5570,22 +5620,25 @@ async function runTasksUnlocked({
   const effectiveStaggerMs = Number.isFinite(Number(launchStaggerMs)) && launchStaggerMs !== null
     ? Math.max(0, Number(launchStaggerMs))
     : (workerCount >= 8 && runQualityMode === "strict" && execRunner === runProcessAsync ? 150 : 0)
-  const workers = Array.from({ length: workerCount }, async (_, workerIdx) => {
+  const worker = async (workerIdx, single = false) => {
     if (effectiveStaggerMs > 0 && workerIdx > 0) {
       await sleep(Math.min(5_000, workerIdx * effectiveStaggerMs))
     }
     for (;;) {
-      if (gracefulStop.check()) break
+      if (gracefulStop.check() || suspended()) break
       if (pending.length) {
         const { task, repoKey } = pending.shift()
         startedTaskIds.push(task.id)
         await executeOne(task, repoKey)
+        if (single && state.tasks[task.id]?.workFinishedAt) break
         continue
       }
       if (producerDone) break
       await waitForNextTask()
     }
-  })
+  }
+  if (resuming && workerCount > 1) await worker(0, true)
+  const workers = Array.from({ length: workerCount }, (_, index) => worker(index))
   await Promise.all([producerPromise, ...workers])
   if (producerError && !selected.length) throw producerError
 
@@ -5789,7 +5842,8 @@ async function runTasksUnlocked({
 
   return {
     mode: "apply",
-    status: stopped ? "stopped_gracefully" : "completed",
+    status: stopped ? "stopped_gracefully" : state.suspensionRetryAt ? "waiting_gate" : "completed",
+    retryAt: state.suspensionRetryAt || null,
     startedAt,
     finishedAt,
     total: selected.length,
@@ -7281,7 +7335,8 @@ async function main() {
     console.log(`[task-runner] mode=apply total=${summary.total} done=${summary.done} failed=${summary.failed} skipped=${summary.skipped.length}${summary.stopped ? ` stopped=true notStarted=${summary.notStartedTaskCount}` : ""}`)
     if (summary.reportFile) console.log(`[task-runner] report: ${summary.reportFile}`)
   }
-  if (summary.failed > 0) process.exitCode = 1
+  if (summary.retryAt) console.log(`[task-runner] account_suspension retryAt=${summary.retryAt} notStarted=${summary.notStartedTaskCount}`)
+  if (summary.failed > 0 || summary.retryAt) process.exitCode = 1
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
