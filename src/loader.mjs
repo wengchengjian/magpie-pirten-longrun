@@ -48,7 +48,7 @@ const BUDGET_TTL_MS = 2 * 60 * 60 * 1000
 const BUDGET_MAX_ENTRIES = 512
 const MAX_ARCHIVED_PREFIXES = 16
 const LOCAL_ANCHORS_MAX = 12_000
-const PAUSED_KEY_COOLDOWN_SEC = 60
+const PAUSED_KEY_COOLDOWN_SEC = 600
 const RESPONSES_PATH = `${new URL(BASE).pathname.replace(/\/+$/, "")}/responses`
 const BASE_URL = new URL(BASE)
 const NEON_PATH = new URL(NEON_BASE).pathname + "/models/" + NEON_ID + ":"
@@ -1315,6 +1315,9 @@ export function createLoader({ store, options = {} } = {}) {
     if (isInternalSummaryRequest(shape.headers, original, internalSummaryToken)) {
       return compactionSummaryResponse(original, buildCompactionSummary(original.input, redactOptions))
     }
+    const { accountKey, hint: keyHint } = registerObservedAccount(current.key)
+    const pausedError = pausedKeyResponse(current.key, accountKey, keyHint)
+    if (pausedError) return pausedError
     const source = requestSource(shape.headers, original)
     if (source.background) {
       debug("background: %s", source.background)
@@ -1323,9 +1326,6 @@ export function createLoader({ store, options = {} } = {}) {
     debug("source=%s", source.guardian ? "guardian_review" : source.subagent ? "subagent" : "main")
     const identity = identityKey(shape.headers, original, source)
     const ownerIds = bindingIdentities(shape.headers, original, source)
-    const { accountKey, hint: keyHint } = registerObservedAccount(current.key)
-    const pausedError = pausedKeyResponse(current.key, accountKey, keyHint)
-    if (pausedError) return pausedError
     const profileError = await checkProfileMapping(current.key, accountKey, keyHint)
     if (profileError) return profileError
     const conflict = checkSessionOwner(ownerIds, accountKey, keyHint)

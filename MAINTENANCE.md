@@ -9,16 +9,16 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.37` |
+| 当前版本 | `0.1.38` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        feat/paused-keys
-版本        0.1.37
-本批新增    新增 pausedKeys 指定 key 暂停使用功能（网关 429 冷却故障转移、严格绑定提示、静默追问与质量脚本跳过、设置面板开关）。
+分支        fix/paused-keys-routing
+版本        0.1.38
+本批新增    优化 pausedKeys 路由避让：新增零出站 auth.usage（暂停 key 上报 used:100 沉底、启用 key 上报 used:0）、前置暂停拦截到后台检查前，并将 429 冷却延长至 600 秒。
 ```
 
 | 资产 | 数量 |

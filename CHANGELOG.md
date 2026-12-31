@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.38 — 2026-12-31
+
+- 优化 `pausedKeys` 在 Magpie 路由阶段的避让体验：新增零出站 `auth.usage` 钩子，开启 `pausedKeys` 时将已暂停 key 上报为 `used: 100`（卡片显示「已暂停」，路由自动沉底）、启用 key 上报为 `used: 0`（「启用中」），让 Magpie 选号前即跳过暂停 key；将网关暂停拦截提前到后台请求判定之前，避免 `thread_title` 等请求在暂停 key 上报 400；并将本地 429 冷却延长至 600 秒，消除每分钟重复试探日志。
+
 ## 0.1.37 — 2026-12-31
 
 - 新增指定 Key 暂停使用功能（`pausedKeys`，填 key 末 4 位或 SHA-256 前缀，禁止完整 `sk-` 密钥）：命中的 key 在网关（`/responses`、`/responses/compact`、重试、直连转发与 Neon 分组）中零出站返回带 60 秒 `Retry-After` / `resets_at` 的 `429 rate_limited`，由 Magpie 自动故障转移到其他可用 key；已严格绑定到该 key 的旧会话切备用 key 仍按 400 拦截并提示原账号已暂停；静默追问与质量脚本（`quality-orchestrator`、`quality-repair`）同步跳过已暂停 key；LongRun 设置面板新增「暂停使用 Key」勾选开关与手动编辑入口。
