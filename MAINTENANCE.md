@@ -9,7 +9,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.32` |
+| 当前版本 | `0.1.36` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,16 +17,16 @@
 
 ```text
 分支        feat/issue-27-neon
-版本        0.1.32
-本批新增    #27 按密钥分组提供 Gemini 4 Neon High，支持 OpenCode 和 Gemini CLI 的原生请求。
+版本        0.1.36
+本批新增    #27 按密钥分组提供 Gemini 4 Neon High，支持 OpenCode 和 Gemini CLI 的原生请求；并合入质量编排、会话恢复与任务验收修复。
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 16 个 |
-| `tests/` | 21 个文件 / 568 项（`node --test`，含技能复查测试） |
+| `tests/` | 22 个文件 / 612 项（`node --test` 全过，含技能复查测试） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 54 条 |
+| AGENTS-REFERENCE.md 坑表 | 59 条 |
 
 本批（`0.1.30`）合入 Issue Farming（`--preset issue`）与 PR 生命周期、跨轮 S 档质量编排、48 并发与并行账号探测、后台仓库预取、跨客户端中断会话恢复、稳定 AGENTS 指令共享前缀对齐，并保留主线 `0.1.29` 的连续工具交接与 Shell/补丁/工具搜索配对修复。
 

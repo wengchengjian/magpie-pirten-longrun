@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import test from "node:test"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -28,7 +28,7 @@ import {
   createSampleManifest,
   createRemoteQualityInspector,
   detectProjectStack,
-  detectRepoRestrictedLicense,
+  detectRepoLicenseRisk,
   discoverLocalRepos,
   discoverOrReuseGithubRepos,
   inspectTaskSession,
@@ -51,13 +51,16 @@ import {
   resolveRepoIdentity,
   resolveProxyEnv,
   sanitizedCodexEnv,
+  selectCatalogCandidates,
   selectEngineeringArchetype,
   selectEngineeringFocus,
   runTasks,
   searchGithubRepos,
   runProcessAsync,
   runShellCommandAsync,
+  sharedQualityCooldownRetryAt,
 } from "../scripts/task-runner.mjs"
+import { fetchPirtenQuality } from "../scripts/pirten-quality.mjs"
 import { createCachedProxyReader } from "../src/proxy.mjs"
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -332,6 +335,14 @@ test("CLI 参数构建、session id 解析与失败分类", () => {
     "01a2c0d0-47bf-7b50-bc49-7a5d9227f823",
   )
   assert.equal(classifyFailure({ timedOut: true }), "timeout")
+  assert.equal(
+    classifyFailure({ stderr: "ERROR: unexpected status 403 Forbidden: Magpie Pirten 长程 LongRun: 近期请求未通过模型安全审核，API 调用暂停到 06:51（北京时间），到点自动恢复。" }),
+    "account_suspension",
+  )
+  assert.equal(
+    classifyFailure({ stderr: "ERROR: unexpected status 403 Forbidden: Magpie Pirten 长程 LongRun: 本次请求未通过模型安全审核，已退回。请改一下提示词再发，或新开会话。 (HTTP 403, permission_error)" }),
+    "safety_policy",
+  )
   assert.equal(classifyFailure({ stderr: "last status: 429 Too Many Requests" }), "rate_limit")
   assert.equal(classifyFailure({ stderr: "401 Unauthorized" }), "auth_error")
   assert.equal(
@@ -485,6 +496,9 @@ test("端到端执行：干跑校验、双阶段续跑、验收命令、断点�
     assert.equal(saved.tasks["task-a"].status, "done")
     assert.equal(saved.tasks["task-a"].sessionId, sid)
     assert.equal(saved.tasks["task-a"].verifyExitCode, 0)
+    assert.equal(saved.tasks["task-missing"].status, "failed")
+    assert.equal(saved.tasks["task-missing"].preflightSkipped, true)
+    assert.match(saved.tasks["task-missing"].error, /skipped before execution/)
 
     const report = await readFile(reportFile, "utf8")
     assert.match(report, /codex resume 01a2c0d0-1111-7b50-bc49-7a5d9227f823/)
@@ -639,6 +653,7 @@ test("engineering 验证干净基线、失败回归与修复，新增测试和�
     ["dirty", []],
     ["wrong revision", []],
     ["missing dependency", ["baseline"]],
+    ["Go baseline build failure", ["test", "red"]],
     ["no matching tests", ["baseline"]],
     ["no diff", ["baseline", "test"]],
     ["test notes", ["baseline", "test"]],
@@ -661,6 +676,7 @@ test("engineering 验证干净基线、失败回归与修复，新增测试和�
     if (scenario === "dirty") await writeFile(join(cwd, "index.js"), "existing work")
     const stateFile = join(cwd, ".git", "state.json")
     const tasks = buildPresetTasks([{ name: "app", stack: "node", cwd, verifyCmd: "npm test" }], { preset: "engineering" })
+    if (scenario === "Go baseline build failure") tasks[0].verifyCmd = "go test ./..."
     if (scenario === "wrong revision") tasks[0].commit = "0123456789abcdef0123456789abcdef01234567"
     const stages = []
     const result = await runTasks({
@@ -689,6 +705,7 @@ test("engineering 验证干净基线、失败回归与修复，新增测试和�
         stages.push(stage)
         assert.ok(timeoutMs > 470_000 && timeoutMs <= 480_000, "engineering should share an 8 minute deadline")
         if (scenario === "missing dependency") return { status: 1, stderr: "xo missing" }
+        if (scenario === "Go baseline build failure") return { status: 1, stdout: "FAIL  pkg/assert [build failed]" }
         if (scenario === "no matching tests") return { status: 0, stdout: "ok  pkg/assert 0.02s [no tests to run]\n?  pkg/require [no test files]" }
         if (stage === "baseline") return { status: 0, stdout: "ok  pkg/assert 0.01s\nok  pkg/require 0.02s [no tests to run]" }
         if (scenario === "missed Go package") return { status: 1, stdout: "FAIL  pkg/assert 0.01s\nok  pkg/require 0.02s [no tests to run]" }
@@ -714,6 +731,11 @@ test("engineering 验证干净基线、失败回归与修复，新增测试和�
     })
     const record = loadState(stateFile).tasks[tasks[0].id]
     assert.deepEqual(stages, expected, scenario + ": " + record.error)
+    if (scenario === "Go baseline build failure") {
+      assert.equal(record.baselineExitCode, 0)
+      assert.equal(record.baselineSkipped, true)
+      assert.match(record.error, /regression failed before tests/)
+    }
     if (scenario.startsWith("missed Go")) assert.match(record.error, /no Go tests.*require/)
     assert.equal(result.done, scenario === "ok" ? 1 : 0)
     if (scenario === "ok") {
@@ -1656,7 +1678,7 @@ test("跨进程锁让同仓任务等待，首个完成后第二个由台账去�
   assert.equal(existsSync(secondMarker), false)
 })
 
-test("持有仓库锁的进程退出后，等待者能清理失效锁并接管", async (context) => {
+test("持有仓库锁的进程退出后，即使 PID 被复用，等待者也能按心跳清理失效锁并接管", async (context) => {
   const dir = await mkdtemp(join(tmpdir(), "task-runner-stale-lock-"))
   context.after(() => rm(dir, { recursive: true, force: true }))
   const repo = join(dir, "repo")
@@ -1697,6 +1719,15 @@ test("持有仓库锁的进程退出后，等待者能清理失效锁并接管",
   }
   child.kill()
   await closed
+  const staleOwners = (await readdir(lockDir, { recursive: true }))
+    .filter((name) => basename(name).startsWith("owner-") && name.endsWith(".json"))
+  assert.equal(staleOwners.length, 1)
+  const staleOwnerFile = join(lockDir, staleOwners[0])
+  const staleOwner = JSON.parse(await readFile(staleOwnerFile, "utf8"))
+  staleOwner.pid = process.pid
+  await writeFile(staleOwnerFile, JSON.stringify(staleOwner))
+  const staleAt = new Date(Date.now() - 2 * 60 * 60 * 1000)
+  await utimes(staleOwnerFile, staleAt, staleAt)
   let calls = 0
   const result = await runTasks({
     tasks: parseManifest({ tasks: [{ id: "after-kill", cwd: repo, prompt: "继续" }] }).tasks,
@@ -1928,6 +1959,7 @@ test("discoverLocalRepos、detectProjectStack 与 buildPresetTasks 自动发现�
   try {
     await mkdir(join(nodeRepo, ".git"), { recursive: true })
     await writeFile(join(nodeRepo, "package.json"), JSON.stringify({ name: "web-app", scripts: { test: "node --test" } }))
+    await writeFile(join(nodeRepo, "LICENSE"), "MIT License\n")
     await writeFile(join(nodeRepo, "pnpm-lock.yaml"), "lockfileVersion: 9\n")
 
     await mkdir(join(rustRepo, ".git"), { recursive: true })
@@ -2222,6 +2254,7 @@ test("GitHub 仓库浅克隆、技术栈探测、commit 记录与失败跳过", 
         await mkdir(target, { recursive: true })
         await mkdir(join(target, ".git"), { recursive: true })
         await writeFile(join(target, "package.json"), JSON.stringify({ name: "demo", scripts: { test: "node --test" } }))
+        await writeFile(join(target, "LICENSE"), "MIT License\n")
         if (target.endsWith("--mixed")) await writeFile(join(target, "Cargo.toml"), "[workspace]")
         return { status: 0, stdout: "", stderr: "" }
       }
@@ -2331,6 +2364,7 @@ test("inspectTaskSession 校验单任务会话轮次、工具配对与完整收�
     assert.equal(quality.toolCalls, 1)
     assert.equal(quality.status, "complete")
     assert.equal(quality.finishedAt, "2026-12-29T10:00:24.000Z")
+    assert.equal(quality.lastEventAt, "2026-12-29T10:00:24.000Z")
 
     // 同一批次可包含多个隔离目录。用同名会话验证复核逐条读取原目录。
     const otherHome = join(home, "other-slot")
@@ -2374,6 +2408,7 @@ test("inspectTaskSession 校验单任务会话轮次、工具配对与完整收�
     const untimed = inspectTaskSession(sessionId, { codexHome: home, expectFollowUp: true, minToolCalls: 1 })
     assert.equal(untimed.status, "complete")
     assert.equal(untimed.finishedAt, "", "末段缺少 task_complete 时间时不能沿用首段时间")
+    assert.equal(untimed.lastEventAt, "2026-12-29T10:00:23.000Z")
 
     const missing = inspectTaskSession("01a2c0d0-5555-7b50-bc49-7a5d9227f823", { codexHome: home })
     assert.equal(missing.ok, false)
@@ -3246,6 +3281,37 @@ test("Pirten 明确远程失败才阻断，匹配异常告警不覆盖已完成�
     const unresolvedText = await readFile(unresolvedReport, "utf8")
     assert.match(unresolvedText, /Remote quality: WARN/)
 
+    const cloudflareState = join(dir, "cloudflare-state.json")
+    const cloudflareReport = join(dir, "cloudflare-report.md")
+    const cloudflareBlocked = await runTasks({
+      tasks: parseManifest({
+        tasks: [{ id: "dual-cloudflare", cwd: repo, prompt: "审查" }],
+      }).tasks,
+      stateFile: cloudflareState,
+      reportFile: cloudflareReport,
+      apply: true,
+      execRunner: async () => ({
+        status: 0,
+        stdout: "session id: 01a2c0d0-dddd-7b50-bc49-7a5d9227f825\n",
+        stderr: "",
+      }),
+      diffReader: () => "",
+      sessionInspector: async () => localQuality,
+      remoteQualityInspector: async () => ({
+        ok: false,
+        applicable: true,
+        status: "error",
+        reasons: ["Pirten quality API temporarily blocked by Cloudflare (HTTP 403); back off and retry later"],
+      }),
+    })
+    assert.equal(cloudflareBlocked.done, 1)
+    assert.equal(cloudflareBlocked.failed, 0)
+    const cloudflareSaved = loadState(cloudflareState).tasks["dual-cloudflare"]
+    assert.equal(cloudflareSaved.status, "done")
+    assert.equal(cloudflareSaved.remoteQuality.status, "error")
+    assert.equal(cloudflareSaved.error, null)
+    assert.match(await readFile(cloudflareReport, "utf8"), /Remote quality: WARN/)
+
     const shortSession = {
       ...localQuality, ok: false, finishedAt: new Date().toISOString(),
       assistantTurns: 9, reasons: ["assistant turns=9 < 15"],
@@ -3581,6 +3647,141 @@ test("Codex 首轮、追问或续审超时后记录未结束的会话，保留�
   }
 })
 
+test("远程通过不能覆盖工程超时、测试被改写或验证失败，台账保留失败原因", async (t) => {
+  for (const failure of ["timeout", "changed", "verify"]) {
+    const cwd = await mkdtemp(join(tmpdir(), "runner-remote-pass-"))
+    t.after(() => rm(cwd, { recursive: true, force: true }))
+    execFileSync("git", ["init", "-q"], { cwd })
+    const stateFile = join(cwd, ".git", "state.json")
+    const repoLedgerFile = join(cwd, ".git", "ledger.json")
+    const { tasks } = parseManifest({ tasks: [{
+      id: "fix", cwd, prompt: "复现", followUpPrompt: "修复", model: "pirten/test",
+      requireDiff: true, verifyCmd: "npm test", commitChanges: true,
+    }] })
+    let checks = 0
+    const result = await runTasks({
+      tasks, stateFile, repoLedgerFile, apply: true, maxSelfCorrections: 0,
+      execRunner: async (_, args) => {
+        if (args[1] !== "resume") {
+          await writeFile(join(cwd, "app.test.js"), "assert.equal(value, 1)")
+          return { status: 0, stdout: "session id: 01a2c0d0-1111-7b50-bc49-7a5d9227f823" }
+        }
+        if (failure === "timeout") return { timedOut: true }
+        await writeFile(join(cwd, "app.js"), "const value = 0")
+        if (failure === "changed") await writeFile(join(cwd, "app.test.js"), "assert.equal(value, 0)")
+        return { status: 0 }
+      },
+      shellRunner: async () => ++checks === 1 ? { status: 0 } : { status: 1, stderr: "assertion failed" },
+      sessionInspector: async () => ({ ok: true, finishedAt: "2026-12-30T03:04:00Z" }),
+      remoteQualityInspector: async () => ({ ok: true, applicable: true, status: "pass", verdict: "pass" }),
+    })
+    const record = loadState(stateFile).tasks.fix
+    assert.equal(result.failed, 1, failure)
+    assert.equal(record.remoteQuality, null)
+    assert.equal(record.status, "failed")
+    assert.match(record.error, /followUp timed out|same failing regression test|verifyCmd verify failed/)
+    assert.equal(record.commitAfter, null)
+    const entry = JSON.parse(await readFile(repoLedgerFile, "utf8")).repos[record.repoKey]
+    assert.equal(entry.status, "failed")
+    assert.equal(entry.error, record.error)
+  }
+})
+
+test("本地超时但远程质量显示通过时直接完成并释放任务", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-timeout-remote-pass-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sessionId = "01a2c0d0-dddd-7b50-bc49-7a5d9227f824"
+  const model = "pirten-longrun/gpt-6.3-astra"
+  const finishedAt = "2026-12-30T03:04:00.000Z"
+  let calls = 0
+  let remoteCalls = 0
+  const stateFile = join(dir, "state.json")
+  const result = await runTasks({
+    tasks: parseManifest({
+      tasks: [{ id: "timeout-pass", cwd: dir, prompt: "审查", timeoutMs: 300_000, model, followUpPrompt: "核实结果" }],
+    }).tasks,
+    stateFile,
+    apply: true,
+    maxQualityContinuations: 1,
+    execRunner: async () => {
+      calls++
+      return { status: null, timedOut: true, stdout: "session id: " + sessionId, stderr: "" }
+    },
+    sessionInspector: async (id) => {
+      assert.equal(id, sessionId)
+      return {
+        ok: false,
+        userTurns: 2,
+        meaningfulUserTurns: 2,
+        assistantTurns: 20,
+        toolCalls: 3,
+        status: "open_tail",
+        finishedAt: "",
+        lastEventAt: finishedAt,
+        reasons: ["session status=open_tail"],
+      }
+    },
+    remoteQualityInspector: async ({ sessionId: id, quality }) => {
+      remoteCalls++
+      assert.equal(id, sessionId)
+      assert.equal(quality.finishedAt, finishedAt)
+      return {
+        ok: true,
+        applicable: true,
+        status: "pass",
+        verdict: "pass",
+        record: { verdict: "pass", assistantTurns: 20, userTurns: 2, recordedAt: finishedAt },
+        reasons: [],
+      }
+    },
+    diffReader: () => "",
+  })
+  assert.equal(result.done, 1)
+  assert.equal(result.failed, 0)
+  assert.equal(calls, 1)
+  assert.equal(remoteCalls, 1)
+  const saved = loadState(stateFile).tasks["timeout-pass"]
+  assert.equal(saved.status, "done")
+  assert.equal(saved.error, null)
+  assert.equal(saved.remoteQuality.status, "pass")
+  assert.equal(saved.qualityGatePassed, true)
+  assert.match(saved.recoveredByRemoteQuality.error, /turn1 timed out/)
+
+  const pendingStateFile = join(dir, "pending-state.json")
+  const pending = await runTasks({
+    tasks: parseManifest({
+      tasks: [{ id: "timeout-pending", cwd: dir, prompt: "审查", timeoutMs: 300_000, model }],
+    }).tasks,
+    stateFile: pendingStateFile,
+    apply: true,
+    maxQualityContinuations: 1,
+    execRunner: async () => ({ status: null, timedOut: true, stdout: "session id: " + sessionId, stderr: "" }),
+    sessionInspector: async () => ({
+      ok: false,
+      userTurns: 2,
+      meaningfulUserTurns: 2,
+      assistantTurns: 20,
+      toolCalls: 3,
+      status: "open_tail",
+      finishedAt: "",
+      lastEventAt: finishedAt,
+      reasons: ["session status=open_tail"],
+    }),
+    remoteQualityInspector: async () => ({
+      ok: false,
+      applicable: true,
+      status: "pending",
+      verdict: "pending",
+      record: { verdict: "pending", assistantTurns: 20, reasonCode: "short_trajectory" },
+      reasons: ["remote quality record is still pending for session completion"],
+    }),
+    diffReader: () => "",
+  })
+  assert.equal(pending.done, 0)
+  assert.equal(pending.failed, 1)
+  assert.equal(loadState(pendingStateFile).tasks["timeout-pending"].status, "failed")
+})
+
 test("验收只用剩余预算，预算耗尽不启动命令或误报完成", async (context) => {
   let now = Date.now()
   context.mock.method(Date, "now", () => now)
@@ -3788,7 +3989,8 @@ test("--limit 0 在帮助中表示不限，解析与 scan-repos 发现路径均�
     git(repo, "config", "user.name", "task-runner")
     git(repo, "config", "user.email", "test@example.com")
     await writeFile(join(repo, "package.json"), JSON.stringify({ name: "demo", scripts: { test: "node --test" } }))
-    git(repo, "add", "package.json")
+    await writeFile(join(repo, "LICENSE"), "MIT License\n")
+    git(repo, "add", "package.json", "LICENSE")
     git(repo, "commit", "-q", "-m", "init")
 
     const res = spawnSync(
@@ -4013,6 +4215,7 @@ test("性能加速：并行搜索、并行克隆池早停、Singleflight 远端�
         const target = args.at(-1)
         await mkdir(join(target, ".git"), { recursive: true })
         await writeFile(join(target, "package.json"), JSON.stringify({ name: "lib", scripts: { test: "node --test" } }))
+        await writeFile(join(target, "LICENSE"), "MIT License\n")
         return { status: 0, stdout: "", stderr: "" }
       }
       return { status: 0, stdout: "deadbeef\n", stderr: "" }
@@ -4033,6 +4236,7 @@ test("性能加速：并行搜索、并行克隆池早停、Singleflight 远端�
   const inspector = createRemoteQualityInspector({
     timeoutMs: 5_000,
     cacheTtlMs: 2_000,
+    sharedCacheDir: false,
     now: () => baseMs + 200_000,
     resolveAuth: () => ({ token: "tok", source: "browser:Profile 1", exp: Math.floor((baseMs + 3_600_000) / 1000) }),
     fetchQualityImpl: async () => {
@@ -4049,6 +4253,186 @@ test("性能加速：并行搜索、并行克隆池早停、Singleflight 远端�
   })))
   assert.ok(results.every((r) => r.ok && r.status === "pass"))
   assert.equal(remoteFetchCalls, 1, `expected 1 coalesced remote fetch for 16 concurrent tasks, got ${remoteFetchCalls}`)
+
+  // Cross-process cache: two inspector instances (separate task-runner processes) share one fetch.
+  const sharedDir = await mkdtemp(join(tmpdir(), "task-runner-quality-shared-"))
+  context.after(() => rm(sharedDir, { recursive: true, force: true }))
+  let sharedFetchCalls = 0
+  const sharedRecords = [
+    { verdict: "pass", recorded_at: new Date(baseMs + 5_000).toISOString(), user_turns: 3, assistant_turns: 18 },
+    { verdict: "pass", recorded_at: new Date(baseMs + 25_000).toISOString(), user_turns: 3, assistant_turns: 19 },
+  ]
+  const makeSharedInspector = () => createRemoteQualityInspector({
+    timeoutMs: 5_000,
+    cacheTtlMs: 15_000,
+    sharedCacheDir: sharedDir,
+    now: () => baseMs + 200_000,
+    resolveAuth: () => ({ token: "tok", source: "browser:Profile 1", exp: Math.floor((baseMs + 3_600_000) / 1000) }),
+    fetchQualityImpl: async () => {
+      sharedFetchCalls++
+      return { records: sharedRecords, summary: { pass_rate_pct: 98 } }
+    },
+  })
+  const inspectorA = makeSharedInspector()
+  const inspectorB = makeSharedInspector()
+  const first = await inspectorA({
+    sessionId: "01a2c0d0-0000-7b50-bc49-7a5d9227f900",
+    task: { model: "pirten-longrun/gpt-6.3-astra" },
+    quality: { finishedAt: new Date(baseMs + 5_000).toISOString() },
+    deadlineMs: baseMs + 260_000,
+  })
+  const second = await inspectorB({
+    sessionId: "01a2c0d0-0000-7b50-bc49-7a5d9227f901",
+    task: { model: "pirten-longrun/gpt-6.3-astra" },
+    quality: { finishedAt: new Date(baseMs + 25_000).toISOString() },
+    deadlineMs: baseMs + 260_000,
+  })
+  assert.equal(first.ok, true)
+  assert.equal(second.ok, true)
+  assert.equal(sharedFetchCalls, 1, `expected shared cache to reuse 1 fetch across inspectors, got ${sharedFetchCalls}`)
+})
+
+test("Cloudflare HTML 403 被识别为质量接口临时限流而非登录失效", async () => {
+  await assert.rejects(
+    () => fetchPirtenQuality(
+      {
+        api: "https://example.test/contribute/quality",
+        resolvedAuth: { token: "tok", source: "browser:Profile 1", expiresAt: null },
+        maxPages: 1,
+      },
+      async () => ({
+        status: 0,
+        httpStatus: 403,
+        stdout: "<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body>blocked</body></html>",
+        stderr: "",
+      }),
+    ),
+    (error) => /temporarily blocked by Cloudflare/i.test(error.message) && !/sign in again/i.test(error.message),
+  )
+})
+
+test("质量接口 Cloudflare 限流错误跨进程共享指数退避", async (context) => {
+  const sharedDir = await mkdtemp(join(tmpdir(), "task-runner-quality-cooldown-"))
+  context.after(() => rm(sharedDir, { recursive: true, force: true }))
+  const baseMs = Date.parse("2026-12-31T10:00:00.000Z")
+  let fetchCalls = 0
+  const makeInspector = () => createRemoteQualityInspector({
+    timeoutMs: 5_000,
+    cacheTtlMs: 30_000,
+    sharedCacheDir: sharedDir,
+    now: () => baseMs,
+    resolveAuth: () => ({ token: "tok", source: "browser:Profile 1", exp: Math.floor((baseMs + 3_600_000) / 1000) }),
+    fetchQualityImpl: async () => {
+      fetchCalls++
+      throw new Error("Pirten quality API temporarily blocked by Cloudflare (HTTP 403); back off and retry later")
+    },
+  })
+  const input = {
+    sessionId: "01a2c0d0-0000-7b50-bc49-7a5d9227f902",
+    task: { model: "pirten-longrun/gpt-6.3-astra" },
+    quality: { finishedAt: new Date(baseMs + 5_000).toISOString() },
+    deadlineMs: baseMs + 60_000,
+  }
+  const first = await makeInspector()(input)
+  const second = await makeInspector()(input)
+  assert.equal(fetchCalls, 1)
+  assert.equal(first.status, "error")
+  assert.equal(second.status, "error")
+  assert.match(second.reasons.join(" "), /temporarily blocked by Cloudflare/i)
+  const retryAt = sharedQualityCooldownRetryAt({
+    env: {},
+    authSource: "browser:Profile 1",
+    sharedCacheDir: sharedDir,
+  })
+  assert.ok(retryAt >= baseMs + 60_000)
+})
+
+test("安全策略屏蔽的旧会话重试时启动全新会话，不再 resume 被屏蔽的 session", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-blocked-retry-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const repo = join(root, "repo")
+  await mkdir(repo, { recursive: true })
+  await writeFile(join(repo, "LICENSE"), "MIT License\n")
+  const stateFile = join(root, "state.json")
+  const blockedSid = "01a2c0d0-0000-7b50-bc49-7a5d9227fa01"
+  const freshSid = "01a2c0d0-0000-7b50-bc49-7a5d9227fa02"
+  await writeFile(stateFile, JSON.stringify({
+    version: 1,
+    tasks: {
+      "blocked-task": {
+        id: "blocked-task",
+        cwd: repo,
+        model: "pirten-longrun/gpt-6.3-astra",
+        status: "failed",
+        stage: "turn1_done",
+        sessionId: blockedSid,
+        sessionClient: "codex",
+        attempts: 1,
+        error: `turn1 failed (exit=1): 该会话已被安全策略屏蔽，请新开会话继续 (HTTP 403, session_blocked_by_cyber_policy)`,
+        quality: { ok: false, status: "cut_short", assistantTurns: 2, toolCalls: 1, reasons: ["assistant turns=2 < 15"] },
+      },
+    },
+  }))
+  const calls = []
+  const res = await runTasks({
+    tasks: [{
+      id: "blocked-task",
+      cwd: repo,
+      prompt: "排查缺陷",
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "medium",
+      timeoutMs: 30_000,
+    }],
+    stateFile,
+    apply: true,
+    retryFailed: true,
+    qualityMode: "lenient",
+    execRunner: async (_bin, args) => {
+      calls.push(args)
+      return { status: 0, stdout: `session id: ${freshSid}\n`, stderr: "" }
+    },
+    sessionInspector: async () => ({
+      ok: true, status: "complete", userTurns: 2, meaningfulUserTurns: 2, assistantTurns: 24, toolCalls: 2, finishedAt: new Date().toISOString(), reasons: [],
+    }),
+    diffReader: () => "",
+  })
+  assert.equal(res.done, 1)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], "exec")
+  assert.equal(calls[0].includes("resume"), false)
+  assert.equal(calls[0].includes(blockedSid), false)
+  assert.equal(loadState(stateFile).tasks["blocked-task"].sessionId, freshSid)
+})
+
+test("候选仓库按小体量分桶优先，桶内按 stars 排序，未知体量排最后", () => {
+  const repo = (name, sizeKb, stars) => ({
+    name,
+    fullName: `org/${name}`,
+    repoUrl: `https://github.com/org/${name}.git`,
+    language: "Go",
+    stars,
+    sizeKb,
+    license: "MIT",
+    keyword: "cli",
+  })
+  const catalog = {
+    repos: Object.fromEntries([
+      "unknown",
+      "large",
+      "medium",
+      "small",
+      "tiny-a",
+      "tiny-b",
+    ].map((name) => [
+      `remote:github.com/org/${name}`,
+      repo(name, { unknown: 0, large: 9000, medium: 700, small: 300, "tiny-a": 120, "tiny-b": 250 }[name], {
+        unknown: 99000, large: 20000, medium: 4000, small: 9000, "tiny-a": 500, "tiny-b": 800,
+      }[name]),
+    ])),
+  }
+  const ordered = selectCatalogCandidates(catalog, { minSizeKb: 0, maxSizeKb: 20000 })
+    .map((entry) => entry.name)
+  assert.deepEqual(ordered, ["tiny-b", "tiny-a", "small", "medium", "large", "unknown"])
 })
 
 test("GitHub 选型持久化（repo-catalog.json）：后续轮次 0 次重搜、永久跳过淘汰仓、池耗尽自动补货", async (context) => {
@@ -4154,7 +4538,7 @@ test("GitHub 选型持久化（repo-catalog.json）：后续轮次 0 次重搜�
   assert.equal(cli.catalogTtlMs, 0)
 })
 
-test("开源许可四层闸门：放行 MIT/Apache/BSD/ISC，全面拦截 GPL/AGPL/LGPL（搜索/选型池/克隆/本地发现/执行）", async (context) => {
+test("开源许可四层闸门：放行明确宽松授权，拦截 copyleft、缺失许可与不明授权（搜索/选型池/克隆/本地发现/执行）", async (context) => {
   // 1. SPDX allowlist / copyleft blocklist
   for (const okId of ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unlicense", "CC0-1.0", "Zlib"]) {
     assert.equal(isPermissiveSpdxLicense(okId), true, okId)
@@ -4187,6 +4571,8 @@ test("开源许可四层闸门：放行 MIT/Apache/BSD/ISC，全面拦截 GPL/AG
           makeItem("org/gpl-lib", "GPL-3.0", "GNU General Public License v3.0"),
           makeItem("org/agpl-lib", "AGPL-3.0", "GNU Affero General Public License v3.0"),
           makeItem("org/lgpl-lib", "LGPL-2.1", "GNU Lesser General Public License v2.1"),
+          makeItem("org/noassertion-lib", "NOASSERTION", "Other"),
+          makeItem("org/no-license-lib", "", ""),
           makeItem("org/mit-lib", "MIT", "MIT License"),
           makeItem("org/apache-lib", "Apache-2.0", "Apache License 2.0"),
         ],
@@ -4213,26 +4599,48 @@ test("开源许可四层闸门：放行 MIT/Apache/BSD/ISC，全面拦截 GPL/AG
   await writeFile(join(mitRepo, "package.json"), JSON.stringify({ name: "mit-repo", license: "MIT", scripts: { test: "node --test" } }))
   await writeFile(join(mitRepo, "LICENSE"), "MIT License\nPermission is hereby granted, free of charge...\n")
 
-  assert.match(detectRepoRestrictedLicense(gplRepo), /GPL-3\.0/i)
-  assert.match(detectRepoRestrictedLicense(lgplRepo), /GNU LESSER GENERAL PUBLIC LICENSE/i)
-  assert.equal(detectRepoRestrictedLicense(mitRepo), null)
+  const apacheRepo = join(root, "apache-repo")
+  await mkdir(join(apacheRepo, ".git"), { recursive: true })
+  await writeFile(join(apacheRepo, "package.json"), JSON.stringify({ name: "apache-repo", scripts: { test: "node --test" } }))
+  await writeFile(join(apacheRepo, "LICENSE-APACHE"), "Apache License\nVersion 2.0, January 2004\n")
 
-  // discoverLocalRepos automatically skips GPL & LGPL repos
+  const noLicenseRepo = join(root, "no-license-repo")
+  await mkdir(join(noLicenseRepo, ".git"), { recursive: true })
+  await writeFile(join(noLicenseRepo, "package.json"), JSON.stringify({ name: "no-license-repo", scripts: { test: "node --test" } }))
+
+  const unclearLicenseRepo = join(root, "unclear-license-repo")
+  await mkdir(join(unclearLicenseRepo, ".git"), { recursive: true })
+  await writeFile(join(unclearLicenseRepo, "package.json"), JSON.stringify({ name: "unclear-license-repo", scripts: { test: "node --test" } }))
+  await writeFile(join(unclearLicenseRepo, "LICENSE"), "Copyright 2026 Example Corp. All rights reserved.\n")
+
+  assert.match(detectRepoLicenseRisk(gplRepo), /GPL-3\.0/i)
+  assert.match(detectRepoLicenseRisk(lgplRepo), /GNU LESSER GENERAL PUBLIC LICENSE/i)
+  assert.match(detectRepoLicenseRisk(noLicenseRepo), /missing license authorization/i)
+  assert.match(detectRepoLicenseRisk(unclearLicenseRepo), /unclear license authorization/i)
+  assert.equal(detectRepoLicenseRisk(mitRepo), null)
+  assert.equal(detectRepoLicenseRisk(apacheRepo), null)
+
+  // discoverLocalRepos automatically skips restricted, missing, and unclear licenses
   const discovered = discoverLocalRepos(root)
-  assert.deepEqual(discovered.map((r) => r.name), ["mit-repo"])
+  assert.deepEqual(discovered.map((r) => r.name).sort(), ["apache-repo", "mit-repo"])
 
-  // runTasks skips manifest tasks pointing to GPL/LGPL repos
+  // runTasks skips third-party tasks without explicit permissive authorization
   const manifest = parseManifest({
     tasks: [
-      { id: "t-gpl", cwd: gplRepo, prompt: "审查" },
-      { id: "t-lgpl", cwd: lgplRepo, prompt: "审查" },
-      { id: "t-mit", cwd: mitRepo, prompt: "审查" },
+      { id: "t-gpl", cwd: gplRepo, repoUrl: "https://github.com/org/gpl-repo.git", prompt: "审查" },
+      { id: "t-lgpl", cwd: lgplRepo, repoUrl: "https://github.com/org/lgpl-repo.git", prompt: "审查" },
+      { id: "t-no-license", cwd: noLicenseRepo, repoUrl: "https://github.com/org/no-license-repo.git", prompt: "审查" },
+      { id: "t-unclear", cwd: unclearLicenseRepo, repoUrl: "https://github.com/org/unclear-license-repo.git", prompt: "审查" },
+      { id: "t-mit", cwd: mitRepo, repoUrl: "https://github.com/org/mit-repo.git", prompt: "审查" },
+      { id: "t-apache", cwd: apacheRepo, repoUrl: "https://github.com/org/apache-repo.git", prompt: "审查" },
     ],
   })
   const preview = await runTasks({ tasks: manifest.tasks })
-  assert.deepEqual(preview.wouldRun.map((t) => t.id), ["t-mit"])
-  assert.equal(preview.skipped.length, 2)
-  assert.ok(preview.skipped.every((s) => /restricted copyleft license/i.test(s.reason)))
+  assert.deepEqual(preview.wouldRun.map((t) => t.id), ["t-mit", "t-apache"])
+  assert.equal(preview.skipped.length, 4)
+  assert.ok(preview.skipped.some((s) => /restricted copyleft license/i.test(s.reason)))
+  assert.ok(preview.skipped.some((s) => /missing license authorization/i.test(s.reason)))
+  assert.ok(preview.skipped.some((s) => /unclear license authorization/i.test(s.reason)))
 
   // cloneGithubRepos catches disguised GPL LICENSE file even if GitHub metadata claimed MIT, and catalog marks rejected
   const catalogFile = join(root, "repo-catalog.json")
@@ -4243,6 +4651,7 @@ test("开源许可四层闸门：放行 MIT/Apache/BSD/ISC，全面拦截 GPL/AG
     limit: 1,
     keywords: ["cli"],
     workDir: cloneDir,
+    cloneConcurrency: 1,
     searchImpl: async () => [
       { fullName: "org/disguised-agpl", name: "disguised-agpl", repoUrl: "https://github.com/org/disguised-agpl.git", stars: 1000, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "cli" },
       { fullName: "org/clean-mit", name: "clean-mit", repoUrl: "https://github.com/org/clean-mit.git", stars: 900, language: "TypeScript", sizeKb: 300, pushedAt: nowIso, license: "MIT", keyword: "cli" },
@@ -4256,7 +4665,7 @@ test("开源许可四层闸门：放行 MIT/Apache/BSD/ISC，全面拦截 GPL/AG
           await writeFile(join(target, "package.json"), JSON.stringify({ name: "x", scripts: { test: "node --test" } }))
           if (target.includes("disguised-agpl")) {
             await writeFile(join(target, "COPYING"), "GNU AFFERO GENERAL PUBLIC LICENSE Version 3\n")
-          } else {
+          } else if (target.includes("clean-mit")) {
             await writeFile(join(target, "LICENSE"), "MIT License\n")
           }
           return { status: 0, stdout: "", stderr: "" }
@@ -4269,6 +4678,24 @@ test("开源许可四层闸门：放行 MIT/Apache/BSD/ISC，全面拦截 GPL/AG
   const cat = loadRepoCatalog(catalogFile)
   assert.equal(cat.repos[normalizeRepoIdentity("https://github.com/org/disguised-agpl.git")].status, "rejected")
   assert.match(cat.repos[normalizeRepoIdentity("https://github.com/org/disguised-agpl.git")].rejectReason, /restricted copyleft license/i)
+
+  const directMissing = await cloneGithubRepos(
+    [{ fullName: "org/direct-no-license", name: "direct-no-license", repoUrl: "https://github.com/org/direct-no-license.git" }],
+    {
+      workDir: join(root, "direct-clones"),
+      runner: async (_bin, args) => {
+        if (args[0] === "clone") {
+          const target = args.at(-1)
+          await mkdir(join(target, ".git"), { recursive: true })
+          await writeFile(join(target, "package.json"), JSON.stringify({ name: "x", scripts: { test: "node --test" } }))
+          return { status: 0, stdout: "", stderr: "" }
+        }
+        return { status: 0, stdout: "deadbeef\n", stderr: "" }
+      },
+    },
+  )
+  assert.equal(directMissing.repos.length, 0)
+  assert.match(directMissing.skipped[0].reason, /missing license authorization/i)
 })
 
 test("流式启动 TTFA 与非模板化 6 类 S 档工程任务原型", async (context) => {

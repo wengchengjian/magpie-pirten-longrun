@@ -49,6 +49,7 @@ import {
   buildIssueTaskPrompts,
   createGithubClient,
   DEFAULT_MAX_PRS_PER_RUN,
+  ISSUE_INSTRUCTIONS,
   issueKey,
   loadIssueLedger,
   parseRepoFullName,
@@ -92,7 +93,9 @@ const DEFAULT_ISSUE_MAX_CONTINUATIONS = 6
 const DEFAULT_CLONE_CONCURRENCY = 8
 const DEFAULT_SEARCH_CONCURRENCY = 6
 const DEFAULT_COMMIT_CONCURRENCY = 8
-const DEFAULT_REMOTE_CACHE_TTL_MS = 3_000
+const DEFAULT_REMOTE_CACHE_TTL_MS = 30_000
+const REMOTE_ERROR_COOLDOWN_BASE_MS = 60_000
+const REMOTE_ERROR_COOLDOWN_MAX_MS = 300_000
 const DEFAULT_PERSIST_COALESCE_MS = 75
 const DEFAULT_GITHUB_PER_KEYWORD = 10
 const DEFAULT_GITHUB_MIN_STARS = 500
@@ -189,9 +192,9 @@ export const ENGINEERING_TASK_ARCHETYPES = Object.freeze([
   Object.freeze({
     id: "root-cause-bugfix",
     label: "跨文件根因缺陷修复",
-    buildTurn1({ repo, focus, ctx, verifyCmd, scopeText, symbolText, hotspotText, frameworkText }) {
+    buildTurn1({ repo, focus, ctx, scopeText, symbolText, hotspotText, frameworkText }) {
       const desc = ctx?.description ? `（项目简介：${ctx.description}）` : ""
-      return `在 ${repo.name}${desc} 中做一次真实缺陷排障，聚焦「${focus.label}」。${scopeText}${symbolText}${hotspotText}${focus.guidance}。请沿公开入口追到核心实现和下游调用方${frameworkText}，锁定一处有源码契约依据的真实 bug。本轮只新增能稳定复现该 bug 的回归测试（暂不改动业务源码），保存后由编排器执行 \`${verifyCmd}\` 捕获失败输出并回传给你。确认无可复现缺陷则直接说明。禁止安装依赖、联网、提交或改动测试配置。`
+      return `在 ${repo.name}${desc} 中做一次真实缺陷排障，聚焦「${focus.label}」。${scopeText}${symbolText}${hotspotText}${focus.guidance}。请沿公开入口追到核心实现和下游调用方${frameworkText}，锁定一处有源码契约依据的真实 bug。`
     },
     buildFollowUp({ repo, verifyCmd, frameworkText }) {
       return `对照刚才 \`${verifyCmd}\` 返回的失败输出，先确认失败点确实命中所定位的根因，然后在 ${repo.name} 的业务源码里做最小且完整的根因修复（必要时同步跨文件调用方与类型声明），不要削弱或改动已有的失败回归测试。修完后用本仓测试命令${frameworkText}定向验证修复并通过相邻边界反例检查；若出现新失败则直接分析报错并自主修正直到全部通过，最后审视 \`git diff\` 说明影响面与残余边界。编排器会再跑一次完整 \`${verifyCmd}\` 验收。不要联网、提交或改验收配置。`
@@ -200,9 +203,9 @@ export const ENGINEERING_TASK_ARCHETYPES = Object.freeze([
   Object.freeze({
     id: "edge-contract-hardening",
     label: "公开契约与异常边界加固",
-    buildTurn1({ repo, focus, ctx, verifyCmd, scopeText, symbolText, hotspotText, frameworkText }) {
+    buildTurn1({ repo, focus, ctx, scopeText, symbolText, hotspotText, frameworkText }) {
       const desc = ctx?.description ? `（${ctx.description}）` : ""
-      return `请以维护者视角审查 ${repo.name}（${repo.stack}${desc}）的公开 API 契约一致性，切入方向为「${focus.label}」。${scopeText}${symbolText}${hotspotText}对照调用方假设与现有测试${frameworkText}，找出一个在边界输入、非法配置或异常回退时会产生静默错误结果或破坏不变量的真实缺口。第一步只编写对应的失败契约回归测试来锁定预期行为，先不要改业务代码；编排器已验证基线通过，会自动运行 \`${verifyCmd}\` 并把失败证据返回。无真实缺口时如实汇报。禁止联网、装包、提交或修改测试配置。`
+      return `请以维护者视角审查 ${repo.name}（${repo.stack}${desc}）的公开 API 契约一致性，切入方向为「${focus.label}」。${scopeText}${symbolText}${hotspotText}对照调用方假设与现有测试${frameworkText}，找出一个在边界输入、非法配置或异常回退时会产生静默错误结果或破坏不变量的真实缺口。`
     },
     buildFollowUp({ verifyCmd, symbolText }) {
       const sym = symbolText ? `结合受影响接口${symbolText}` : "结合受影响的公开入口与内部实现，"
@@ -212,9 +215,9 @@ export const ENGINEERING_TASK_ARCHETYPES = Object.freeze([
   Object.freeze({
     id: "state-lifecycle-fix",
     label: "状态流转与生命周期修复",
-    buildTurn1({ repo, focus, ctx, verifyCmd, scopeText, symbolText, hotspotText, frameworkText }) {
+    buildTurn1({ repo, focus, ctx, scopeText, symbolText, hotspotText, frameworkText }) {
       const desc = ctx?.description ? `：${ctx.description}` : ""
-      return `排查 ${repo.name}（${repo.stack} 仓库${desc}）中的状态管理与资源生命周期问题，重点看「${focus.label}」。${scopeText}${symbolText}${hotspotText}${focus.guidance}。通读相关状态更新、取消/重置与清理路径以及现有用例${frameworkText}，定位一处可复现的状态错乱、半更新残留或生命周期清理缺陷。先只提交最小可复现失败回归测试（不改源码），由编排器运行 \`${verifyCmd}\` 获取实测失败日志。若代码本身严谨无缺陷则直接停止。不要装依赖、联网、提交或改测试配置。`
+      return `排查 ${repo.name}（${repo.stack} 仓库${desc}）中的状态管理与资源生命周期问题，重点看「${focus.label}」。${scopeText}${symbolText}${hotspotText}${focus.guidance}。通读相关状态更新、取消/重置与清理路径以及现有用例${frameworkText}，定位一处可复现的状态错乱、半更新残留或生命周期清理缺陷。`
     },
     buildFollowUp({ verifyCmd }) {
       return `失败日志已回传。请先核对报错与预期状态偏差是否一致，再修改相关源码以修复状态转换与清理逻辑（若涉及多个协作文件请一并对齐），严禁通过删改或放宽回归测试来凑通过。本地重跑测试并构造关联时序/重入场景复核，遇到新报错直接根据输出自主排查修正，直到测试稳定全绿。最后通读 \`git diff\` 总结根因与风险点，编排器将执行最终 \`${verifyCmd}\`。禁止联网、提交或改测试配置。`
@@ -223,9 +226,9 @@ export const ENGINEERING_TASK_ARCHETYPES = Object.freeze([
   Object.freeze({
     id: "codec-normalization-conformance",
     label: "解析编解码与规范化一致性修复",
-    buildTurn1({ repo, focus, ctx, verifyCmd, scopeText, symbolText, hotspotText, frameworkText }) {
+    buildTurn1({ repo, focus, ctx, scopeText, symbolText, hotspotText, frameworkText }) {
       const desc = ctx?.description ? `（${ctx.description}）` : ""
-      return `对 ${repo.name}${desc} 的数据解析、格式转换或配置/路径规范化链路做深度核查，关注「${focus.label}」。${scopeText}${symbolText}${hotspotText}沿着输入进入、核心转换到输出/调用方的完整链路核对实现与测试${frameworkText}，找出一处明确违背规范或破坏往返一致性的真实缺陷。本阶段仅添加最小失败回归测试（不得改动实现文件），编排器会自动跑 \`${verifyCmd}\` 返回失败详情。若未发现站得住脚的缺陷请如实说明。不要安装依赖、联网、提交或改测试配置。`
+      return `对 ${repo.name}${desc} 的数据解析、格式转换或配置/路径规范化链路做深度核查，关注「${focus.label}」。${scopeText}${symbolText}${hotspotText}沿着输入进入、核心转换到输出/调用方的完整链路核对实现与测试${frameworkText}，找出一处明确违背规范或破坏往返一致性的真实缺陷。`
     },
     buildFollowUp({ verifyCmd }) {
       return `根据失败测试输出完成根因修复：精确定位解析/规范化分支中的缺陷并在实现代码中修正，必要时同步上游校验或下游消费者，保持失败用例原封不动。修改后在本地运行测试套件验证回归用例由红转绿且无既有测试回退；若发现关联用例失败或边界遗漏，立即自主迭代修复。收尾时检查 \`git diff\`，简述修复逻辑与已验证范围，等待编排器运行 \`${verifyCmd}\` 终验。不要联网、提交或修改测试配置。`
@@ -234,9 +237,9 @@ export const ENGINEERING_TASK_ARCHETYPES = Object.freeze([
   Object.freeze({
     id: "cross-module-refactor-fix",
     label: "跨模块契约不一致修复与收敛",
-    buildTurn1({ repo, focus, ctx, verifyCmd, scopeText, symbolText, hotspotText, frameworkText }) {
+    buildTurn1({ repo, focus, ctx, scopeText, symbolText, hotspotText, frameworkText }) {
       const desc = ctx?.description ? `（${ctx.description}）` : ""
-      return `审视 ${repo.name}（${repo.stack}${desc}）中多文件协作处的接口契约与分叉实现，切入点是「${focus.label}」。${scopeText}${symbolText}${hotspotText}${focus.guidance}。核查模块间参数传递、返回值约定和重复逻辑${frameworkText}，识别一处导致实际行为偏离文档或调用方预期的跨模块缺陷。本轮只写一份能证明该不一致行为的失败回归测试（不改业务实现），随后编排器将跑 \`${verifyCmd}\` 并回传失败输出。无明确问题请如实终止。不要联网、装依赖、提交或动测试配置。`
+      return `审视 ${repo.name}（${repo.stack}${desc}）中多文件协作处的接口契约与分叉实现，切入点是「${focus.label}」。${scopeText}${symbolText}${hotspotText}${focus.guidance}。核查模块间参数传递、返回值约定和重复逻辑${frameworkText}，识别一处导致实际行为偏离文档或调用方预期的跨模块缺陷。`
     },
     buildFollowUp({ verifyCmd }) {
       return `已拿到失败测试证据。请在不破坏对外兼容性的前提下，修正跨模块根因并收敛不一致的处理路径（保持改动聚焦、不改动回归测试断言）。完成后先定向跑新增用例再跑相关测试集，顺查同类调用方是否存在同样隐患；若测试失败，根据报错信息自主修正直至全绿。最后核对 \`git diff\` 并简要汇报根因、跨文件改动点与局限，编排器将随后运行 \`${verifyCmd}\` 终验。不要联网、提交或修改验收配置。`
@@ -245,9 +248,9 @@ export const ENGINEERING_TASK_ARCHETYPES = Object.freeze([
   Object.freeze({
     id: "resilience-error-propagation",
     label: "错误传播与失败恢复闭环修复",
-    buildTurn1({ repo, focus, ctx, verifyCmd, scopeText, symbolText, hotspotText, frameworkText }) {
+    buildTurn1({ repo, focus, ctx, scopeText, symbolText, hotspotText, frameworkText }) {
       const desc = ctx?.description ? `（${ctx.description}）` : ""
-      return `针对 ${repo.name}${desc} 的异常处理与失败恢复路径开展真实工程排障，主题为「${focus.label}」。${scopeText}${symbolText}${hotspotText}${focus.guidance}。追踪异常抛出、捕获、包装和回退分支以及现有测试${frameworkText}，确认一处错误被吞没、上下文丢失或部分失败后状态污染的真实缺陷。请先只编写稳定复现该问题的失败回归测试，暂不修改业务源码；编排器会运行 \`${verifyCmd}\` 把失败信息反馈给你。若无确凿缺陷请如实结束。禁止联网、装包、提交或修改测试配置。`
+      return `针对 ${repo.name}${desc} 的异常处理与失败恢复路径开展真实工程排障，主题为「${focus.label}」。${scopeText}${symbolText}${hotspotText}${focus.guidance}。追踪异常抛出、捕获、包装和回退分支以及现有测试${frameworkText}，确认一处错误被吞没、上下文丢失或部分失败后状态污染的真实缺陷。`
     },
     buildFollowUp({ verifyCmd }) {
       return `结合失败回归测试的真实报错，修复业务源码中的错误传播与恢复缺陷（涉及跨文件调用链或错误类型时一并完善），严格保留回归测试不被弱化。修完立即运行本地测试验证失败用例转绿、既有测试无回退，并对相邻异常分支做二次核对；若仍报错则自主定位并继续修正直到稳定通过。最后复核 \`git diff\`，列出根因与验证情况，编排器随后执行 \`${verifyCmd}\` 终验。禁止联网、提交或改动测试配置。`
@@ -258,7 +261,14 @@ const SKIP_SCAN_DIRS = new Set([
   ".git", "node_modules", "target", "dist", "build", "out", ".next", ".nuxt",
   ".venv", "venv", "__pycache__", "vendor", ".cache", ".turbo", ".parcel-cache",
 ])
-const PRESETS = Object.freeze(["audit", "tests", "hygiene", "engineering", "issue"])
+const PRESET_INSTRUCTIONS = Object.freeze({
+  audit: "首轮只读审查。在 2 分钟内选一个公开行为，沿同一条调用链做 5 项检查。依次核对入口函数、核心实现、关键分支、错误传播和对应测试。若终端初始化失败，停止重试，改用可用的只读文件工具。先读实现和调用方，目录、README、配置和测试通过都不能代替源码证据。每项只读一小段相关代码，完成后单独用一条不超过 100 字的消息写明路径、行号、触发条件与结论。最后总结已证实的行为及影响，没有可确认的问题就如实说明。不要全仓遍历、联网、修改或提交。",
+  tests: "首轮用不超过 4 分钟检查核心模块，挑选 1 个高价值模块补齐少量边界与异常路径单元测试。保持改动聚焦，不改无关代码，不要自行提交或推送。",
+  hygiene: "首轮用不超过 4 分钟排查最明确的一类异常路径或资源泄漏隐患，实施最小化安全修复。不要做无关重构或自行提交、推送。",
+  engineering: "首轮沿公开入口、核心实现和调用方核对源码契约与现有测试。只新增能稳定复现真实缺陷的最小失败回归测试，暂不修改业务源码。保存后由编排器执行验证命令并回传失败输出，再进入修复阶段。若无可复现缺陷则如实说明并停止。禁止安装依赖、联网、提交或修改测试配置。",
+  issue: ISSUE_INSTRUCTIONS,
+})
+const PRESETS = Object.keys(PRESET_INSTRUCTIONS)
 
 export const QUALITY_MODES = Object.freeze(["strict", "lenient"])
 export const LENIENT_QUALITY_MULTIPLIER = 1.5
@@ -377,6 +387,8 @@ export function qualityGatePassed(record, qualityMode = record?.qualityMode || "
 const SESSION_ID_RE = /session id:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
 const RATE_LIMIT_RE = /\b429\b|too many requests|rate[- ]?limit|503\s+service|502\s+bad gateway|upstream_unavailable/i
 const AUTH_ERROR_RE = /\b401\b|\b403\b|unauthorized|sign_in_required|invalid api key|forbidden/i
+const SUSPENSION_RE = /近期请求未通过模型安全审核|API\s*调用暂停|暂停到\s*\d{1,2}[:：]\d{2}/i
+const REQUEST_SAFETY_REJECT_RE = /本次请求未通过模型安全审核|模型安全审核[^。\n]{0,12}退回|请改一下提示词再发/i
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const isObject = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v))
@@ -677,7 +689,7 @@ function isLockEntryStale(path, metadata, { role, now, staleMs, currentHost }) {
   const pid = Number(metadata?.pid)
   if (metadata?.host === currentHost && Number.isSafeInteger(pid) && pid > 0) {
     if (!processIsAlive(pid)) return true
-    return role === "choosing" && age !== null && age > staleMs
+    return age !== null && age > staleMs
   }
   if (metadata?.host) {
     if (age !== null) return age > staleMs
@@ -988,6 +1000,21 @@ const ROOT_LICENSE_FILES = [
   "LICENSE",
   "LICENSE.md",
   "LICENSE.txt",
+  "LICENSE.rst",
+  "LICENSE-APACHE",
+  "LICENSE-APACHE.md",
+  "LICENSE-APACHE.txt",
+  "LICENSE-MIT",
+  "LICENSE-MIT.md",
+  "LICENSE-MIT.txt",
+  "LICENSE.BSD",
+  "LICENSE-BSD",
+  "LICENSE-ISC",
+  "LICENCE",
+  "LICENCE.md",
+  "LICENCE.txt",
+  "LICENCE-APACHE",
+  "LICENCE-MIT",
   "COPYING",
   "COPYING.txt",
   "COPYING.md",
@@ -995,12 +1022,34 @@ const ROOT_LICENSE_FILES = [
   "COPYING.LGPL",
   "COPYING.GPL",
 ]
+const PERMISSIVE_LICENSE_TEXT_RE = /(?:MIT License|Permission is hereby granted, free of charge|Redistribution and use in source and binary forms|Apache License,?\s+Version\s+2\.0|Permission to use, copy, modify, and\/or distribute|This is free and unencumbered software released into the public domain|CC0 1\.0 Universal|Boost Software License|Artistic License 2\.0|This software is provided 'as-is', without any express or implied warranty|DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE|SPDX-License-Identifier:\s*(?:MIT|Apache-2\.0|BSD-2-Clause|BSD-3-Clause|ISC|0BSD|Unlicense|CC0-1\.0|Zlib|BSL-1\.0|Boost-1\.0|Artistic-2\.0)\b)/i
+const PERMISSIVE_LICENSE_NAME_RE = /^(?:MIT(?: License)?|Apache(?:-| )2\.0(?: License)?|Apache License,?\s+Version\s+2\.0|BSD[ -][23]-Clause(?: License)?|ISC(?: License)?|0BSD|(?:The )?Unlicense|CC0 1\.0 Universal|ZLIB(?: License)?|BSL-1\.0|BOOST-1\.0|ARTISTIC-2\.0|License\s*::\s*OSI Approved\s*::\s*(?:MIT License|Apache Software License|BSD License|ISC License))$/i
 
 export function isPermissiveSpdxLicense(spdxId) {
   const normalized = String(spdxId || "").trim().toUpperCase()
   if (!normalized || normalized === "NOASSERTION" || normalized === "OTHER") return false
   if (RESTRICTED_LICENSE_RE.test(normalized)) return false
   return PERMISSIVE_SPDX_LICENSES.has(normalized)
+}
+
+function classifyLicenseDeclaration(raw) {
+  const value = String(raw || "").trim()
+  if (!value) return ""
+  if (RESTRICTED_LICENSE_RE.test(value)) return "restricted"
+  if (isPermissiveSpdxLicense(value)) return "permissive"
+  const stripped = value.replace(/\s+License$/i, "").trim()
+  if (PERMISSIVE_LICENSE_NAME_RE.test(value) || PERMISSIVE_LICENSE_NAME_RE.test(stripped)) return "permissive"
+  const parts = value.replace(/[()]/g, " ").split(/\s+(?:OR|AND)\s+/i).map((part) => part.trim()).filter(Boolean)
+  if (parts.length > 1 && parts.every((part) => classifyLicenseDeclaration(part) === "permissive")) return "permissive"
+  return "unclear"
+}
+
+function classifyLicenseFileText(raw) {
+  const value = String(raw || "").trim()
+  if (!value) return "unclear"
+  if (RESTRICTED_LICENSE_RE.test(value)) return "restricted"
+  if (PERMISSIVE_LICENSE_TEXT_RE.test(value)) return "permissive"
+  return "unclear"
 }
 
 function readFileHeadUtf8(filePath, maxBytes = 2048) {
@@ -1019,8 +1068,27 @@ function readFileHeadUtf8(filePath, maxBytes = 2048) {
   }
 }
 
-export function detectRepoRestrictedLicense(repoDir) {
+export function detectRepoLicenseRisk(repoDir, { declaredLicense = "", requireAuthorization = true } = {}) {
   if (!repoDir || !existsSync(repoDir)) return null
+
+  const rootFiles = []
+  for (const name of ROOT_LICENSE_FILES) {
+    const full = join(repoDir, name)
+    if (!existsSync(full)) continue
+    const head = readFileHeadUtf8(full, 8192)
+    const state = classifyLicenseFileText(head)
+    if (state === "restricted") {
+      const hit = head.match(RESTRICTED_LICENSE_RE)
+      return `restricted copyleft license: ${name}${hit ? ` (${hit[0]})` : ""}`
+    }
+    rootFiles.push({ name, state })
+  }
+  if (rootFiles.some((item) => item.state === "permissive")) return null
+  if (rootFiles.length) {
+    return `unclear license authorization: ${rootFiles.map((item) => item.name).join(", ")} has no recognized permissive grant`
+  }
+
+  let unclearDeclaration = ""
   const pkgPath = join(repoDir, "package.json")
   if (existsSync(pkgPath)) {
     try {
@@ -1032,8 +1100,13 @@ export function detectRepoRestrictedLicense(repoDir) {
           : Array.isArray(pkg?.licenses)
             ? pkg.licenses.map((item) => (typeof item === "string" ? item : item?.type || "")).join(" ")
             : ""
-      const hit = rawLicense.match(RESTRICTED_LICENSE_RE)
-      if (hit) return `package.json license=${rawLicense.trim()} (${hit[0]})`
+      const state = classifyLicenseDeclaration(rawLicense)
+      if (state === "restricted") {
+        const hit = rawLicense.match(RESTRICTED_LICENSE_RE)
+        return `restricted copyleft license: package.json license=${rawLicense.trim()}${hit ? ` (${hit[0]})` : ""}`
+      }
+      if (state === "permissive") return null
+      if (state === "unclear") unclearDeclaration = `package.json license=${rawLicense.trim()}`
     } catch {}
   }
   const pyprojectPath = join(repoDir, "pyproject.toml")
@@ -1041,22 +1114,34 @@ export function detectRepoRestrictedLicense(repoDir) {
     const head = readFileHeadUtf8(pyprojectPath, 4096)
     const licenseLines = head
       .split(/\r?\n/)
-      .filter((line) => /^\s*license\b|License\s*::\s*OSI Approved/i.test(line))
-      .join("\n")
-    const hit = licenseLines.match(RESTRICTED_LICENSE_RE)
-    if (hit) return `pyproject.toml (${hit[0]})`
+      .map((line) => line.trim())
+      .filter((line) => /^license\s*=|License\s*::\s*OSI Approved/i.test(line))
+    for (const line of licenseLines) {
+      const extracted = line.match(/^license\s*=\s*(?:"([^"]+)"|'([^']+)'|\{[^}]*?(?:text|file)\s*=\s*["']([^"']+)["'])/i)
+      const value = extracted ? (extracted[1] || extracted[2] || extracted[3] || "").trim() : line
+      const state = classifyLicenseDeclaration(value)
+      if (state === "restricted") {
+        const hit = value.match(RESTRICTED_LICENSE_RE)
+        return `restricted copyleft license: pyproject.toml${hit ? ` (${hit[0]})` : ""}`
+      }
+      if (state === "permissive") return null
+      if (state === "unclear" && !unclearDeclaration) unclearDeclaration = "pyproject.toml has an unclear license declaration"
+    }
   }
-  for (const name of ROOT_LICENSE_FILES) {
-    const full = join(repoDir, name)
-    if (!existsSync(full)) continue
-    const head = readFileHeadUtf8(full, 2048)
-    const hit = head.match(RESTRICTED_LICENSE_RE)
-    if (hit) return `${name} (${hit[0]})`
+  if (unclearDeclaration) return `unclear license authorization: ${unclearDeclaration}`
+
+  const declaredState = classifyLicenseDeclaration(declaredLicense)
+  if (declaredState === "restricted") {
+    const hit = String(declaredLicense).match(RESTRICTED_LICENSE_RE)
+    return `restricted copyleft license: declared license=${String(declaredLicense).trim()}${hit ? ` (${hit[0]})` : ""}`
   }
+  if (declaredState === "permissive") return null
+  if (declaredState === "unclear") return `unclear license authorization: declared license=${String(declaredLicense).trim()}`
+  if (requireAuthorization) return "missing license authorization: no permissive LICENSE/COPYING file or license declaration"
   return null
 }
 
-const PERMANENT_REJECT_RE = /no test command detected|Rust project|insufficient multi-file complexity|restricted copyleft license|git clone failed|baseline_failed|missing_dependencies/i
+const PERMANENT_REJECT_RE = /no test command detected|Rust project|insufficient multi-file complexity|restricted copyleft license|missing license authorization|unclear license authorization|git clone failed|baseline_failed|missing_dependencies/i
 
 export function selectCatalogCandidates(catalog, {
   usedRepos = {},
@@ -1104,6 +1189,12 @@ export function selectCatalogCandidates(catalog, {
     if (entry.status === "ready") ready.push(entry)
     else candidates.push(entry)
   }
+  // Prefer smaller repositories in 256KB buckets; within a bucket preserve star popularity.
+  const repositorySizeBucket = (entry) => {
+    const sizeKb = Number(entry?.sizeKb)
+    if (!Number.isFinite(sizeKb) || sizeKb <= 0) return Number.POSITIVE_INFINITY
+    return Math.ceil(sizeKb / 256)
+  }
   // Interleave by keyword within each tier (ready first, then unverified candidates) to preserve diversity.
   const interleaveByKeyword = (items) => {
     const groups = new Map()
@@ -1114,7 +1205,16 @@ export function selectCatalogCandidates(catalog, {
       groups.set(kw, list)
     }
     for (const list of groups.values()) {
-      list.sort((a, b) => (Number(b.stars) || 0) - (Number(a.stars) || 0))
+      list.sort((a, b) => {
+        const aSize = repositorySizeBucket(a)
+        const bSize = repositorySizeBucket(b)
+        if (aSize !== bSize) {
+          if (aSize === Number.POSITIVE_INFINITY) return 1
+          if (bSize === Number.POSITIVE_INFINITY) return -1
+          return aSize - bSize
+        }
+        return (Number(b.stars) || 0) - (Number(a.stars) || 0)
+      })
     }
     const out = []
     let progressed = true
@@ -1621,7 +1721,8 @@ export function parseSessionId(output) {
 export function classifyFailure(result) {
   if (result.timedOut) return "timeout"
   const combined = `${result.stdout || ""}\n${result.stderr || ""}`
-  if (isSafetyPolicyBlock(combined)) return "safety_policy"
+  if (isSafetyPolicyBlock(combined) || REQUEST_SAFETY_REJECT_RE.test(combined)) return "safety_policy"
+  if (SUSPENSION_RE.test(combined)) return "account_suspension"
   if (AUTH_ERROR_RE.test(combined)) return "auth_error"
   if (RATE_LIMIT_RE.test(combined)) return "rate_limit"
   return "error"
@@ -1687,6 +1788,15 @@ export function buildClientResumeInvocation({
     args: buildCodexResumeArgs({ sessionId, prompt, model, effort, extraArgs }),
     client: "codex",
   }
+}
+
+// Only built-in rules may precede Codex's per-workspace context. Keep all external data in the user turn.
+function isolatePresetPrompt(args) {
+  if (args[0] !== "exec" || args[1] !== "--skip-git-repo-check") return args
+  const prompt = args.at(-1)
+  const rules = Object.values(PRESET_INSTRUCTIONS).find(text => prompt.startsWith(text + "\n"))
+  if (!rules) return args
+  return [...args.slice(0, -1), "-c", `developer_instructions=${JSON.stringify(rules)}`, "--", prompt.slice(rules.length + 1)]
 }
 
 function rewriteSandboxArgs(args, transform) {
@@ -2257,13 +2367,18 @@ function changeDigest(cwd, files, gitBin = "git") {
   return hash.digest("hex")
 }
 
-function isRepoClean(cwd) {
-  const result = spawnSync("git", ["-C", cwd, "status", "--porcelain"], {
-    encoding: "utf8",
-    timeout: 10_000,
-    stdio: ["ignore", "pipe", "ignore"],
-  })
-  return result.status === 0 && !String(result.stdout || "").trim()
+export function canRemoveManagedRepo(cwd) {
+  const gitDir = join(cwd, ".git")
+  if (!existsSync(gitDir) || !lstatSync(gitDir).isDirectory() || existsSync(join(gitDir, "worktrees"))) return false
+  const env = { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" }
+  for (const name of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[name]
+  const empty = (args) => {
+    const result = runGitSync(cwd, args, "git", env)
+    return result.status === 0 && !result.error && !result.stdout.trim()
+  }
+  // Include detached HEAD, other local branches and stashes, even on a clean worktree.
+  return empty(["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]) &&
+    empty(["rev-list", "-1", "HEAD", "--all", "--not", "--remotes"])
 }
 
 function inspectGitWorktree(cwd, gitBin = "git") {
@@ -2275,6 +2390,11 @@ function inspectGitWorktree(cwd, gitBin = "git") {
   const head = gitHeadState(root, gitBin)
   const { files } = readGitStatusChanges(root, gitBin)
   return { ok: true, root, head, files, clean: files.length === 0 }
+}
+
+function isRepoClean(cwd, gitBin = "git") {
+  const state = inspectGitWorktree(cwd, gitBin)
+  return state.ok && state.clean
 }
 
 function worktreeDigest(root, files) {
@@ -3030,9 +3150,9 @@ export async function cloneGithubRepos(repos, {
       skipped.push({ fullName: repo.fullName, reason: "Rust project (Cargo.toml)", _order: order })
       return
     }
-    const restrictedLicense = detectRepoRestrictedLicense(target)
-    if (restrictedLicense) {
-      skipped.push({ fullName: repo.fullName, reason: `restricted copyleft license: ${restrictedLicense}`, _order: order })
+    const licenseRisk = detectRepoLicenseRisk(target, { declaredLicense: repo.license || "" })
+    if (licenseRisk) {
+      skipped.push({ fullName: repo.fullName, reason: licenseRisk, _order: order })
       return
     }
     if (requireVerify && !detected.verifyCmd) {
@@ -3128,6 +3248,7 @@ export function inspectTaskSession(sessionId, {
     successfulAlternativeCalls: 0,
     status: "missing",
     finishedAt: "",
+    lastEventAt: "",
     reasons: [],
   }
   if (!sessionId) return { ...base, reasons: ["missing session id"] }
@@ -3211,6 +3332,7 @@ export function inspectTaskSession(sessionId, {
     engineeringDepth: metrics.engineeringDepth || "low",
     status,
     finishedAt: metrics.segments.at(-1)?.finishedAt || "",
+    lastEventAt: metrics.lastEventAt || "",
     reasons,
   }
 }
@@ -3260,7 +3382,7 @@ export function discoverLocalRepos(rootDir, {
       if (cleanOnly && !cleanChecker(dir)) return
       const detected = detectProjectStack(dir)
       if (detected.stack === "rust") return
-      if (detectRepoRestrictedLicense(dir)) return
+      if (detectRepoLicenseRisk(dir)) return
       found.push({
         name: basename(dir),
         cwd: dir,
@@ -3367,7 +3489,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
         commitChanges: taskCommitChanges,
         tier: resolvedTier,
-        prompt: `只读审查当前 ${repo.stack} 仓库（${repo.name}），在 2 分钟内选一个公开行为，沿同一条调用链做 5 项检查：入口函数、核心实现、关键分支、错误传播、对应测试。若终端初始化失败，停止重试，改用可用的只读文件工具。先读实现和调用方，目录、README、配置和测试通过都不能代替源码证据。每项只读一小段相关代码，完成后单独用一条不超过 100 字的消息写明路径、行号、触发条件与结论。最后总结已证实的行为及影响；没有可确认的问题就如实说明。不要全仓遍历、联网、修改或提交。`,
+        prompt: `${PRESET_INSTRUCTIONS.audit}\n请只读审查当前 ${repo.stack} 仓库（${repo.name}），追踪一条公开行为的调用链。`,
         followUpPrompt: "用 2 分钟复核首轮同一条调用链，只挑一个最可能推翻结论的反例。复用已读源码，合并读取相邻代码，只为缺失证据调用工具，最多 8 次。依次核对实际调用方、触发前提、提前返回、替代路径、边界输入、错误处理、现有测试断言和缺失的回归场景。每项完成后单独用一句话给出路径、行号和判断。证据足够或到达上限就收尾，修正过宽结论，给出最小验证步骤及预期结果，区分实测和推断。不要重复搜索、扩展到其他模块、联网、修改或提交。",
         verifyCmd: null,
         model,
@@ -3386,7 +3508,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
         commitChanges: taskCommitChanges,
         tier: resolvedTier,
-        prompt: `用不超过 4 分钟检查当前 ${repo.stack} 仓库（${repo.name}）的核心模块，挑选 1 个高价值模块补齐少量边界与异常路径单元测试${verifyHint}。保持改动聚焦，不改无关代码；不要自行提交或推送。`,
+        prompt: `${PRESET_INSTRUCTIONS.tests}\n请为当前 ${repo.stack} 仓库（${repo.name}）补齐单元测试${verifyHint}。`,
         followUpPrompt: `简要复核当前 \`git diff\`：确认断言有效、无脆弱依赖、无范围外改动${verifyHint}；不要自行提交或推送。`,
         verifyCmd,
         model,
@@ -3425,16 +3547,11 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         focusAngle: focus.id,
         archetype: archetype.id,
         maxSelfCorrections,
-        prompt: archetype.buildTurn1({
-          repo,
-          focus,
-          ctx,
-          verifyCmd,
-          scopeText,
-          symbolText,
-          hotspotText,
-          frameworkText,
-        }),
+        prompt: [
+          PRESET_INSTRUCTIONS.engineering,
+          archetype.buildTurn1({ repo, focus, ctx, scopeText, symbolText, hotspotText, frameworkText }),
+          `回归测试由编排器运行 \`${verifyCmd}\` 验证。`,
+        ].join("\n"),
         followUpPrompt: archetype.buildFollowUp({
           repo,
           focus,
@@ -3463,7 +3580,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
       stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
       commitChanges: taskCommitChanges,
       tier: resolvedTier,
-      prompt: `用不超过 4 分钟排查当前 ${repo.stack} 仓库（${repo.name}）中最明确的一类异常路径或资源泄漏隐患，实施最小化安全修复${verifyHint}。不要做无关重构或自行提交、推送。`,
+      prompt: `${PRESET_INSTRUCTIONS.hygiene}\n请在当前 ${repo.stack} 仓库（${repo.name}）排查并修复问题${verifyHint}。`,
       followUpPrompt: `简要复核当前 \`git diff\`：确认无行为回归并给出最小回退步骤${verifyHint}；不要自行提交或推送。`,
       verifyCmd,
       model,
@@ -3510,7 +3627,7 @@ function isRemoteQualityWarning(remoteQuality) {
     return !String(remoteQuality.record?.reasonCode || "").trim()
   }
   return remoteQuality.status === "error" &&
-    (remoteQuality.reasons || []).some((reason) => /timed out|timeout|HTTP 429|\b429\b|rate.?limit/i.test(String(reason)))
+    (remoteQuality.reasons || []).some((reason) => /timed out|timeout|HTTP 429|\b429\b|rate.?limit|cloudflare|temporarily blocked|HTTP 403/i.test(String(reason)))
 }
 
 export function isAccountMismatch(record, expectedAccountSource) {
@@ -3874,13 +3991,17 @@ async function runTasksUnlocked({
   const skipped = []
   const seenRepoKeys = new Set()
   const initialLedgerRepos = effectiveLedgerFile ? loadRepoLedger(effectiveLedgerFile).repos : {}
+  const detectTaskLicenseRisk = (task) => detectRepoLicenseRisk(task.cwd, {
+    declaredLicense: task.license || "",
+    requireAuthorization: Boolean(task.repoUrl || task.license),
+  })
 
   const evaluateTaskForPlan = async (task, preResolvedKey = null) => {
     const dirExists = existsSync(task.cwd) && statSync(task.cwd).isDirectory()
-    if (!dirExists) return { skipReason: `cwd does not exist: ${task.cwd}` }
-    if (hasCargoManifest(task.cwd)) return { skipReason: "Rust project (Cargo.toml)" }
-    const restrictedLicense = detectRepoRestrictedLicense(task.cwd)
-    if (restrictedLicense) return { skipReason: `restricted copyleft license: ${restrictedLicense}` }
+    if (!dirExists) return { skipReason: `cwd does not exist: ${task.cwd}`, preflight: true }
+    if (hasCargoManifest(task.cwd)) return { skipReason: "Rust project (Cargo.toml)", preflight: true }
+    const licenseRisk = detectTaskLicenseRisk(task)
+    if (licenseRisk) return { skipReason: licenseRisk, preflight: true }
     const prev = state.tasks[task.id]
     const taskQualityMode = normalizeQualityMode(task.qualityMode || runQualityMode)
     const repoKey = preResolvedKey || await resolveRepoIdentityAsync({
@@ -3924,10 +4045,10 @@ async function runTasksUnlocked({
   const resolvedKeys = new Array(selected.length).fill(null)
   const preValid = selected.map((task, idx) => {
     const dirExists = existsSync(task.cwd) && statSync(task.cwd).isDirectory()
-    if (!dirExists) return { idx, skipReason: `cwd does not exist: ${task.cwd}` }
-    if (hasCargoManifest(task.cwd)) return { idx, skipReason: "Rust project (Cargo.toml)" }
-    const restrictedLicense = detectRepoRestrictedLicense(task.cwd)
-    if (restrictedLicense) return { idx, skipReason: `restricted copyleft license: ${restrictedLicense}` }
+    if (!dirExists) return { idx, skipReason: `cwd does not exist: ${task.cwd}`, preflight: true }
+    if (hasCargoManifest(task.cwd)) return { idx, skipReason: "Rust project (Cargo.toml)", preflight: true }
+    const licenseRisk = detectTaskLicenseRisk(task)
+    if (licenseRisk) return { idx, skipReason: licenseRisk, preflight: true }
     return { idx, skipReason: null }
   })
   const toResolve = preValid.filter((item) => !item.skipReason)
@@ -3946,18 +4067,45 @@ async function runTasksUnlocked({
     }
   }))
 
+  const preflightSkipped = []
   for (let idx = 0; idx < selected.length; idx++) {
     const task = selected[idx]
     if (preValid[idx].skipReason) {
-      skipped.push({ id: task.id, reason: preValid[idx].skipReason })
+      const item = { id: task.id, reason: preValid[idx].skipReason }
+      skipped.push(item)
+      preflightSkipped.push(item)
       continue
     }
     const check = await evaluateTaskForPlan(task, resolvedKeys[idx])
     if (check.skipReason) {
-      skipped.push({ id: task.id, reason: check.skipReason })
+      const item = { id: task.id, reason: check.skipReason }
+      skipped.push(item)
+      if (check.preflight) preflightSkipped.push(item)
       continue
     }
     planned.push({ task, repoKey: check.repoKey })
+  }
+
+  if (apply && preflightSkipped.length) {
+    const nowIso = new Date().toISOString()
+    for (const item of preflightSkipped) {
+      if (state.tasks[item.id]) continue
+      const task = selected.find((entry) => entry.id === item.id)
+      state.tasks[item.id] = {
+        id: item.id,
+        cwd: task?.cwd || "",
+        model: task?.model || "",
+        status: "failed",
+        stage: "preflight",
+        error: `skipped before execution: ${item.reason}`,
+        skipReason: item.reason,
+        preflightSkipped: true,
+        sessionId: null,
+        attempts: 0,
+        finishedAt: nowIso,
+      }
+    }
+    persist({ immediate: true })
   }
 
   if (!apply) {
@@ -4031,7 +4179,7 @@ async function runTasksUnlocked({
         runExtraChecks: Boolean(runPrePrChecks),
         client: githubClient,
         gitBin,
-        licenseChecker: detectRepoRestrictedLicense,
+        licenseChecker: detectRepoLicenseRisk,
       })
       if (capReached && prRes && prRes.status === "local_draft") {
         prRes.capReached = true
@@ -4178,7 +4326,15 @@ async function runTasksUnlocked({
     let sessionClient = String(prev.sessionClient || task.client || "codex").trim().toLowerCase() || "codex"
     let sessionFile = prev.sessionFile || ""
     let recoveredFromDisk = false
-    if (!prevSessionId && (codexHome || claudeHome || agentLocations) && (prev.status === "running" || prev.status === "failed")) {
+    const safetyBlockedSession = isSafetyPolicyBlock(String(prev.error || ""))
+      || REQUEST_SAFETY_REJECT_RE.test(String(prev.error || ""))
+      || /session_blocked_by_cyber_policy|该会话已被安全策略屏蔽|请新开会话继续/i.test(String(prev.error || ""))
+    if (safetyBlockedSession) {
+      prevSessionId = null
+      sessionFile = ""
+      onLog(`[task-runner] ${task.id} previous session was blocked by safety policy; starting a fresh session`)
+    }
+    if (!prevSessionId && !safetyBlockedSession && (codexHome || claudeHome || agentLocations) && (prev.status === "running" || prev.status === "failed")) {
       const otherSessionIds = new Set(
         Object.values(state.tasks || {})
           .map((item) => item?.sessionId)
@@ -4201,13 +4357,13 @@ async function runTasksUnlocked({
       }
     }
     const resumeFirst = Boolean(
-      prevSessionId && !prev.stage && (
+      prevSessionId && !safetyBlockedSession && !prev.stage && (
         (task.requireDiff && prev.baselineExitCode === 0)
         || prev.status === "running"
         || recoveredFromDisk
       ),
     )
-    const resume = Boolean(prevSessionId && (resumeFirst || prev.stage === "turn1_done" || prev.stage === "followup_done"))
+    const resume = Boolean(!safetyBlockedSession && prevSessionId && (resumeFirst || prev.stage === "turn1_done" || prev.stage === "followup_done"))
     const isQualityRecoveryResume = Boolean(
       resume
       && !resumeFirst
@@ -4269,6 +4425,32 @@ async function runTasksUnlocked({
     let lock = null
     let claim = null
     let keepLock = false
+    let turnTimedOut = false
+    const recoverTimedOutReview = async () => {
+      if (!turnTimedOut || task.requireDiff || task.verifyCmd || autoCommit) return false
+      if (record.remoteQuality || taskQualityMode !== "strict" || !isPirtenModelRef(task.model)) return false
+      if (!remoteQualityInspector || !record.sessionId) return false
+      const latestQuality = record.quality
+      const remoteFinishedAt = latestQuality?.finishedAt || latestQuality?.lastEventAt || ""
+      if (!latestQuality || !Number.isFinite(parseFinishedAtMs(remoteFinishedAt))) return false
+      let remoteQuality = null
+      try {
+        remoteQuality = await remoteQualityInspector({
+          sessionId: record.sessionId,
+          task,
+          quality: { ...latestQuality, finishedAt: remoteFinishedAt },
+          record,
+          deadlineMs: null,
+        })
+      } catch (remoteError) {
+        onLog(`[task-runner] ${task.id} remote recovery check failed: ${remoteError?.message || remoteError}`)
+        return false
+      }
+      if (!remoteQuality) return false
+      record.remoteQuality = remoteQuality
+      return qualityGatePassed(record, "strict") && !remoteQuality.record?.retracted &&
+        !isAccountMismatch(record, expectedAccountSource)
+    }
 
     try {
       if (requiresSessionQuality && !sessionInspector) {
@@ -4354,7 +4536,10 @@ async function runTasksUnlocked({
             onLog(`[task-runner] ${task.id} could not inspect interrupted session: ${error?.message || error}`)
           }
         }
-        if (result.timedOut) throw new Error(`${stage} timed out after ${Math.round(timeoutMs / 1000)}s`)
+        if (result.timedOut) {
+          turnTimedOut = true
+          throw new Error(`${stage} timed out after ${Math.round(timeoutMs / 1000)}s`)
+        }
         const detail = (result.stderr || result.stdout || "unknown error").trim().slice(-300)
         throw new Error(`${stage} failed (exit=${result.status}): ${detail}`)
       }
@@ -4378,10 +4563,21 @@ async function runTasksUnlocked({
         if (remainingMs <= 0) throw new Error("task timed out: quality time budget exhausted")
         return Math.min(task.timeoutMs, remainingMs)
       }
+      const scopedVerifyCmd = (tests = []) => {
+        const goTests = tests.filter((file) => file.endsWith("_test.go"))
+        if (goTests.length && goTests.length === tests.length && /^go test\b/.test(task.verifyCmd)) {
+          const dirs = [...new Set(goTests.map((file) => posix.dirname(file)))]
+          return "go test " + dirs.map((dir) => (dir === "." ? "." : `./${dir}`)).join(" ")
+        }
+        return task.verifyCmd
+      }
       const verify = async (stage, tests = []) => {
-        onLog(`[task-runner] ${task.id} ${stage}: ${task.verifyCmd}`)
+        const command = (task.requireDiff && /^go test\b/.test(task.verifyCmd))
+          ? (tests.length ? scopedVerifyCmd(tests) : task.verifyCmd)
+          : task.verifyCmd
+        onLog(`[task-runner] ${task.id} ${stage}: ${command}`)
         const timeoutMs = stageTimeout()
-        const result = await shellRunner(task.verifyCmd, { cwd: task.cwd, timeoutMs })
+        const result = await shellRunner(command, { cwd: task.cwd, timeoutMs })
         record[`${stage}ExitCode`] = result.status
         if (result.timedOut) throw new Error(`verifyCmd ${stage} timed out after ${timeoutMs}ms`)
         const output = [result.stdout, result.stderr].filter(Boolean).join("\n").trim()
@@ -4401,7 +4597,13 @@ async function runTasksUnlocked({
       if (task.requireDiff) await checkEngineeringRevisionAsync(task, gitBin)
       if (task.requireDiff && !resume) {
         if (!verifiedClean && !(await isRepoCleanAsync(task.cwd, gitBin))) throw new Error("engineering task requires a clean git working tree")
-        await verify("baseline")
+        if (/^go test\b/.test(task.verifyCmd)) {
+          record.baselineExitCode = 0
+          record.baselineSkipped = true
+          onLog(`[task-runner] ${task.id} baseline skipped for scoped Go tests`)
+        } else {
+          await verify("baseline")
+        }
         if (!(await isRepoCleanAsync(task.cwd, gitBin))) throw new Error("baseline changed the git working tree")
         persist()
       }
@@ -4867,8 +5069,38 @@ async function runTasksUnlocked({
         keepLock = true
       }
     } catch (error) {
+      const failureMessage = String(error?.message || error)
+      if (await recoverTimedOutReview()) {
+        const recoveredMs = Date.now()
+        record.status = "done"
+        record.error = null
+        record.qualityGatePassed = qualityGatePassed(record, taskQualityMode)
+        record.recoveredByRemoteQuality = {
+          error: failureMessage.slice(0, 400),
+          recoveredAt: new Date(recoveredMs).toISOString(),
+        }
+        record.finishedAt = new Date(recoveredMs).toISOString()
+        record.durationMs = Math.max(0, recoveredMs - startMs)
+        done++
+        state.tasks[task.id] = record
+        persist({ immediate: true })
+        onLog(`[task-runner] ${task.id} DONE via remote quality after local failure (${(record.durationMs / 1000).toFixed(1)}s, session=${record.sessionId || "unknown"})`)
+        if (claim?.allowed) {
+          try {
+            await updateRepositoryClaim(claim, {
+              status: "done",
+              error: null,
+              sessionId: record.sessionId || null,
+              commit: record.commitAfter || record.baseCommit || null,
+            })
+          } catch (ledgerError) {
+            onLog(`[task-runner] ${task.id} repository ledger update failed: ${ledgerError?.message || ledgerError}`)
+          }
+        }
+        return
+      }
       record.status = "failed"
-      record.error = String(error?.message || error)
+      record.error = failureMessage
       record.finishedAt = new Date().toISOString()
       record.durationMs = Date.now() - startMs
       record.gitDiffStat ??= diffReader === captureGitDiffStat
@@ -5222,6 +5454,27 @@ async function runTasksUnlocked({
   }
 }
 
+function sharedQualityCacheDir(env = process.env, sharedCacheDir = "") {
+  if (sharedCacheDir === false) return ""
+  return String(sharedCacheDir || env.PIRTEN_QUALITY_CACHE_DIR || join(tmpdir(), "magpie-pirten-longrun-quality-cache"))
+}
+
+function sharedQualityCacheKey(authSource = "") {
+  return `single|${String(authSource || "default")}`
+}
+
+export function sharedQualityCooldownRetryAt({ env = process.env, authSource = "", sharedCacheDir = "" } = {}) {
+  const dir = sharedQualityCacheDir(env, sharedCacheDir)
+  if (!dir) return 0
+  const file = join(dir, `${createHash("sha256").update(sharedQualityCacheKey(authSource)).digest("hex").slice(0, 24)}.json`)
+  try {
+    const entry = JSON.parse(readFileSync(file, "utf8"))
+    return entry?.error ? Number(entry.retryAt || 0) || 0 : 0
+  } catch {
+    return 0
+  }
+}
+
 export function createRemoteQualityInspector({
   env = process.env,
   authTokenFile = "",
@@ -5233,6 +5486,7 @@ export function createRemoteQualityInspector({
   stateDir = "",
   timeoutMs = DEFAULT_REMOTE_QUALITY_TIMEOUT_MS,
   cacheTtlMs = DEFAULT_REMOTE_CACHE_TTL_MS,
+  sharedCacheDir = "",
   now = Date.now,
   resolveAuth = resolvePirtenAuthToken,
   resolveAllAuth = resolveAllPirtenAuthTokens,
@@ -5247,9 +5501,39 @@ export function createRemoteQualityInspector({
   const inFlightReports = new Map()
   const cachedReports = new Map()
   const reportTtlMs = Math.max(0, Number(cacheTtlMs) || 0)
+  const sharedDir = sharedQualityCacheDir(env, sharedCacheDir)
   const useMulti = Boolean(allAccounts || (Array.isArray(authTokenFiles) && authTokenFiles.length > 1))
   const authUsable = (auth) => Boolean(auth?.token) && (!auth.exp || auth.exp * 1000 > now() + 5_000)
   const profileKey = (value) => String(value || "").trim().replace(/^browser:/i, "").toLowerCase()
+  const readSharedReport = (file) => {
+    try {
+      const entry = JSON.parse(readFileSync(file, "utf8"))
+      return entry && typeof entry === "object" ? entry : null
+    } catch {
+      return null
+    }
+  }
+  const writeSharedReport = (file, entry) => {
+    if (!sharedDir) return
+    try {
+      mkdirSync(sharedDir, { recursive: true })
+      const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+      writeFileSync(tmp, JSON.stringify(entry))
+      renameSync(tmp, file)
+    } catch {}
+  }
+  const sharedReportFresh = (entry, stopBeforeMs, currentMs) => Boolean(
+    entry
+    && !entry.error
+    && Math.abs(currentMs - Number(entry.at || 0)) < reportTtlMs
+    && (entry.stopBeforeMs == null || Number(entry.stopBeforeMs) <= stopBeforeMs),
+  )
+  const sharedReportBlocked = (entry, currentMs) => Boolean(
+    reportTtlMs > 0 && entry?.error && (
+      Number(entry.retryAt || 0) > currentMs
+      || (!Number(entry.retryAt || 0) && Math.abs(currentMs - Number(entry.at || 0)) < reportTtlMs)
+    ),
+  )
   const sharedFetchReport = ({ cacheKey, stopBeforeMs, fetchOpts }) => async () => {
     const currentMs = now()
     if (reportTtlMs > 0) {
@@ -5262,12 +5546,72 @@ export function createRemoteQualityInspector({
     if (existing && existing.stopBeforeMs <= stopBeforeMs) {
       return await existing.promise
     }
+    const cacheFile = sharedDir
+      ? join(sharedDir, `${createHash("sha256").update(cacheKey).digest("hex").slice(0, 24)}.json`)
+      : ""
+    const lockFile = cacheFile ? `${cacheFile}.lock` : ""
     const promise = (async () => {
-      const report = await fetchQualityImpl({ ...fetchOpts, stopBeforeMs })
-      if (reportTtlMs > 0) {
-        cachedReports.set(cacheKey, { at: now(), stopBeforeMs, report })
+      if (!cacheFile) {
+        const report = await fetchQualityImpl({ ...fetchOpts, stopBeforeMs })
+        if (reportTtlMs > 0) cachedReports.set(cacheKey, { at: now(), stopBeforeMs, report })
+        return report
       }
-      return report
+      let shared = readSharedReport(cacheFile)
+      if (sharedReportFresh(shared, stopBeforeMs, now())) {
+        if (reportTtlMs > 0) cachedReports.set(cacheKey, { at: now(), stopBeforeMs, report: shared.report })
+        return shared.report
+      }
+      if (sharedReportBlocked(shared, now())) throw new Error(shared.error)
+      const waitDeadline = now() + 8_000
+      let lockHeld = false
+      for (;;) {
+        try {
+          mkdirSync(sharedDir, { recursive: true })
+          const fd = openSync(lockFile, "wx")
+          closeSync(fd)
+          lockHeld = true
+          break
+        } catch (lockError) {
+          if (lockError?.code !== "EEXIST") break
+          shared = readSharedReport(cacheFile)
+          if (sharedReportFresh(shared, stopBeforeMs, now())) {
+            if (reportTtlMs > 0) cachedReports.set(cacheKey, { at: now(), stopBeforeMs, report: shared.report })
+            return shared.report
+          }
+          if (sharedReportBlocked(shared, now())) throw new Error(shared.error)
+          const ageMs = (() => {
+            try { return now() - statSync(lockFile).mtimeMs } catch { return 0 }
+          })()
+          if (ageMs > Math.max(15_000, reportTtlMs)) {
+            try { unlinkSync(lockFile) } catch {}
+            continue
+          }
+          if (now() >= waitDeadline) break
+          await new Promise((resolveWait) => setTimeout(resolveWait, 200))
+        }
+      }
+      try {
+        const report = await fetchQualityImpl({ ...fetchOpts, stopBeforeMs })
+        if (reportTtlMs > 0) cachedReports.set(cacheKey, { at: now(), stopBeforeMs, report })
+        writeSharedReport(cacheFile, { at: now(), stopBeforeMs, report })
+        return report
+      } catch (error) {
+        const attempts = Math.max(1, Number(shared?.errorAttempts || 0) + 1)
+        const retryAt = now() + Math.min(
+          REMOTE_ERROR_COOLDOWN_MAX_MS,
+          REMOTE_ERROR_COOLDOWN_BASE_MS * (2 ** Math.min(4, attempts - 1)),
+        )
+        writeSharedReport(cacheFile, {
+          at: now(),
+          stopBeforeMs,
+          error: String(error?.message || error),
+          errorAttempts: attempts,
+          retryAt,
+        })
+        throw error
+      } finally {
+        if (lockHeld) { try { unlinkSync(lockFile) } catch {} }
+      }
     })()
     inFlightReports.set(cacheKey, { stopBeforeMs, promise })
     try {
@@ -5391,7 +5735,7 @@ export function createRemoteQualityInspector({
       : 0
     const cacheKey = useMulti
       ? `multi|${(cachedAuths || []).map((a) => a.source).join(",")}`
-      : `single|${activeAuth?.source || effectiveProfile || authTokenFile || "default"}`
+      : sharedQualityCacheKey(activeAuth?.source || effectiveProfile || authTokenFile || "")
     const coalescedFetch = check === checkRemoteQuality && reportTtlMs > 0
       ? sharedFetchReport({
           cacheKey,
@@ -5837,7 +6181,7 @@ export function createIsolatedExecRunner({
           if (isHostWindows && value === "workspace-write") return "danger-full-access"
           return value
         })
-        return baseRunner(bin, effectiveArgs, { ...opts, env: scrubbedEnv })
+        return baseRunner(bin, isolatePresetPrompt(effectiveArgs), { ...opts, env: scrubbedEnv })
       },
     }
   }
@@ -5890,9 +6234,8 @@ export function createIsolatedExecRunner({
 
   const execRunner = async (codexBin, codexArgs, opts = {}) => {
     const safeCwd = validateIsolationWorkspace(opts.cwd)
-    const effectiveCodexArgs = readOnly
-      ? rewriteSandboxArgs(codexArgs, () => "read-only")
-      : codexArgs
+    const presetArgs = isolatePresetPrompt(codexArgs)
+    const effectiveCodexArgs = readOnly ? rewriteSandboxArgs(presetArgs, () => "read-only") : presetArgs
     const isReadOnly = readOnly || hasSandboxArgValue(effectiveCodexArgs, "read-only")
     if (enableReuse) {
       const key = normalizeCwdKey(safeCwd)

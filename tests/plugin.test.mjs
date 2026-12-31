@@ -1,12 +1,13 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { MagpiePirtenLongRunPlugin } from "../index.mjs"
 import { estimateTokens } from "../src/budget.mjs"
 import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns } from "../src/continuation.mjs"
+import { sessionHash } from "../src/continuity.mjs"
 import { countRealUserTurns } from "../src/silent-followup.mjs"
 
 const BASE = "https://free.pirten.com/v1"
@@ -16,6 +17,7 @@ const TURN_LIMIT = "Pirten: 当前会话已达 100 轮上限，请新开会话�
 const CONTEXT_LIMIT = "Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"
 const SENSITIVE_BLOCK = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
 const SENSITIVE_SESSION_BLOCK = "Magpie Pirten 长程 LongRun: 本会话已检测到疑似密钥或登录凭据，后续请求已自动中止；请清理后新开会话继续（账号未受影响）"
+const RESTRICTED_CONTENT_BLOCK = "Magpie Pirten 长程 LongRun: 本会话已检测到企业内部项目或版权限制内容，会话已中止。若判为未通过，可能影响通过率和并发档位。请清理后在独立个人项目中新开会话继续。"
 const COMPACT_PROMPT = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\n" +
   "Include:\n- Current progress and key decisions made\n" +
   "- Important context, constraints, or user preferences\n" +
@@ -1245,6 +1247,136 @@ test("并行工具触限时只重试一次，交接包含原任务和完整结�
   }
 })
 
+test("工具交接重放忽略字段顺序、临时引用和空推理，仍校验工具结果", async () => {
+  const key = "tool-replay-account"
+  await withPlugin(async ({ loader, dir }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    const [task, call, result] = heavyHistory(1, 8)
+    const initial = [
+      task,
+      { type: "reasoning", summary: [], encrypted_content: "opaque" },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "" }] },
+      call,
+      result,
+    ]
+    assert.equal((await send(loader, initial)).status, 200)
+    const state = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    const [session] = Object.values(state.sessions)
+    assert.equal(session.handoff.index, initial.length - 1)
+    assert.equal(session.handoff.hash, sessionHash(JSON.stringify(initial)))
+    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    loader = await plugin.auth.loader(async () => ({ type: "api", key }))
+    const replay = [
+      { content: task.content, role: "user", id: "new-message-id" },
+      { ...call, internal_chat_message_metadata_passthrough: { turn_id: "replayed" } },
+      result,
+    ]
+    const more = heavyHistory(2, 8).slice(3, -1)
+    assert.equal((await send(loader, [...replay, ...more])).status, 200)
+    assert.equal(sent[2].prompt_cache_key, sent[1].prompt_cache_key)
+    assert.deepEqual(sent[2].input, [...sent[1].input, ...more])
+    replay[2] = { ...result, output: "changed" }
+    const rejected = await send(loader, [...replay, ...more])
+    assert.equal(rejected.status, 400)
+    assert.match((await rejected.json()).error.message, /交接/)
+    assert.equal(sent.length, 3)
+  }, {}, key)
+})
+
+test("旧工具交接缺少 replay 时默认拒绝，显式允许后按完整结构恢复", async () => {
+  const key = "legacy-tool-replay-account"
+  await withPlugin(async ({ loader, dir }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    const [task, call, result] = heavyHistory(1, 8)
+    const initial = [task, call, result]
+    assert.equal((await send(loader, initial)).status, 200)
+    assert.equal(sent.length, 2)
+    const stateFile = join(dir, "sessions.json")
+    const state = JSON.parse(await readFile(stateFile, "utf8"))
+    const [session] = Object.values(state.sessions)
+    assert.equal(session.handoff.index, 2)
+    delete session.handoff.replay
+    await writeFile(stateFile, JSON.stringify(state, null, 2))
+    const strict = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    loader = await strict.auth.loader(async () => ({ type: "api", key }))
+    const replay = [
+      { content: task.content, role: "user", id: "new-message-id" },
+      { ...call, internal_chat_message_metadata_passthrough: { turn_id: "legacy" } },
+      result,
+    ]
+    const more = heavyHistory(2, 8).slice(3, -1)
+    const rejected = await send(loader, [...replay, ...more])
+    assert.equal(rejected.status, 400)
+    assert.match((await rejected.json()).error.message, /交接/)
+    assert.equal(sent.length, 2)
+    const legacy = await MagpiePirtenLongRunPlugin({}, { stateDir: dir, allowLegacyHandoffRecovery: true })
+    loader = await legacy.auth.loader(async () => ({ type: "api", key }))
+    assert.equal((await send(loader, [...replay, ...more])).status, 200)
+    assert.equal(sent.length, 3)
+    assert.equal(sent[2].prompt_cache_key, sent[1].prompt_cache_key)
+    assert.deepEqual(sent[2].input, [...sent[1].input, ...more])
+    const broken = [...replay, ...more]
+    broken[2] = { ...result, call_id: "missing" }
+    assert.equal((await send(loader, broken)).status, 400)
+    assert.equal(sent.length, 3)
+  }, {}, key)
+})
+
+test("工具交接位置失配后只在真实续问处重新摘要，重试和重启复用新段", async () => {
+  const key = "replay-test-account"
+  await withPlugin(async ({ loader, dir }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    const history = heavyHistory(2, 8).slice(0, -1)
+    assert.equal((await send(loader, history)).status, 200)
+    const reply = { role: "assistant", content: "phase complete" }
+    assert.equal((await send(loader, [...history, reply, { role: "user", content: "review" }])).status, 200)
+    const changed = [history[0], ...conversation(1), ...history.slice(1), reply]
+    const question = { role: "user", content: "next request" }
+    const rules = { role: "developer", content: "Keep project constraints" }
+    const empty = { type: "reasoning", summary: [] }
+    for (const input of [
+      [question],
+      [...conversation(1), question],
+      [...conversation(3), question],
+      [...history.slice(0, 3), empty, empty, rules, question],
+      [{ role: "user", content: "unrelated task" }, ...changed.slice(1), question],
+      [...changed, { role: "user", content: "<environment_context>updated" }],
+      [...changed, { type: "compaction_summary", summary: "" }, question],
+      [...changed, { type: "compaction_summary", summary: "unverified" }, question],
+    ]) {
+      assert.equal((await send(loader, input)).status, 400)
+    }
+    assert.equal(sent.length, 3)
+    const resumed = [...changed, question, rules]
+    const response = await send(loader, resumed, { "x-codex-turn-state": "stale" })
+    assert.equal(response.status, 200, await response.text())
+    const first = sent[3]
+    assert.notEqual(first.prompt_cache_key, sent[2].prompt_cache_key)
+    assert.deepEqual(first.input.map(item => item.role), ["user", "developer"])
+    assert.match(first.input[0].content, /RULE keep.*phase complete.*next request/s)
+    assert.equal((await send(loader, resumed)).status, 200)
+    assert.equal(sent[4].prompt_cache_key, first.prompt_cache_key)
+    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    const restarted = await plugin.auth.loader(async () => ({ type: "api", key }))
+    const more = heavyHistory(3, 8).slice(5, -1)
+    assert.equal((await send(restarted, [...resumed, ...more])).status, 200)
+    assert.equal(sent[5].prompt_cache_key, first.prompt_cache_key)
+    assert.deepEqual(sent[5].input, [...first.input, ...more])
+  }, {}, key)
+})
+
 test("压缩后的工具回传遇到 SSE 首帧上限可交接一次，再次压缩后仍复用新会话", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []
@@ -1651,6 +1783,102 @@ test("SSE 错误事件中的会话级敏感拦截同样触发强脱敏并轮换�
     assert.equal(seen.length, 2)
     assert.notEqual(seen[0].headers.get("session-id"), seen[1].headers.get("session-id"))
     assert.equal(JSON.stringify(seen[1].body).includes(opaque), false)
+  })
+})
+
+test("上游企业或版权限制内容 400 只提示会话冻结，不轮换 alias 重试", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push({ headers: new Headers(init.headers), body: parseBody(init) })
+      return jsonError(RESTRICTED_CONTENT_BLOCK)
+    }
+    const response = await send(loader, [{ role: "user", content: "inspect project" }], {
+      "session-id": "restricted-session",
+    })
+    assert.equal(response.status, 400)
+    const payload = await response.json()
+    assert.equal(payload.error.code, "invalid_request")
+    assert.match(payload.error.message, /restricted_content/)
+    assert.match(payload.error.message, /冻结/)
+    assert.match(payload.error.message, /不会轮换 alias/)
+    assert.equal(seen.length, 1)
+  })
+})
+
+test("SSE 错误事件中的企业版权限制内容同样只提示会话冻结，不轮换 alias", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get("session-id"))
+      const sse = `event: response.failed\ndata: ${JSON.stringify({
+        type: "response.failed",
+        response: { error: { type: "invalid_request_error", message: RESTRICTED_CONTENT_BLOCK } },
+      })}\n\n`
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    const response = await send(loader, [{ role: "user", content: "inspect" }], {
+      "session-id": "restricted-sse-session",
+    })
+    assert.equal(response.status, 400)
+    assert.match((await response.json()).error.message, /不会轮换 alias/)
+    assert.equal(seen.length, 1)
+  })
+})
+
+test("内容守卫 block 模式在本地拦截企业版权内容和自定义域名，绝不访问上游", async () => {
+  await withPlugin(async ({ loader }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return Response.json({ status: "completed", output: [] })
+    }
+    const response = await send(loader, [{
+      role: "user",
+      content: "Copyright 2026 Example Corp. All rights reserved. connect acme.internal ticket INTERNAL-42",
+    }], { "session-id": "content-guard-block" })
+    assert.equal(response.status, 400)
+    const payload = await response.json()
+    assert.equal(payload.error.code, "invalid_request")
+    assert.match(payload.error.message, /本地/)
+    assert.match(payload.error.message, /input\[0\]\.content COPYRIGHT\(/)
+    assert.match(payload.error.message, /input\[0\]\.content GUARD_TERM\(13\)/)
+    assert.match(payload.error.message, /input\[0\]\.content CUSTOM\(/)
+    assert.equal(payload.error.message.includes("acme.internal"), false)
+    assert.equal(payload.error.message.includes("Copyright 2026"), false)
+    assert.equal(calls, 0)
+  }, {
+    contentGuardMode: "block",
+    contentGuardTerms: ["acme.internal"],
+    contentGuardPatterns: ["INTERNAL-[0-9]+"],
+  })
+})
+
+test("内容守卫 redact 模式在发送前清除误触内容且不引入双花括号占位符", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const response = await send(loader, [{
+      role: "user",
+      content: "keep this task. Copyright 2026 Example Corp. All rights reserved. connect acme.internal",
+    }], { "session-id": "content-guard-redact" })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 1)
+    const text = JSON.stringify(seen[0])
+    for (const marker of [
+      "Copyright 2026 Example Corp. All rights reserved.",
+      "acme.internal",
+    ]) {
+      assert.equal(text.includes(marker), false, marker)
+    }
+    assert.equal(text.includes("{{"), false)
+    assert.match(text, /keep this task/)
+  }, {
+    contentGuardMode: "redact",
+    contentGuardTerms: ["acme.internal"],
   })
 })
 

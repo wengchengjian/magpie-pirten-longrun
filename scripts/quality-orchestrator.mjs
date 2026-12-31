@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import {
   closeSync,
@@ -52,6 +52,7 @@ import {
 import {
   fetchPirtenQuality,
   loadAccountProfilesOption,
+  resolveGatewayKeyBinding,
   resolvePirtenAuthToken,
 } from "./pirten-quality.mjs"
 import {
@@ -59,6 +60,7 @@ import {
   GITHUB_KEYWORD_PRESETS,
   MAX_CONCURRENCY,
   buildPresetTasks,
+  canRemoveManagedRepo,
   cloneGithubRepos,
   discoverOrReuseGithubRepos,
   generatedManifest,
@@ -72,6 +74,7 @@ import {
   normalizeRepoIdentity,
   parseManifest,
   renderMarkdownReport,
+  sharedQualityCooldownRetryAt,
 } from "./task-runner.mjs"
 import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
 import { run as runQualityRepairCli } from "./quality-repair.mjs"
@@ -756,9 +759,41 @@ function readGatewayKeyFile(path) {
   return key
 }
 
-export function validateAccountIsolation({ config, accounts }) {
+function gatewayBindingMatchesAccount(binding, accountId) {
+  const expected = String(accountId || "").trim().toLowerCase()
+  if (!expected || !Array.isArray(binding?.hints)) return false
+  const escaped = expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const suffix = new RegExp(`(?:^|[-_/.])${escaped}$`, "i")
+  return binding.hints.some((hint) => {
+    const value = String(hint || "").trim().toLowerCase()
+    return value === expected || value.endsWith(`/${expected}`) || suffix.test(value)
+  })
+}
+
+export function validateAccountIsolation({
+  config,
+  accounts,
+  env = process.env,
+  readGatewayKeyBinding = resolveGatewayKeyBinding,
+} = {}) {
   const list = Array.isArray(accounts) ? accounts : Object.values(accounts || {})
-  if (list.length <= 1) return
+  if (list.length <= 1) {
+    if (config.qualityMode === "lenient" || !list.length) return
+    const account = list[0]
+    if (!account.gatewayKeyFile) {
+      throw new Error(`strict single-account mode requires a dedicated Magpie gateway key (gatewayKeyFile); account ${account.id} has none`)
+    }
+    let binding
+    try {
+      binding = readGatewayKeyBinding({ gatewayKeyFile: account.gatewayKeyFile, account, env })
+    } catch {
+      binding = null
+    }
+    if (!gatewayBindingMatchesAccount(binding, account.id)) {
+      throw new Error(`gateway key for account ${account.id} could not be confirmed as bound to the expected provider account`)
+    }
+    return
+  }
   if (config.isolation === "off") {
     throw new Error("multi-account isolation requires host or container isolation with isolated CODEX_HOME; refusing isolation=off")
   }
@@ -923,6 +958,10 @@ function addEvent(state, type, now, details = {}) {
 function liveActiveRoundProgress(round, { nowMs = Date.now(), stallWarnMs = DEFAULT_STALL_WARN_MS } = {}) {
   if (!round) return null
   const accountStates = readAccountStates(round)
+  const inFlightByTask = new Map()
+  for (const worker of Object.values(round.inFlight || {})) {
+    for (const taskId of worker.taskIds || []) inFlightByTask.set(taskId, worker)
+  }
   let done = 0
   let failed = 0
   let running = 0
@@ -938,19 +977,21 @@ function liveActiveRoundProgress(round, { nowMs = Date.now(), stallWarnMs = DEFA
     byAccount[acc].total++
     const rec = accountStates[acc]?.tasks?.[slot.currentTaskId]
     if (rec?.sessionRecovered) recovered++
-    if (slot.status === "done" || rec?.status === "done") {
+    const worker = inFlightByTask.get(slot.currentTaskId)
+    if (!worker && (slot.status === "done" || rec?.status === "done")) {
       done++
       byAccount[acc].done++
-    } else if (slot.status === "failed" || rec?.status === "failed") {
+    } else if (!worker && (slot.status === "failed" || rec?.status === "failed")) {
       failed++
       byAccount[acc].failed++
       if (Number.isInteger(rec?.baselineExitCode) && rec.baselineExitCode !== 0 && !rec?.sessionId) {
         baselineFailed++
       }
-    } else if (slot.status === "running" || rec?.status === "running" || rec?.workFinishedAt) {
+    } else if (worker || slot.status === "running" || rec?.status === "running" || rec?.workFinishedAt) {
       running++
       byAccount[acc].running++
-      let lastActivityMs = Date.parse(rec?.startedAt || round.startedAt || "") || 0
+      let lastActivityMs = Math.max(Date.parse(worker?.startedAt) || 0, Date.parse(rec?.startedAt) || 0)
+        || Date.parse(round.startedAt) || 0
       const entry = round.accounts?.[acc]
       if (rec?.sessionId && entry?.isolatedCodexHome) {
         try {
@@ -987,6 +1028,18 @@ function liveActiveRoundProgress(round, { nowMs = Date.now(), stallWarnMs = DEFA
     stalledTasks,
     byAccount,
   }
+}
+
+function progressRound(state) {
+  const rounds = activeRounds(state)
+  if (state.status === "paused") {
+    return rounds.find((round) => /^paused(?:_|$)/.test(round.status))
+      || rounds.find((round) => round.failurePause) || state.activeRound
+  }
+  if (state.status === "stopping") {
+    return rounds.find((round) => Object.keys(round.inFlight || {}).length) || state.activeRound
+  }
+  return state.activeRound
 }
 
 export function compactProgressSnapshot(state, { nowMs = Date.now(), stallWarnMs = DEFAULT_STALL_WARN_MS } = {}) {
@@ -1059,6 +1112,7 @@ function activeRounds(state) {
 }
 
 function progressSnapshot(state, { nowMs = Date.now(), stallWarnMs = DEFAULT_STALL_WARN_MS } = {}) {
+  const visibleRound = progressRound(state)
   const blockedAccounts = Object.values(state.accounts)
     .filter((account) => account.gate)
     .map((account) => ({ id: account.id, profile: account.profile, gate: account.gate }))
@@ -1071,9 +1125,9 @@ function progressSnapshot(state, { nowMs = Date.now(), stallWarnMs = DEFAULT_STA
     statusReason: state.statusReason,
     updatedAt: state.updatedAt,
     owner: state.owner || null,
-    activeRound: state.activeRound?.roundId || null,
-    activeRoundStatus: state.activeRound?.status || null,
-    liveRound: liveActiveRoundProgress(state.activeRound, { nowMs, stallWarnMs }),
+    activeRound: visibleRound?.roundId || null,
+    activeRoundStatus: visibleRound?.status || null,
+    liveRound: liveActiveRoundProgress(visibleRound, { nowMs, stallWarnMs }),
     activeRounds: activeRounds(state).map((round) => ({
       roundId: round.roundId,
       status: round.status,
@@ -1225,22 +1279,105 @@ function collectStaleTempFiles(dir, cutoffMs, { depth = 2, skipNames = new Set()
   return found
 }
 
+function cleanupBuildCaches(env, campaignDir, cutoffMs, result) {
+  const home = env.USERPROFILE || env.HOME || ""
+  const xdg = env.XDG_CACHE_HOME || join(home, ".cache")
+  const local = process.platform === "win32" ? env.LOCALAPPDATA || join(home, "AppData", "Local") : xdg
+  const systemCache = process.platform === "darwin" ? join(home, "Library", "Caches") : local
+  const sccache = env.SCCACHE_DIR || (process.platform === "win32"
+    ? join(local, "Mozilla", "sccache", "cache")
+    : join(systemCache, process.platform === "darwin" ? "Mozilla.sccache" : "sccache"))
+  const zig = env.ZIG_GLOBAL_CACHE_DIR || join(local, "zig")
+  const temp = env === process.env ? tmpdir() : env.TMPDIR || env.TEMP || env.TMP || ""
+  const node = env.NODE_COMPILE_CACHE || join(temp, "node-compile-cache")
+  let go = env.GOCACHE || ""
+  if (!go && isAbsolute(systemCache)) {
+    // go env -w 可以把缓存放到平台默认目录以外。
+    const query = spawnSync("go", ["env", "GOCACHE"], {
+      cwd: SCRIPT_DIR, env: { ...env, GOTOOLCHAIN: "local" }, encoding: "utf8", windowsHide: true, timeout: 5000,
+    })
+    if (query.error?.code === "ENOENT") go = join(systemCache, "go-build")
+    else if (query.status === 0) go = query.stdout.trim()
+    else result.errors.push("go env GOCACHE: " + sanitizeLogMessage(query.error || query.stderr))
+  }
+
+  const bytes = result.removedBuildCacheBytes
+  function removeFile(tool, path, info) {
+    if (!info?.isFile() || info.mtimeMs > cutoffMs) return
+    unlinkSync(path)
+    bytes[tool] = (bytes[tool] || 0) + info.size
+  }
+
+  // 只遍历已知缓存布局，逐层跳过符号链接和 Windows 目录联接。
+  function clean(tool, dir, [pattern, ...children]) {
+    if (!dir || !isAbsolute(dir)) return
+    dir = resolve(dir)
+    if (dirname(dir) === dir) return
+    let entries
+    try {
+      if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch (error) {
+      result.errors.push("clean " + tool + ": " + sanitizeLogMessage(error))
+      return
+    }
+    for (const entry of entries) {
+      if (!pattern.test(entry.name) || entry.isSymbolicLink()) continue
+      const path = join(dir, entry.name)
+      if (children.length) {
+        if (entry.isDirectory()) clean(tool, path, children)
+        continue
+      }
+      try {
+        const info = lstatSync(path, { throwIfNoEntry: false })
+        if (!info?.isDirectory()) {
+          removeFile(tool, path, info)
+          continue
+        }
+        // Go 可执行文件和 Zig 对象以哈希目录为单位，目录本身也有使用时间。
+        if (info.mtimeMs > cutoffMs) continue
+        const executable = tool === "go" && entry.name.endsWith("-d")
+        const zigObject = tool === "zig" && ["b", "o"].includes(basename(dir))
+        if (!executable && !zigObject) continue
+        for (const name of readdirSync(path)) {
+          const file = join(path, name)
+          removeFile(tool, file, lstatSync(file, { throwIfNoEntry: false }))
+        }
+        if (readdirSync(path).length === 0) rmdirSync(path)
+      } catch (error) {
+        if (error.code !== "ENOENT") result.errors.push("clean " + tool + ": " + sanitizeLogMessage(error))
+      }
+    }
+  }
+
+  const hex = /^[a-f0-9]$/
+  const digest = /^[a-f0-9]{64}$/
+  const nodeEntries = [/^v\d+\.\d+\.\d+-\w+-[a-f0-9]{8}$/, /^[a-f0-9]{8}$/]
+  clean("go", go, [/^[a-f0-9]{2}$/, /^[a-f0-9]{64}-[ad]$/])
+  clean("sccache", sccache, [hex, hex, digest])
+  clean("sccache", sccache, [/^preprocessor$/, hex, hex, hex, digest])
+  clean("zig", zig, [/^[bhoz]$/, /^[a-f0-9]{32}$/])
+  clean("node", node, nodeEntries)
+  clean("node", campaignDir, [/^accounts$/, /.+/, /^isolated-codex-home$/, /^tmp$/, /^node-compile-cache$/, ...nodeEntries])
+}
+
 export function cleanupIdleRepos({ state, config = state?.config, now = Date.now, env = process.env } = {}) {
   const result = {
     at: new Date(now()).toISOString(),
     removedRepos: [],
     removedTempFiles: [],
+    removedBuildCacheBytes: {},
     skippedProtected: 0,
     errors: [],
   }
   if (!state || !config) return result
-  const settings = config.cleanup || {
-    enabled: true,
+  const settings = {
     idleMs: DEFAULT_CLEANUP_IDLE_MS,
-    minAgeMs: DEFAULT_CLEANUP_MIN_AGE_MS,
     maxRepos: DEFAULT_CLEANUP_MAX_REPOS,
     keepFailed: true,
     tempFiles: true,
+    ...config.cleanup,
+    minAgeMs: integerOption(config.cleanup?.minAgeMs, "cleanup.minAgeMs", DEFAULT_CLEANUP_MIN_AGE_MS),
   }
   const nowMs = now()
   state.managedRepos ||= {}
@@ -1367,6 +1504,10 @@ export function cleanupIdleRepos({ state, config = state?.config, now = Date.now
       if (normalizedPath(parentReal) !== normalizedPath(rootReal)) {
         throw new Error("repository path escaped managed repos directory")
       }
+      if (!canRemoveManagedRepo(target)) {
+        result.skippedProtected++
+        return
+      }
       rmSync(target, { recursive: true, force: true })
       result.removedRepos.push({ repoKey, cwd: target, reason })
       delete state.managedRepos[repoKey]
@@ -1375,21 +1516,11 @@ export function cleanupIdleRepos({ state, config = state?.config, now = Date.now
     }
   }
 
-  for (const candidate of candidates) {
-    if (evaluate(candidate) !== "eligible") continue
-    if (nowMs - candidate.usedAtMs >= settings.idleMs) removeCandidate(candidate, "idle")
-  }
-  if (settings.maxRepos > 0) {
-    const remaining = candidates
-      .filter((candidate) => state.managedRepos[candidate.repoKey])
-      .sort((a, b) => a.usedAtMs - b.usedAtMs)
-    let count = remaining.length
-    for (const candidate of remaining) {
-      if (count <= settings.maxRepos) break
-      if (evaluate(candidate) !== "eligible") continue
-      removeCandidate(candidate, "max_repos")
-      count--
-    }
+  for (const candidate of candidates.sort((a, b) => a.usedAtMs - b.usedAtMs)) {
+    const idle = nowMs - candidate.usedAtMs >= settings.idleMs
+    const overLimit = settings.maxRepos > 0 && candidates.length - result.removedRepos.length > settings.maxRepos
+    if (!idle && !overLimit) break
+    if (evaluate(candidate) === "eligible") removeCandidate(candidate, idle ? "idle" : "max_repos")
   }
 
   if (settings.tempFiles) {
@@ -1416,25 +1547,35 @@ export function cleanupIdleRepos({ state, config = state?.config, now = Date.now
       }
     }
   }
+  // 流式补位可能一直有在途任务。以最早的任务启动时间为界，仍可回收更旧的缓存。
+  const workers = active.flatMap((round) => Object.values(round.inFlight || {}))
+  const oldestStartMs = Math.min(nowMs, ...workers.map((worker) => Date.parse(worker?.startedAt)))
+  if (config.isolation === "container") result.buildCachesSkipped = "container"
+  else if (!Number.isFinite(oldestStartMs)) result.buildCachesSkipped = "unknown_worker_start"
+  else cleanupBuildCaches(env, state.campaignDir, oldestStartMs - settings.minAgeMs, result)
   state.summary ||= emptySummary()
   state.summary.cleanedRepos = (state.summary.cleanedRepos || 0) + result.removedRepos.length
   state.summary.cleanedTempFiles = (state.summary.cleanedTempFiles || 0) + result.removedTempFiles.length
+  const cleanedBytes = Object.values(result.removedBuildCacheBytes).reduce((total, bytes) => total + bytes, 0)
+  state.summary.cleanedBuildCacheBytes = (state.summary.cleanedBuildCacheBytes || 0) + cleanedBytes
   state.lastCleanup = result
   state.managedRepoCleanupHistory = [
     ...(state.managedRepoCleanupHistory || []).slice(-19),
-    { at: result.at, removedRepos: result.removedRepos, removedTempFiles: result.removedTempFiles.length, errors: result.errors },
+    { ...result, removedTempFiles: result.removedTempFiles.length },
   ]
   return result
 }
 
-function runAutomaticCleanup(state, config, now) {
+function runAutomaticCleanup(state, config, now, env) {
   if (!config.cleanup?.enabled) return null
   try {
-    const result = cleanupIdleRepos({ state, config, now })
-    if (result.removedRepos.length || result.removedTempFiles.length || result.errors.length) {
+    const result = cleanupIdleRepos({ state, config, now, env })
+    if (result.removedRepos.length || result.removedTempFiles.length ||
+        Object.keys(result.removedBuildCacheBytes).length || result.errors.length) {
       addEvent(state, "cleanup", now, {
         removedRepos: result.removedRepos.length,
         removedTempFiles: result.removedTempFiles.length,
+        removedBuildCacheBytes: result.removedBuildCacheBytes,
         skippedProtected: result.skippedProtected,
         errors: result.errors.length,
       })
@@ -1888,6 +2029,13 @@ function remoteAccountSource(record) {
   return record?.remoteQuality?.record?.accountSource || ""
 }
 
+function accountMismatchMessage(record, expectedAccountSource) {
+  const reason = record?.remoteQuality?.reasons?.find((item) => String(item || "").trim())
+  if (reason) return String(reason)
+  const actual = remoteAccountSource(record) || "unknown"
+  return `remote quality record account ${actual} does not match expected ${expectedAccountSource || "unknown"}`
+}
+
 function isUnresolvedRecord(record, config = {}, task = {}) {
   if (config.qualityMode === "lenient") return false
   const remote = record?.remoteQuality
@@ -1898,9 +2046,12 @@ function isUnresolvedRecord(record, config = {}, task = {}) {
   return !qualityGatePassed(record, "strict")
 }
 
-function failureClassification(record, config = {}) {
+function failureClassification(record, config = {}, nowMs = Date.now()) {
   const error = String(record?.error || "")
-  if (/safety policy|安全策略|请求存在安全风险|该会话已被安全策略屏蔽/i.test(error)) {
+  if (isAccountSuspensionMessage(error)) {
+    return { kind: "account_suspension", retryAt: parseSuspensionRetryAt(error, nowMs) }
+  }
+  if (/safety policy|安全策略|请求存在安全风险|该会话已被安全策略屏蔽|模型安全审核|请改一下提示词再发/i.test(error)) {
     return { kind: "task_failure" }
   }
   if (config.isolation === "container" &&
@@ -1908,6 +2059,9 @@ function failureClassification(record, config = {}) {
     return { kind: "sandbox_required" }
   }
   if (/\b401\b|\b403\b|unauthorized|forbidden|authentication|auth_token|sign in|expired/i.test(error)) {
+    if (/quality API|cloudflare|temporarily blocked/i.test(error)) {
+      return { kind: "account_rate_limit" }
+    }
     return { kind: "account_auth" }
   }
   if (/\b429\b|rate[- ]?limit/i.test(error)) {
@@ -1991,7 +2145,52 @@ async function ensureSandboxReady({ state, config, env, deps, now }) {
   return false
 }
 
-function accountProbeError(message) {
+export function isAccountSuspensionMessage(message) {
+  return /近期请求未通过模型安全审核|API\s*调用暂停|暂停到\s*\d{1,2}[:：]\d{2}|account[^\n]{0,30}suspended|status[^\n]{0,10}suspended/i.test(String(message || ""))
+}
+
+export function parseSuspensionRetryAt(message, nowMs = Date.now()) {
+  const match = String(message || "").match(/(?:暂停到|恢复(?:时间)?(?:为|至)?|until)\s*(\d{1,2})[:：](\d{2})/i)
+  if (!match) return null
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || hour > 23 || minute > 59) return null
+  const shanghai = new Date(nowMs + 8 * 60 * 60 * 1000)
+  let targetMs = Date.UTC(
+    shanghai.getUTCFullYear(),
+    shanghai.getUTCMonth(),
+    shanghai.getUTCDate(),
+    hour - 8,
+    minute,
+    0,
+    0,
+  )
+  if (targetMs <= nowMs && nowMs - targetMs > 12 * 60 * 60 * 1000) targetMs += 24 * 60 * 60 * 1000
+  return new Date(targetMs).toISOString()
+}
+
+function accountProbeError(message, nowMs = Date.now()) {
+  if (isAccountSuspensionMessage(message)) {
+    return {
+      ready: false,
+      gate: {
+        kind: "account_suspension",
+        message: message.slice(0, 800),
+        retryAt: parseSuspensionRetryAt(message, nowMs),
+        requiresHuman: false,
+      },
+    }
+  }
+  if (/cloudflare|temporarily blocked by cloudflare/i.test(message)) {
+    return {
+      ready: false,
+      gate: {
+        kind: "account_rate_limit",
+        message: message.slice(0, 800),
+        requiresHuman: false,
+      },
+    }
+  }
   let kind = "account_probe"
   if (/expired|sign in|authentication|unauthorized|forbidden|auth_token|\b401\b|\b403\b|no Pirten auth_token/i.test(message)) {
     kind = "account_auth"
@@ -2033,7 +2232,7 @@ export async function defaultProbeAccount({
     })
   } catch (error) {
     const message = sanitizeLogMessage(error)
-    return accountProbeError(message)
+    return accountProbeError(message, now())
   }
   if (!config.probeSummary) {
     return {
@@ -2042,6 +2241,18 @@ export async function defaultProbeAccount({
       accountSource: auth.source || "",
       authSource: auth.source || "",
       expiresAt: auth.expiresAt || null,
+    }
+  }
+  const cooldownRetryAt = sharedQualityCooldownRetryAt({ env, authSource: auth.source || "" })
+  if (cooldownRetryAt > now()) {
+    return {
+      ready: false,
+      gate: {
+        kind: "account_rate_limit",
+        message: "Pirten quality API temporarily blocked by Cloudflare (HTTP 403); back off and retry later",
+        retryAt: new Date(cooldownRetryAt).toISOString(),
+        requiresHuman: false,
+      },
     }
   }
   try {
@@ -2057,18 +2268,32 @@ export async function defaultProbeAccount({
       config.concurrency,
       Math.max(1, Math.floor(Number(report?.summary?.concurrency) || config.concurrency)),
     )
+    const summary = report?.summary || null
+    if (isAccountSuspensionMessage(summary?.suspend_warning || "") ||
+        String(summary?.status || "").toLowerCase() === "suspended") {
+      const warning = String(summary?.suspend_warning || "Pirten account is temporarily suspended").trim()
+      return {
+        ready: false,
+        gate: {
+          kind: "account_suspension",
+          message: warning.slice(0, 800),
+          retryAt: parseSuspensionRetryAt(warning, now()),
+          requiresHuman: false,
+        },
+      }
+    }
     return {
       ready: true,
       concurrency,
       accountSource: auth.source || report?.auth?.source || "",
       authSource: auth.source || report?.auth?.source || "",
       expiresAt: auth.expiresAt || report?.auth?.expiresAt || null,
-      summary: report?.summary || null,
+      summary,
       checkedAt: new Date(now()).toISOString(),
     }
   } catch (error) {
     const message = sanitizeLogMessage(error).replaceAll(auth?.token || "\u0000", "[redacted]")
-    return accountProbeError(message)
+    return accountProbeError(message, now())
   }
 }
 
@@ -2105,7 +2330,7 @@ async function refreshAccountGates({ state, config, env, deps, now }) {
       const result = await probe({ account, config, env, now })
       return { account, result }
     } catch (error) {
-      return { account, result: accountProbeError(sanitizeLogMessage(error)) }
+      return { account, result: accountProbeError(sanitizeLogMessage(error), now()) }
     }
   }))
   for (const { account, result } of probed) {
@@ -2225,7 +2450,7 @@ async function refillQueueFromSource({ state, config, env, deps, limit, now }) {
   return tasks.length
 }
 
-async function defaultGenerateTasks({ limit, config, state, env, deps }) {
+export async function defaultGenerateTasks({ limit, config, state, env, deps }) {
   const outDir = join(config.campaignDir, "generated")
   mkdirSync(outDir, { recursive: true })
   const outPath = join(outDir, `manifest-${Date.now()}-${randomUUID().slice(0, 8)}.json`)
@@ -2239,7 +2464,11 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
       throw new Error(`Unknown GitHub keyword preset "${presetName}"`)
     }
     const keywords = Array.isArray(source.keywords) && source.keywords.length ? source.keywords : presetKeywords
-    const usedRepos = loadRepoLedger(config.repoLedgerFile).repos
+    const usedRepos = { ...loadRepoLedger(config.repoLedgerFile).repos }
+    for (const repoKey of allUsedRepoKeys(state, config)) {
+      if (!usedRepos[repoKey]) usedRepos[repoKey] = { repoKey, status: "campaign-used" }
+    }
+    const discoverCandidates = deps?.discoverOrReuseGithubRepos || discoverOrReuseGithubRepos
     const refreshCatalog = Boolean(config.refreshCatalog && !state._catalogRefreshed)
     if (refreshCatalog) state._catalogRefreshed = true
     const preset = String(config.preset || "audit")
@@ -2263,7 +2492,7 @@ async function defaultGenerateTasks({ limit, config, state, env, deps }) {
           cloneConcurrency: config.cloneConcurrency,
         })
       } else {
-        cloned = await discoverOrReuseGithubRepos({
+        cloned = await discoverCandidates({
           catalogFile: config.repoCatalogFile,
           catalogTtlMs: config.catalogTtlMs ?? 7 * 24 * 60 * 60 * 1000,
           refreshCatalog,
@@ -2760,6 +2989,9 @@ function startWorker({ state, round, slot, env, deps, now, lock, retryFailed = f
   }
   round.inFlight[key] = info
   slot.status = "running"
+  if (slot.retry?.cause === "session_recovery" || slot.retry?.cause === "prior_round_recovery") {
+    markSessionRecoveryDispatched({ state, round, slot, now })
+  }
   slot.retry = null
   saveCampaignState(state.campaignDir, state, { now })
   const run = async () => {
@@ -2808,6 +3040,7 @@ function effectivePauseThreshold(round, config) {
 function isPreCodexBaselineFailure(record) {
   if (!record || record.sessionId) return false
   return (Number.isInteger(record.baselineExitCode) && record.baselineExitCode !== 0)
+    || record.preflightSkipped === true
     || /verifyCmd baseline failed/i.test(String(record.error || ""))
 }
 
@@ -3058,9 +3291,7 @@ function prepareRecoveryRound({ state, config, now }) {
     const prevTracked = state.recoveredSessions[sessionKey] || { attempts: 0 }
     state.recoveredSessions[sessionKey] = {
       ...prevTracked,
-      attempts: (prevTracked.attempts || 0) + 1,
-      lastAt: new Date(nowMs).toISOString(),
-      status: "recovering",
+      status: "queued",
       taskId: task.id,
       accountId,
       client: cand.sessionClient,
@@ -3076,12 +3307,15 @@ function prepareRecoveryRound({ state, config, now }) {
       status: "retry_wait",
       replacements: 0,
       history: [],
-      retries: { unresolved: 0, remote: 0, account: 0, worker: 0, recovery: 1 },
+      retries: { unresolved: 0, remote: 0, account: 0, worker: 0, recovery: 0 },
       retry: isUnresolved
         ? { kind: "unresolved", cause: "prior_round_recovery", nextAt: new Date(nowMs).toISOString() }
         : { kind: "failed", cause: "prior_round_recovery", nextAt: new Date(nowMs).toISOString() },
       failureReason: record.error || "prior session incomplete or below quality threshold",
       recoverySessionKey: sessionKey,
+      recoverySessionId: record.sessionId,
+      recoverySessionClient: cand.sessionClient,
+      recoveryReason: record.error || "prior session incomplete or below quality threshold",
     })
     if (!accounts[accountId]) {
       const account = state.accounts[accountId]
@@ -3211,6 +3445,33 @@ function markSlotDone(slot, record) {
   })
 }
 
+function markSessionRecoveryDispatched({ state, round, slot, now }) {
+  const attempt = (slot.retries.recovery || 0) + 1
+  slot.retries.recovery = attempt
+  if (slot.recoverySessionKey) {
+    const prior = state.recoveredSessions?.[slot.recoverySessionKey] || {}
+    state.recoveredSessions ||= {}
+    state.recoveredSessions[slot.recoverySessionKey] = {
+      ...prior,
+      attempts: (prior.attempts || 0) + 1,
+      lastAt: nowIso(now),
+      status: "recovering",
+      taskId: slot.currentTaskId,
+      accountId: slot.accountId,
+      client: slot.recoverySessionClient || prior.client || "codex",
+    }
+  }
+  addEvent(state, "session_recovery_scheduled", now, {
+    roundId: round.roundId,
+    accountId: slot.accountId,
+    taskId: slot.currentTaskId,
+    sessionId: slot.recoverySessionId || null,
+    client: slot.recoverySessionClient || "codex",
+    attempt,
+    reason: String(slot.recoveryReason || "low_quality").slice(0, 200),
+  })
+}
+
 function collectRoundWork({ state, round, config, env = process.env, now, jobs, replacementNeeds }) {
   const nowMs = now()
   const accountStates = readAccountStates(round)
@@ -3242,7 +3503,7 @@ function collectRoundWork({ state, round, config, env = process.env, now, jobs, 
 
       const existingGate = account.gate?.kind === "account_mismatch" ? account.gate : null
       const attempts = (existingGate?.attempts || 0) + 1
-      const message = record.error || `remote quality record account ${remoteAccountSource(record) || "unknown"} does not match expected ${entry.expectedAccountSource}`
+      const message = accountMismatchMessage(record, entry.expectedAccountSource)
       account.gate = makeGate(
         "account_mismatch",
         message,
@@ -3376,7 +3637,7 @@ function collectRoundWork({ state, round, config, env = process.env, now, jobs, 
       continue
     }
     if (record.status === "failed") {
-      const classification = failureClassification(record, config)
+      const classification = failureClassification(record, config, nowMs)
       if (slot.retry?.kind === "failed") {
         if (account.gate || parseRetryAt(slot.retry.nextAt, 0) > nowMs) {
           slot.status = "retry_wait"
@@ -3386,11 +3647,15 @@ function collectRoundWork({ state, round, config, env = process.env, now, jobs, 
         jobs.push({ round, slot, retryFailed: true })
         continue
       }
-      if (classification.kind === "account_auth" || classification.kind === "account_rate_limit") {
+      if (classification.kind === "account_auth" || classification.kind === "account_rate_limit" || classification.kind === "account_suspension") {
         if (!account.gate) {
           const attempts = (slot.retries.account || 0) + 1
           account.gate = makeGate(classification.kind, record.error || "account gate", {
-            nowMs, config, attempts, requiresHuman: classification.kind === "account_auth",
+            nowMs,
+            config,
+            attempts,
+            retryAt: classification.retryAt || null,
+            requiresHuman: classification.kind === "account_auth",
           })
           account.maxConcurrency = 0
           slot.retries.account = attempts
@@ -3412,8 +3677,8 @@ function collectRoundWork({ state, round, config, env = process.env, now, jobs, 
       }
       if (config.qualityMode !== "lenient" && classification.kind === "account_mismatch") {
         const attempts = (slot.retries.unresolved || 0) + 1
-        const message = record.error || "account mismatch"
-        account.gate = makeGate("account_mismatch", record.error || "account mismatch", {
+        const message = accountMismatchMessage(record, entry.expectedAccountSource)
+        account.gate = makeGate("account_mismatch", message, {
           nowMs, config, attempts, requiresHuman: true,
         })
         account.maxConcurrency = 0
@@ -3431,19 +3696,13 @@ function collectRoundWork({ state, round, config, env = process.env, now, jobs, 
       const taskForSlot = (round.tasks || []).find((item) => item.id === slot.currentTaskId)
       if (recoverableLowQuality && recoveryAttempts < (config.maxSessionRecoveries ?? 2) &&
           taskForSlot?.cwd && existsSync(taskForSlot.cwd)) {
-        slot.retries.recovery = recoveryAttempts + 1
-        addEvent(state, "session_recovery_scheduled", now, {
-          roundId: round.roundId,
-          accountId: account.id,
-          taskId: slot.currentTaskId,
-          sessionId: record.sessionId || null,
-          client: record.sessionClient || "codex",
-          attempt: slot.retries.recovery,
-          reason: String(record.error || record.remoteQuality?.record?.reasonCode || record.quality?.status || "low_quality").slice(0, 200),
-        })
+        slot.recoverySessionId = record.sessionId || null
+        slot.recoverySessionClient = record.sessionClient || "codex"
+        slot.recoveryReason = record.error || record.remoteQuality?.record?.reasonCode || record.quality?.status || "low_quality"
+        slot.retry = { kind: "failed", cause: "session_recovery", nextAt: new Date(nowMs).toISOString() }
         if (account.gate) {
+          slot.retry.nextAt = account.gate.retryAt
           slot.status = "retry_wait"
-          slot.retry = { kind: "failed", cause: "session_recovery", nextAt: account.gate.retryAt }
         } else {
           jobs.push({ round, slot, retryFailed: true })
         }
@@ -3468,7 +3727,7 @@ function describeGates(state) {
   return parts.join("; ")
 }
 
-async function finalizeRound({ state, round, config, now }) {
+async function finalizeRound({ state, round, config, now, env }) {
   const accountStates = readAccountStates(round)
   round.inFlight = {}
   const summary = roundSummary(round, accountStates)
@@ -3486,7 +3745,7 @@ async function finalizeRound({ state, round, config, now }) {
       { nowMs: now(), config, attempts: 1, requiresHuman: true },
     )
     writeRoundArtifacts(state, round, accountStates, summary, { final: false, report: true })
-    runAutomaticCleanup(state, config, now)
+    runAutomaticCleanup(state, config, now, env)
     addEvent(state, "round_paused", now, {
       roundId: round.roundId,
       status: round.status,
@@ -3536,6 +3795,7 @@ async function finalizeRound({ state, round, config, now }) {
     const remaining = activeRounds(state).filter((item) => item !== round)
     state.activeRound = remaining.shift() || null
     state.overlappingRounds = remaining
+    runAutomaticCleanup(state, config, now, env)
     addEvent(state, "recovery_round_finished", now, { roundId: round.roundId, status: round.status, recoveredDone })
     state.status = "running"
     state.statusReason = ""
@@ -3583,7 +3843,7 @@ async function finalizeRound({ state, round, config, now }) {
   const remaining = activeRounds(state).filter((item) => item !== round)
   state.activeRound = remaining.shift() || null
   state.overlappingRounds = remaining
-  runAutomaticCleanup(state, config, now)
+  runAutomaticCleanup(state, config, now, env)
   addEvent(state, "round_finished", now, { roundId: round.roundId, status: round.status })
   state.status = "running"
   state.statusReason = ""
@@ -3643,7 +3903,7 @@ function finalizeRoundStop({ state, round, stop, now }) {
   return stopSummary
 }
 
-function finishStop({ state, config, stop, now }) {
+function finishStop({ state, config, stop, now, env }) {
   const summaries = activeRounds(state).map((round) => finalizeRoundStop({ state, round, stop, now }))
   const startedTaskIds = summaries.flatMap((summary) => summary.startedTaskIds)
   const notStartedTaskIds = summaries.flatMap((summary) => summary.notStartedTaskIds)
@@ -3659,7 +3919,7 @@ function finishStop({ state, config, stop, now }) {
   Object.assign(state.summary, counts)
   state.lastRoundSummary = summaries.at(-1) || null
   state.nextWakeAt = null
-  runAutomaticCleanup(state, config, now)
+  runAutomaticCleanup(state, config, now, env)
   saveCampaignState(state.campaignDir, state, { now })
   archiveStopRequest(state.campaignDir, stop, now)
   return { state, outcome: "stopped" }
@@ -3685,6 +3945,13 @@ function resetPausedStateForResume(state, nowMs) {
     if (String(round.status || "").startsWith("paused_") || round.status === "running") {
       round.status = "running"
     }
+    if (Array.isArray(round.conclusiveFailures) && round.conclusiveFailures.length) {
+      round.acknowledgedFailures = [
+        ...(Array.isArray(round.acknowledgedFailures) ? round.acknowledgedFailures : []),
+        ...round.conclusiveFailures,
+      ]
+      round.conclusiveFailures = []
+    }
     const nowIso = new Date(nowMs).toISOString()
     for (const slot of round.slots || []) {
       if (!slot.retry) continue
@@ -3705,17 +3972,33 @@ function mergeIncomingConfig(state, rawConfig, { campaignDir, env, deps }) {
     env,
   })
   if (state) {
-    const existingAccounts = Object.values(state.accounts || {})
-      .map((account) => `${account.id}:${account.profile}:${account.authTokenFile || ""}:${account.gatewayKeyFile || ""}`)
-      .sort()
     const incomingMap = normalized.accounts || normalized.accountProfiles
     if (incomingMap) {
-      const resolvedIncoming = resolveOrchestratorAccounts(normalized, {
+      const incomingAccounts = resolveOrchestratorAccounts(normalized, {
         env,
         loadProfiles: deps.loadProfiles,
-      }).map((account) => `${account.id}:${account.profile}:${account.authTokenFile || ""}:${account.gatewayKeyFile || ""}`).sort()
-      if (existingAccounts.join("|") !== resolvedIncoming.join("|")) {
+      })
+      const existingAccounts = Object.values(state.accounts || {})
+      const existingById = new Map(existingAccounts.map((account) => [account.id, account]))
+      const incomingById = new Map(incomingAccounts.map((account) => [account.id, account]))
+      const sameIdentity = (a, b) => a && b
+        && a.profile === b.profile
+        && (a.authTokenFile || "") === (b.authTokenFile || "")
+      if (existingAccounts.length !== incomingAccounts.length
+          || existingAccounts.some((account) => !sameIdentity(account, incomingById.get(account.id)))
+          || incomingAccounts.some((account) => !sameIdentity(existingById.get(account.id), account))) {
         throw new Error("accounts cannot change after campaign state has been created")
+      }
+      for (const incoming of incomingAccounts) {
+        const existing = existingById.get(incoming.id)
+        if (existing.gatewayKeyFile && existing.gatewayKeyFile !== incoming.gatewayKeyFile) {
+          throw new Error("accounts cannot change after campaign state has been created")
+        }
+        if (!existing.gatewayKeyFile && incoming.gatewayKeyFile) {
+          existing.gatewayKeyFile = incoming.gatewayKeyFile
+        } else if (existing.gatewayKeyFile && !incoming.gatewayKeyFile) {
+          throw new Error("accounts cannot change after campaign state has been created")
+        }
       }
     }
     state.config = normalized
@@ -3803,7 +4086,12 @@ async function runCampaignUnlocked({
       loadProfiles: deps.loadProfiles,
     })
   }
-  validateAccountIsolation({ config, accounts: accounts || state.accounts })
+  validateAccountIsolation({
+    config,
+    accounts: accounts || state.accounts,
+    env,
+    readGatewayKeyBinding: deps.readGatewayKeyBinding,
+  })
   state = prepareStateForRun({ state, config, accounts, now, deps })
   if (state.status === "completed") {
     const maxRoundsReached = config.maxRounds > 0 && state.rounds.length >= config.maxRounds
@@ -4516,9 +4804,14 @@ export function planCampaign({ config, env = process.env, deps = {} } = {}) {
   } catch (error) {
     errors.push(sanitizeLogMessage(error))
   }
-  if (accounts.length) {
+  if (accounts.length > 1) {
     try {
-      validateAccountIsolation({ config, accounts })
+      validateAccountIsolation({
+        config,
+        accounts,
+        env,
+        readGatewayKeyBinding: deps.readGatewayKeyBinding,
+      })
     } catch (error) {
       errors.push(sanitizeLogMessage(error))
     }
@@ -4611,6 +4904,7 @@ function printOrchestratorHelp() {
   node scripts/quality-orchestrator.mjs status --campaign <dir> [--json]
   node scripts/quality-orchestrator.mjs stop --campaign <dir> [--reason "..."]
   node scripts/quality-orchestrator.mjs cleanup --campaign <dir> [--config <campaign.json>] [--json]
+    Each round and manual cleanup reclaim shared Go, sccache, Zig and Node.js build caches older than cleanup.minAgeMs on the host.
   node scripts/quality-orchestrator.mjs resume --campaign <dir> [--config <campaign.json>] [--json]
 
 Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tier):
@@ -4999,12 +5293,16 @@ async function main(argv = process.argv.slice(2)) {
             baseDir: state.config.baseDir || resolve(options.campaign),
           })
       const result = cleanupIdleRepos({ state, config })
+      assertLockHeld(lock)
       saveCampaignState(state.campaignDir, state)
       if (options.json) process.stdout.write(JSON.stringify(result, null, 2) + "\n")
       else {
+        const caches = Object.entries(result.removedBuildCacheBytes)
+          .map(([tool, bytes]) => `${tool}=${(bytes / 1024 ** 2).toFixed(1)}MiB`).join(",")
         process.stdout.write(
           `[quality-orchestrator] cleanup removedRepos=${result.removedRepos.length} ` +
           `removedTempFiles=${result.removedTempFiles.length} skippedProtected=${result.skippedProtected} ` +
+          `buildCaches=${result.buildCachesSkipped || caches || "none"} ` +
           `errors=${result.errors.length}\n`,
         )
       }

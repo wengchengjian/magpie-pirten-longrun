@@ -25,6 +25,9 @@ test("默认压缩为本地模式，质量补全仅使用 Pirten 模型", () => 
   assert.equal(DEFAULT_OPTIONS.silentFollowupMode, "off")
   assert.equal(DEFAULT_OPTIONS.silentFollowupIdleMs, 45_000)
   assert.equal(DEFAULT_OPTIONS.silentFollowupMinAssistants, 1)
+  assert.equal(DEFAULT_OPTIONS.contentGuardMode, "off")
+  assert.deepEqual(DEFAULT_OPTIONS.contentGuardTerms, [])
+  assert.deepEqual(DEFAULT_OPTIONS.contentGuardPatterns, [])
   assert.ok(DEFAULT_QUALITY_REPAIR_PROMPTS.length >= 6)
   assert.equal(new Set(DEFAULT_QUALITY_REPAIR_PROMPTS).size, DEFAULT_QUALITY_REPAIR_PROMPTS.length)
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_QUALITY_REPAIR_PROMPTS[0])
@@ -111,9 +114,20 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.throws(() => normalizeOptions({ compactionMode: "remote" }), /compactionMode/)
   assert.throws(() => normalizeOptions({ redactSecrets: "false" }), /redactSecrets/)
   assert.equal(normalizeOptions({ redactSecrets: false }).redactSecrets, false)
+  assert.equal(normalizeOptions({ contentGuardMode: "block" }).contentGuardMode, "block")
+  assert.deepEqual(normalizeOptions({
+    contentGuardMode: "redact",
+    contentGuardTerms: ["acme.internal"],
+    contentGuardPatterns: ["INTERNAL-[0-9]+"],
+  }).contentGuardTerms, ["acme.internal"])
+  assert.throws(() => normalizeOptions({ contentGuardMode: "allow" }), /contentGuardMode/)
+  assert.throws(() => normalizeOptions({ contentGuardTerms: "acme.internal" }), /contentGuardTerms/)
+  assert.throws(() => normalizeOptions({ contentGuardPatterns: "INTERNAL" }), /contentGuardPatterns/)
   assert.equal(normalizeOptions().strictAccountBinding, true)
+  assert.equal(normalizeOptions().allowLegacyHandoffRecovery, false)
   assert.deepEqual(normalizeOptions().accountProfiles, {})
   assert.throws(() => normalizeOptions({ strictAccountBinding: "true" }), /strictAccountBinding/)
+  assert.throws(() => normalizeOptions({ allowLegacyHandoffRecovery: "true" }), /allowLegacyHandoffRecovery/)
   assert.deepEqual(
     normalizeOptions({
       accountProfiles: {

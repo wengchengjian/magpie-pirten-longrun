@@ -375,12 +375,14 @@ function claudeAssistantText(content) {
 export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly = false } = {}) {
   let rawText = ""
   try {
-    rawText = readFileSync(file, "utf8")
+    const buffer = readFileSync(file)
+    if (pirtenOnly && buffer.length > 0) {
+      const latin = buffer.toString("latin1")
+      if (!PIRTEN_MODEL_RE.test(latin)) return null
+    }
+    rawText = buffer.toString("utf8")
   } catch {
     rawText = ""
-  }
-  if (pirtenOnly && rawText && !PIRTEN_MODEL_RE.test(rawText)) {
-    return null
   }
   const rows = []
   let skippedStartedAt = ""
@@ -433,6 +435,7 @@ export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly
   const pendingToolIds = new Set()
   const taskCompletes = []
   const events = []
+  const rawUserEvents = []
 
   for (let idx = 0; idx < rows.length; idx++) {
     const row = rows[idx]
@@ -462,6 +465,7 @@ export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly
       }
       const text = claudeUserText(msg.content)
       if (!text) continue
+      rawUserEvents.push(toMs(ts))
       if (/session_blocked_by_cyber_policy/i.test(text)) blocked = true
       const real = isRealUser(text)
       const meaningful = isMeaningfulUser(text)
@@ -471,6 +475,7 @@ export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly
         pendingUser = { real, meaningful, countedForPirten: false }
       }
       if (!real) continue
+      taskOpen = true
       events.push({ role: "user", text, time: toMs(ts) })
       continue
     }
@@ -574,6 +579,7 @@ export function summarizeClaudeLikeRollout(file, client = "claude", { pirtenOnly
     cwd,
     originator: client === "claude" ? "claude_code" : client,
     events,
+    rawUserEvents,
     taskCompletes,
     lastAssistantAt,
     lastActivityAt,
@@ -2632,7 +2638,7 @@ function geminiChatFiles(geminiHome) {
   ))
 }
 
-function claudeProjectsFiles(homeDir) {
+export function claudeProjectsFiles(homeDir) {
   if (!homeDir) return []
   const projects = join(homeDir, "projects")
   if (!existsSync(projects)) return []

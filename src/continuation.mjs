@@ -91,6 +91,24 @@ var SECRET_RULES = [
   { regex: /(^|\s)(-u\s+)([^\s]{4,})/gi, replacement: '$1$2[REDACTED_PASSWORD]' },
 ];
 
+var CONTENT_GUARD_RULES = [
+  {
+    label: 'COPYRIGHT',
+    regex: /(?:\bCopyright\s*(?:(?:©|\(c\))\s*(?:(?:19|20)\d{2})?|(?:19|20)\d{2}(?:\s*[-–,]\s*(?:19|20)\d{2})?)(?:[^\r\n]{0,120}?\bAll\s+Rights\s+Reserved\.?|[^\r\n.;]{0,80})|\bAll\s+Rights\s+Reserved\.?|©\s*(?:(?:19|20)\d{2})?[^\r\n]{0,120}|(?:版权所有|版权声明|保留所有权利)[^\r\n]{0,120}|未经(?:授权|许可).{0,12}(?:禁止|不得)[^\r\n]{0,24}|禁止(?:商用|转载|分发)|SPDX-License-Identifier\s*:\s*(?:LicenseRef-)?(?:Proprietary|Commercial|Confidential|Restricted|UNLICENSED))/gi,
+    replacement: ' ',
+  },
+  {
+    label: 'CONFIDENTIAL',
+    regex: /(?:\b(?:strictly\s+)?confidential\b|\bproprietary(?:\s+and\s+confidential)?\b|\binternal\s+use\s+only\b|\bdo\s+not\s+(?:distribute|share|disclose)\b|(?:严格)?保密(?:声明|资料|内容|文件)?|商业秘密|(?:最高)?机密(?:文件|资料|内容)?|仅供内部(?:使用|参考)|内部资料|请勿(?:外传|传播)|不得(?:外传|披露)|禁止(?:外传|复制|转载))/gi,
+    replacement: ' ',
+  },
+  {
+    label: 'PRIVATE_REPO',
+    regex: /(?:\b(?:private|internal)[-_\s]+(?:repository|repo)\b|私有仓库|内部仓库|企业内部项目|仅限内部项目|内网仓库)/gi,
+    replacement: ' ',
+  },
+];
+
 function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -116,14 +134,14 @@ function normalizeStringList(raw, maxItems, maxLength) {
   return result;
 }
 
-function normalizePatternList(raw) {
+function normalizePatternList(raw, defaultReplacement) {
   if (!Array.isArray(raw)) return [];
   var result = [];
   for (var i = 0; i < raw.length && result.length < MAX_REDACT_PATTERNS; i++) {
     var entry = raw[i];
     var pattern = null;
     var flags = 'g';
-    var replacement = '[REDACTED_PATTERN]';
+    var replacement = defaultReplacement === undefined ? '[REDACTED_PATTERN]' : defaultReplacement;
     if (typeof entry === 'string') {
       pattern = entry;
     } else if (object(entry) && typeof entry.pattern === 'string') {
@@ -160,6 +178,10 @@ export function normalizeConfig(raw) {
     redactSecrets: source.redactSecrets !== false,
     redactTerms: normalizeStringList(source.redactTerms, MAX_REDACT_TERMS, MAX_REDACT_PATTERN_LENGTH),
     redactPatterns: normalizePatternList(source.redactPatterns),
+    contentGuardMode: source.contentGuardMode === 'block' || source.contentGuardMode === 'redact'
+      ? source.contentGuardMode : 'off',
+    contentGuardTerms: normalizeStringList(source.contentGuardTerms, MAX_REDACT_TERMS, MAX_REDACT_PATTERN_LENGTH),
+    contentGuardPatterns: normalizePatternList(source.contentGuardPatterns, ' '),
   };
 }
 
@@ -1183,6 +1205,22 @@ function compileCustomRules(patterns) {
   return rules;
 }
 
+function contentGuardRules(options) {
+  var rules = [];
+  for (var i = 0; i < CONTENT_GUARD_RULES.length; i++) {
+    rules.push({
+      label: CONTENT_GUARD_RULES[i].label,
+      regex: new RegExp(CONTENT_GUARD_RULES[i].regex.source, CONTENT_GUARD_RULES[i].regex.flags),
+      replacement: CONTENT_GUARD_RULES[i].replacement,
+    });
+  }
+  var custom = compileCustomRules(options.contentGuardPatterns);
+  for (var j = 0; j < custom.length; j++) {
+    rules.push({ label: 'CUSTOM', regex: custom[j].regex, replacement: custom[j].replacement });
+  }
+  return rules;
+}
+
 var PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g;
 var CLIENT_TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 var SENSITIVE_KEY_RE = /(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie)$/i;
@@ -1225,10 +1263,24 @@ function recordHit(hits, path, rule, length) {
 }
 
 function buildRedactor(options, hits) {
+  var guardRedact = options.contentGuardMode === 'redact';
   var rules = options.redactSecrets ? SECRET_RULES.slice() : [];
   var custom = compileCustomRules(options.redactPatterns);
   for (var i = 0; i < custom.length; i++) rules.push(custom[i]);
-  var terms = options.redactTerms.slice().sort(function (a, b) { return b.length - a.length; });
+  if (guardRedact) {
+    var guard = contentGuardRules(options);
+    for (var gi = 0; gi < guard.length; gi++) rules.push(guard[gi]);
+  }
+  var terms = [];
+  for (var ti = 0; ti < options.redactTerms.length; ti++) {
+    terms.push({ text: options.redactTerms[ti], label: 'TERM', replacement: '[REDACTED_TERM]' });
+  }
+  if (guardRedact) {
+    for (var gti = 0; gti < options.contentGuardTerms.length; gti++) {
+      terms.push({ text: options.contentGuardTerms[gti], label: 'GUARD_TERM', replacement: ' ' });
+    }
+  }
+  terms.sort(function (a, b) { return b.text.length - a.text.length; });
   if (rules.length === 0 && terms.length === 0) return neutralizeClientPlaceholders;
   var protectedPlaceholder = function (text) {
     var markers = text.match(PLACEHOLDER_RE);
@@ -1301,19 +1353,22 @@ function buildRedactor(options, hits) {
   var redactSegment = function (segment, path) {
     for (var j = 0; j < rules.length; j++) {
       try {
-        rules[j].regex.lastIndex = 0;
         var rule = rules[j];
+        rule.regex.lastIndex = 0;
         var result = segment.replace(rule.regex, rule.replacement);
         if (result !== segment && hits && hits.length < 5) {
+          rule.regex.lastIndex = 0;
           var match = rule.regex.exec(segment);
-          var builtIn = SECRET_RULES.includes(rule) || rule.replacement === '$1[REDACTED_OPAQUE]';
-          var label = builtIn ? /REDACTED_([A-Z_]+)/.exec(rule.replacement)[1] : 'CUSTOM';
-          var length = match[0].length;
-          if (builtIn) {
-            // The replacement preserves delimiters and field names through capture references.
-            for (var ref of rule.replacement.matchAll(/\$(\d)/g)) length -= (match[ref[1]] || '').length;
+          if (match) {
+            var builtIn = rule.label === undefined
+              && (SECRET_RULES.includes(rule) || rule.replacement === '$1[REDACTED_OPAQUE]');
+            var label = rule.label || (builtIn ? /REDACTED_([A-Z_]+)/.exec(rule.replacement)[1] : 'CUSTOM');
+            var length = match[0].length;
+            if (builtIn) {
+              for (var ref of rule.replacement.matchAll(/\$(\d)/g)) length -= (match[ref[1]] || '').length;
+            }
+            recordHit(hits, path, label, length);
           }
-          recordHit(hits, path, label, length);
         }
         segment = result;
       } catch (error) {
@@ -1321,8 +1376,9 @@ function buildRedactor(options, hits) {
       }
     }
     for (var k = 0; k < terms.length; k++) {
-      var replaced = replaceLiteralCaseInsensitive(segment, terms[k], '[REDACTED_TERM]');
-      if (replaced !== segment) recordHit(hits, path, 'TERM', terms[k].length);
+      var term = terms[k];
+      var replaced = replaceLiteralCaseInsensitive(segment, term.text, term.replacement);
+      if (replaced !== segment) recordHit(hits, path, term.label, term.text.length);
       segment = replaced;
     }
     return segment;
@@ -1330,7 +1386,7 @@ function buildRedactor(options, hits) {
   return function redactText(text, path) {
     if (typeof text !== 'string') return text;
     text = neutralizeClientPlaceholders(text);
-    if (text.length < 5 && !custom.length && !terms.length) return text;
+    if (text.length < 5 && !custom.length && !terms.length && !guardRedact) return text;
     if (text.startsWith(CHECKPOINT_HEADER) && text.endsWith(CHECKPOINT_FOOTER)) {
       return mapCheckpointText(text, function (entry, index) {
         return redactValue(entry, redactText, false, hits, hits && path + '.records[' + index + ']', undefined, options.redactSecrets);
@@ -1443,6 +1499,38 @@ export function redactResponsesBody(body, rawOptions, hits) {
     return { body: body, changed: false };
   }
   return redactBody(body, options, hits);
+}
+
+function buildContentGuardInspector(options, hits) {
+  var rules = contentGuardRules(options);
+  var terms = options.contentGuardTerms.slice().sort(function (a, b) { return b.length - a.length; });
+  return function inspectText(text, path) {
+    if (typeof text !== 'string') return text;
+    for (var i = 0; i < rules.length; i++) {
+      try {
+        var rule = rules[i];
+        rule.regex.lastIndex = 0;
+        var match = rule.regex.exec(text);
+        rule.regex.lastIndex = 0;
+        if (match && match[0].length) recordHit(hits, path, rule.label, match[0].length);
+      } catch (error) {}
+    }
+    for (var k = 0; k < terms.length; k++) {
+      if (replaceLiteralCaseInsensitive(text, terms[k], ' ') !== text) {
+        recordHit(hits, path, 'GUARD_TERM', terms[k].length);
+      }
+    }
+    return text;
+  };
+}
+
+export function inspectResponsesBody(body, rawOptions) {
+  var options = normalizeConfig(rawOptions);
+  var hits = [];
+  if (!options.enabled || !object(body) || options.contentGuardMode !== 'block') return { hits };
+  var inspectText = buildContentGuardInspector(options, hits);
+  redactValue(body, inspectText, false, hits, '', undefined, false);
+  return { hits };
 }
 
 /** Magpie onProvider: return undefined to keep the original outbound body. */

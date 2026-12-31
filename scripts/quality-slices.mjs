@@ -507,6 +507,14 @@ export function inspectSessionRows(rows) {
     userAt: segment.userAt,
   }))
   const incompleteSegments = summary.map(segment => segment.status).filter(status => status !== "complete" && status !== "recovered")
+  let lastEventAt = ""
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const timestamp = String(rows[index]?.timestamp || "")
+    if (Number.isFinite(Date.parse(timestamp))) {
+      lastEventAt = timestamp
+      break
+    }
+  }
   return {
     userTurns: users.length,
     recoveredSegments: segments.filter(segment => segment.status === "recovered").length,
@@ -533,6 +541,7 @@ export function inspectSessionRows(rows) {
     hasSelfCorrection,
     engineeringDepth,
     status: incompleteSegments[0] ?? (summary.length ? "complete" : "empty"),
+    lastEventAt,
     segments: summary,
   }
 }

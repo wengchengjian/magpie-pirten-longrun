@@ -14,6 +14,7 @@ export const COMPACTION_UNSUPPORTED_RE = /本站不支持上下文压缩|不支�
 export const REASONING_INCOMPLETE_RE = /incomplete reasoning settings|encrypted reasoning data needed|reasoning settings are unsupported/i
 export const SENSITIVE_BLOCKED_RE = /检测到(?:请求包含)?疑似(?:真实)?(?:密钥|私钥|凭据|登录凭据)|(?:本|当前|该)会话(?:已)?(?:检测到|因).{0,24}疑似(?:真实)?(?:密钥|私钥|凭据|登录凭据)|疑似(?:真实)?(?:密钥|私钥|凭据|登录凭据).{0,28}(?:已拦截|未转发|后续请求已(?:自动)?(?:中止|停止|拦截|拒绝)|(?:本|当前|该)会话已(?:停止|中止|冻结|终止))|疑似真实(?:密钥|凭据|私钥)|当前请求包含接口认证头代码|接口认证头代码|认证头代码|检测到.{0,60}脱敏代理.{0,60}占位符|敏感(?:内容|数据|凭据).{0,16}(?:拦截|阻止)|authentication header.{0,16}(?:blocked|rejected)|sensitive.{0,24}(?:blocked|intercepted|detected|found)/i
 export const SENSITIVE_SESSION_BLOCKED_RE = /(?:(?:本|当前|该)会话(?:已)?(?:检测到|因).{0,24}疑似(?:真实)?(?:密钥|私钥|凭据|登录凭据)|(?:本|当前|该)会话已(?:停止|中止|冻结|终止)|后续请求已(?:自动)?(?:中止|停止|拦截|拒绝)|session.{0,24}(?:frozen|stopped|terminated|aborted|suspended))/i
+export const RESTRICTED_CONTENT_BLOCKED_RE = /(?:(?:本|当前|该)?会话.{0,32}(?:企业内部项目|版权限制(?:内容)?|版权受限(?:内容)?|知识产权限制).{0,32}(?:中止|停止|冻结|拦截|拒绝)|(?:企业内部项目或版权限制内容)|(?:enterprise\s+internal|copyright[- ]restricted|proprietary)\s+content.{0,32}(?:blocked|aborted|terminated|suspended|rejected))/i
 export const SAFETY_POLICY_BLOCK_RE = /(?:该会话|当前会话).{0,12}(?:安全策略|安全政策).{0,12}(?:屏蔽|拦截|拒绝)|(?:OpenAI\s*)?判这条请求有安全风险|安全风险.{0,16}(?:已)?退回|session_blocked_by_cyber_policy/i
 export const MAX_SESSIONS = 1024
 const STATE_TTL_MS = 24 * 60 * 60 * 1000
@@ -346,6 +347,10 @@ function validateState(value) {
       || (row.lastRequestHash !== undefined && !/^[a-f0-9]{64}$/.test(row.lastRequestHash))
       || (row.handoff !== undefined && (!Number.isSafeInteger(row.handoff?.index) || row.handoff.index < 0
         || !/^[a-f0-9]{64}$/.test(row.handoff.hash)
+        || (row.handoff.replay !== undefined && (!Number.isSafeInteger(row.handoff.replay?.index)
+          || row.handoff.replay.index < 0 || row.handoff.replay.index > row.handoff.index
+          || !/^[a-f0-9]{64}$/.test(row.handoff.replay.taskHash)
+          || !/^[a-f0-9]{64}$/.test(row.handoff.replay.hash)))
         || (row.handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(row.handoff.summaryHash))))
       || (row.pendingHandoff !== undefined && !/^[a-f0-9]{64}$/.test(row.pendingHandoff))
       || (row.compactTurns !== undefined && (!row.pendingHandoff
@@ -637,6 +642,9 @@ export function classifyLimit(message, code) {
   }
   if (REASONING_INCOMPLETE_RE.test(text) || /(incomplete|invalid|unsupported).{0,16}reasoning/i.test(codeText)) {
     return "reasoning_incomplete"
+  }
+  if (/^restricted_content(?:_blocked)?$/i.test(codeText) || RESTRICTED_CONTENT_BLOCKED_RE.test(text)) {
+    return "restricted_content"
   }
   if (codeText === "sensitive_blocked" || codeText === "sensitive_session_blocked" || SENSITIVE_BLOCKED_RE.test(text)) {
     return "sensitive_blocked"
