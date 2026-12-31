@@ -21,7 +21,7 @@ import { contentText, isPirtenModelRef, isRealUser } from "../src/agent-sessions
 import { detectBrowserUserAgent, readAllBrowserAuthTokens, readBrowserAuthToken } from "../src/browser-local-storage.mjs"
 import { createAliasStore, defaultStateDir } from "../src/continuity.mjs"
 import {
-  matchAccountProfile, normalizeAccountKeyId, normalizeAccountProfiles, normalizePausedKeys,
+  canonicalProfileCompareKey, matchAccountProfile, normalizeAccountKeyId, normalizeAccountProfiles, normalizePausedKeys,
 } from "../src/options.mjs"
 import { resolveProxyEnv } from "../src/proxy.mjs"
 import { codexRolloutFiles, findCodexSessionFiles, inspectSessionRows, parseJsonLines, rolloutEventType, sessionIdFor } from "./quality-slices.mjs"
@@ -363,13 +363,20 @@ function qualityRecordKey(record) {
   return parts.join("|")
 }
 
-function dedupeRecords(rows) {
+function dedupeRecords(rows, source = "") {
   const map = new Map()
   for (const row of Array.isArray(rows) ? rows : []) {
     if (!object(row)) continue
-    const key = qualityRecordKey(row)
+    const record = sanitizeRecord(row)
+    if (source) {
+      if (record.account_source && canonicalProfileCompareKey(record.account_source) !== canonicalProfileCompareKey(source)) {
+        throw new Error("quality record account source conflicts with report")
+      }
+      record.account_source = source
+    }
+    const key = qualityRecordKey(record)
     if (map.get(key)?.retracted && !row.retracted) continue
-    map.set(key, sanitizeRecord(row))
+    map.set(key, record)
   }
   return [...map.values()]
 }
@@ -380,13 +387,14 @@ function normalizeQualityPayload(payload) {
     return { summary: null, reasonCounts: [], recent: records, retractable: [], records }
   }
   if (!object(payload)) throw new Error("quality API returned invalid payload")
+  const source = !payload.auth?.multiAccount && typeof payload.auth?.source === "string" ? payload.auth.source.trim() : ""
   const recent = dedupeRecords([
     ...(Array.isArray(payload.records) ? payload.records : []),
     ...(Array.isArray(payload.recent) ? payload.recent : []),
     ...(Array.isArray(payload.items) ? payload.items : []),
     ...(Array.isArray(payload.data) ? payload.data : []),
-  ])
-  const retractable = dedupeRecords(Array.isArray(payload.retractable) ? payload.retractable : [])
+  ], source)
+  const retractable = dedupeRecords(payload.retractable, source)
   return {
     summary: object(payload.summary) ? payload.summary : null,
     reasonCounts: Array.isArray(payload.reason_counts) ? payload.reason_counts : [],
@@ -822,8 +830,8 @@ async function fetchSingleAccountQuality(resolvedAuth, opts, request, proxy) {
   }
   if (!complete && maxPages >= 50) throw new Error("quality API pagination exceeded 50 pages")
 
-  const recent = dedupeRecords(recentRows)
-  const retractable = dedupeRecords(retractableRows)
+  const recent = dedupeRecords(recentRows, resolvedAuth.source)
+  const retractable = dedupeRecords(retractableRows, resolvedAuth.source)
   return {
     summary,
     reasonCounts,
@@ -881,15 +889,9 @@ export async function fetchPirtenQuality(opts = {}, request = runCurl) {
   const settled = await Promise.all(authList.map(async (accountAuth) => {
     try {
       const report = await fetchSingleAccountQuality(accountAuth, opts, request, proxy)
-      const tag = (row) => (object(row) ? { ...row, account_source: accountAuth.source || "" } : row)
       return {
         ok: true,
-        report: {
-          ...report,
-          recent: report.recent.map(tag),
-          retractable: report.retractable.map(tag),
-          records: report.records.map(tag),
-        },
+        report,
         account: {
           source: accountAuth.source || "",
           browser: accountAuth.browser || null,

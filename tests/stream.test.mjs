@@ -5,6 +5,26 @@ import { inspectStream, probeNonStream } from "../src/stream.mjs"
 const encoder = new TextEncoder()
 const event = (type, payload = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`
 
+test("分块完成帧只上报一次用量，透传的 SSE 字节保持原样", async () => {
+  const payload = { usage: { input_tokens: 123 }, output: [{ text: "完成" }] }
+  const raw = event("response.output_text.delta", { delta: "开始" }) + event("response.completed", { response: payload })
+  const bytes = encoder.encode(raw)
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, 100))
+      controller.enqueue(bytes.slice(100, -9))
+      controller.enqueue(bytes.slice(-9))
+      controller.close()
+    },
+  })
+  const seen = []
+  const result = await inspectStream(new Response(stream, { headers: { "content-type": "text/event-stream" } }), {
+    onComplete: value => seen.push(value),
+  })
+  assert.equal(await result.response.text(), raw)
+  assert.deepEqual(seen, [payload])
+})
+
 test("初始 SSE 失败帧在零输出时可识别并可取消旧流", async () => {
   let cancelled = false
   const raw = event("response.created", { response: { output: [] } }) +

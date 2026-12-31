@@ -532,7 +532,7 @@ test("压缩后的待交接状态跨重启保留并在下一次干净请求轮�
 test("压缩重启后按旧段 2+15 判断，缺用户或助手轮数时续问留在原段，交接只带摘要与新问题", async () => {
   for (const [users, assistants, replay = 0] of [[1, 15], [2, 14], [2, 15], [1, 15, 30], [2, 14, 1], [1, 15, 31]]) {
     const events = []
-    const options = { silentFollowupMode: "all", qualityGuardLog: event => events.push(event) }
+    const options = { handoffLog: event => events.push(event) }
     const key = "local-compaction-test"
     await withPlugin(async ({ loader, dir }) => {
       const sent = []
@@ -1053,7 +1053,7 @@ test("连续工具请求在 75 轮折叠，跨过 70 和 80 次继续执行，�
     assert.match(changes[0].alias, /^[a-f0-9]{12}$/)
     assert.equal(JSON.stringify(events).includes(sent[0].prompt_cache_key), false)
     assert.doesNotMatch(JSON.stringify(events), /checked 81|review results/)
-  }, { silentFollowupMode: "all", qualityGuardLog: event => events.push(event) })
+  }, { handoffLog: event => events.push(event) })
 })
 
 test("交接后的压缩只接受当前会话生成的摘要，旧摘要不能让历史越过交接边界", async () => {
@@ -3879,7 +3879,7 @@ test("多 key 映射的 Profile 缺失、过期或撞同一网页账号时绝不
   }
 })
 
-test("pausedKeys 暂停指定 key：返回 429 冷却供故障转移且零出站，已绑定会话切备用 key 仍严格拦截，静默追问跳过暂停 key", async () => {
+test("pausedKeys 暂停指定 key：返回 429 冷却供故障转移且零出站，已绑定会话切备用 key 仍严格拦截", async () => {
   const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-paused-key-"))
   const originalFetch = globalThis.fetch
   try {
@@ -4007,27 +4007,6 @@ test("pausedKeys 暂停指定 key：返回 429 冷却供故障转移且零出站
     const hashRes = await send(hashPausedB, [{ role: "user", content: "via hash" }], { "session-id": "hash-sess" })
     assert.equal(hashRes.status, 429)
     assert.equal(upstreamCalls, 2)
-
-    // 2f. Silent followup skips paused key if key becomes paused before dispatch
-    const events = []
-    let keyNow = "sk-pirten-key-3333"
-    const followupPlugin = await MagpiePirtenLongRunPlugin({}, {
-      stateDir: dir,
-      strictAccountBinding: false,
-      pausedKeys: ["4444"],
-      silentFollowupMode: "all",
-      silentFollowupIdleMs: 25,
-      silentFollowupMinAssistants: 1,
-      qualityGuardLog: (ev) => events.push(ev),
-    })
-    const followupLoader = await followupPlugin.auth.loader(async () => ({ type: "api", key: keyNow }))
-    const resFollow = await send(followupLoader, [{ role: "user", content: "trigger followup" }], { "session-id": "sf-sess" })
-    assert.equal(resFollow.status, 200)
-    assert.equal(upstreamCalls, 3)
-    keyNow = "sk-pirten-key-4444"
-    await new Promise((r) => setTimeout(r, 80))
-    assert.equal(upstreamCalls, 3)
-    assert.ok(events.some((ev) => ev.action === "cancelled" || ev.action === "failed" || ev.reason === "account_changed" || ev.error === "account_paused"))
   } finally {
     globalThis.fetch = originalFetch
     await rm(dir, { recursive: true, force: true })

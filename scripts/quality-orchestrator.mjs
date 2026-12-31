@@ -112,7 +112,7 @@ import {
   writeTrackerSummary,
 } from "../src/issue-tracker.mjs"
 import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
-import { run as runQualityRepairCli } from "./quality-repair.mjs"
+import { confirmPriorRepairs, isAccountSuspensionMessage, run as runQualityRepairCli } from "./quality-repair.mjs"
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const TASK_RUNNER_PATH = resolve(SCRIPT_DIR, "task-runner.mjs")
@@ -2393,9 +2393,7 @@ async function ensureSandboxReady({ state, config, env, deps, now }) {
   return false
 }
 
-export function isAccountSuspensionMessage(message) {
-  return /近期请求未通过模型安全审核|API\s*调用暂停|暂停到\s*\d{1,2}[:：]\d{2}|account[^\n]{0,30}suspended|status[^\n]{0,10}suspended/i.test(String(message || ""))
-}
+export { isAccountSuspensionMessage }
 
 export function parseSuspensionRetryAt(message, nowMs = Date.now()) {
   const match = String(message || "").match(/(?:暂停到|恢复(?:时间)?(?:为|至)?|until)\s*(\d{1,2})[:：](\d{2})/i)
@@ -2536,6 +2534,7 @@ export async function defaultProbeAccount({
       accountSource: auth.source || report?.auth?.source || "",
       authSource: auth.source || report?.auth?.source || "",
       expiresAt: auth.expiresAt || report?.auth?.expiresAt || null,
+      records: report.records,
       summary,
       checkedAt: new Date(now()).toISOString(),
     }
@@ -2587,6 +2586,14 @@ async function refreshAccountGates({ state, config, env, deps, now }) {
       const accountSource = String(
         result.accountSource || result.authSource || (account.profile ? `browser:${account.profile}` : ""),
       ).trim()
+      if (config.repairPriorSessions && result.records?.length) {
+        try {
+          const confirmed = confirmPriorRepairs(env, result.records, accountSource, account)
+          if (confirmed.length) recordConfirmedRepairs(state, confirmed, now)
+        } catch (error) {
+          addEvent(state, "prior_client_repair_warn", now, { errors: [sanitizeLogMessage(error)] })
+        }
+      }
       const concurrency = Number(result.concurrency)
       account.gate = null
       account.probe = {
@@ -3693,7 +3700,15 @@ function prepareRecoveryRound({ state, config, now }) {
   return round
 }
 
-async function runPriorClientSessionRepair({ state, config, env, deps, now }) {
+function recordConfirmedRepairs(state, items, now, summary = {}) {
+  const byClient = {}
+  for (const { client } of items) byClient[client] = (byClient[client] || 0) + 1
+  state.summary ||= emptySummary()
+  state.summary.sessionsRecovered = (state.summary.sessionsRecovered || 0) + items.length
+  addEvent(state, "prior_client_sessions_repaired", now, { ...summary, totalRepaired: items.length, byClient })
+}
+
+async function runPriorClientSessionRepair({ state, config, env, deps, now, shouldStop }) {
   if (!config.repairPriorSessions || state._priorClientRepairDone) return null
   if (config.qualityMode === "lenient") {
     state._priorClientRepairDone = true
@@ -3702,51 +3717,51 @@ async function runPriorClientSessionRepair({ state, config, env, deps, now }) {
   const ready = readyAccounts(state)
   if (!ready.length) return null
   state._priorClientRepairDone = true
+  const accountProfiles = Object.fromEntries(Object.values(state.accounts).map(account => [account.id, account.profile]))
   const repairRunner = deps.runQualityRepair || (async ({ argv, env: repairEnv }) => {
-    let out = ""
-    const res = await runQualityRepairCli(argv, { stdout: (text) => { out += text } }, { env: repairEnv })
-    let parsed = null
-    try { parsed = JSON.parse(out) } catch {}
-    return { exitCode: res?.exitCode ?? 0, report: parsed, raw: out }
+    const res = await runQualityRepairCli(argv, { stdout() {} }, { env: repairEnv, accountProfiles })
+    return { exitCode: res.exitCode, report: res.summary }
   })
-  const repairedSummary = { totalRepaired: 0, byClient: {}, accountsChecked: 0, errors: [] }
+  const confirmed = []
+  const errors = []
   for (const account of ready) {
+    if (shouldStop()) break
     const argv = [
       "--apply",
       "--json",
       "--client", config.repairClients || "resumable",
       "--model", config.model,
       "--effort", config.effort,
-      "--state", join(state.campaignDir, "prior-repair-state.json"),
+      "--key", account.id,
     ]
     if (account.authTokenFile) argv.push("--auth-token-file", account.authTokenFile)
-    else if (account.profile) argv.push("--browser-profile", account.profile)
     if (config.pluginOptionsFile) argv.push("--plugin-options-file", config.pluginOptionsFile)
     if (config.browserCreds) argv.push("--browser-creds")
     else argv.push("--no-browser-creds")
-    repairedSummary.accountsChecked++
+    let gate
     try {
       const outcome = await repairRunner({ account, argv, config, env: accountEnvironment(config, env) })
       const items = Array.isArray(outcome?.report?.results) ? outcome.report.results : []
-      for (const item of items) {
-        if (item?.status === "applied" || item?.status === "repaired" || item?.outcome === "applied" || item?.outcome === "repaired") {
-          repairedSummary.totalRepaired++
-          const client = String(item.client || "codex")
-          repairedSummary.byClient[client] = (repairedSummary.byClient[client] || 0) + 1
-        }
+      confirmed.push(...items.filter(item => item.status === "confirmed"))
+      const blocked = items.find(item => item.accountGate)
+      if (blocked) {
+        const message = sanitizeLogMessage(blocked.reason || blocked.accountGate)
+        gate = { kind: blocked.accountGate, message, retryAt: parseSuspensionRetryAt(message, now()) }
       }
+      if (outcome.exitCode) errors.push(`${account.id}: repair failed or needs review`)
     } catch (error) {
-      repairedSummary.errors.push(`${account.id}: ${sanitizeLogMessage(error)}`)
+      const message = sanitizeLogMessage(error)
+      errors.push(`${account.id}: ${message}`)
+      const failure = accountProbeError(message, now()).gate
+      if (failure.kind !== "account_probe") gate = failure
+    }
+    if (gate) {
+      account.gate = makeGate(gate.kind, gate.message, { ...gate, nowMs: now(), config })
+      account.maxConcurrency = 0
     }
   }
-  if (repairedSummary.totalRepaired > 0) {
-    state.summary ||= emptySummary()
-    state.summary.sessionsRecovered = (state.summary.sessionsRecovered || 0) + repairedSummary.totalRepaired
-    addEvent(state, "prior_client_sessions_repaired", now, repairedSummary)
-  } else if (repairedSummary.errors.length) {
-    addEvent(state, "prior_client_repair_warn", now, { errors: repairedSummary.errors })
-  }
-  return repairedSummary
+  if (confirmed.length) recordConfirmedRepairs(state, confirmed, now, { accountsChecked: ready.length, errors })
+  else if (errors.length) addEvent(state, "prior_client_repair_warn", now, { errors })
 }
 
 function markSlotDone(slot, record) {
@@ -4574,7 +4589,7 @@ async function runCampaignUnlocked({
                 jobs, replacementNeeds,
               })
             } else {
-              await runPriorClientSessionRepair({ state, config, env, deps, now })
+              await runPriorClientSessionRepair(context)
               assertLockHeld(lock)
             }
           }
