@@ -27,7 +27,7 @@ test("默认压缩为本地模式，质量补全仅使用 Pirten 模型", () => 
   assert.equal(DEFAULT_OPTIONS.silentFollowupMode, "off")
   assert.equal(DEFAULT_OPTIONS.silentFollowupIdleMs, 45_000)
   assert.equal(DEFAULT_OPTIONS.silentFollowupMinAssistants, 1)
-  assert.equal(DEFAULT_OPTIONS.contentGuardMode, "off")
+  assert.equal(DEFAULT_OPTIONS.contentGuardMode, "redact")
   assert.deepEqual(DEFAULT_OPTIONS.contentGuardTerms, [])
   assert.deepEqual(DEFAULT_OPTIONS.contentGuardPatterns, [])
   assert.ok(DEFAULT_QUALITY_REPAIR_PROMPTS.length >= 6)

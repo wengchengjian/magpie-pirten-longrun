@@ -67,20 +67,24 @@ var AUTH_HEADER_KEY_RE = /^(?:proxy[-_])?authorization$/i;
 var AUTH_HEADER_FIELD_RE = /\b(?:proxy[-_])?authorization\b(?:\\?["'\x60])?(?:\s*\])?\s*(?:[:：]|=(?![=>]))(?![ \t]*(?:string|boolean|number|true|false|null|undefined)[ \t]*(?:[,;}]|$))/i;
 var AUTH_HEADER_SETTER_RE = /\b(?:(?:set|add|append)(?:request)?(?:header)?|header)\s*\(\s*(?:\\?["'\x60]|HttpHeaders\.)(?:proxy[-_])?authorization(?:\\?["'\x60])?\s*,/i;
 var SECRET_RULES = [
-  { regex: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
-  { regex: /-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]{0,16384}?-----END PGP PRIVATE KEY BLOCK-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
+  { regex: /-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
+  { regex: /-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
   { regex: /(^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED_JWT]' },
   { regex: /(^|[^A-Za-z0-9_])(sk-(?:proj|svcacct|admin|ant|or)-[A-Za-z0-9_-]{4,})/g, replacement: '$1[REDACTED_KEY]' },
   { regex: /(^|[^A-Za-z0-9_-])(sk-(?:[A-Za-z0-9_-]{4,}|\*{2,}))/g, replacement: '$1[REDACTED_KEY]' },
   { regex: /(^|[^A-Za-z0-9_])((?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED_KEY]' },
+  { regex: /(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]{20,})/g, replacement: '$1[REDACTED_TOKEN]' },
   { regex: /(^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9_]{16,})/g, replacement: '$1[REDACTED_TOKEN]' },
   { regex: /(^|[^A-Za-z0-9_])(github_pat_[A-Za-z0-9_]{20,})/g, replacement: '$1[REDACTED_TOKEN]' },
   { regex: /(^|[^A-Za-z0-9_])(glpat-[A-Za-z0-9_-]{16,})/g, replacement: '$1[REDACTED_TOKEN]' },
   { regex: /(^|[^A-Za-z0-9_])(hf_[A-Za-z0-9]{20,})/g, replacement: '$1[REDACTED_TOKEN]' },
   { regex: /(^|[^A-Za-z0-9_])(npm_[A-Za-z0-9]{20,})/g, replacement: '$1[REDACTED_TOKEN]' },
+  { regex: /(^|[^A-Za-z0-9_])(xox[baprs]-[A-Za-z0-9-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
   { regex: /(^|[^A-Za-z0-9_])((?:AKIA|ASIA)[0-9A-Z]{16})(?=$|[^A-Za-z0-9_])/g, replacement: '$1[REDACTED_KEY]' },
   { regex: /(^|[^A-Za-z0-9_])(AIza[0-9A-Za-z_-]{20,})/g, replacement: '$1[REDACTED_KEY]' },
-  { regex: /(^|[^A-Za-z0-9_])(xox[baprs]-[A-Za-z0-9-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
+  { regex: /(^|[^A-Za-z0-9_])((?:\+?86[-\s]?)?1[3-9](?:[-\s]?\d){9})(?=$|[^\d])/g, replacement: '$1[REDACTED_PII]' },
+  { regex: /(^|[^A-Za-z0-9_.-])([A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g, replacement: '$1[REDACTED_PII]' },
+  { regex: /(^|[^A-Za-z0-9])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])/g, replacement: '$1[REDACTED_PII]' },
   { regex: /(\bBearer\s+)([A-Za-z0-9._~+\/=-]{8,})/gi, replacement: '[REDACTED_HEADER]' },
   { regex: /(^|[^A-Za-z0-9_-])("?)(authorization|proxy-authorization)("?\s*:\s*"?basic\s+)([A-Za-z0-9+\/]{8,}={0,2})("?)/gi, replacement: '$1[REDACTED_HEADER]$6' },
   { regex: /(^|[^A-Za-z0-9_-])((?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqp(?:s)?|rabbitmq|https?):\/\/)([^@\s\/\x00]{1,256}):([^@\s\x00]{1,256})@/gi, replacement: '$1$2[REDACTED_CREDENTIALS]@' },
@@ -90,6 +94,7 @@ var SECRET_RULES = [
   { regex: /(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
   { regex: /(^|[^A-Za-z0-9_])(pypi-[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED_TOKEN]' },
   { regex: /(^|[^A-Za-z0-9_])(dop_v1_[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED_TOKEN]' },
+  { regex: /(^|[^A-Za-z0-9_])((?:mysql|mariadb|redis|rediss|postgres(?:ql)?|mongodb(?:\+srv)?|amqp(?:s)?|rabbitmq|https?):\/\/[^\s\/:]+:[^\s@\/]+@[^\s\/]+)/gi, replacement: '$1[REDACTED_CREDENTIALS]' },
   { regex: /(^|\s)(sshpass\s+-p\s+)([^\s]{1,256})/gi, replacement: '$1$2[REDACTED_PASSWORD]' },
   { regex: /(^|\s)(-u\s+)([^\s]{4,})/gi, replacement: '$1$2[REDACTED_PASSWORD]' },
 ];
@@ -107,7 +112,17 @@ var CONTENT_GUARD_RULES = [
   },
   {
     label: 'PRIVATE_REPO',
-    regex: /(?:\b(?:private|internal)[-_\s]+(?:repository|repo)\b|私有仓库|内部仓库|企业内部项目|仅限内部项目|内网仓库)/gi,
+    regex: /(?:\b(?:private|internal)[-_\s]+(?:repository|repo)\b|私有仓库|内部仓库|企业内部项目|仅限内部项目|内网仓库|内部工作项目特征)/gi,
+    replacement: ' ',
+  },
+  {
+    label: 'CONFIDENTIAL',
+    regex: /(?:检测到明确保密内容|明确保密内容|受保密义务约束|保密义务|企业内网系统|企业内网|内部工作项目特征|内部系统|内网系统)/gi,
+    replacement: ' ',
+  },
+  {
+    label: 'PROHIBITED_CONTENT',
+    regex: /(?:包含禁止提交的内容|检测到禁止提交的内容|禁止提交的内容|未成年人(?:剥削|色情|性剥削|及相关禁止内容)|儿童(?:性剥削|色情)|制毒制爆|暴恐(?:活动|内容)?|恐怖主义内容)/gi,
     replacement: ' ',
   },
 ];
@@ -1583,6 +1598,9 @@ function buildRedactor(options, hits) {
       var structured = redactHeadersInJson(text, path);
       text = structured === undefined ? redactHeaders(text, path) : structured;
     }
+    if (options.redactSecrets) {
+      text = redactEncodedSecrets(text, path, redactSegment);
+    }
     if (text.indexOf('{{') === -1) return redactSegment(text, path);
     var parts = splitPlaceholders(text);
     var next = '';
@@ -1595,6 +1613,46 @@ function buildRedactor(options, hits) {
     }
     return next;
   };
+}
+
+function redactEncodedSecrets(text, path, redactSegment) {
+  var changed = false;
+  text = text.replace(/[A-Za-z0-9+/=_-]{40,}/g, function (token) {
+    if (token.length > 12000) return token;
+    var decoded = decodeEncodedText(token);
+    if (!decoded) return token;
+    var cleaned = redactSegment(decoded, path);
+    if (cleaned === decoded) return token;
+    changed = true;
+    return '[REDACTED_ENCODED]';
+  });
+  try {
+    var decodedUrl = decodeURIComponent(text);
+    if (decodedUrl !== text) {
+      var cleanedUrl = redactSegment(decodedUrl, path);
+      if (cleanedUrl !== decodedUrl) {
+        changed = true;
+        text = '[REDACTED_ENCODED]';
+      }
+    }
+  } catch (error) {}
+  return changed ? text : text;
+}
+
+function decodeEncodedText(token) {
+  if (/^[0-9A-Fa-f]+$/.test(token) && token.length % 2 === 0) {
+    var hex = '';
+    for (var i = 0; i < token.length; i += 2) hex += String.fromCharCode(parseInt(token.slice(i, i + 2), 16));
+    return hex;
+  }
+  var normalized = token.replace(/-/g, '+').replace(/_/g, '/');
+  if (normalized.length % 4 === 1) return '';
+  normalized += '='.repeat((4 - normalized.length % 4) % 4);
+  try {
+    return atob(normalized);
+  } catch (error) {
+    return '';
+  }
 }
 
 var REDACT_SKIP_KEYS = {
