@@ -63,9 +63,18 @@ const DANGEROUS_WORKSPACE_FILES = [
   "id_ed25519",
   ".npmrc",
 ]
+const NPMRC_AUTH_RE = /(?:^|\n)\s*(?:(?:\/\/[^\s=]+:)?(?:_authToken|_auth|username|password|email)\s*=)|:\/\/[^/\s:@]+:[^/\s@]+@/i
 
 function nonempty(value) {
   return typeof value === "string" && value.trim().length > 0
+}
+
+function isSensitiveNpmrc(filePath) {
+  try {
+    return NPMRC_AUTH_RE.test(readFileSync(filePath, "utf8"))
+  } catch {
+    return true
+  }
 }
 
 export function normalizeIsolationMode(value, fallback = "off") {
@@ -138,7 +147,8 @@ export function validateIsolationWorkspace(cwd, { allowSensitiveFiles = false } 
   }
   if (!allowSensitiveFiles && existsSync(abs)) {
     for (const file of DANGEROUS_WORKSPACE_FILES) {
-      if (existsSync(join(abs, file))) {
+      const filePath = join(abs, file)
+      if (existsSync(filePath) && !(file === ".npmrc" && !isSensitiveNpmrc(filePath))) {
         throw new Error(
           `Refusing to run isolated Pirten task in "${abs}": found potentially sensitive file "${file}". ` +
           `Use a clean public repository directory.`,
@@ -248,6 +258,24 @@ function readHostMagpieApiKey(hostCodexHome) {
   } catch {
     return "magpie"
   }
+}
+
+export function readGatewayApiKeyFile(filePath) {
+  const rawPath = String(filePath || "").trim()
+  if (!rawPath) return ""
+  const abs = resolve(rawPath)
+  if (!existsSync(abs)) throw new Error(`gateway api key file not found: ${abs}`)
+  const key = readFileSync(abs, "utf8").trim()
+  if (!key || /\s/.test(key)) {
+    throw new Error(`gateway api key file must contain exactly one non-empty key: ${abs}`)
+  }
+  return key
+}
+
+export function normalizeHostSandboxMode(sandbox, { platform = process.platform, isolation = "host" } = {}) {
+  return platform === "win32" && isolation !== "off" && sandbox === "workspace-write"
+    ? "danger-full-access"
+    : sandbox
 }
 
 export function prepareIsolatedCodexHome({

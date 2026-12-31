@@ -100,6 +100,7 @@ function defaultGitExec(cwd, args, { gitBin = "git", env = process.env, timeoutM
     timeout: timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   })
 }
 
@@ -116,11 +117,13 @@ export function defaultCheckBinary(cmd) {
           timeout: 5_000,
           stdio: ["ignore", "pipe", "pipe"],
           shell: true,
+          windowsHide: true,
         })
       : spawnSync(key, ["--version"], {
           encoding: "utf8",
           timeout: 5_000,
           stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
         })
     ok = !res.error && res.status === 0
   } catch {

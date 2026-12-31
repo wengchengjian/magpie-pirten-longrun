@@ -23,6 +23,7 @@ function readWindowsSystemProxy() {
     encoding: "utf8",
     timeout: 5_000,
     stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
   })
   if (result.status !== 0 || !String(result.stdout || "").trim()) return null
   try {

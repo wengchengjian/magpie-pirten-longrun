@@ -39,6 +39,7 @@ const MAX_SENSITIVE_SESSION_RETRIES = 1
 const ZERO_USAGE = Object.freeze({ input_tokens: 0, output_tokens: 0, total_tokens: 0 })
 const INTERNAL_SUMMARY_METADATA = "magpie_pirten_summary"
 const INTERNAL_SUMMARY_HEADER = "x-pirten-longrun-summary"
+const NODE_HEADER = "x-pirten-longrun-node"
 const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425"
 const MAIN_SESSION_ONLY = "LongRun 仅接收主会话和子代理的编码请求（包括结构化 Guardian 自动审批）。标题生成、采样、记忆和普通审查等后台任务请选择其他模型；自动审批如需独立模型，请在 Magpie Agents 页面配置，或将 approvals_reviewer 设为 user。"
 const STAGE_CHECK = "阶段检查：结合已有证据核对原目标、已验证结果和待办，在下一次进度汇报时简记结论。"
@@ -326,7 +327,7 @@ function cleanHeaders(source, apiKey, { json = false } = {}) {
   for (const [name, value] of new Headers(source)) {
     const lower = name.toLowerCase()
     if (HOP_HEADERS.has(lower) || lower.startsWith("x-magpie-")
-      || lower.startsWith("sec-") || lower.startsWith("x-forwarded-")) continue
+      || lower === NODE_HEADER || lower.startsWith("sec-") || lower.startsWith("x-forwarded-")) continue
     outgoing.set(name, value)
   }
   outgoing.set("authorization", `Bearer ${apiKey}`)
@@ -1387,8 +1388,20 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     const conflict = checkSessionOwner(ownerIds, accountKey, keyHint)
     if (conflict) return conflict
     const scope = `${accountKey}\0${identity}`
+    const nodeAlias = String(shape.headers.get(NODE_HEADER) || "").trim()
+    let pinnedSession = null
+    if (nodeAlias) {
+      if (!/^[0-9a-f-]{36}$/i.test(nodeAlias) || typeof store.node !== "function") {
+        return errorResponse("LongRun 指定的会话节点无效，已拒绝路由。", 400, "invalid_request")
+      }
+      pinnedSession = store.node(scope, nodeAlias)
+      if (!pinnedSession) {
+        return errorResponse("LongRun 未在当前会话节点链中找到指定节点，已拒绝路由。", 400, "invalid_request")
+      }
+    }
+    const activeSession = pinnedSession || store.current(scope)
     if (isCompactionRequest(original, shape.headers, shape.url.pathname)) {
-      const session = store.current(scope)
+      const session = activeSession
       original.input = recoverPrefix(original.input, session?.alias).input
       const generated = compaction.mode === "model" && await modelSummary(original, shape)
       const summary = generated
@@ -1413,7 +1426,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       original.instructions = instructions ? CONTEXT_BUDGET_INSTRUCTIONS + "\n\n" + instructions : CONTEXT_BUDGET_INSTRUCTIONS
     }
     const transcript = original.input
-    const session = store.current(scope)
+    const session = activeSession
     const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
     const handoffOptions = source.guardian ? { ...redactOptions, guardian: true } : redactOptions
     const currentInput = handoffInput(transcript, session?.handoff, handoffOptions, pluginOptions.allowLegacyHandoffRecovery)
@@ -1425,14 +1438,15 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
     const boundary = { scope, accountKey, source, input, ...(currentInput && previousTurns) }
     const requestCount = (session?.count ?? 0) + 1
-    const stageCheck = requestCount >= STAGE_CHECK_START && requestCount <= STAGE_CHECK_END
+    const stageCheck = !pinnedSession && requestCount >= STAGE_CHECK_START && requestCount <= STAGE_CHECK_END
       && !session.stageChecked && turns.userTurns < 2 && turns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
       && isPairedToolOutput(request) && !source.guardian
     const recovery = { scope, maxTokens: maxInputTokens }
     const reserve = (previousAlias, handoff, reason) => {
       const previous = store.current(scope)
       const next = store.reserve(scope, {
-        force: Boolean(reason), previousAlias, handoff, requestHash, stageCheck,
+        force: pinnedSession ? false : Boolean(reason), previousAlias,
+        pinnedAlias: pinnedSession?.alias, handoff, requestHash, stageCheck, reason,
         sessionIdentity: identity, ownerIdentities: ownerIds, accountKey, keyHint,
       })
       recovery.owner = store.current(scope)
@@ -1449,6 +1463,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     let initial
     let reason
     const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
+    if (pinnedSession && !currentInput) return boundaryResponse("handoff_mismatch")
     if (!currentInput) {
       // An unverified replay can only start a separate segment at a fresh user request.
       const { replay, index } = session.handoff
@@ -1466,7 +1481,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     } else if (!session && compactionPrefix(items)) {
       initial = newRequest && prepareHandoff(items, redactOptions)
       if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
-    } else if (!source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
+    } else if (!pinnedSession && !source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
       const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
       if (pending) reason = "compaction"
       else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
@@ -1478,10 +1493,11 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       } else if (reason) {
         initial = pending ?? prepareHandoff(items, redactOptions)
       }
-    } else if (!source.guardian && session && isPairedToolOutput(request)) {
-      // Leave room for a second question, but never depend on it to finish a tool loop.
-      const limit = ready ? HANDOFF_AFTER_REQUESTS : TOOL_HANDOFF_DEADLINE
-      if (session.count >= limit) {
+    } else if (!pinnedSession && !source.guardian && session && isPairedToolOutput(request)) {
+      // Mid-tool-loop handoffs always wait until TOOL_HANDOFF_DEADLINE so finishing a task
+      // between request 75 and 90 does not spawn a short-tail session with zero real user turns;
+      // clean user boundaries still rotate at HANDOFF_AFTER_REQUESTS.
+      if (session.count >= TOOL_HANDOFF_DEADLINE) {
         reason = "tool_limit"
         initial = prepareHandoff(items, redactOptions)
       }
@@ -1494,7 +1510,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     let clearTurnState = reservation.rotated
     let reusedSession = !clearTurnState
     original.input = initial?.input ?? input
-    if (!initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
+    if (!pinnedSession && !initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
       logHandoff({
         ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount: WARN_AFTER_REQUESTS,
       })
@@ -1611,7 +1627,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
           const alreadyRedacted = Boolean(recovery.sensitiveRecovery)
           const nextPrepared = retrySensitiveSession(original, recovery)
           const changed = !isDeepStrictEqual(nextPrepared, prepared)
-          const canRotate = sensitiveSessionRetries < MAX_SENSITIVE_SESSION_RETRIES
+          const canRotate = !pinnedSession && sensitiveSessionRetries < MAX_SENSITIVE_SESSION_RETRIES
             && (changed || reusedSession || alreadyRedacted)
           if (!canRotate) {
             return sensitiveResponse(original, strongOptions, {
@@ -1641,7 +1657,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
           }
         }
       } else if (kind === "call_100" || kind === "turn_100") {
-        if (handedOff) return boundaryResponse(kind)
+        if (handedOff || pinnedSession) return boundaryResponse(kind)
         const handoff = prepareHandoff(items, handoffOptions)
         if (!handoff) return boundaryResponse(kind)
         const next = reserve(alias, handoff.boundary, kind)

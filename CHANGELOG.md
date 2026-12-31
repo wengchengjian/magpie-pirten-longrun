@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.52 — 2027-01-01
+
+- 会话轮换在 `sessions.json` 保留 alias 节点链；`quality-repair` 支持分页长会话的整条 lineage 匹配与节点修复，并可通过 `--rewind-at` 在目标历史页的 `task_complete` 处截断，在临时 `CODEX_HOME` 中 fork 指定节点并沿原 alias 续接，不再把历史长会话修复成新的 Pirten 会话。
+- `oss-autopilot` 派前门禁新增 `open_ended_task` 硬拒绝（`--allow-low-complexity` 不可绕过），自动挖题改为有限交付物与完成即停止条件，Leader 提示词限制为首轮 + 最多 1 轮聚焦复核，杜绝「全面审查 / 修复发现的问题」类指令把 Worker 拖到 150 轮。
+
 ## 0.1.51 — 2026-12-31
 
 - 250K 上下文错误只收紧当前请求的重试预算。后续追加复用成功重试的归档前缀，恢复正常预算。修复流式失败或并发旧请求晚到时误存前缀的问题。

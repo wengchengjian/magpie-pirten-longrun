@@ -9,7 +9,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.51` |
+| 当前版本 | `0.1.52` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,17 +17,18 @@
 
 ```text
 分支        feat/cross-platform
-版本        0.1.51
+版本        0.1.52
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
 本批改动    主会话和已启用的编码子代理第 50～60 次请求间按别名检查阶段进度，工具交接时提示接续待办。
+节点链修复  sessions.json 保存历史 alias 节点；quality-repair 在临时 CODEX_HOME fork 并以原 alias 续接旧会话。
 缓存复用    工具摘录按出站大小计算，临时阶段提示只计入当次预算，裁剪时为后续追加预留空间。
 预算恢复    250K 重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。
 ```
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 18 个 |
-| `tests/` | 24 个文件 |
+| `src/` 模块 | 21 个 |
+| `tests/` | 27 个文件 |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 63 条 |
 

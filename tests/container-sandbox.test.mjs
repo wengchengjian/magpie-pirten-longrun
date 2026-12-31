@@ -13,6 +13,7 @@ import {
   deepSanitizeEnv,
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
+  normalizeHostSandboxMode,
   prepareIsolatedCodexHome,
   recommendedVmMemoryMb,
   validateIsolationWorkspace,
@@ -70,6 +71,12 @@ test("validateIsolationWorkspace 拒绝根目录、家目录、敏感配置目�
 
     await writeFile(join(dir, ".env"), "SECRET=1\n", "utf8")
     assert.throws(() => validateIsolationWorkspace(dir), /potentially sensitive file "\.env"/)
+    await rm(join(dir, ".env"))
+
+    await writeFile(join(dir, ".npmrc"), "package-lock=false\n", "utf8")
+    assert.equal(validateIsolationWorkspace(dir), dir)
+    await writeFile(join(dir, ".npmrc"), "//registry.npmjs.org/:_authToken=secret\n", "utf8")
+    assert.throws(() => validateIsolationWorkspace(dir), /potentially sensitive file "\.npmrc"/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -147,6 +154,13 @@ test("隔离 CODEX_HOME 使用显式账号网关 Key 而不是宿主 auth.json",
     await rm(dir, { recursive: true, force: true })
     await rm(hostDir, { recursive: true, force: true })
   }
+})
+
+test("Windows 隔离 host 首轮沙箱参数规范为 danger-full-access", () => {
+  assert.equal(normalizeHostSandboxMode("workspace-write", { platform: "win32", isolation: "host" }), "danger-full-access")
+  assert.equal(normalizeHostSandboxMode("workspace-write", { platform: "linux", isolation: "host" }), "workspace-write")
+  assert.equal(normalizeHostSandboxMode("workspace-write", { platform: "win32", isolation: "off" }), "workspace-write")
+  assert.equal(normalizeHostSandboxMode("read-only", { platform: "win32", isolation: "host" }), "read-only")
 })
 
 test("buildContainerRunArgs 为 Podman/Docker 注入非特权隔离参数与最小白名单挂载", () => {

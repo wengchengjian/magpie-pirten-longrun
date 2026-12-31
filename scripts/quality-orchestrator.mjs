@@ -30,6 +30,7 @@ import {
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
   normalizeContainerEngine,
+  normalizeHostSandboxMode,
   normalizeIsolationMode,
 } from "../src/container-sandbox.mjs"
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
@@ -55,6 +56,7 @@ import {
   summarizeIssueLedgerReport,
 } from "../src/issue-farming.mjs"
 import {
+  checkRemoteQuality,
   fetchPirtenQuality,
   isAccountSuspensionMessage,
   loadAccountProfilesOption,
@@ -67,6 +69,8 @@ import {
   DEFAULT_S_TIER_MIN_SOURCE_FILES,
   GITHUB_KEYWORD_PRESETS,
   MAX_CONCURRENCY,
+  buildCodexExecArgs,
+  buildCodexResumeArgs,
   buildPresetTasks,
   canRemoveManagedRepo,
   cloneGithubRepos,
@@ -77,6 +81,7 @@ import {
   isRecoverableLowQualityRecord,
   loadRepoCatalog,
   loadRepoLedger,
+  parseSessionId,
   qualityGatePassed,
   normalizeQualityMode,
   normalizeQualityTier,
@@ -85,6 +90,7 @@ import {
   parseManifest,
   renderMarkdownReport,
   repoClaimKeyFor,
+  runProcessAsync,
   sharedQualityCooldownRetryAt,
 } from "./task-runner.mjs"
 import {
@@ -115,7 +121,48 @@ import {
   watchIssueTracker,
   writeTrackerSummary,
 } from "../src/issue-tracker.mjs"
-import { findCodexSessionFiles, findLatestAgentSessionForCwd } from "./quality-slices.mjs"
+import {
+  buildExpertLeaderPrompt,
+  finalizeLeaderWorkers,
+  inspectLeaderWorkers,
+  prepareIssueBriefs,
+  runLeaderTurnBatch,
+  triageLeaderIssues,
+} from "../src/issue-leader.mjs"
+import {
+  addMissionMemory,
+  buildUnattendedMissionPrompt,
+  completeMissionTask,
+  DEFAULT_MISSION_WORKERS,
+  DEFAULT_SESSION_REUSE_MAX_ASSISTANTS,
+  DEFAULT_SESSION_REUSE_MAX_USERS,
+  DEFAULT_WAIT_POLL_MS,
+  DEFAULT_WAIT_TIMEOUT_MS,
+  dispatchMissionWorkers,
+  enqueueMissionTasks,
+  executeSingleMissionWorkerTurn,
+  initMission,
+  inspectMission,
+  listMissionMemory,
+  loadMissionState,
+  MAX_MISSION_WORKERS,
+  resumeMission,
+  runMissionQuickstart,
+  stopMission,
+  waitForMissionEvent,
+  writeMissionSummary,
+} from "../src/leader-mission.mjs"
+import {
+  discoverGithubComplexIssues,
+  discoverRepoHotspots,
+  importSweDatasetTasks,
+  writeDiscoveredTasksFile,
+} from "../src/mission-discover.mjs"
+import {
+  findCodexSessionFiles,
+  findLatestAgentSessionForCwd,
+  inspectCodexSessionByContext,
+} from "./quality-slices.mjs"
 import { confirmPriorRepairs, run as runQualityRepairCli } from "./quality-repair.mjs"
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -329,6 +376,18 @@ export function resolveDefaultCampaignDir(options = {}, home = homedir()) {
       .replace(/^-+|-+$/g, "")
     return join(root, `track-${slug || "repo"}`)
   }
+  if (options.command === "mission" && options.trackRepo) {
+    const parsed = parseRepoFullName(options.trackRepo)
+    const base = parsed ? parsed.fullName : basename(resolve(options.trackRepo))
+    const slug = String(base)
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+    const goalTag = options.missionGoal
+      ? `-${createHash("sha256").update(options.missionGoal).digest("hex").slice(0, 6)}`
+      : ""
+    return join(root, `mission-${slug || "repo"}${goalTag}`)
+  }
   if (options.allAccounts) return join(root, "all-accounts")
   const accounts = Array.isArray(options.accounts) ? options.accounts.filter(Boolean) : []
   if (accounts.length === 1) {
@@ -353,7 +412,7 @@ export function isDynamicRepoSource(source) {
 export function parseOrchestratorCli(argv = []) {
   const commands = new Set([
     "run", "daemon", "supervise", "plan", "status", "watch", "stop", "cleanup", "resume",
-    "pr-status", "pr-promote", "pr-feedback", "pr-report", "denylist", "track",
+    "pr-status", "pr-promote", "pr-feedback", "pr-report", "denylist", "track", "mission",
   ])
   const options = {
     command: "run",
@@ -390,6 +449,62 @@ export function parseOrchestratorCli(argv = []) {
     trackIncludeEnhancements: false,
     trackAllowHardwareIssues: false,
     trackMaxPages: null,
+    leaderPrompt: "",
+    leaderPromptFile: "",
+    leaderBatchFile: "",
+    leaderVerify: "auto",
+    leaderAllowSimilar: false,
+    leaderAllowLowComplexity: false,
+    leaderIncludeDiff: true,
+    leaderForceFinalize: false,
+    leaderPrSummary: "",
+    leaderTriageStatus: "not_reproducible",
+    leaderKeepWorktree: false,
+    leaderAllowNewWhileAtRisk: false,
+    leaderAllowShortTriage: false,
+    missionAction: "inspect",
+    missionGoal: "",
+    missionWorkers: null,
+    missionWorkerIds: [],
+    missionTaskId: "",
+    missionTitle: "",
+    missionWorkstream: "",
+    missionBranch: "",
+    missionWorkspace: "",
+    missionVerifyCmd: undefined,
+    missionTasksFile: "",
+    missionAsync: false,
+    missionWaitAll: false,
+    missionKeepSession: null,
+    missionFixedWorkers: true,
+    missionSetupDeps: false,
+    missionSimulate: false,
+    missionSkipBaselineVerify: false,
+    missionReuseSession: null,
+    missionResetDirty: false,
+    missionAllowScopeOverlap: false,
+    missionAllowUnmetDeps: false,
+    missionScope: [],
+    missionDependsOn: [],
+    missionBaseCommit: "",
+    missionLesson: "",
+    missionLessonKind: "convention",
+    missionMemoryAction: "list",
+    missionMemoryKind: "",
+    missionMemoryText: "",
+    missionSessionReuseMaxAssistants: null,
+    missionSessionReuseMaxUsers: null,
+    missionJobFile: "",
+    discoverSource: "auto",
+    discoverDatasetFile: "",
+    discoverRepoFilter: "",
+    discoverDifficulty: "",
+    discoverMinFiles: 1,
+    discoverMinComplexity: "medium",
+    discoverMaxRepos: 5,
+    discoverMinLines: 180,
+    discoverEnqueue: false,
+    discoverNoEnhancements: false,
     verifySession: null,
     intervalExplicit: false,
     githubSearch: false,
@@ -461,17 +576,35 @@ export function parseOrchestratorCli(argv = []) {
           start++
         }
       }
+    } else if (options.command === "mission" && argv[start] && !argv[start].startsWith("-")) {
+      const sub = String(argv[start]).trim().toLowerCase()
+      if (!["init", "enqueue", "assign", "reply", "inspect", "wait", "complete", "stop", "resume", "summary", "prompt", "discover", "memory", "quickstart", "_run-worker"].includes(sub)) {
+        throw new Error(`Unknown mission action: ${argv[start]}`)
+      }
+      options.missionAction = sub
+      start++
+      if ((sub === "init" || sub === "prompt" || sub === "discover" || sub === "quickstart") && argv[start] && !argv[start].startsWith("-")) {
+        options.trackRepo = argv[start].trim()
+        start++
+      } else if (sub === "memory" && argv[start] && !argv[start].startsWith("-")) {
+        const memSub = String(argv[start]).trim().toLowerCase()
+        if (!["list", "add"].includes(memSub)) {
+          throw new Error(`Unknown mission memory action: ${argv[start]} (expected list | add)`)
+        }
+        options.missionMemoryAction = memSub
+        start++
+      }
     } else if (options.command === "track" && argv[start] && !argv[start].startsWith("-")) {
       const token = String(argv[start]).trim()
       const lowerToken = token.toLowerCase()
-      if (["status", "watch", "stop", "queue", "skip", "retry", "summary"].includes(lowerToken)) {
+      if (["status", "watch", "stop", "queue", "skip", "retry", "summary", "brief", "send", "reply", "inspect", "finalize", "triage", "leader-prompt"].includes(lowerToken)) {
         options.trackAction = lowerToken
         start++
         if (argv[start] && !argv[start].startsWith("-")) {
           options.trackRepo = argv[start].trim()
           start++
         }
-        if ((lowerToken === "skip" || lowerToken === "retry") && argv[start] && !argv[start].startsWith("-")) {
+        if (["skip", "retry", "brief", "send", "reply", "inspect", "finalize", "triage"].includes(lowerToken) && argv[start] && !argv[start].startsWith("-")) {
           options.trackIssues.push(
             ...String(argv[start]).split(",").map((s) => Number(s.trim())).filter((n) => Number.isSafeInteger(n) && n > 0),
           )
@@ -526,6 +659,71 @@ export function parseOrchestratorCli(argv = []) {
     else if (arg === "--allow-copyleft") options.trackAllowCopyleft = true
     else if (arg === "--include-enhancements") options.trackIncludeEnhancements = true
     else if (arg === "--allow-hardware-issues") options.trackAllowHardwareIssues = true
+    else if (arg === "--prompt") options.leaderPrompt = next()
+    else if (arg === "--prompt-file") options.leaderPromptFile = next()
+    else if (arg === "--batch") options.leaderBatchFile = next()
+    else if (arg === "--verify") options.leaderVerify = true
+    else if (arg === "--no-verify") options.leaderVerify = false
+    else if (arg === "--allow-similar") options.leaderAllowSimilar = true
+    else if (arg === "--allow-low-complexity") options.leaderAllowLowComplexity = true
+    else if (arg === "--no-diff") options.leaderIncludeDiff = false
+    else if (arg === "--force-finalize") options.leaderForceFinalize = true
+    else if (arg === "--summary") options.leaderPrSummary = next()
+    else if (arg === "--triage-status" || arg === "--status") options.leaderTriageStatus = next().trim()
+    else if (arg === "--keep-worktree") options.leaderKeepWorktree = true
+    else if (arg === "--allow-new-while-at-risk") options.leaderAllowNewWhileAtRisk = true
+    else if (arg === "--allow-short-triage") options.leaderAllowShortTriage = true
+    else if (arg === "--goal") options.missionGoal = next()
+    else if (arg === "--workers") options.missionWorkers = integerOption(next(), "--workers", DEFAULT_MISSION_WORKERS, { min: 1, max: MAX_MISSION_WORKERS })
+    else if (arg === "--worker") {
+      options.missionWorkerIds.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--task-id") options.missionTaskId = next().trim()
+    else if (arg === "--title") options.missionTitle = next()
+    else if (arg === "--workstream") options.missionWorkstream = next().trim()
+    else if (arg === "--branch") options.missionBranch = next().trim()
+    else if (arg === "--workspace") options.missionWorkspace = next().trim()
+    else if (arg === "--verify-cmd") options.missionVerifyCmd = next()
+    else if (arg === "--tasks-file") options.missionTasksFile = next()
+    else if (arg === "--async") options.missionAsync = true
+    else if (arg === "--wait-all") options.missionWaitAll = true
+    else if (arg === "--keep-session") options.missionKeepSession = true
+    else if (arg === "--retire-session" || arg === "--no-keep-session") options.missionKeepSession = false
+    else if (arg === "--fixed-workers") options.missionFixedWorkers = true
+    else if (arg === "--no-fixed-workers") options.missionFixedWorkers = false
+    else if (arg === "--setup-deps") options.missionSetupDeps = true
+    else if (arg === "--simulate" || arg === "--demo") options.missionSimulate = true
+    else if (arg === "--skip-baseline-verify") options.missionSkipBaselineVerify = true
+    else if (arg === "--reuse-session") options.missionReuseSession = true
+    else if (arg === "--no-reuse-session") options.missionReuseSession = false
+    else if (arg === "--reset-dirty") options.missionResetDirty = true
+    else if (arg === "--allow-scope-overlap") options.missionAllowScopeOverlap = true
+    else if (arg === "--allow-unmet-deps") options.missionAllowUnmetDeps = true
+    else if (arg === "--scope") {
+      options.missionScope.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--depends-on") {
+      options.missionDependsOn.push(...next().split(",").map((s) => s.trim()).filter(Boolean))
+    } else if (arg === "--base-commit") options.missionBaseCommit = next().trim()
+    else if (arg === "--lesson") options.missionLesson = next()
+    else if (arg === "--lesson-kind" || arg === "--kind") {
+      const k = next().trim().toLowerCase()
+      options.missionLessonKind = k
+      options.missionMemoryKind = k
+    } else if (arg === "--text") options.missionMemoryText = next()
+    else if (arg === "--session-reuse-max-assistants") {
+      options.missionSessionReuseMaxAssistants = integerOption(next(), "--session-reuse-max-assistants", DEFAULT_SESSION_REUSE_MAX_ASSISTANTS, { min: 15, max: 90 })
+    } else if (arg === "--session-reuse-max-users") {
+      options.missionSessionReuseMaxUsers = integerOption(next(), "--session-reuse-max-users", DEFAULT_SESSION_REUSE_MAX_USERS, { min: 2, max: 12 })
+    } else if (arg === "--job-file") options.missionJobFile = next()
+    else if (arg === "--source") options.discoverSource = next().trim().toLowerCase()
+    else if (arg === "--file" || arg === "--dataset") options.discoverDatasetFile = next()
+    else if (arg === "--repo-filter") options.discoverRepoFilter = next().trim()
+    else if (arg === "--difficulty") options.discoverDifficulty = next().trim().toLowerCase()
+    else if (arg === "--min-files") options.discoverMinFiles = integerOption(next(), "--min-files", 1, { min: 1, max: 50 })
+    else if (arg === "--min-complexity") options.discoverMinComplexity = next().trim().toLowerCase()
+    else if (arg === "--max-repos") options.discoverMaxRepos = integerOption(next(), "--max-repos", 5, { min: 1, max: 30 })
+    else if (arg === "--min-lines") options.discoverMinLines = integerOption(next(), "--min-lines", 180, { min: 40, max: 5000 })
+    else if (arg === "--enqueue") options.discoverEnqueue = true
+    else if (arg === "--no-enhancements") options.discoverNoEnhancements = true
     else if (arg === "--verify-session") options.verifySession = true
     else if (arg === "--no-verify-session") options.verifySession = false
     else if (arg === "--max-pages") {
@@ -621,15 +819,16 @@ export function parseOrchestratorCli(argv = []) {
   const isPrCommand = ["pr-status", "pr-promote", "pr-feedback", "pr-report"].includes(options.command)
   const isDenylistCommand = options.command === "denylist"
   const isTrackCommand = options.command === "track"
-  const trackCampaignOnlyActions = new Set(["status", "watch", "stop", "queue", "summary"])
-  if (isTrackCommand && !options.trackRepo && !(options.campaign && trackCampaignOnlyActions.has(options.trackAction))) {
+  const isMissionCommand = options.command === "mission"
+  const trackCampaignOnlyActions = new Set(["status", "watch", "stop", "queue", "summary", "inspect", "leader-prompt"])
+  if (isTrackCommand && options.trackAction !== "leader-prompt" && !options.trackRepo && !(options.campaign && trackCampaignOnlyActions.has(options.trackAction))) {
     throw new Error("track requires --repo <owner/repo|url> (or positional <owner/repo>)")
   }
-  if (!options.campaign && !(isPrCommand && options.issueLedger) && !isDenylistCommand) {
+  if (!options.campaign && !(isPrCommand && options.issueLedger) && !isDenylistCommand && !(isTrackCommand && options.trackAction === "leader-prompt") && !(isMissionCommand && (options.missionAction === "prompt" || options.missionAction === "discover" || options.missionAction === "quickstart"))) {
     throw new Error("--campaign is required (or pass --account <key> / --all-accounts to auto-resolve)")
   }
   const hasQuickStart = options.githubSearch || options.curatedRepos || options.repos.length > 0 || Boolean(options.reposFile) || options.accounts.length > 0 || options.allAccounts
-  if (!["status", "watch", "stop", "cleanup", "resume", "pr-status", "pr-promote", "pr-feedback", "pr-report", "denylist", "track"].includes(options.command) && !options.config && !options.tasks && !hasQuickStart) {
+  if (!["status", "watch", "stop", "cleanup", "resume", "pr-status", "pr-promote", "pr-feedback", "pr-report", "denylist", "track", "mission"].includes(options.command) && !options.config && !options.tasks && !hasQuickStart) {
     throw new Error("run/daemon/supervise/plan requires --config, --tasks, --curated-repos, --repos, --github-search, --account, or --all-accounts")
   }
   return options
@@ -5844,6 +6043,22 @@ export async function runTrackCommand(options, {
     return { exitCode: 0, result: res }
   }
 
+  if (action === "leader-prompt") {
+    const promptText = buildExpertLeaderPrompt({
+      repo: parsed?.fullName || options.trackRepo || "",
+      account: options.accounts?.[0] || "",
+      workerModel: options.model || DEFAULT_OPTIONS.qualityRepairModel,
+      concurrency: options.concurrency ?? DEFAULT_TRACKER_CONCURRENCY,
+      maxActivePrs: options.trackMaxActivePrs ?? DEFAULT_TRACKER_MAX_ACTIVE_PRS,
+    })
+    if (options.json) {
+      stdout(JSON.stringify({ ok: true, repo: parsed?.fullName || options.trackRepo || null, prompt: promptText }, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(promptText + "\n")
+    }
+    return { exitCode: 0, prompt: promptText }
+  }
+
   if (action === "summary") {
     const generated = writeTrackerSummary(campaignDir, {
       issueLedgerFile,
@@ -5918,6 +6133,326 @@ export async function runTrackCommand(options, {
   const pauseFile = suspensionFile(campaignDir, selectedAccount?.id || "default")
   const trackEnv = { ...env, PIRTEN_ACCOUNT_SUSPENSION_FILE: pauseFile }
   const now = deps.now || Date.now
+
+  const defaultInspectCodexSession = async ({ sessionId, codexHome, cwd }) => {
+    return inspectCodexSessionByContext({ codexHome, sessionId, cwd })
+  }
+
+  const defaultExecCodexWorker = async ({
+    mode: workerMode,
+    sessionId,
+    prompt,
+    cwd,
+    codexHome,
+    model: workerModel,
+    effort: workerEffort,
+    sandbox,
+    timeoutMs: workerTimeoutMs,
+    env: workerEnv,
+  }) => {
+    const effectiveSandbox = normalizeHostSandboxMode(sandbox, { isolation })
+    const args = workerMode === "resume"
+      ? buildCodexResumeArgs({
+          sessionId,
+          prompt,
+          model: workerModel,
+          effort: workerEffort,
+          extraArgs: process.platform === "win32" && isolation !== "off" && effectiveSandbox === "danger-full-access"
+            ? ["--dangerously-bypass-approvals-and-sandbox"]
+            : [],
+        })
+      : buildCodexExecArgs({
+          prompt,
+          model: workerModel,
+          effort: workerEffort,
+          sandbox: effectiveSandbox,
+        })
+    const res = await runProcessAsync("codex", args, {
+      cwd,
+      env: workerEnv,
+      timeoutMs: workerTimeoutMs,
+    })
+    let parsedId = parseSessionId(`${res.stdout || ""}\n${res.stderr || ""}`) || sessionId || null
+    if (!parsedId && codexHome) {
+      const latest = findLatestCodexSessionForCwd(codexHome, cwd)
+      if (latest) {
+        const m = latest.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+        if (m) parsedId = m[1]
+      }
+    }
+    return {
+      ...res,
+      sessionId: parsedId,
+    }
+  }
+
+  if (action === "brief") {
+    const res = await prepareIssueBriefs({
+      repo: parsed.fullName,
+      campaignDir,
+      explicitIssues: options.trackIssues,
+      maxPick: options.sourceLimit ?? concurrency,
+      subsystems: options.trackSubsystems || [],
+      requiredLabels: options.issueLabels || [],
+      excludeLabels: options.trackExcludeLabels || [],
+      includeEnhancements: Boolean(options.trackIncludeEnhancements),
+      allowHardwareIssues: Boolean(options.trackAllowHardwareIssues),
+      allowCopyleft: Boolean(options.trackAllowCopyleft),
+      maxPages: options.trackMaxPages ?? DEFAULT_TRACKER_MAX_PAGES,
+      repoDenylistFile,
+      issueLedgerFile,
+      client: deps.client || null,
+      licenseChecker: deps.licenseChecker || detectRepoLicenseRisk,
+      checkBinary: deps.checkBinary,
+      gitExec: deps.gitExec,
+      now,
+      env: trackEnv,
+      onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+    })
+    if (options.json) {
+      const payload = options.compact && res.ok
+        ? {
+            ok: true,
+            repo: res.fullName,
+            license: res.license,
+            delivery: res.deliveryMode,
+            downgrade: res.deliveryDowngradeReason || undefined,
+            briefs: res.briefs.map((b) => ({
+              issue: b.issue.number,
+              title: b.issue.title,
+              url: b.issue.url,
+              ws: b.workspace.relPath,
+              stack: b.workspace.stack,
+              verify: b.verifyCmd,
+              complexity: b.complexity,
+              sessionMode: b.sessionMode,
+              existingSession: b.existingSession || undefined,
+              files: b.worktreeSnapshot.workspaceFiles.slice(0, 25),
+              recentCommits: b.worktreeSnapshot.recentCommits,
+              body: b.issue.bodyExcerpt,
+              comments: b.issue.commentsExcerpt || undefined,
+            })),
+            skippedSummary: res.skippedSummary,
+          }
+        : res
+      stdout(JSON.stringify(payload, null, options.compact ? 0 : 2) + "\n")
+    } else if (!res.ok) {
+      stdout(`[quality-orchestrator] track brief blocked (${res.status}): ${res.reason}\n`)
+    } else {
+      stdout(`[quality-orchestrator] track brief ${res.fullName} delivery=${res.deliveryMode} briefs=${res.briefs.length}\n`)
+      for (const b of res.briefs) {
+        stdout(`  #${b.issue.number} [${b.sessionMode}] (${b.complexity.level}) ws=${b.workspace.relPath} verify=${b.verifyCmd || "-"} | ${b.issue.title}\n`)
+      }
+    }
+    return { exitCode: res.ok ? 0 : 1, result: res }
+  }
+
+  if (action === "send" || action === "reply") {
+    let items = []
+    if (options.leaderBatchFile) {
+      const rawBatch = JSON.parse(readFileSync(resolve(options.leaderBatchFile), "utf8"))
+      items = Array.isArray(rawBatch) ? rawBatch : (Array.isArray(rawBatch?.items) ? rawBatch.items : [])
+    } else {
+      const promptText = options.leaderPromptFile
+        ? readFileSync(resolve(options.leaderPromptFile), "utf8").trim()
+        : String(options.leaderPrompt || "").trim()
+      if (!options.trackIssues.length) {
+        throw new Error(`track ${action} requires an issue number or --batch <file>`)
+      }
+      if (options.trackIssues.length > 1) {
+        throw new Error(`track ${action} with multiple issues requires --batch <file> so each Worker gets a unique prompt`)
+      }
+      items = [{ issue: options.trackIssues[0], prompt: promptText }]
+    }
+    const res = await runLeaderTurnBatch({
+      repo: parsed.fullName,
+      campaignDir,
+      mode: action,
+      items,
+      concurrency,
+      model,
+      effort,
+      timeoutMs,
+      isolation,
+      runVerify: options.leaderVerify,
+      allowSimilar: Boolean(options.leaderAllowSimilar),
+      allowNewWhileAtRisk: Boolean(options.leaderAllowNewWhileAtRisk),
+      allowLowComplexity: Boolean(options.leaderAllowLowComplexity),
+      gatewayKeyFile: selectedAccount?.gatewayKeyFile || options.gatewayKeyFile || "",
+      issueLedgerFile,
+      execWorker: deps.execWorker || defaultExecCodexWorker,
+      inspectSession: deps.inspectSession || defaultInspectCodexSession,
+      runShell: deps.runShell,
+      gitExec: deps.gitExec,
+      now,
+      env: trackEnv,
+      onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+    })
+    if (options.json) {
+      const payload = options.compact
+        ? {
+            ok: res.ok,
+            mode: res.mode,
+            repo: res.fullName,
+            model: res.model,
+            results: res.results.map((r) => ({
+              issue: r.issueNumber,
+              sessionId: r.sessionId,
+              turn: r.turnCount,
+              exit: r.turnExitCode,
+              resumedExisting: r.resumedExisting || undefined,
+              files: r.files,
+              diffStat: r.diffStat || undefined,
+              diffExcerpt: r.diffExcerpt || undefined,
+              verify: r.verify ? { exit: r.verify.exitCode, passed: r.verify.passed, out: r.verify.outputExcerpt } : null,
+              metrics: r.sessionMetrics,
+              sTier: r.sTier,
+              next: r.recommendedNextAction,
+              triage: r.triage || undefined,
+              workerTail: r.workerOutputTail,
+            })),
+          }
+        : res
+      stdout(JSON.stringify(payload, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(`[quality-orchestrator] track ${action} ${res.fullName} ok=${res.ok} workers=${res.results.length}\n`)
+      for (const r of res.results) {
+        stdout(`  #${r.issueNumber} turn=${r.turnCount} files=${r.files.total} (src=${r.files.source.length},test=${r.files.test.length}) u=${r.sessionMetrics.meaningfulUserTurns} a=${r.sessionMetrics.assistantTurns} verify=${r.verify ? (r.verify.passed ? "PASS" : "FAIL") : "-"} next=${r.recommendedNextAction}\n`)
+      }
+    }
+    return { exitCode: res.ok ? 0 : 1, result: res }
+  }
+
+  if (action === "inspect") {
+    const repoName = parsed?.fullName || buildTrackerStatusSnapshot(campaignDir, { issueLedgerFile }).fullName
+    if (!repoName) throw new Error("track inspect requires <owner/repo>")
+    const res = await inspectLeaderWorkers({
+      repo: repoName,
+      campaignDir,
+      issues: options.trackIssues,
+      includeDiff: Boolean(options.leaderIncludeDiff),
+      stallWarnMs: options.stallWarnMs,
+      now,
+      inspectSession: deps.inspectSession || defaultInspectCodexSession,
+      gitExec: deps.gitExec,
+      env: trackEnv,
+    })
+    if (options.json) {
+      const payload = options.compact
+        ? {
+            ok: true,
+            repo: res.fullName,
+            count: res.count,
+            atRiskShortSessions: res.atRiskShortSessions,
+            workers: res.workers.map((r) => ({
+              issue: r.issueNumber,
+              status: r.status,
+              livePhase: r.livePhase,
+              running: r.running || undefined,
+              elapsedSec: r.elapsedSec,
+              idleSec: r.idleSec,
+              stalled: r.stalled || undefined,
+              sessionId: r.sessionId,
+              turn: r.turnCount,
+              files: r.files,
+              diffStat: r.diffStat || undefined,
+              diffExcerpt: r.diffExcerpt || undefined,
+              verify: r.verify ? { exit: r.verify.exitCode, passed: r.verify.passed, out: r.verify.outputExcerpt } : null,
+              metrics: r.sessionMetrics,
+              sTier: r.sTier,
+              health: r.sessionHealth,
+              next: r.recommendedNextAction,
+              triage: r.triage || undefined,
+              workerTail: r.workerOutputTail,
+            })),
+          }
+        : res
+      stdout(JSON.stringify(payload, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(`[quality-orchestrator] track inspect ${res.fullName} workers=${res.count}\n`)
+      for (const r of res.workers) {
+        const stallTag = r.stalled ? " [STALLED]" : ""
+        stdout(`  #${r.issueNumber} [${r.status}/${r.livePhase}]${stallTag} elapsed=${r.elapsedSec}s idle=${r.idleSec}s turn=${r.turnCount} files=${r.files.total} u=${r.sessionMetrics.meaningfulUserTurns} a=${r.sessionMetrics.assistantTurns} ready=${r.sTier.readyToFinalize} next=${r.recommendedNextAction}\n`)
+        if (r.sTier.gaps.length) stdout(`    gaps: ${r.sTier.gaps.join(" | ")}\n`)
+      }
+    }
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "finalize") {
+    const defaultRemoteCheck = shouldVerifySession && qualityMode === "strict"
+      ? async ({ sessionId, model: workerModel, sessionMetrics }) => {
+          const auth = resolvePirtenAuthToken({
+            browserProfile: selectedAccount?.profile || options.browserProfile || "",
+            authTokenFile: selectedAccount?.authTokenFile || options.authTokenFile || "",
+            env: trackEnv,
+          })
+          return checkRemoteQuality({
+            sessionId,
+            model: workerModel,
+            finishedAt: sessionMetrics?.finishedAt || new Date(now()).toISOString(),
+            assistantTurns: sessionMetrics?.assistantTurns ?? null,
+            userTurns: sessionMetrics?.realUserTurns ?? null,
+            token: auth?.token || "",
+            accountSource: auth?.source || "",
+          })
+        }
+      : null
+    const res = await finalizeLeaderWorkers({
+      repo: parsed.fullName,
+      campaignDir,
+      issues: options.trackIssues,
+      submitPr,
+      prDraft,
+      runPrePrChecks: Boolean(options.runPrePrChecks),
+      allowCopyleft: Boolean(options.trackAllowCopyleft),
+      maxActivePrsPerRepo,
+      verifySession: shouldVerifySession,
+      qualityMode,
+      forceFinalize: Boolean(options.leaderForceFinalize),
+      prSummary: options.leaderPrSummary || "",
+      issueLedgerFile,
+      repoDenylistFile,
+      client: deps.client || null,
+      inspectSession: deps.inspectSession || defaultInspectCodexSession,
+      checkRemoteQuality: deps.checkRemoteQuality || defaultRemoteCheck,
+      runShell: deps.runShell,
+      submitPrImpl: deps.submitPrImpl,
+      gitExec: deps.gitExec,
+      now,
+      env: trackEnv,
+      onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else {
+      stdout(`[quality-orchestrator] track finalize ${res.fullName} ok=${res.ok}\n`)
+      for (const r of res.results) {
+        stdout(`  #${r.issueNumber} ok=${r.ok} status=${r.status}${r.pr?.url ? ` pr=${r.pr.url}` : ""}${r.reason ? ` (${r.reason})` : ""}\n`)
+      }
+    }
+    return { exitCode: res.ok ? 0 : 1, result: res }
+  }
+
+  if (action === "triage") {
+    const res = triageLeaderIssues({
+      repo: parsed.fullName,
+      campaignDir,
+      issues: options.trackIssues,
+      status: options.leaderTriageStatus || "not_reproducible",
+      reason: options.reason || "",
+      cleanupWorktree: !Boolean(options.leaderKeepWorktree),
+      allowShortTriage: Boolean(options.leaderAllowShortTriage),
+      issueLedgerFile,
+      gitExec: deps.gitExec,
+      now,
+      env: trackEnv,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else {
+      stdout(`[quality-orchestrator] track triage ${res.fullName} issues=${res.triaged.map((t) => `#${t.issueNumber}=${t.status}`).join(",")}\n`)
+    }
+    return { exitCode: 0, result: res }
+  }
   let cycleSeq = 0
   const defaultExecuteTasks = async ({
     tasks,
@@ -6165,6 +6700,637 @@ export async function runTrackCommand(options, {
   }
 }
 
+export async function runMissionCommand(options, {
+  env = process.env,
+  stdout = (s) => process.stdout.write(s),
+  deps = {},
+} = {}) {
+  const action = String(options.missionAction || "inspect").toLowerCase()
+  const now = deps.now || Date.now
+  const model = options.model || DEFAULT_OPTIONS.qualityRepairModel
+  const effort = options.effort || "high"
+  const isolation = options.isolation || "host"
+  const qualityMode = options.qualityModeExplicit ? options.qualityMode : "strict"
+  const shouldVerifySession = options.verifySession !== null && options.verifySession !== undefined
+    ? Boolean(options.verifySession)
+    : isPirtenModelRef(model)
+
+  if (action === "quickstart") {
+    const quickCampaign = options.campaign
+      ? resolve(options.campaign)
+      : (options.missionSimulate ? "" : resolveDefaultCampaignDir({
+          ...options,
+          trackRepo: options.trackRepo || ".",
+          missionGoal: options.missionGoal || "quickstart",
+        }))
+    const quickDenylist = resolve(
+      options.repoDenylist || env?.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
+    )
+    const res = await runMissionQuickstart({
+      repo: options.trackRepo || ".",
+      goal: options.missionGoal || "",
+      campaignDir: quickCampaign,
+      datasetFile: options.discoverDatasetFile || "",
+      workerCount: options.missionWorkers ?? options.concurrency ?? DEFAULT_MISSION_WORKERS,
+      limit: options.sourceLimit || 6,
+      language: options.language || "",
+      model,
+      effort,
+      isolation,
+      account: options.accounts?.[0] || "",
+      allowCopyleft: Boolean(options.trackAllowCopyleft),
+      setupDeps: Boolean(options.missionSetupDeps),
+      skipBaselineVerify: Boolean(options.missionSkipBaselineVerify),
+      simulate: Boolean(options.missionSimulate),
+      gatewayKeyFile: options.gatewayKeyFile || "",
+      repoDenylistFile: quickDenylist,
+      client: deps.client || null,
+      licenseChecker: deps.licenseChecker || detectRepoLicenseRisk,
+      checkBinary: deps.checkBinary,
+      runShell: deps.runShell,
+      gitExec: deps.gitExec,
+      now,
+      env,
+      onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+    })
+    if (options.json) {
+      stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    } else if (res.simulate) {
+      stdout(`[quality-orchestrator] mission quickstart --simulate ok=${res.ok}\n`)
+      for (const item of res.timeline || []) {
+        stdout(`  [${item.ok ? "PASS" : "FAIL"}] ${item.stage}: ${item.summary}\n`)
+      }
+      stdout(`  summary: ${res.summaryFile}\n`)
+      stdout(`  memory:  ${res.memoryFile}\n`)
+    } else if (!res.ok) {
+      stdout(`[quality-orchestrator] mission quickstart blocked (${res.status}): ${res.reason}\n`)
+    } else {
+      stdout(`[quality-orchestrator] mission quickstart ready repo=${res.repo} campaign=${res.campaignDir}\n`)
+      stdout(`  workers=${res.workers.length} discovered=${res.discoveredCount} queued=${res.queuedCount} rejected=${res.rejectedCount} selfVerify=${res.environment?.workerCanSelfVerify}\n`)
+      for (const t of res.topTasks || []) {
+        stdout(`  - ${t.id} [${t.workstream}] ${t.title}\n`)
+      }
+      stdout(`\n--- 复制下方提示词到主会话 Leader（DeepSeek / Claude / GPT）即可直接开跑 ---\n\n${res.leaderPrompt}\n`)
+    }
+    return { exitCode: res.ok ? 0 : 1, result: res }
+  }
+
+  if (action === "prompt") {
+    const promptText = buildUnattendedMissionPrompt({
+      repo: options.trackRepo || "",
+      goal: options.missionGoal || "",
+      campaignDir: options.campaign || "",
+      workerCount: options.missionWorkers ?? options.concurrency ?? DEFAULT_MISSION_WORKERS,
+      workerModel: model,
+      account: options.accounts?.[0] || "",
+    })
+    if (options.json) stdout(JSON.stringify({ ok: true, prompt: promptText }, null, options.compact ? 0 : 2) + "\n")
+    else stdout(promptText + "\n")
+    return { exitCode: 0, prompt: promptText }
+  }
+
+  if (action === "discover") {
+    const rawTarget = String(options.trackRepo || "").trim()
+    const datasetFileArg = String(options.discoverDatasetFile || "").trim()
+      || (rawTarget && /\.(?:jsonl|json)$/i.test(rawTarget) && existsSync(rawTarget) ? rawTarget : "")
+    const isLocalDir = Boolean(rawTarget && !datasetFileArg && existsSync(rawTarget))
+    const rawSource = String(options.discoverSource || "auto").toLowerCase()
+    if (!["auto", "github", "hotspots", "both", "swe-dataset"].includes(rawSource)) {
+      throw new Error(`Invalid --source "${options.discoverSource}"; expected auto | github | hotspots | both | swe-dataset`)
+    }
+    const effectiveSource = rawSource === "auto"
+      ? (datasetFileArg ? "swe-dataset" : (isLocalDir ? "hotspots" : "github"))
+      : rawSource
+    const discoverDenylist = resolve(
+      options.repoDenylist || env?.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
+    )
+    const issueLedger = options.issueLedger ? resolve(options.issueLedger) : ""
+    const combinedTasks = []
+    let githubReport = null
+    let hotspotReport = null
+    let sweReport = null
+
+    if (effectiveSource === "swe-dataset") {
+      if (!datasetFileArg) {
+        throw new Error("mission discover --source swe-dataset requires --file <dataset.json|dataset.jsonl> (or positional file path)")
+      }
+      const completedIds = []
+      if (options.campaign) {
+        const existingMission = loadMissionState(resolve(options.campaign))
+        for (const c of existingMission?.completedTasks || []) {
+          if (c?.id) completedIds.push(c.id)
+        }
+      }
+      sweReport = importSweDatasetTasks({
+        filePath: datasetFileArg,
+        repoFilter: options.discoverRepoFilter || "",
+        language: options.language || "",
+        difficulty: options.discoverDifficulty || "",
+        minFiles: options.discoverMinFiles || 1,
+        limit: options.sourceLimit || 10,
+        completedIds,
+      })
+      combinedTasks.push(...sweReport.tasks)
+    }
+
+    if (effectiveSource === "github" || effectiveSource === "both") {
+      const explicitRepos = [
+        ...(Array.isArray(options.repos) ? options.repos : []),
+        ...(!isLocalDir && rawTarget ? [rawTarget] : []),
+      ]
+      githubReport = await discoverGithubComplexIssues({
+        repos: explicitRepos,
+        language: options.language || "",
+        maxRepos: options.discoverMaxRepos || 5,
+        maxIssuesPerRepo: options.sourceLimit || 4,
+        maxPages: options.trackMaxPages ?? 2,
+        includeEnhancements: !Boolean(options.discoverNoEnhancements),
+        minComplexity: options.discoverMinComplexity || "medium",
+        excludeLabels: options.trackExcludeLabels || [],
+        requiredLabels: options.issueLabels || [],
+        repoDenylistFile: discoverDenylist,
+        issueLedgerFile: issueLedger,
+        client: deps.client || null,
+        now,
+        env,
+        onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+      })
+      combinedTasks.push(...githubReport.tasks)
+    }
+
+    if (effectiveSource === "hotspots" || effectiveSource === "both") {
+      let localTarget = isLocalDir ? resolve(rawTarget) : ""
+      if (!localTarget && options.campaign) {
+        const existingMission = loadMissionState(resolve(options.campaign))
+        if (existingMission?.sourceRepoDir && existsSync(existingMission.sourceRepoDir)) {
+          localTarget = existingMission.sourceRepoDir
+        }
+      }
+      if (!localTarget) {
+        throw new Error("mission discover --source hotspots requires a local repository path or an initialized --campaign")
+      }
+      hotspotReport = discoverRepoHotspots({
+        repoPath: localTarget,
+        subsystems: options.trackSubsystems || [],
+        maxTasks: options.sourceLimit || 6,
+        minHotspotLines: options.discoverMinLines || 180,
+        checkBinary: deps.checkBinary,
+        gitExec: deps.gitExec,
+        env,
+      })
+      combinedTasks.push(...hotspotReport.tasks)
+    }
+
+    const report = {
+      ok: true,
+      source: effectiveSource,
+      totalTasks: combinedTasks.length,
+      ...(githubReport ? { github: { scannedRepos: githubReport.scannedRepos, repos: githubReport.repos } } : {}),
+      ...(hotspotReport ? { hotspots: hotspotReport.hotspots, inventory: hotspotReport.inventory, workspaces: hotspotReport.workspaces } : {}),
+      ...(sweReport ? { sweDataset: { filePath: sweReport.filePath, totalRecords: sweReport.totalRecords, matchedCount: sweReport.matchedCount, filteredOut: sweReport.filteredOut } } : {}),
+      tasks: combinedTasks,
+    }
+
+    if (options.out) {
+      report.outFile = writeDiscoveredTasksFile(options.out, report)
+    }
+    if (options.discoverEnqueue) {
+      if (!options.campaign) throw new Error("--enqueue requires --campaign <dir>")
+      report.enqueued = enqueueMissionTasks({
+        campaignDir: resolve(options.campaign),
+        tasks: combinedTasks,
+        now,
+      })
+    }
+
+    if (options.json) {
+      const payload = options.compact
+        ? {
+            ok: true,
+            source: report.source,
+            totalTasks: report.totalTasks,
+            outFile: report.outFile || undefined,
+            enqueued: report.enqueued ? { added: report.enqueued.addedCount, skipped: report.enqueued.skippedCount, queued: report.enqueued.queuedCount } : undefined,
+            repos: githubReport?.repos?.map((r) => ({ repo: r.repo, lang: r.language, selected: r.selectedIssues, workstreams: r.workstreams.length })) || undefined,
+            inventory: hotspotReport?.inventory || undefined,
+            tasks: combinedTasks.map((t) => ({
+              id: t.id,
+              repo: t.repo || undefined,
+              ws: t.workstream,
+              branch: t.branch,
+              phase: t.phase || 1,
+              complexity: t.complexity,
+              issue: t.issueNumber || undefined,
+              baseCommit: t.baseCommit || undefined,
+              scope: t.scope?.length ? t.scope : undefined,
+              dependsOn: t.dependsOn?.length ? t.dependsOn : undefined,
+              files: t.targetFiles || t.fileMentions || undefined,
+              title: t.title,
+            })),
+          }
+        : report
+      stdout(JSON.stringify(payload, null, options.compact ? 0 : 2) + "\n")
+    } else {
+      stdout(`[quality-orchestrator] mission discover source=${report.source} tasks=${report.totalTasks}\n`)
+      for (const t of combinedTasks.slice(0, 15)) {
+        stdout(`  [${t.complexity || "high"}] ${t.id} (ws=${t.workstream}, p${t.phase || 1}) ${t.title}\n`)
+      }
+      if (report.outFile) stdout(`  out: ${report.outFile}\n`)
+      if (report.enqueued) stdout(`  enqueued: added=${report.enqueued.addedCount} skipped=${report.enqueued.skippedCount} queued=${report.enqueued.queuedCount}\n`)
+    }
+    return { exitCode: 0, result: report }
+  }
+
+  const campaignDir = resolve(options.campaign)
+  const repoDenylistFile = resolve(
+    options.repoDenylist || env?.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
+  )
+
+  let selectedAccount = null
+  const hasAccounts = (Array.isArray(options.accounts) && options.accounts.length > 0) || Boolean(options.allAccounts)
+  if (hasAccounts) {
+    const loadProfiles = deps.loadProfiles || loadAccountProfilesOption
+    const discovered = loadProfiles({ pluginOptionsFile: options.pluginOptionsFile || "", env }) || {}
+    const pausedKeys = resolveEffectivePausedKeys(
+      { pluginOptionsFile: options.pluginOptionsFile || "" },
+      { env, loadProfiles, loadPausedKeys: deps.loadPausedKeys, allowAutoDiscovery: true },
+    )
+    if (options.allAccounts) {
+      const entries = Object.entries(discovered).filter(([id]) => !isAccountKeyPaused(id, pausedKeys))
+      if (!entries.length) throw new Error("no active (non-paused) mapped accounts available for mission")
+      const [id, profile] = entries[0]
+      selectedAccount = { id, profile, gatewayKeyFile: findGatewayKeyInDir(options.gatewayKeysDir, id) || "" }
+    } else {
+      const resolved = resolveProfileEntryFromMap(options.accounts[0], discovered)
+      const pausedMatch = isAccountKeyPaused(resolved.id, pausedKeys)
+      if (pausedMatch) throw new Error(`account "${resolved.id}" is paused in pausedKeys (${pausedMatch})`)
+      selectedAccount = {
+        id: resolved.id,
+        profile: options.browserProfile || resolved.profile || "",
+        authTokenFile: options.authTokenFile ? resolve(options.authTokenFile) : "",
+        gatewayKeyFile: options.gatewayKeyFile ? resolve(options.gatewayKeyFile) : (findGatewayKeyInDir(options.gatewayKeysDir, resolved.id) || ""),
+      }
+    }
+  }
+
+  const defaultInspectSession = async ({ sessionId, codexHome, cwd }) => {
+    return inspectCodexSessionByContext({ codexHome, sessionId, cwd })
+  }
+
+  const defaultExecWorker = async ({ mode: workerMode, sessionId, prompt, cwd, codexHome, model: m, effort: eff, sandbox, timeoutMs: tMs, env: wEnv }) => {
+    const effectiveSandbox = normalizeHostSandboxMode(sandbox, { isolation })
+    const args = workerMode === "resume"
+      ? buildCodexResumeArgs({
+          sessionId,
+          prompt,
+          model: m,
+          effort: eff,
+          extraArgs: process.platform === "win32" && isolation !== "off" && effectiveSandbox === "danger-full-access"
+            ? ["--dangerously-bypass-approvals-and-sandbox"]
+            : [],
+        })
+      : buildCodexExecArgs({
+          prompt,
+          model: m,
+          effort: eff,
+          sandbox: effectiveSandbox,
+        })
+    const res = await runProcessAsync("codex", args, { cwd, env: wEnv, timeoutMs: tMs })
+    let parsedId = parseSessionId(`${res.stdout || ""}\n${res.stderr || ""}`) || sessionId || null
+    if (!parsedId && codexHome) {
+      const latest = findLatestCodexSessionForCwd(codexHome, cwd)
+      const match = latest?.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+      if (match) parsedId = match[1]
+    }
+    return { ...res, sessionId: parsedId }
+  }
+
+  const defaultSpawnDetachedWorker = async ({ campaignDir: cDir, workerId, jobFile, logFile }) => {
+    mkdirSync(dirname(logFile), { recursive: true })
+    const logFd = openSync(logFile, "a")
+    try {
+      const child = spawn(
+        process.execPath,
+        [fileURLToPath(import.meta.url), "mission", "_run-worker", "--campaign", cDir, "--worker", workerId, "--job-file", jobFile],
+        {
+          cwd: cDir,
+          env,
+          detached: true,
+          windowsHide: true,
+          stdio: ["ignore", logFd, logFd],
+        },
+      )
+      child.unref()
+      return { pid: child.pid }
+    } finally {
+      closeSync(logFd)
+    }
+  }
+
+  if (action === "_run-worker") {
+    const jobFile = options.missionJobFile || join(campaignDir, "workers", options.missionWorkerIds[0] || "", "pending-job.json")
+    const job = readJsonIfExists(jobFile)
+    if (!job) throw new Error(`Missing mission worker job file: ${jobFile}`)
+    const res = await executeSingleMissionWorkerTurn({
+      campaignDir: job.campaignDir || campaignDir,
+      workerId: job.workerId || options.missionWorkerIds[0],
+      mode: job.mode || "assign",
+      prompt: job.prompt,
+      task: job.task || null,
+      reuseSessionOverride: job.reuseSessionOverride ?? null,
+      resetDirty: Boolean(job.resetDirty),
+      runVerify: job.runVerify ?? "auto",
+      timeoutMs: job.timeoutMs || 30 * 60 * 1000,
+      execWorker: deps.execWorker || defaultExecWorker,
+      inspectSession: deps.inspectSession || defaultInspectSession,
+      runShell: deps.runShell,
+      gitExec: deps.gitExec,
+      now,
+      env,
+    })
+    try { unlinkSync(jobFile) } catch {}
+    return { exitCode: res.turnExitCode === 0 && !res.turnTimedOut ? 0 : 1, result: res }
+  }
+
+  if (action === "init") {
+    let initialTasks = []
+    if (options.missionTasksFile) {
+      const raw = JSON.parse(readFileSync(resolve(options.missionTasksFile), "utf8"))
+      initialTasks = Array.isArray(raw) ? raw : (Array.isArray(raw?.tasks) ? raw.tasks : [])
+    }
+    const res = await initMission({
+      repo: options.trackRepo,
+      goal: options.missionGoal,
+      campaignDir,
+      workerCount: options.missionWorkers ?? options.concurrency ?? DEFAULT_MISSION_WORKERS,
+      model,
+      effort,
+      isolation,
+      allowCopyleft: Boolean(options.trackAllowCopyleft),
+      fixedWorkers: Boolean(options.missionFixedWorkers),
+      setupDeps: Boolean(options.missionSetupDeps),
+      skipBaselineVerify: Boolean(options.missionSkipBaselineVerify),
+      maxRounds: options.rounds ?? 0,
+      sessionReuseMaxAssistants: options.missionSessionReuseMaxAssistants ?? DEFAULT_SESSION_REUSE_MAX_ASSISTANTS,
+      sessionReuseMaxUsers: options.missionSessionReuseMaxUsers ?? DEFAULT_SESSION_REUSE_MAX_USERS,
+      initialTasks,
+      gatewayKeyFile: selectedAccount?.gatewayKeyFile || options.gatewayKeyFile || "",
+      repoDenylistFile,
+      client: deps.client || null,
+      licenseChecker: deps.licenseChecker || detectRepoLicenseRisk,
+      checkBinary: deps.checkBinary,
+      gitExec: deps.gitExec,
+      now,
+      env,
+      onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else if (!res.ok) stdout(`[quality-orchestrator] mission init blocked (${res.status}): ${res.reason}\n`)
+    else stdout(`[quality-orchestrator] mission init id=${res.id} repo=${res.repo} workers=${res.workers.length} campaign=${res.campaignDir}\n`)
+    return { exitCode: res.ok ? 0 : 1, result: res }
+  }
+
+  if (action === "enqueue") {
+    let tasks = []
+    if (options.missionTasksFile) {
+      const raw = JSON.parse(readFileSync(resolve(options.missionTasksFile), "utf8"))
+      tasks = Array.isArray(raw) ? raw : (Array.isArray(raw?.tasks) ? raw.tasks : [])
+    } else if (options.missionTitle) {
+      tasks = [{
+        id: options.missionTaskId || undefined,
+        title: options.missionTitle,
+        workstream: options.missionWorkstream || undefined,
+        branch: options.missionBranch || undefined,
+        workspace: options.missionWorkspace || undefined,
+        verifyCmd: options.missionVerifyCmd,
+        issueNumber: options.trackIssues[0] || null,
+        scope: options.missionScope,
+        dependsOn: options.missionDependsOn,
+        baseCommit: options.missionBaseCommit || undefined,
+        reuseSession: options.missionReuseSession,
+      }]
+    } else {
+      throw new Error("mission enqueue requires --tasks-file <json> or --title \"...\"")
+    }
+    const res = enqueueMissionTasks({
+      campaignDir,
+      tasks,
+      allowLowComplexity: Boolean(options.leaderAllowLowComplexity),
+      now,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else {
+      stdout(`[quality-orchestrator] mission enqueue added=${res.addedCount} skipped=${res.skippedCount} rejected=${res.rejectedCount} queued=${res.queuedCount}\n`)
+      for (const r of res.rejected || []) {
+        stdout(`  rejected ${r.id} (${r.violations.join(",")}): ${r.reason}\n`)
+      }
+    }
+    return { exitCode: res.ok ? 0 : 1, result: res }
+  }
+
+  if (action === "assign" || action === "reply") {
+    let assignments = []
+    if (options.leaderBatchFile) {
+      const raw = JSON.parse(readFileSync(resolve(options.leaderBatchFile), "utf8"))
+      assignments = Array.isArray(raw) ? raw : (Array.isArray(raw?.assignments) ? raw.assignments : (Array.isArray(raw?.items) ? raw.items : []))
+    } else {
+      const promptText = options.leaderPromptFile
+        ? readFileSync(resolve(options.leaderPromptFile), "utf8").trim()
+        : String(options.leaderPrompt || "").trim()
+      assignments = [{
+        workerId: options.missionWorkerIds[0] || undefined,
+        taskId: options.missionTaskId || undefined,
+        title: options.missionTitle || undefined,
+        workstream: options.missionWorkstream || undefined,
+        branch: options.missionBranch || undefined,
+        workspace: options.missionWorkspace || undefined,
+        verifyCmd: options.missionVerifyCmd,
+        scope: options.missionScope,
+        dependsOn: options.missionDependsOn,
+        baseCommit: options.missionBaseCommit || undefined,
+        reuseSession: options.missionReuseSession,
+        prompt: promptText,
+      }]
+    }
+    const res = await dispatchMissionWorkers({
+      campaignDir,
+      mode: action,
+      assignments,
+      asyncMode: Boolean(options.missionAsync),
+      allowSimilar: Boolean(options.leaderAllowSimilar),
+      allowNewWhileAtRisk: Boolean(options.leaderAllowNewWhileAtRisk),
+      allowLowComplexity: Boolean(options.leaderAllowLowComplexity),
+      allowScopeOverlap: Boolean(options.missionAllowScopeOverlap),
+      allowUnmetDeps: Boolean(options.missionAllowUnmetDeps),
+      resetDirty: Boolean(options.missionResetDirty),
+      runVerify: options.leaderVerify,
+      timeoutMs: options.timeoutMs || 30 * 60 * 1000,
+      spawnDetachedWorker: deps.spawnDetachedWorker || defaultSpawnDetachedWorker,
+      execWorker: deps.execWorker || defaultExecWorker,
+      inspectSession: deps.inspectSession || defaultInspectSession,
+      runShell: deps.runShell,
+      gitExec: deps.gitExec,
+      now,
+      env,
+      onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else if (res.async) {
+      stdout(`[quality-orchestrator] mission ${action} --async launched=${res.launched.map((l) => `${l.workerId}(pid=${l.pid || "?"})`).join(", ")}\n`)
+    } else {
+      stdout(`[quality-orchestrator] mission ${action} ok=${res.ok} workers=${res.results.length}\n`)
+      for (const r of res.results) {
+        stdout(`  ${r.workerId} task=${r.taskId} reuseSession=${r.reuseDecision?.reuseSession} turn=${r.turnCount} files=${r.files.total} u=${r.sessionMetrics.meaningfulUserTurns} a=${r.sessionMetrics.assistantTurns} next=${r.recommendedNextAction}\n`)
+      }
+    }
+    return { exitCode: res.ok ? 0 : 1, result: res }
+  }
+
+  if (action === "inspect") {
+    const res = await inspectMission({
+      campaignDir,
+      workerIds: options.missionWorkerIds,
+      includeDiff: Boolean(options.leaderIncludeDiff),
+      stallWarnMs: options.stallWarnMs,
+      inspectSession: deps.inspectSession || defaultInspectSession,
+      pidAlive: deps.pidAlive,
+      gitExec: deps.gitExec,
+      now,
+      env,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else {
+      stdout(`[quality-orchestrator] mission ${res.repo} status=${res.status} rounds=${res.roundCount} backlog=${res.backlogCount} completed=${res.completedCount}\n`)
+      for (const w of res.workers) {
+        const stallTag = w.stalled ? " [STALLED]" : ""
+        stdout(`  ${w.workerId} [${w.state}/${w.livePhase}]${stallTag} task=${w.taskId || "-"} branch=${w.branch || "-"} u/a=${w.sessionMetrics.meaningfulUserTurns}/${w.sessionMetrics.assistantTurns} reuse=${w.sessionReuse.reuseSession ? "warm_session" : "warm_wt"} next=${w.recommendedNextAction}\n`)
+      }
+    }
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "wait") {
+    const res = await waitForMissionEvent({
+      campaignDir,
+      waitAll: Boolean(options.missionWaitAll),
+      pollMs: options.pollMs || DEFAULT_WAIT_POLL_MS,
+      timeoutMs: options.timeoutMs || DEFAULT_WAIT_TIMEOUT_MS,
+      stallWarnMs: options.stallWarnMs,
+      inspectSession: deps.inspectSession || defaultInspectSession,
+      pidAlive: deps.pidAlive,
+      sleepImpl: deps.sleep,
+      gitExec: deps.gitExec,
+      now,
+      env,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else stdout(`[quality-orchestrator] mission wait event=${res.event} waited=${Math.round(res.waitedMs / 1000)}s\n`)
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "complete") {
+    const workerId = options.missionWorkerIds[0]
+    if (!workerId) throw new Error("mission complete requires --worker <worker-id>")
+    const defaultRemoteCheck = shouldVerifySession && qualityMode === "strict"
+      ? async ({ sessionId, model: wModel, sessionMetrics }) => {
+          const auth = resolvePirtenAuthToken({
+            browserProfile: selectedAccount?.profile || options.browserProfile || "",
+            authTokenFile: selectedAccount?.authTokenFile || options.authTokenFile || "",
+            env,
+          })
+          return checkRemoteQuality({
+            sessionId,
+            model: wModel,
+            finishedAt: sessionMetrics?.finishedAt || new Date(now()).toISOString(),
+            assistantTurns: sessionMetrics?.assistantTurns ?? null,
+            userTurns: sessionMetrics?.realUserTurns ?? null,
+            token: auth?.token || "",
+            accountSource: auth?.source || "",
+          })
+        }
+      : null
+    const res = await completeMissionTask({
+      campaignDir,
+      workerId,
+      commit: options.commitChanges !== false,
+      keepSessionOpen: options.missionKeepSession,
+      summary: options.leaderPrSummary || "",
+      lesson: options.missionLesson || "",
+      lessonKind: options.missionLessonKind || "convention",
+      forceFinalize: Boolean(options.leaderForceFinalize),
+      submitPr: Boolean(options.submitPr),
+      prDraft: !Boolean(options.prReady),
+      verifySession: shouldVerifySession,
+      qualityMode,
+      inspectSession: deps.inspectSession || defaultInspectSession,
+      checkRemoteQuality: deps.checkRemoteQuality || defaultRemoteCheck,
+      runShell: deps.runShell,
+      submitPrImpl: deps.submitPrImpl,
+      client: deps.client || null,
+      gitExec: deps.gitExec,
+      now,
+      env,
+      onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else stdout(`[quality-orchestrator] mission complete ${workerId} ok=${res.ok} status=${res.status}${res.reason ? ` (${res.reason})` : ""}\n`)
+    return { exitCode: res.ok ? 0 : 1, result: res }
+  }
+
+  if (action === "stop") {
+    const res = stopMission({ campaignDir, reason: options.reason, now })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else stdout(`[quality-orchestrator] mission stop requested: ${res.reason}\n`)
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "resume") {
+    const res = await resumeMission({
+      campaignDir,
+      inspectSession: deps.inspectSession || defaultInspectSession,
+      gitExec: deps.gitExec,
+      now,
+      env,
+    })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else stdout(`[quality-orchestrator] mission resumed status=${res.status} reply=${res.nextActions.replyWorkers.join(",") || "-"} idle=${res.nextActions.idleWorkers.join(",") || "-"}\n`)
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "memory") {
+    const memAction = String(options.missionMemoryAction || "list").toLowerCase()
+    if (memAction === "add") {
+      const res = addMissionMemory({
+        campaignDir,
+        kind: options.missionMemoryKind || "convention",
+        text: options.missionMemoryText || options.reason || "",
+        scope: options.missionScope,
+        source: options.missionWorkerIds[0] || "leader",
+        now,
+      })
+      if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+      else stdout(`[quality-orchestrator] mission memory ${res.added ? "added" : "updated"} [${res.entry.kind}] ${res.entry.text}\n`)
+      return { exitCode: 0, result: res }
+    }
+    const res = listMissionMemory(campaignDir, { kind: options.missionMemoryKind || "" })
+    if (options.json) stdout(JSON.stringify(res, null, options.compact ? 0 : 2) + "\n")
+    else {
+      stdout(`[quality-orchestrator] mission memory entries=${res.total} (${res.markdownFile})\n`)
+      for (const e of res.entries) stdout(`  [${e.kind}] ${e.text}\n`)
+    }
+    return { exitCode: 0, result: res }
+  }
+
+  if (action === "summary") {
+    const generated = writeMissionSummary(campaignDir, { nowMs: now() })
+    if (options.json) stdout(JSON.stringify({ ok: true, filePath: generated.filePath, mission: loadMissionState(campaignDir) }, null, options.compact ? 0 : 2) + "\n")
+    else stdout(generated.markdown)
+    return { exitCode: 0, result: generated }
+  }
+
+  throw new Error(`Unsupported mission action: ${action}`)
+}
+
 async function main(argv = process.argv.slice(2)) {
   const options = parseOrchestratorCli(argv)
   if (options.help) {
@@ -6177,6 +7343,10 @@ async function main(argv = process.argv.slice(2)) {
   }
   if (options.command === "track") {
     const res = await runTrackCommand(options)
+    return res.exitCode
+  }
+  if (options.command === "mission") {
+    const res = await runMissionCommand(options)
     return res.exitCode
   }
   if (options.command === "pr-status" || options.command === "pr-promote" || options.command === "pr-feedback" || options.command === "pr-report") {

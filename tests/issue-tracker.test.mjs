@@ -43,6 +43,7 @@ function git(cwd, args) {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   }).trim()
 }
 
@@ -337,7 +338,7 @@ test("AGPL-3.0 仓库默认被安全闸门拦截，传 --allow-copyleft 放行�
     licenseChecker: detectRepoLicenseRisk,
     gitExec: (cwd, args, opts) => {
       const rewritten = args.map((a) => (a === "https://github.com/demo/agpl-repo.git" ? bareDir : a))
-      return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
+      return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts })
     },
   })
   assert.equal(blocked.ok, false)
@@ -356,7 +357,7 @@ test("AGPL-3.0 仓库默认被安全闸门拦截，传 --allow-copyleft 放行�
     checkBinary: () => true,
     gitExec: (cwd, args, opts) => {
       const rewritten = args.map((a) => (a === "https://github.com/demo/agpl-repo.git" ? bareDir : a))
-      return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
+      return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts })
     },
   })
   assert.equal(allowed.ok, true)
@@ -520,7 +521,7 @@ test("track 完整外部 PR 生命周期：自动巡检反馈修复、自动转 
       checkBinary: () => true,
       gitExec: (cwd, args, opts) => {
         const rewritten = args.map((a) => (a === "https://github.com/demo/open-lib.git" ? bareDir : a))
-        return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
+        return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts })
       },
       executeTasks: async (batch) => {
         dispatchedBatches.push(batch)
@@ -635,7 +636,7 @@ test("超时不标记为 fix_failed：落账 timeout_resumable，下轮优先入
       checkBinary: () => true,
       gitExec: (cwd, args, opts) => {
         const rewritten = args.map((a) => (a === "https://github.com/demo/open-lib.git" ? bareDir : a))
-        return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
+        return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts })
       },
       spawnAndWait: async (_bin, args, { env }) => {
         spawnedCalls.push(args)
@@ -740,7 +741,7 @@ test("track UX: live phase heartbeats, buildTrackerStatusSnapshot, and auto-gene
     checkBinary: () => true,
     gitExec: (cwd, args, opts) => {
       const rewritten = args.map((a) => (a === "https://github.com/demo/open-lib.git" ? bareDir : a))
-      return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
+      return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts })
     },
     onLog: (line) => { if (line.includes("phase=")) heartbeats.push(line) },
     executeTasks: async ({ tasks, onTaskPhase }) => {
@@ -828,7 +829,7 @@ test("track CLI UX: --plan --compact, status, queue, skip, retry, summary, stop"
       checkBinary: () => true,
       gitExec: (cwd, args, opts) => {
         const rewritten = args.map((a) => (a === "https://github.com/demo/open-lib.git" ? bareDir : a))
-        return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts })
+        return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts })
       },
     },
   })

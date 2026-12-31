@@ -86,6 +86,7 @@ function runMagpieSync(args, { env = process.env, timeout = 30_000 } = {}) {
       maxBuffer: 64 * 1024 * 1024,
       env,
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     })
   }
   return spawnSync(bin, args, {
@@ -94,6 +95,7 @@ function runMagpieSync(args, { env = process.env, timeout = 30_000 } = {}) {
     maxBuffer: 64 * 1024 * 1024,
     env,
     stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
   })
 }
 
@@ -167,8 +169,8 @@ function magpieFilesDir(env = process.env) {
   if (explicit && existsSync(join(explicit, "caller-keys.json"))) return explicit
   const bin = env?.MAGPIE_BIN || "magpie"
   const result = process.platform === "win32" && !/[\\/]|(\.exe)$/i.test(bin)
-    ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", bin, "data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env })
-    : spawnSync(bin, ["data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env })
+    ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", bin, "data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env, windowsHide: true })
+    : spawnSync(bin, ["data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env, windowsHide: true })
   const filesDir = String(result?.stdout || "")
     .split(/\r?\n/)
     .map((line) => /^\s*files:\s*(.+)$/.exec(line)?.[1]?.trim())

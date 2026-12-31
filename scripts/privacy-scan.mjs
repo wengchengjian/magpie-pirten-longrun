@@ -57,10 +57,10 @@ function maskHit(hit) {
 const files = (() => {
   try {
     if (staged) {
-      return execFileSync("git", ["-C", root, "diff", "--cached", "--name-only", "--diff-filter=ACMR"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+      return execFileSync("git", ["-C", root, "diff", "--cached", "--name-only", "--diff-filter=ACMR"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true })
         .split("\n").filter(Boolean);
     }
-    return execFileSync("git", ["-C", root, "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+    return execFileSync("git", ["-C", root, "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true })
       .split("\n").filter(Boolean);
   } catch {
     // 不是 git 仓库：退化成遍历

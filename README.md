@@ -36,7 +36,7 @@
 - 主会话和已启用的编码子代理都按上游会话分段检查。每段第 50～60 次请求期间，若有 0～1 条用户消息且已有至少 15 轮助手输出，插件在首次完整工具回传后附一条 `developer` 提示，提醒核对目标、验证结果和待办。每个别名最多一次，重启后仍去重。自动审批跳过。
 - 工具交接到新段时，插件在最后一组工具结果后附接续提示，提醒复用摘要和验证结果，从待办继续。后续重放复用同一前缀。两类提示都随客户端请求发送，不增加用户轮次。Codex 标记 `turn_trigger=goal` 时，阶段检查还会提醒在阶段已验收且仍有待办时由客户端自然续跑。
 - 如果当前续问是第二条真实用户消息，原会话先回答它。第 70 次请求时，插件为单用户会话记录交接预警，工具执行遵循客户端的工具策略。
-- 连续工具任务按当前上游会话的累计请求数交接。已有 2 条真实提问和 15 轮助手输出时，累计 75 次请求后在下一组完整工具结果处交接。未达到该条件时，累计 90 次请求后也可在完整工具组处交接。自动审批仅在收到上限错误时尝试交接。
+- 连续工具任务统一等到当前上游会话累计 90 次请求后才在下一组完整工具结果处交接（避免 75～89 次临近收尾时切出无真实用户提问的短尾会话）；若在 75 次之后收到新的真实用户提问，仍按用户边界干净交接。自动审批仅在收到上限错误时尝试交接。
 - 收到 100 次调用或 100 轮上限时，尚未输出且工具配对完整的请求可交接一次。真实续问携带摘要和新问题。工具回传携带本地任务摘要和最后一组调用及结果，保留指令与并行结果顺序。摘要作为历史上下文，独立于真实提问计数。
 - 客户端重放历史时，工具交接指纹忽略 JSON 字段顺序、临时消息引用和空推理。匹配后只追加新内容。交接点失配时，若历史包含原任务、模型输出和配对完整的工具记录，且真实续问位于旧交接点之后，插件会用当前历史摘要和续问开启新段。单独的工具回传、旧压缩摘要、截短到交接点之前的历史和自动审批请求遇到失配时返回 400，并提示核对交接点。旧版状态缺少归一化 `replay` 指纹时，可显式开启 `allowLegacyHandoffRecovery`；它只放开精确 hash 字节级失配，仍要求交接下标指向完整配对的工具记录且历史含真实用户轮或摘要。
 - 同步改写 headers、`prompt_cache_key`、`client_metadata`、`metadata` 和嵌套的 `x-codex-turn-metadata`。
@@ -255,7 +255,7 @@ npm run pirten-quality -- --locate --status 不计入 --judged-at "2026-12-30 00
 
 ## 质量补轮次脚本
 
-长任务结束后可用 `node scripts/quality-repair.mjs --scan-local --client codex --since-hours 24` 预览。脚本按本地线程统计，跨多次交接的线程可能掩盖末段轮次不足。已确认末段需要复核时，用 `node scripts/quality-repair.mjs --direct --session <线程 UUID>` 预览，核对后加 `--apply`。续问沿用当前线程，无法指定已经交接出去的旧别名。
+长任务结束后可用 `node scripts/quality-repair.mjs --scan-local --client codex --since-hours 24` 预览。脚本按本地线程统计，跨多次交接的线程可能掩盖末段轮次不足。已确认末段需要复核时，用 `node scripts/quality-repair.mjs --direct --session <线程 UUID>` 预览，核对后加 `--apply`。`sessions.json` 保存 alias 节点链，修复节点时会复制 rollout 到临时 `CODEX_HOME` 并固定目标节点 alias；需要从历史节点 fork 时传 `--rewind-at <ISO>`，脚本会在该节点生命周期内最近的 `task_complete` 处截断并续接。分页长会话按 meta 会话 ID 聚合完整 lineage，截断时只保留目标页及其前置页。
 
 `scripts/quality-repair.mjs` 用于把 Pirten 质量页里 `few_user_turns` / `short_trajectory` 的失败会话（以及传 `--include-pending` 时原因相同的判定中会话）补到至少一条新的真实用户轮次。脚本默认干跑，只有 `--apply` 才会调用对应的本地 CLI（仅 Codex / Claude）：
 
@@ -266,6 +266,7 @@ npm run quality-repair -- --scan-local --since-hours 24 --apply --limit 8 --conc
 npm run quality-repair -- --scan-local --any-model --client codex
 npm run quality-repair -- --direct --session 01a2bbd6-1da6-7d73-b79a-e13b64a12ae5
 npm run quality-repair -- --direct --session 01a2bbd6-1da6-7d73-b79a-e13b64a12ae5 --apply
+npm run quality-repair -- --direct --session 01a2bbd6-1da6-7d73-b79a-e13b64a12ae5 --rewind-at 2026-12-28T09:00:00Z --apply
 npm run quality-repair -- --apply --limit 8 --concurrency 4
 npm run quality-repair -- --provider pirten --model gpt-6.3-astra --effort medium --apply
 npm run quality-repair -- --plugin-options-file /path/to/magpie/plugins.json --apply
@@ -276,7 +277,7 @@ npm run quality-repair -- --session 01a2bbd6-1da6-7d73-b79a-e13b64a12ae5 --recor
 - **事前本地精准模式（推荐，零模糊匹配）**：`--scan-local` 不访问质量接口也不需要令牌，默认扫描 Codex / Claude 中使用过 Pirten 模型的 `user` 主会话（自动排除子代理、`isSidechain`、`guardian_review`、续写页与分叉会话）。脚本会按每轮生效模型逐段统计 `pirtenUsers` / `pirtenAssistants`——**即使会话中途切换到了其他模型（例如先用 Pirten 跑 1 轮用户 + 20 轮助手，后续切去 OpenKodo/DeepSeek 发第 2 轮）也能精准检出并标出 `switched=yes`**。本地解析使用工作线程池、`mtime` 预剪枝、模型预筛、大块推理/工具输出快速跳过与 `scan-cache.json` 增量缓存。按最近活跃时间列出风险会话（支持 `--since-hours <H>`、`--min-assistants <N>`、`--max-assistants <N>`、`--min-users <N>`、`--max-users <N>`），并在 `--apply` 时按来源自动调用 `codex exec resume` 或 `claude -p --resume` 补只读追问。
 - **跨模型历史候选扫描（`--any-model`）**：配合 `--scan-local --any-model` 可放开历史模型限制，在 Codex / Claude 历史会话中筛选默认 `1..8` 轮有意义用户、`1..99` 轮助手的候选会话。
 - **单会话直连模式**：`--direct --session <uuid>` 脱离质量接口直接指定任意单个本地会话，干跑核对轮次/模型/`cwd`/首句后加 `--apply` 即可单独补 1 轮随机只读追问（仍执行活跃/封禁/上下文预算/幂等锁校验）。
-- **质量接口事后模式**：批量匹配一次构建完成时间索引与历史快照桶。每条远程记录先查 `task_complete`（±1 秒精确匹配），未命中时再查 ±5 秒近完成候选，并用真实用户轮次与包含注入消息的原始用户轮次共同消歧，候选仍不唯一时按助手轮次唯一收敛；之后按 `(user_turns, assistant_turns)` 与默认 3 分钟时间窗查历史快照。传 `--exact-only` 可禁用近完成与时间窗兜底。自动匹配阶段强制只考虑 `turn_context.model` 含 Pirten 模型的本地主会话，排除子代理、`guardian_review`、续写页和分叉会话；无法唯一匹配时只报告 `unmatched`/`ambiguous`，不会猜测。
+- **质量接口事后模式**：批量匹配一次构建完成时间索引与历史快照桶。每条远程记录先查 `task_complete`（±1 秒精确匹配），未命中时再查 ±5 秒近完成候选，并用真实用户轮次与包含注入消息的原始用户轮次共同消歧，候选仍不唯一时按助手轮次唯一收敛；之后按 `(user_turns, assistant_turns)` 与默认 3 分钟时间窗查历史快照。传 `--exact-only` 可禁用近完成与时间窗兜底。自动匹配阶段强制只考虑 `turn_context.model` 含 Pirten 模型的本地主会话；分页续写页按 meta 会话聚合为完整 lineage 后参与匹配，排除子代理、`guardian_review` 和分叉会话；无法唯一匹配时只报告 `unmatched`/`ambiguous`，不会猜测。
 - **判定中会话**：传 `--include-pending` 时，仅把 `few_user_turns` / `short_trajectory` 的 `pending` 记录纳入候选；`pending/incomplete`、无原因码和其他待核记录仍只报告，不自动补轮。候选继续执行空闲、30 分钟孤立中断、工具配对和唯一匹配门禁。
 - **账号与并发**　`--concurrency <N>` 默认 4，最大 10。已识别的账号各自串行，遇到 429 或账号暂停时推迟该账号的后续会话。账号暂停截止时间写入状态文件，重启后继续生效。`--scan-local --all-accounts` 按 `sessions.json` 归属派发。`--key` 或 `--browser-profile` 限定账号，归属不明或不符时跳过。共享 repair-home 按账号选择 `CODEX_HOME`。
 - 干跑输出会直接展示每条命中的匹配方式（`task_complete` / `window_fallback` 及毫秒误差）、`model`、`cwd` 与首条用户消息摘要，便于 `--apply` 前逐条核对。

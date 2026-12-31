@@ -9,13 +9,26 @@
 - **默认目录**：`~/pirten-quality-campaigns/track-<owner>-<repo>/`
   - `mirror/`：上游主镜像（每轮 `git fetch origin --prune`）
   - `worktrees/issue-<N>/`：每个 Issue 独占的 `git worktree` 与 `fix/issue-<N>-<slug>` 分支（PR 合并/关闭后自动清理）
-  - `runs/issue-<N>/`：持久化任务目录（`tasks.json` / `state.json` / `report.md` / `isolated-codex-home/`），超时后原地 `--retry-failed` 续跑
+  - `runs/issue-<N>/`：持久化任务目录（交互式模式：`brief.json` / `leader-session.json` / `isolated-codex-home/`；无人值守模式：`tasks.json` / `state.json` / `report.md` / `isolated-codex-home/`），支持原地续跑
+  - `leader-prompts.json`：跨 Issue 提示词指纹与去同质化台账（拦截模板复用与机械凑轮）
   - `pr-drafts/`：降级本地模式下的 `.patch` 与 PR 说明 `.md`
   - `repo-profile.json`：Monorepo 子包列表、工具链探测与 `CONTRIBUTING.md` / `AGENTS.md` / CI 检查画像
   - `issue-queue.json`：翻页分诊与评分后的候选队列及跳过原因统计
   - `issue-ledger.json`：跨轮 Issue 与 PR 生命周期台账（含 `pr_created`、`local_patch_bundle`、`timeout_resumable`、`already_fixed`、`not_reproducible`、`needs_info`、`skipped_manual`、`fix_failed`、`timeout_exhausted`）
   - `tracker-state.json`：实时状态与 `activeIssues` 阶段心跳（`baseline` → `turn1_repro` → `regression_check` → `turn2_fix` → `self_correction_N` → `submit_pr` / `write_patch_bundle` → `done`）
   - `SUMMARY.md`：每轮及 `skip/retry/stop` 后自动刷新的可读 Markdown 战报
+- **无人值守复杂目标 + 固定长寿命 Worker 池（`mission`）**：
+  - 目录布局（`~/pirten-quality-campaigns/mission-<repo>-<hash>/`）：`mission.json`、`memory.json`、`MEMORY.md`、`workers/worker-1..N/{worktree,isolated-codex-home,worker.json,worker.log}`、`leader-prompts.json`、`MISSION-SUMMARY.md`、`stop.request`
+  - 默认启用固定长寿命 Worker 模式（`fixedWorkers: true`）：一会话对应一条连贯复杂多文件主线分支（分阶段递增提交并沿用同一 `sessionId`，禁止中途切无关分支）；每个任务必须是一个有限交付物（1 个明确缺陷/交付物 + 指定文件/符号 + 可执行验收 + 完成即停止），首轮后最多追加 1 轮聚焦复核，禁止开放式扩题；`init` 自动探测工具链并预连接本地被忽略依赖（`node_modules`/`.venv`，可选 `--setup-deps` 预装）并基线实测 `verifyCmd`；`assign` 内置 DAG `dependsOn` 依赖与跨 Worker `scope` 文件范围防撞以及 SWE `baseCommit` 检出；`inspect` 返回结构化失败诊断（`diagnostics`）、零修改合入冲突预检（`mergeReadiness`）、调度阻塞状态（`scheduling`）与共享项目记忆（`memory`）；退役硬校验 Worker 自身 rollout 证据（`codeEditCalls>=1`、`testRunPassed>=1`、`hasSelfCorrection=true`、`engineeringDepth=s_tier` 与累计 `≥2` 源码 + `≥1` 测试）
+  - 命令集：`mission quickstart [repo|localPath] [--simulate]` / `discover [--source auto|github|hotspots|both|swe-dataset] [--file <dataset.jsonl>] [--language go] [--out tasks.json] [--enqueue]` / `init [--setup-deps]` / `enqueue` / `assign [--async]` / `reply [--async]` / `inspect` / `wait [--wait-all]` / `complete [--retire-session] [--lesson "..."]` / `memory [list|add]` / `stop` / `resume` / `summary` / `prompt`
+- **Leader 交互式多 Worker 控制（S 档首选）**：
+  - `track leader-prompt [repo] [--account <key>] [--concurrency N]`：输出可直接粘贴到主会话的 S 档首席工程负责人专家提示词（完整版亦收录于 [`LEADER-PROMPT.md`](./LEADER-PROMPT.md)）
+  - `track brief <repo> [issue#,...] [--limit N] [--json --compact]`：准备独立 `worktree`、复杂度评级、文件树与最近提交，检测已有会话（`resume_existing`）防止重复开窗
+  - `track send <repo> <issue#> --prompt "..."` 或 `--batch <file> [--concurrency N]`：并发派发 Turn 1（执行前即时写入 `running` 实时心跳；内置反同质化、反模板、反短句与**派前复杂度准入门禁**——拦截纯只读、typo/浅任务、`low` 复杂度、剧透 diff/大段代码、无验证闭环、空泛无锚点首问与开放式任务；非开放式浅任务可用 `--allow-low-complexity` 显式放行，`open_ended_task` 不可绕过；若该 Issue 已有活跃会话自动原地续接）
+  - `track inspect <repo> [issue#,...] [--no-diff] [--stall-warn-ms <ms>] [--json --compact]`：即时查看各 Worker 的实时运行态（`status`、`livePhase`、`elapsedSec`、`idleSec`、`stalled`）、真实 `git diff`、`verifyCmd` 输出、Codex 轮次指标与 S 档缺口（`sTier.gaps` / `next`）
+  - `track reply <repo> <issue#> --prompt "..."` 或 `--batch <file> [--concurrency N]`：基于真实 diff/报错向同一 Worker 会话发送最多 1 轮聚焦复核；只跟进 1 个具体文件/符号/断言缺口并写明验收与完成即停止，禁止全面审查、核对所有调用方或「修复发现的问题」
+  - `track finalize <repo> <issue#,...> [--account <key>] [--pr-ready] [--force-finalize]`：终验 `verifyCmd` + Diff 卫生 + S 档门槛 + Pirten 远端验收 + 提交 Draft PR / 本地 `.patch`
+  - `track triage <repo> <issue#,...> --status already_fixed|not_reproducible|needs_info --reason "..."`：诚实分诊记账并清理 worktree
 - **队列控制与盯盘**：
   - `track status <repo> [--json --compact]`：实时状态快照与 `nextAction`
   - `track watch <repo> [--until-done --compact]`：仅在状态/活跃阶段/计数变化时输出 1 行，终态或静息自动退出
@@ -62,18 +75,73 @@
 
 ---
 
-## 4. 历史单轮会话排查与补救（`quality-repair.mjs`）
+<a id="pending"></a>
+## 4. 按账号定位 pending 会话与复核真实续接
 
-- 排查最近 24 小时本地风险单轮会话（只读干跑）：
-  ```powershell
-  node scripts/quality-repair.mjs --scan-local --client codex --since-hours 24 --min-assistants 15 --max-assistants 99 --limit 1
-  ```
-- 若某会话唯一缺口是单轮用户消息且有实质性待核问题、且用户明确要求续审：
-  ```powershell
-  node scripts/quality-repair.mjs --session $sessionId --prompt "$question" --effort low
-  node scripts/quality-repair.mjs --session $sessionId --prompt "$question" --effort low --apply
-  ```
-  不得用伪造工具调用或假输出刷轮次；`partial` 先复查已写入轮次避免重复发送。
+**先查账号，再找空闲原会话。** 这是单条质量卡片排查，区别于第 2 节的编排器判定。只要求查找时做到第 2 步。禁止用测试消息、批量补轮或逐个试发来认领卡片。
+
+### 1. 取得基线，核对截图
+
+在插件仓库根目录用 PowerShell 7.5+ 执行。已知账号时把 `$scope` 换成 `@('--key', $key)` 或 `@('--browser-profile', $browserProfile)`。每次只查一份列表，保留 ISO 原串和 `account_source`，检查 `accounts[].error`，查询失败的账号标为未知。
+
+```powershell
+$scope = @('--all-accounts')
+$before = node scripts/pirten-quality.mjs @scope --json | ConvertFrom-Json -DateKind String
+if ($LASTEXITCODE -ne 0 -or $null -eq $before.records) { throw '质量快照读取失败' }
+$before.accounts | Select-Object source, recordsCount, error
+$before.records | Where-Object { $_.verdict -eq 'pending' -and !$_.retracted } |
+  Sort-Object account_source, recorded_at |
+  Select-Object account_source, recorded_at, deadline, user_turns, assistant_turns, current_context, reason_code
+```
+
+截图可能已结算。回查 `$before.records` **全部状态**，同时核对历史最佳 `user_turns/assistant_turns` 和 `current_context.user/assistant`。用页面时区核对 `deadline` 所在分钟，缺失时按 `recorded_at` 和两组轮数交叉确认。截止减 24 小时只用于缩小范围。截图早于本次对话时排除本次对话及截图后新建的会话。命中 `covered`、`pass` 或已撤回记录就报告原判和原因，停止续接。`covered` 单独列出，按接口 `reason_hint` 解释影响。
+
+### 2. 同账号反查，筛空闲候选
+
+从目标行原样取 `$source`（如 `browser:Chrome/Default`）和 `$at`（`recorded_at`）。同账号同秒多条时先消歧。将该账号的完整记录交给本地工具，保留撤回记录以供排除。`--include-pending` 也选中 fail，逐条核对原判。
+
+```powershell
+$prior = @($before.records | Where-Object account_source -eq $source)
+$target = @($prior | Where-Object recorded_at -eq $at)
+if ($target.Count -ne 1 -or $target[0].retracted) { throw '目标不唯一或已撤回' }
+$snapshot = New-TemporaryFile
+try {
+  ConvertTo-Json -InputObject $prior -Depth 20 | Set-Content -LiteralPath $snapshot.FullName -Encoding utf8NoBOM
+  node scripts/pirten-quality.mjs --quality-file $snapshot.FullName --locate --recorded-at $at --json
+  node scripts/quality-repair.mjs --quality-file $snapshot.FullName --all-accounts --include-pending --recorded-at $at --json |
+    ConvertFrom-Json -DateKind String | Select-Object -ExpandProperty results |
+    Select-Object status, sessionId, accountKey, matchType, deltaMs, reason
+} finally {
+  Remove-Item -LiteralPath $snapshot.FullName
+}
+```
+
+- `--locate` 在 `recorded_at` 前后 2 秒找历史事件，pending 即使只有一个候选也会返回 `ambiguous` 和退出码 1。看 `candidates`，再核对同账号 Magpie `usage.jsonl` 的 `t + ms`、`native_session` 和原线程。压缩后本地累计轮数可与卡片不同。时间最近、话题相似或文件最新均不足以认定唯一匹配。
+- 核实原线程空闲、任务已结束、随后没有新一轮，排除当前运行线程、子代理、暂停账号、归属不明、重复处理及工具未收尾的会话。`would_apply` 仅表示预检通过。多个候选、只有时间窗推测或活动状态冲突时，等已有任务自然结束再复查。同账号其他 pending 单独处理。
+- 仅查本地风险时可用 `node scripts/quality-repair.mjs --scan-local --client codex --since-hours 24 --min-assistants 15 --max-assistants 99 --limit 1`。本地扫描无法确定远端卡片归属。
+
+### 3. 一次续接一个，按账号核对变化
+
+仅当用户要求修复、已唯一定位空闲原会话、原任务有实质待核问题，且原因是 `few_user_turns` 或 `short_trajectory` 时，使用已核实的账号尾号、会话 ID 和具体反馈 `$question` 再干跑。`incomplete` 等其他原因只报告。沿用原账号、原会话，保留工具的全部预检。
+
+```powershell
+$repair = @('--key', $key, '--session', $sessionId, '--recorded-at', $at, '--include-pending', '--limit', '1', '--prompt', $question, '--effort', 'low')
+node scripts/quality-repair.mjs @repair --json
+```
+
+Codex 长会话发生自动交接后，`quality-repair` 会从 `sessions.json` 节点链选择 `recorded_at` 所属的 alias，把 rollout 复制到临时 `CODEX_HOME`，并通过当前 provider 的 `http_headers` 注入 `x-pirten-longrun-node`。插件只在该节点原 alias 上续接，不再轮换，也不移动当前头或改写原 rollout。修复历史节点时传 `--rewind-at <ISO>`，其最近 `task_complete` 必须落在该节点的生命周期内；未传时仅当前节点可用完整 rollout fork。
+
+再次确认目标和 `would_apply` 后，单独执行 `node scripts/quality-repair.mjs @repair --apply --json` 一次。`partial` 先查原线程是否已写入，禁止盲重试。完成后记录原会话新一轮结束时间，再查同一账号一次。
+
+```powershell
+$after = node scripts/pirten-quality.mjs --key $key --json | ConvertFrom-Json -DateKind String
+$now = @($after.records | Where-Object account_source -eq $source)
+if ($LASTEXITCODE -ne 0 -or !$now.Count) { throw '同账号复查缺失' }
+Compare-Object $prior $now -Property recorded_at, deadline, judged_at, verdict, reason_code, retracted,
+  user_turns, assistant_turns, { $_.current_context.user }, { $_.current_context.assistant }
+```
+
+`<=` 为旧快照独有，`=>` 为新快照独有。检查原 pending 的变化及新结束时间 ±2 秒内的唯一记录，结合账号、轮数、同会话证据排除并发干扰。仅旧行消失、列表总数变化、多个候选同时变化或仅有 `applied` 都保留待核。只有唯一、未撤回的 `pass` 才报告通过。
 
 ---
 

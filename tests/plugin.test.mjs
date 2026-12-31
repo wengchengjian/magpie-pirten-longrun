@@ -1046,6 +1046,86 @@ test("累计 75 次请求后在下一条用户请求主动交接，重启后继�
   }, {}, key)
 })
 
+test("节点链按指定 alias 续接且不轮换当前头", async () => {
+  const key = "node-chain-test-account"
+  await withPlugin(async ({ dir, loader }) => {
+    const headers = { "x-magpie-session": "node-chain-thread" }
+    const requests = []
+    globalThis.fetch = async (_url, init) => {
+      requests.push({ body: parseBody(init), headers: new Headers(init.headers) })
+      return Response.json({ status: "completed", output: [] })
+    }
+    const history = [...conversation(15), { role: "user", content: "start phase one" }]
+    for (let i = 0; i < 75; i++) {
+      assert.equal((await send(loader, history, headers)).status, 200)
+    }
+    const nodeOneHistory = [...history, { role: "assistant", content: "phase one done" }]
+    history.push({ role: "assistant", content: "phase one done" }, { role: "user", content: "start phase two" })
+    assert.equal((await send(loader, history, headers)).status, 200)
+    assert.equal(requests.length, 76)
+    const stateBefore = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    const rowBefore = Object.values(stateBefore.sessions)[0]
+    assert.equal(rowBefore.nodes.length, 2)
+    const firstNode = rowBefore.nodes[0]
+    const secondNode = rowBefore.nodes[1]
+    assert.equal(firstNode.parentAlias, null)
+    assert.equal(firstNode.endedAt > 0, true)
+    assert.equal(secondNode.parentAlias, firstNode.alias)
+    assert.equal(rowBefore.alias, secondNode.alias)
+
+    const pinned = await send(loader, [...nodeOneHistory, { role: "user", content: "follow up node one" }], {
+      ...headers,
+      "x-pirten-longrun-node": firstNode.alias,
+    })
+    assert.equal(pinned.status, 200)
+    assert.equal(requests.length, 77)
+    assert.equal(requests[76].body.prompt_cache_key, firstNode.alias)
+    assert.equal(requests[76].headers.has("x-pirten-longrun-node"), false)
+    const stateAfterPin = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    const rowAfterPin = Object.values(stateAfterPin.sessions)[0]
+    assert.equal(rowAfterPin.alias, secondNode.alias)
+    assert.equal(rowAfterPin.nodes.length, 2)
+    assert.equal(rowAfterPin.nodes[0].count, firstNode.count + 1)
+    assert.equal(rowAfterPin.nodes[1].count, secondNode.count)
+
+    const nodeTwoHistory = [
+      ...history,
+      { role: "assistant", content: "phase two reply" },
+      { role: "user", content: "node two follow up" },
+    ]
+    const pinnedSecond = await send(loader, nodeTwoHistory, {
+      ...headers,
+      "x-pirten-longrun-node": secondNode.alias,
+    })
+    assert.equal(pinnedSecond.status, 200)
+    assert.equal(requests.at(-1).body.prompt_cache_key, secondNode.alias)
+    const stateAfterSecond = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    const rowAfterSecond = Object.values(stateAfterSecond.sessions)[0]
+    assert.equal(rowAfterSecond.alias, secondNode.alias)
+    assert.equal(rowAfterSecond.nodes.length, 2)
+    assert.equal(rowAfterSecond.nodes[1].count, secondNode.count + 1)
+
+    const mismatch = await send(loader, [{ role: "user", content: "unrelated short prompt" }], {
+      ...headers,
+      "x-pirten-longrun-node": secondNode.alias,
+    })
+    assert.equal(mismatch.status, 400)
+    assert.match(await mismatch.text(), /交接/)
+    assert.equal(requests.length, 78)
+
+    const unknown = await send(loader, nodeOneHistory, {
+      ...headers,
+      "x-pirten-longrun-node": "00000000-0000-4000-8000-000000000000",
+    })
+    assert.equal(unknown.status, 400)
+    assert.equal(requests.length, 78)
+
+    history.push({ role: "assistant", content: "phase two done" }, { role: "user", content: "normal continuation" })
+    assert.equal((await send(loader, history, headers)).status, 200)
+    assert.equal(requests.at(-1).body.prompt_cache_key, secondNode.alias)
+  }, {}, key)
+})
+
 test("连续工具请求在 75 轮折叠，跨过 70 和 80 次继续执行，第二条用户消息留在旧会话", async () => {
   const events = []
   await withPlugin(async ({ loader }) => {
@@ -1132,7 +1212,39 @@ test("交接后的压缩只接受当前会话生成的摘要，旧摘要不能�
   }, {}, key)
 })
 
-test("工具回传达到 75 次请求时交接，多轮长任务跳过阶段检查并保留接续提示", async () => {
+test("多轮会话达到 75 次请求后仅剩短尾工具调用时不提前交接，下一条用户提问再干净交接", async () => {
+  const events = []
+  const options = { handoffLog: event => events.push(event) }
+  await withPlugin(async ({ loader }) => {
+    const counts = new Map()
+    const input = [...conversation(11), { role: "user", content: "final verification task" }]
+    const tools = heavyHistory(90, 8).slice(1, -1)
+    globalThis.fetch = async (_url, init) => {
+      const body = parseBody(init)
+      const alias = body.prompt_cache_key
+      counts.set(alias, (counts.get(alias) ?? 0) + 1)
+      return Response.json({ status: "completed", output: [] })
+    }
+    // 75 requests + 7 trailing tool calls (total 82, well under TOOL_HANDOFF_DEADLINE=90)
+    for (let i = 0; i < 82; i++) {
+      if (i) input.push(...tools.splice(0, 2))
+      assert.equal((await send(loader, input)).status, 200)
+    }
+    assert.deepEqual([...counts.values()], [82])
+    assert.equal(events.filter(event => event.action === "handoff").length, 0)
+
+    // Next real user message rotates cleanly on the user boundary (>= 75 requests)
+    input.push({ role: "assistant", content: "all checks passed" }, { role: "user", content: "start next feature" })
+    assert.equal((await send(loader, input)).status, 200)
+    assert.deepEqual([...counts.values()], [82, 1])
+    assert.deepEqual(
+      events.filter(event => event.action === "handoff").map(event => [event.reason, event.requestCount]),
+      [["request_limit", 82]],
+    )
+  }, options)
+})
+
+test("工具回传统一等到 90 次请求才交接，多轮长任务跳过阶段检查并保留接续提示", async () => {
   await withPlugin(async ({ loader }) => {
     const counts = new Map()
     const input = [...conversation(6), { role: "user", content: "first phase" }]
@@ -1155,7 +1267,7 @@ test("工具回传达到 75 次请求时交接，多轮长任务跳过阶段检�
       else if (i) input.push(...tools.splice(0, 2))
       assert.equal((await send(loader, input)).status, 200)
     }
-    assert.deepEqual([...counts.values()], [75, 27])
+    assert.deepEqual([...counts.values()], [90, 12])
   })
 })
 
@@ -1216,13 +1328,13 @@ test("阶段检查遇到会话轮换时，重试不携带旧段的检查提示",
   }
 })
 
-test("Goal 阶段检查在完整工具组后每段一次，重启去重，客户端续问后按 75 次交接", async () => {
+test("Goal 阶段检查在完整工具组后每段一次，重启去重，连续工具回传按 90 次交接", async () => {
   const events = []
   const options = { handoffLog: event => events.push(event) }
   const key = "goal-stage-test"
   await withPlugin(async ({ loader, dir }) => {
     const input = [{ role: "user", content: "验证并修复读取异常" }]
-    const tools = heavyHistory(150, 8).slice(1, -1)
+    const tools = heavyHistory(185, 8).slice(1, -1)
     const checks = []
     const starts = []
     let sent = 0
@@ -1232,12 +1344,12 @@ test("Goal 阶段检查在完整工具组后每段一次，重启去重，客户
       body = parseBody(init)
       return Response.json({ status: "completed", output: [] })
     }
-    for (let request = 1; request <= 151; request++) {
-      if ([55, 125, 130].includes(request)) {
+    for (let request = 1; request <= 181; request++) {
+      if ([55, 140, 145].includes(request)) {
         input.push({ role: "assistant", content: "阶段验证通过" }, { role: "user", content: "核对下一批文件 " + request })
       } else if (request > 1) input.push(...tools.splice(0, 2))
       const metadata = { turn_trigger: "goal" }
-      const client_metadata = request <= 75 ? { "x-codex-turn-metadata": JSON.stringify(metadata) } : metadata
+      const client_metadata = request <= 90 ? { "x-codex-turn-metadata": JSON.stringify(metadata) } : metadata
       assert.equal((await send(loader, input, {}, { client_metadata, tool_choice: "auto" })).status, 200)
       assert.equal(body.tool_choice, "auto")
       assertToolPairs(body.input)
@@ -1257,10 +1369,10 @@ test("Goal 阶段检查在完整工具组后每段一次，重启去重，客户
         loader = await plugin.auth.loader(async () => ({ type: "api", key }))
       }
     }
-    assert.equal(sent, 151)
-    assert.deepEqual(checks, [[50, 1], [126, 1]])
-    assert.deepEqual(starts, [[76, 0], [151, 0]])
-    assert.deepEqual(events.filter(event => event.action === "handoff").map(event => [event.requestCount, event.userTurns]), [[75, 2], [75, 2]])
+    assert.equal(sent, 181)
+    assert.deepEqual(checks, [[50, 1], [141, 1]])
+    assert.deepEqual(starts, [[91, 0], [181, 0]])
+    assert.deepEqual(events.filter(event => event.action === "handoff").map(event => [event.requestCount, event.userTurns]), [[90, 2], [90, 2]])
   }, options, key)
 })
 

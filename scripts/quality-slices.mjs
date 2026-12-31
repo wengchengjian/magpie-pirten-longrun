@@ -318,12 +318,25 @@ function metaIndexFor(rows, firstUserIndex) {
 
 function extractExitCode(record) {
   if (!object(record)) return null
-  for (const key of ["exit_code", "exitCode", "returncode", "return_code"]) {
+  for (const key of ["exit_code", "exitCode", "exit", "returncode", "return_code"]) {
     let value = record[key]
     if (typeof value === "string" && /^-?\d+$/.test(value.trim())) value = Number(value)
     if (Number.isInteger(value)) return value
   }
   return null
+}
+
+function extractEmbeddedExitCodes(text) {
+  const codes = []
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const trimmed = line.trim().replace(/^\d+\s+(?=\{)/, "")
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue
+    try {
+      const code = extractExitCode(JSON.parse(trimmed))
+      if (code !== null) codes.push(code)
+    } catch {}
+  }
+  return codes
 }
 
 function parseToolOutput(output) {
@@ -334,6 +347,13 @@ function parseToolOutput(output) {
         const parsed = JSON.parse(trimmed)
         if (parsed && typeof parsed === "object") return parseToolOutput(parsed)
       } catch {}
+    }
+    const embeddedExitCodes = extractEmbeddedExitCodes(output)
+    if (embeddedExitCodes.length) {
+      return {
+        text: output,
+        exitCode: embeddedExitCodes.find((code) => code !== 0) ?? 0,
+      }
     }
     return { text: output, exitCode: null }
   }
@@ -369,6 +389,7 @@ function toolOutputState(output) {
   const present = output !== undefined && output !== null
   if (parsed.exitCode !== null) {
     return {
+      text: parsed.text,
       present,
       failed: parsed.exitCode !== 0,
       succeeded: parsed.exitCode === 0,
@@ -376,18 +397,20 @@ function toolOutputState(output) {
     }
   }
   const text = parsed.text.trim()
-  if (!text) return { present, failed: false, succeeded: false, pending: false }
+  if (!text) return { text: parsed.text, present, failed: false, succeeded: false, pending: false }
   const exitMatch = /\bProcess exited with code (-?\d+)\b/i.exec(text)
   if (exitMatch) {
     const exitCode = Number(exitMatch[1])
-    return { present, failed: exitCode !== 0, succeeded: exitCode === 0, pending: false }
+    return { text: parsed.text, present, failed: exitCode !== 0, succeeded: exitCode === 0, pending: false }
   }
   const failed = /exec_command failed|Rejected\("Failed to create|Failed to create unified exec process|orchestrator_helper_exit_nonzero|command blocked by|PreToolUse hook|Script failed|Script error:|(?:^|\n)\s*(?:Error:|fatal:|(?:ctx_execute|js|node_repl):\s*(?:summary:\s*)?(?:Invalid|Error)\b)/i.test(text)
-  if (failed) return { present, failed: true, succeeded: false, pending: false }
-  const pending = /Process running with session ID|still running|command is running/i.test(text)
-  return { present, failed: false, succeeded: false, pending }
+  if (failed) return { text: parsed.text, present, failed: true, succeeded: false, pending: false }
+  const pending = /Process running with session ID|still running|command is running|"session"\s*:\s*\d+/i.test(text)
+  return { text: parsed.text, present, failed: false, succeeded: false, pending }
 }
 
+const SHELL_TOOL_NAMES = new Set(["exec_command", "shell", "bash", "write_stdin"])
+const WRAPPER_TOOL_NAMES = new Set(["exec", "js", "node_repl", "ctx_execute"])
 const EDIT_TOOL_NAMES = new Set([
   "apply_patch",
   "edit_file",
@@ -404,6 +427,34 @@ const EDIT_TOOL_NAMES = new Set([
 ])
 const TEST_CMD_RE = /\b(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|bun\s+test|node\s+--test|pytest|python(?:3)?\s+-m\s+(?:pytest|unittest)|go\s+test|vitest|jest|mocha|ava|tap|rspec|phpunit|cargo\s+test|mvn\s+test|gradle\s+test|dotnet\s+test|ctest|mix\s+test)\b/i
 const SHELL_EDIT_RE = /(?:^|[\s;&|])(?:apply_patch|patch\s|sed\s+-i|perl\s+-[a-z]*i|tee\s+|cat\s+<<[^>]*>\s*\S)/i
+
+function nodeTestSummary(text) {
+  const clean = String(text || "").replace(/\x1b\[[0-9;]*m/g, "")
+  const tests = /(?:ℹ|#)\s+tests\s+(\d+)/i.exec(clean)
+  const fail = /(?:ℹ|#)\s+fail\s+(\d+)/i.exec(clean)
+  if (!tests || !fail) return null
+  const pass = /(?:ℹ|#)\s+pass\s+(\d+)/i.exec(clean)
+  return {
+    total: Number(tests[1]),
+    passed: Number(pass?.[1] ?? 0),
+    failed: Number(fail[1]),
+  }
+}
+
+function classifyExecutionCall(call) {
+  const name = String(call?.name || "")
+  const text = extractCommandText(call)
+  const isWrapper = WRAPPER_TOOL_NAMES.has(name)
+  const isShell = SHELL_TOOL_NAMES.has(name)
+    || (isWrapper && (
+      TEST_CMD_RE.test(text)
+      || /\btools\.(?:exec_command|write_stdin)\s*\(/.test(text)
+    ))
+  const isEdit = EDIT_TOOL_NAMES.has(name)
+    || (isShell && SHELL_EDIT_RE.test(text))
+    || (isWrapper && /\btools\.apply_patch\s*\(/.test(text))
+  return { name, text, isWrapper, isShell, isEdit }
+}
 
 function extractCommandText(call) {
   if (!object(call)) return ""
@@ -471,31 +522,30 @@ export function inspectSessionRows(rows) {
   for (const event of timeline) {
     if (event.kind === "call") {
       const call = event.payload
-      const name = String(call?.name || "")
-      const isShell = name === "exec_command" || name === "shell" || name === "bash" || name === "write_stdin"
-      const cmdText = isShell ? extractCommandText(call) : ""
-      const isEdit = EDIT_TOOL_NAMES.has(name) || (isShell && SHELL_EDIT_RE.test(cmdText))
+      const { isEdit } = classifyExecutionCall(call)
       if (isEdit) {
         codeEditCalls++
         if (sawFailureBeforeEdit) sawEditAfterFailure = true
       }
       continue
     }
-    const { failed, succeeded, pending, present } = event.outcome
+    const { failed, succeeded, pending, present, text } = event.outcome
     const call = toolCallsById.get(event.key)
-    const name = String(call?.name || "")
-    const isShell = name === "exec_command" || name === "shell" || name === "bash" || name === "write_stdin"
+    const { name, text: cmdText, isShell } = classifyExecutionCall(call)
     const isAlternative = name === "js" || name === "node_repl" || name === "ctx_execute"
-    const cmdText = isShell ? extractCommandText(call) : ""
-    const isTestRun = isShell && TEST_CMD_RE.test(cmdText)
+    const summary = nodeTestSummary(text)
+    const isTestRun = (isShell && TEST_CMD_RE.test(cmdText))
+      || Boolean(summary && (summary.passed > 0 || summary.failed > 0))
+    const effectiveFailed = failed || Boolean(summary && summary.failed > 0)
+    const effectiveSucceeded = succeeded || Boolean(summary && summary.failed === 0 && summary.passed > 0)
     if (isTestRun) testRunCalls++
-    if (failed) {
+    if (effectiveFailed) {
       toolErrors++
-      if (isShell) failedShellCalls++
+      if (isShell || isTestRun) failedShellCalls++
       if (isTestRun) testRunFailed++
       sawFailureBeforeEdit = true
       sawEditAfterFailure = false
-    } else if (isShell && succeeded) {
+    } else if ((isShell || isTestRun) && effectiveSucceeded) {
       successfulShellCalls++
       if (isTestRun) {
         testRunPassed++
@@ -505,7 +555,7 @@ export function inspectSessionRows(rows) {
           sawEditAfterFailure = false
         }
       }
-    } else if (isShell && pending) {
+    } else if ((isShell || isTestRun) && pending) {
       pendingShellCalls++
     } else if (present && !pending && isAlternative) {
       successfulAlternativeCalls++
@@ -1327,6 +1377,24 @@ export function inspectCodexSessionFile(file) {
   }
   if (st) cacheSetBounded(INSPECT_FILE_CACHE, file, { mtimeMs: st.mtimeMs, size: st.size, result }, INSPECT_CACHE_MAX)
   return { ...result }
+}
+
+export function inspectCodexSessionMetrics(file) {
+  const inspected = inspectCodexSessionFile(file)
+  const metrics = inspectSessionRows(inspected.rows)
+  return {
+    ...inspected,
+    ...metrics,
+    realUserTurns: metrics.userTurns,
+    finishedAt: metrics.lastEventAt || null,
+  }
+}
+
+export function inspectCodexSessionByContext({ codexHome, sessionId = "", cwd = "" } = {}) {
+  if (!codexHome) return null
+  let targetFile = sessionId ? (findCodexSessionFiles(codexHome, sessionId)[0] || "") : ""
+  if (!targetFile && cwd) targetFile = findLatestCodexSessionForCwd(codexHome, cwd)?.file || ""
+  return targetFile ? inspectCodexSessionMetrics(targetFile) : null
 }
 
 function hashText(text) {

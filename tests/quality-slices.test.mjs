@@ -11,6 +11,8 @@ import {
   findCodexSessionFiles,
   findLatestAgentSessionForCwd,
   inspectAgentSessionFile,
+  inspectCodexSessionByContext,
+  inspectCodexSessionMetrics,
   inspectSessionRows,
   isMeaningfulUser,
   isRealUser,
@@ -111,6 +113,72 @@ test("注入消息不计用户轮次，真实边界切出 2 用户 15 助手", (
   assert.equal(plan.slices.length, 1)
   assert.equal(plan.slices[0].userTurns, 2)
   assert.equal(plan.slices[0].assistantTurns, 15)
+})
+
+test("inspectCodexSessionMetrics 返回真实用户轮次、助手轮次与工具指标", () => {
+  const { home, cleanup } = fixture()
+  try {
+    const { file } = writeSession(home, twoTurnSession({ assistants: 16, tool: true }))
+    const metrics = inspectCodexSessionMetrics(file)
+    assert.equal(metrics.realUserTurns, 2)
+    assert.equal(metrics.meaningfulUserTurns, 2)
+    assert.equal(metrics.assistantTurns, 16)
+    assert.equal(metrics.toolCalls, 1)
+    assert.equal(metrics.unmatchedToolCalls, 0)
+    assert.equal(metrics.finishedAt !== null, true)
+  } finally {
+    cleanup()
+  }
+})
+
+test("inspectCodexSessionByContext 同时支持按会话 ID 与 cwd 找回真实指标", () => {
+  const { home, cleanup } = fixture()
+  try {
+    writeSession(home, twoTurnSession({ assistants: 15, tool: true }))
+    const byId = inspectCodexSessionByContext({ codexHome: home, sessionId: SESSION_ID })
+    assert.equal(byId.realUserTurns, 2)
+    assert.equal(byId.meaningfulUserTurns, 2)
+    assert.equal(byId.assistantTurns, 15)
+    assert.equal(byId.toolCalls, 1)
+
+    const byCwd = inspectCodexSessionByContext({ codexHome: home, cwd: "fixture" })
+    assert.equal(byCwd.sessionId, SESSION_ID)
+    assert.equal(byCwd.assistantTurns, 15)
+  } finally {
+    cleanup()
+  }
+})
+
+test("inspectSessionRows 识别 exec 包装中的 apply_patch 与测试自纠偏", () => {
+  const wrapCall = (id, input) => ({
+    type: "response_item",
+    payload: { type: "custom_tool_call", call_id: id, name: "exec", input },
+  })
+  const wrapOutput = (id, text) => ({
+    type: "response_item",
+    payload: { type: "custom_tool_call_output", call_id: id, output: [{ type: "input_text", text }] },
+  })
+  const rows = rollout([
+    { type: "session_meta", payload: { session_id: SESSION_ID, cwd: "fixture" } },
+    user("先复现失败再修复"),
+    event("task_started"),
+    wrapCall("red", 'await tools.exec_command({cmd:"node --test tests/sample.test.mjs"})'),
+    wrapOutput("red", 'Script completed\\nWall time 0.1 seconds\\nOutput:\\n\\n[1,["ℹ tests 1","ℹ pass 0","ℹ fail 1"]]'),
+    wrapCall("edit", "await tools.apply_patch(`*** Begin Patch\\n*** Update File: src/a.mjs\\n*** End Patch`)"),
+    wrapOutput("edit", "Script completed\\nWall time 0.0 seconds\\nOutput:\\n\\n{}"),
+    wrapCall("green", 'await eval(load("runTests"))(5754,"npmTest")'),
+    wrapOutput("green", 'Script completed\\nWall time 1.0 seconds\\nOutput:\\n\\n{"exit":0,"summary":["ℹ tests 1","ℹ pass 1","ℹ fail 0"]}'),
+    assistant("已复现、修复并重跑通过"),
+    event("task_complete"),
+  ])
+  const metrics = inspectSessionRows(rows)
+  assert.equal(metrics.toolCalls, 3)
+  assert.equal(metrics.codeEditCalls, 1)
+  assert.equal(metrics.testRunFailed, 1)
+  assert.equal(metrics.testRunPassed, 1)
+  assert.equal(metrics.selfCorrectionCycles, 1)
+  assert.equal(metrics.hasSelfCorrection, true)
+  assert.equal(metrics.engineeringDepth, "s_tier")
 })
 
 test("轮次门槛与 assistant 上限严格生效，不补造用户消息", () => {

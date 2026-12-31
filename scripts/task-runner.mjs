@@ -609,6 +609,7 @@ function runGitSync(cwd, args, gitBin = "git", env = process.env) {
     timeout: 10_000,
     stdio: ["ignore", "pipe", "pipe"],
     env: sanitizedCodexEnv(env),
+    windowsHide: true,
   })
 }
 
@@ -1796,7 +1797,7 @@ export function resolveExecutable(bin) {
     candidates.push(raw)
     if (!/\.[a-z0-9]+$/i.test(raw)) candidates.push(`${raw}.exe`, `${raw}.cmd`, `${raw}.bat`)
   } else {
-    const found = spawnSync("where.exe", [raw], { encoding: "utf8", timeout: 5_000 })
+    const found = spawnSync("where.exe", [raw], { encoding: "utf8", timeout: 5_000, windowsHide: true })
     if (found.status === 0 && found.stdout) {
       candidates.push(...found.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))
     }
@@ -2489,6 +2490,7 @@ function captureGitDiffStat(cwd) {
     encoding: "utf8",
     timeout: 10_000,
     stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
   })
   if (result.status !== 0) return ""
   return String(result.stdout || "").trim()
@@ -2496,7 +2498,7 @@ function captureGitDiffStat(cwd) {
 
 function checkEngineeringRevision({ cwd, commit }) {
   if (!commit) return
-  const head = spawnSync("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 10_000 })
+  const head = spawnSync("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 10_000, windowsHide: true })
   if (head.status !== 0 || head.stdout.trim() !== commit) {
     throw new Error("engineering task HEAD differs from manifest commit: " + commit)
   }
@@ -2511,6 +2513,7 @@ function readGitStatusChanges(cwd, gitBin = "git") {
     encoding: "utf8",
     timeout: 10_000,
     stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
   })
   if (result.status !== 0) throw new Error("engineering task could not read git status")
   const entries = result.stdout.split("\0").filter(Boolean)
@@ -2862,6 +2865,7 @@ function resolveGithubToken(explicitToken, env = process.env) {
     timeout: 5_000,
     stdio: ["ignore", "pipe", "ignore"],
     env,
+    windowsHide: true,
   })
   const token = found.status === 0 ? String(found.stdout || "").trim() : ""
   if (env === process.env) {
