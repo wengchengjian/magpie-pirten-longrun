@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  CHECKPOINT_FOOTER, CHECKPOINT_HEADER, alignSharedPrefix, buildCompactionSummary, countModelTurns, foldResponsesInput,
-  hasInstructions, inspectResponsesBody, isAgentsInstruction, isCompactionRequest, onProvider, redactResponsesBody, sanitizeCheckpoints,
+  CHECKPOINT_FOOTER, CHECKPOINT_HEADER, COMPACT_PROMPT, alignSharedPrefix, buildCompactionSummary, compactedSummary, countModelTurns, countRealUserTurns, foldResponsesInput,
+  hasInstructions, inspectResponsesBody, isAgentsInstruction, isCompactionRequest, isRealUserMessage, isSubagentLike, onProvider, redactResponsesBody, safeFoldCut, sanitizeCheckpoints, stripMediaBlocks,
 } from "../src/continuation.mjs"
 
 const message = (role, text) => ({
@@ -31,6 +31,111 @@ function assertToolPairs(input) {
   }
   return calls
 }
+
+test("countRealUserTurns 与 isSubagentLike 准确区分真实用户与包装/T3子线程", () => {
+  const agents = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nrule\n</INSTRUCTIONS>" }],
+  }
+  const env = { type: "message", role: "user", content: "<environment_context>x</environment_context>" }
+  const ckpt = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: `${CHECKPOINT_HEADER}{"item":{"role":"user","content":"old"}}${CHECKPOINT_FOOTER}` }],
+  }
+  const t3Prompt = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.] 审查前端' }],
+  }
+  assert.equal(countRealUserTurns([agents, env, ckpt, t3Prompt]), 1)
+  assert.equal(countRealUserTurns([agents, t3Prompt, { role: "user", content: "第二轮追问" }]), 2)
+  assert.equal(isSubagentLike({}, [agents, t3Prompt]), true)
+  const wrapped = env.content + t3Prompt.content[0].text
+  assert.equal(isSubagentLike({}, wrapped), true)
+  assert.equal(isSubagentLike({}, [{ role: "user", content: wrapped }]), true)
+  const finished = { role: "user", content: env.content + "Delegated task finished. Read the result" }
+  assert.equal(countRealUserTurns([t3Prompt, finished]), 1)
+  assert.equal(isSubagentLike({ subagent: true }, [{ role: "user", content: "普通子任务" }]), true)
+  assert.equal(isSubagentLike({ subagent: true, guardian: true }, [{ role: "user", content: "自动审批" }]), false)
+  assert.equal(isSubagentLike({}, [agents, { role: "user", content: "主会话任务" }]), false)
+})
+
+test("分块的系统标签与压缩提示按原文识别，包装内的附件不计用户轮", () => {
+  const text = text => ({ type: "input_text", text })
+  const turns = (...content) => {
+    const input = [{ role: "user", content }]
+    return [countRealUserTurns(input), countRealUserTurns(stripMediaBlocks(input))]
+  }
+  assert.deepEqual(turns(text("<environment_context>x</environment_"), text("context>请检查")), [1, 1])
+  assert.deepEqual(turns(text(COMPACT_PROMPT.slice(0, 8)), text(COMPACT_PROMPT.slice(8))), [0, 0])
+  const content = [text("[Compacted context]"), text("交接任务\n下一步")]
+  assert.equal(compactedSummary({ role: "user", content }), "交接任务\n下一步")
+  const title = text("# AGENTS.md instructions for /repo")
+  const instructions = text("<INSTRUCTIONS>rule</INSTRUCTIONS>")
+  assert.deepEqual(turns(title, instructions, text("检查文件")), [1, 1])
+  assert.deepEqual(turns(title, instructions), [0, 0])
+  for (const type of ["input_image", "input_file", "input_audio", "input_video"]) {
+    const media = { type, file_id: "upload" }
+    assert.deepEqual(turns(media), [1, 1], type)
+    assert.deepEqual(turns(text(COMPACT_PROMPT), media), [0, 0], type)
+    assert.deepEqual(turns(text("<app-context>"), media, text("</app-context>")), [0, 0], type)
+    assert.deepEqual(turns(media, text("[Compacted context]\nold")), [0, 0], type)
+  }
+})
+
+test("前导成对系统标签与真实用户输入合并时仍识别为真实用户消息", () => {
+  const mergedString = {
+    type: "message",
+    role: "user",
+    content: "<environment_context>\n  <cwd>/workspace/demo</cwd>\n</environment_context>\n请审查整个项目的后端和前端代码",
+  }
+  const mergedBlocks = {
+    type: "message",
+    role: "user",
+    content: [
+      { type: "input_text", text: "<system-reminder data-role=\"user-context\">meta</system-reminder>" },
+      { type: "input_text", text: "请检查登录态刷新异常" },
+    ],
+  }
+  const mergedAgents = {
+    type: "message",
+    role: "user",
+    content: "<environment_context><cwd>/workspace/demo</cwd></environment_context>\n# AGENTS.md instructions for /repo\n<INSTRUCTIONS>rule</INSTRUCTIONS>",
+  }
+  const mergedSummary = {
+    type: "message",
+    role: "user",
+    content: "<environment_context><cwd>/workspace/demo</cwd></environment_context>\n[Compacted context]\nprior work",
+  }
+
+  assert.equal(isRealUserMessage(mergedString), true)
+  assert.equal(isRealUserMessage(mergedBlocks), true)
+  assert.equal(isRealUserMessage(mergedAgents), false)
+  assert.equal(isAgentsInstruction(mergedAgents), true)
+  const task = { ...mergedAgents, content: mergedAgents.content + "\n<permissions instructions>meta</permissions>\n审查刷新逻辑" }
+  assert.equal(isAgentsInstruction(task), false)
+  assert.equal(countRealUserTurns([task]), 1)
+  assert.equal(isRealUserMessage(mergedSummary), false)
+  assert.equal(countRealUserTurns([mergedString, mergedBlocks]), 2)
+  assert.equal(countRealUserTurns([{ role: "user", content: "<environment_context>x</environment_context>" }]), 0)
+  assert.equal(countRealUserTurns([{ role: "user", content: "<environment_context>未闭合 请检查" }]), 0)
+  assert.equal(countRealUserTurns('<environment_context mode="test">未闭合'), 0)
+  assert.equal(countRealUserTurns("<system-reminder><system-reminder>x</system-reminder>y</system-reminder>"), 0)
+  assert.equal(countRealUserTurns(mergedAgents.content + "\n" + COMPACT_PROMPT), 0)
+  const image = { type: "input_image", image_url: "data:image/png;base64,AA==" }
+  assert.equal(countRealUserTurns([{ role: "user", content: [image] }]), 1)
+  const files = [{ role: "user", content: [{ type: "input_text", text: "# Files mentioned by the user:\n## image.png" }, image] }]
+  assert.equal(countRealUserTurns(files), 1)
+  assert.equal(countRealUserTurns(stripMediaBlocks(files)), 1)
+  const summary = { type: "input_text", text: mergedSummary.content }
+  for (const content of [[summary, image], [image, summary]]) {
+    const input = [{ role: "user", content }]
+    assert.equal(countRealUserTurns(input), 0)
+    assert.equal(countRealUserTurns(stripMediaBlocks(input)), 0)
+  }
+})
 
 test("90 个模型轮次触发无损检查点并保留最近 14 轮", () => {
   const input = history(100)
@@ -598,11 +703,15 @@ test("损坏的 Magpie 编码不阻断其他可读摘要和后续任务", () => 
 
 test("本地摘要连续压缩保留首条任务和最近要求，含标题总长有界", () => {
   const summary = buildCompactionSummary([
-    message("user", "FIRST_GOAL"),
+    message("user", "<environment_context>" + "x".repeat(90000) + "</environment_context>"),
+    message("user", "<app-context>meta</app-context>FIRST_GOAL"),
     message("user", "log".repeat(30000)),
     message("user", "LATEST_GOAL"),
+    message("user", "<task-notification>" + "y".repeat(90000) + "</task-notification>"),
+    message("user", "<app-context>meta</app-context>Delegated task finished. Read the result"),
     message("assistant", "reply".repeat(5000) + "FINAL_STATUS"),
   ])
+  assert.doesNotMatch(summary, /Delegated task finished/)
   assert.ok(summary.includes("FIRST_GOAL"))
   assert.ok(summary.includes("LATEST_GOAL"))
   assert.ok(summary.includes("FINAL_STATUS"))
@@ -670,6 +779,19 @@ test("本地摘要截断不会拆分 UTF-16 代理对", () => {
   }
 })
 
+test("服务端工具搜索、内部结果和同次回复在折叠前后算一轮", () => {
+  const input = [
+    message("user", "搜索工具"),
+    { type: "tool_search_call", execution: "server", status: "completed", arguments: {} },
+    { type: "tool_search_output", execution: "server", tools: [] },
+    message("assistant", "已找到"),
+  ]
+  assert.equal(countModelTurns(input), 1)
+  assert.equal(safeFoldCut(input, 1), 0)
+  input[1].execution = "client"
+  assert.equal(safeFoldCut(input, 1), null)
+})
+
 test("字符串标准压缩提示也会被识别为压缩请求", () => {
   const prompt = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\n" +
     "Include:\n- Current progress and key decisions made\n" +
@@ -678,6 +800,10 @@ test("字符串标准压缩提示也会被识别为压缩请求", () => {
     "- Any critical data, examples, or references needed to continue\n\n" +
     "Be concise, structured, and focused on helping the next LLM seamlessly continue the work."
   assert.equal(isCompactionRequest({ input: prompt }), true)
+  const wrapped = "<environment_context>meta</environment_context>" + prompt
+  assert.equal(isCompactionRequest({ input: wrapped }), true)
+  assert.equal(isCompactionRequest({ input: [message("user", wrapped)] }), true)
+  assert.doesNotMatch(buildCompactionSummary([message("user", wrapped)]), /CONTEXT CHECKPOINT COMPACTION/)
   assert.equal(isCompactionRequest({ input: "ordinary user message" }), false)
   assert.equal(isCompactionRequest({ tools: [{ type: "function", name: "run" }] }, null, "/v1/responses/compact"), true)
 })

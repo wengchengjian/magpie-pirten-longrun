@@ -6,9 +6,8 @@ import { join } from "node:path"
 
 import { MagpiePirtenLongRunPlugin } from "../index.mjs"
 import { estimateTokens } from "../src/budget.mjs"
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns } from "../src/continuation.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns, countRealUserTurns } from "../src/continuation.mjs"
 import { sessionHash } from "../src/continuity.mjs"
-import { countRealUserTurns } from "../src/silent-followup.mjs"
 
 const BASE = "https://free.pirten.com/v1"
 const MODEL = "gpt-6.3-astra"
@@ -1114,6 +1113,55 @@ test("工具回传达到 75 次请求时交接，续问后的长任务无需等�
       assert.equal((await send(loader, input)).status, 200)
     }
     assert.deepEqual([...counts.values()], [75, 27])
+  })
+})
+
+test("合并前导环境标签的用户消息仍在工具截止前触发交接", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+
+    const history = [{
+      type: "message",
+      role: "user",
+      content: "<environment_context>\n  <cwd>/workspace/demo</cwd>\n</environment_context>\n执行长任务",
+    }]
+    await send(loader, history)
+    for (let index = 0; index < 91; index++) {
+      history.push(
+        { type: "function_call", call_id: `handoff-${index}`, name: "read", arguments: "{}" },
+        { type: "function_call_output", call_id: `handoff-${index}`, output: "ok" },
+      )
+      assert.equal((await send(loader, history)).status, 200)
+    }
+
+    assert.notEqual(seen[90].prompt_cache_key, seen[89].prompt_cache_key)
+    assert.equal(seen[91].prompt_cache_key, seen[90].prompt_cache_key)
+    assert.match(JSON.stringify(seen[90].input), /执行长任务/)
+  })
+})
+
+test("AGENTS 指令、环境和提问合并后，工具回传遇到 call_100 仍能交接一次", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(CALL_LIMIT) : Response.json({ output: [] })
+    }
+    const task = { role: "user", content: [
+      { type: "input_text", text: "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>rule</INSTRUCTIONS>" },
+      { type: "input_text", text: "<environment_context>workspace</environment_context>" },
+      { type: "input_text", text: "审查登录流程" },
+    ] }
+    const pair = heavyHistory(1, 8).slice(1, -1)
+    assert.equal((await send(loader, [task, ...pair])).status, 200)
+    assert.equal(sent.length, 2)
+    assert.notEqual(sent[1].prompt_cache_key, sent[0].prompt_cache_key)
+    assert.match(JSON.stringify(sent[1].input[0]), /审查登录流程/)
+    assert.deepEqual(sent[1].input.slice(1), pair)
   })
 })
 

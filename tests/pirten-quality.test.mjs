@@ -998,8 +998,10 @@ test("--locate 旧卡已消失时只列出截止前 24 小时的本地快照，�
   const rows = [
     { type: "session_meta", payload: { id: "resumed" } },
     user,
-    { ...usage, timestamp: "2026-12-29T16:44:57Z" },
-    { ...usage, timestamp: "2026-12-29T16:45:08.918Z" },
+    { type: "response_item", payload: { type: "agent_message", role: "user", content: "代理通知" } },
+    { type: "event_msg", timestamp: "2026-12-29T16:44:56Z", payload: { ...usage.payload, type: "token_usage_record", response_id: "same" } },
+    { ...usage, timestamp: "2026-12-29T16:44:57Z", payload: { response_id: "same" } },
+    { type: "event_msg", timestamp: "2026-12-29T16:45:08.918Z", payload: { ...usage.payload, type: "token_usage_record" } },
     user,
     { ...usage, timestamp: "2026-12-29T16:46:00Z" },
   ]

@@ -5,9 +5,11 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as zlib from "node:zlib"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, COMPACT_PROMPT } from "../src/continuation.mjs"
 
 import {
   decompressZstdFrames,
+  normalizeClaudeLikeToCodexRows,
   parseClientList,
   readAntigravityRollout,
   readDshRollout,
@@ -20,11 +22,16 @@ import {
   scanOtherAgentNormalized,
   summarizeClaudeLikeRollout,
   SUPPORTED_CLIENTS,
+  isCountableUser,
+  isMeaningfulUser,
+  isRealUser,
 } from "../src/agent-sessions.mjs"
 import {
   matchRecordToRollouts,
+  summarizeRollout,
 } from "../scripts/quality-repair.mjs"
 import {
+  inspectSessionRows,
   parseArgs as parseSliceArgs,
   run as runSlices,
   verifyOutput,
@@ -40,6 +47,41 @@ function makeTempDir(prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
 }
+
+test("合并前导注入块时三种用户分类保持一致", () => {
+  const cases = [
+    ["<environment_context><cwd>/repo</cwd></environment_context>\n真实请求", true],
+    ["<command-name>git status</command-name>\n真实请求", true],
+    ["<subagent_notification>代理结果</subagent_notification>\n真实请求", true],
+    ["# AGENTS.md instructions for /repo\n<INSTRUCTIONS>规则</INSTRUCTIONS>\n真实请求", true],
+    ["# AGENTS.md instructions\n<INSTRUCTIONS>检查 a<b 时的行为</INSTRUCTIONS>\n真实请求", true],
+    ["# AGENTS.md 的新规范\n请补齐测试", true],
+    ["<environment_context>只有包装</environment_context>", false],
+    ["<command-name>git status</command-name>", false],
+    ["<command-name>/test</command-name><command-message>test</command-message><command-args>arg</command-args>", false],
+    ["<permissions instructions>未闭合", false],
+    ["<environment_context mode='test'>未闭合", false],
+    ["<system-reminder><system-reminder>x</system-reminder>y</system-reminder>", false],
+    ["<skill>x</skill>[Compacted context]\n历史记录", false],
+    ["<app-context>meta</app-context>" + COMPACT_PROMPT, false],
+    [CHECKPOINT_HEADER + "old" + CHECKPOINT_FOOTER, false],
+    ["<environment_context>meta</environment_context>Delegated task finished. Read the result", false],
+    ["<app-context>meta</app-context>[$skill](SKILL.md)", false],
+    ["[$skill](SKILL.md)<skill>rule</skill>", false],
+    ["# Files pasted by the user:\n## My request:\n<skill>rule</skill>", false],
+    ["<skill>x</skill># Files mentioned by the user:\n## a.txt: example", false],
+  ]
+
+  for (const [text, expected] of cases) {
+    assert.equal(isRealUser(text), expected, text)
+    assert.equal(isCountableUser(text), expected, text)
+    assert.equal(isMeaningfulUser(text), expected, text)
+  }
+  const trivial = "<skill>说明</skill>继续"
+  assert.equal(isRealUser(trivial), true)
+  assert.equal(isMeaningfulUser(trivial), false)
+  assert.equal(isMeaningfulUser("<skill>x</skill># Files pasted by the user:\n## My request:\n继续"), false)
+})
 
 test("parseClientList 支持 all、resumable、逗号分隔列表并拒绝未知客户端", () => {
   assert.deepEqual(parseClientList("all"), SUPPORTED_CLIENTS)
@@ -385,7 +427,7 @@ test("DSH 多帧 zstd 会话与 ZCode SQLite 会话支持扫描、子代理过�
       { type: "user/message", seq: 3, time: baseMs + 210, data: { source: { kind: "user" }, content: [{ type: "text", text: "排查多帧 zstd 读取性能" }] } },
       // 注入的运行时上下文应被忽略
       { type: "user/message", seq: 4, time: baseMs + 215, data: { source: { kind: "runtime" }, content: [{ type: "text", text: "Current runtime context. snapshot" }] } },
-      { type: "assistant/message", seq: 5, time: baseMs + 300, data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "先读取性能日志" }, { type: "tool-call", id: "dsh_c1", name: "pwsh" }] } } },
+      { type: "assistant/message", seq: 5, time: baseMs + 300, data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "tool-call", id: "dsh_c1", name: "pwsh" }] } } },
       { type: "tool/call", seq: 6, time: baseMs + 310, data: { turn: 1, step: 1, callId: "dsh_c1", name: "pwsh", arguments: "{\"cmd\":\"ls\"}" } },
       { type: "tool/result", seq: 7, time: baseMs + 320, data: { turn: 1, step: 1, message: { role: "tool", toolCallId: "dsh_c1", content: [{ type: "text", text: "ok" }] } } },
       ...Array.from({ length: 13 }, (_, i) => ({
@@ -429,6 +471,7 @@ test("DSH 多帧 zstd 会话与 ZCode SQLite 会话支持扫描、子代理过�
     assert.equal(dshParsed.summary.client, "dsh")
     assert.equal(dshParsed.summary.meaningfulUserTurns, 2)
     assert.equal(dshParsed.summary.assistantTurns, 15)
+    assert.equal(inspectSessionRows(dshParsed.normalized.rows).assistantTurns, 15)
 
     // 2. ZCode SQLite (session / message / part)
     let hasSqlite = false
@@ -590,6 +633,37 @@ test("summarizeClaudeLikeRollout 合并同 id 多行流式消息，且工具调�
   }
 })
 
+test("Claude 图片、空流片段与纯工具响应在扫描、切片和重新读取时保持一致", () => {
+  const { dir, cleanup } = makeTempDir("agent-claude-turns-")
+  try {
+    const file = join(dir, "claude.jsonl")
+    const user = (content, timestamp) => ({ type: "user", timestamp, message: { role: "user", content } })
+    const assistant = (id, content) => ({ type: "assistant", message: { role: "assistant", id, content } })
+    const image = { type: "image" }
+    writeFileSync(file, jsonl([
+      user([{ type: "text", text: "<environment_context>meta</environment_context>" }, image], "2026-12-29T10:00:00Z"),
+      user([{ type: "text", text: "<system-reminder>x</system-reminder>[Compacted context]\n历史" }, image], "2026-12-29T10:01:00Z"),
+      assistant("empty", []),
+      assistant("thinking", [{ type: "thinking", thinking: "核对" }]),
+      assistant("tools", [{ type: "tool_use", id: "a" }, { type: "tool_use", id: "b" }]),
+      user([{ type: "tool_result", tool_use_id: "a" }, { type: "tool_result", tool_use_id: "b" }]),
+      assistant("reply", [{ type: "text", text: "完成" }]),
+    ]))
+    const summary = summarizeClaudeLikeRollout(file)
+    assert.equal(summary.firstUser, "[image attachment]")
+    assert.equal(summary.events[0].time, Date.parse("2026-12-29T10:00:00Z"))
+    assert.equal(summary.realUserTurns, 1)
+    assert.equal(summary.assistantTurns, 2)
+    const { rows } = normalizeClaudeLikeToCodexRows(file)
+    assert.equal(inspectSessionRows(rows).assistantTurns, 2)
+    const normalized = join(dir, "normalized.jsonl")
+    writeFileSync(normalized, jsonl(rows))
+    assert.equal(summarizeRollout(normalized).assistantTurns, 2)
+  } finally {
+    cleanup()
+  }
+})
+
 test("DSH 中断轮次清空挂起工具调用，不影响后续正常轮次闭合", () => {
   const { dir, cleanup } = makeTempDir("agent-dsh-abort-")
   const dshDir = join(dir, "sessions", "dsh-sess-1")
@@ -636,6 +710,31 @@ test("Antigravity 文本回复只记录一次完成并可按时间唯一匹配",
       reason_code: "few_user_turns",
     }, [parsed.summary])
     assert.equal(match.status, "matched")
+  } finally {
+    cleanup()
+  }
+})
+
+test("Gemini 纯工具响应中的并行调用在会话摘要和切片都只算一轮", () => {
+  const { dir, cleanup } = makeTempDir("agent-gemini-tool-")
+  try {
+    const file = join(dir, "session-gemini-tools.json")
+    writeFileSync(file, JSON.stringify({ sessionId: "tools", messages: [
+      { type: "user", content: "检查文件" },
+      { type: "user", content: "<system-reminder><system-reminder>nested</system-reminder>context</system-reminder>" },
+      { type: "gemini", content: "开始处理" },
+      { type: "user", content: "<environment_context>meta</environment_context>" },
+      { type: "gemini", toolCalls: [{ id: "a", result: "ok" }, { id: "b", result: "ok" }] },
+      { type: "gemini", content: "检查完成" },
+    ] }))
+    const { summary, normalized } = readGeminiSession(file)
+    const metrics = inspectSessionRows(normalized.rows)
+    assert.equal(summary.realUserTurns, 1)
+    assert.equal(metrics.userTurns, 1)
+    assert.equal(summary.assistantTurns, 3)
+    assert.equal(metrics.assistantTurns, summary.assistantTurns)
+    assert.equal(metrics.assistantMessages, 2)
+    assert.equal(metrics.toolCalls, 2)
   } finally {
     cleanup()
   }
@@ -728,7 +827,7 @@ test("Claude 注入用户消息不进入 events，真实用户快照仍可唯一
         },
       },
       { type: "user", timestamp: "2026-12-28T12:00:06.000Z", sessionId: "claude-injected", isSidechain: false, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } },
-      { type: "user", timestamp: "2026-12-28T12:00:06.500Z", sessionId: "claude-injected", isSidechain: false, message: { role: "user", content: "<skills_instructions>injected</skills_instructions>" } },
+      { type: "user", timestamp: "2026-12-28T12:00:06.500Z", sessionId: "claude-injected", isSidechain: false, message: { role: "user", content: "<system-reminder>x</system-reminder><skills_instructions>injected</skills_instructions>" } },
       {
         type: "assistant",
         timestamp: "2026-12-28T12:00:07.000Z",

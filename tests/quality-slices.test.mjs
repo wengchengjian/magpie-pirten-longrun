@@ -161,6 +161,40 @@ test("Codex 同一响应的文本和并行工具只算一轮，独立工具响�
   assert.equal(buildSlices(rows, { minAssistants: 16 }).slices[0].assistantTurns, 16)
 })
 
+test("工具结果先于用量记录时保留响应边界，未标识的工具组不并入下一轮", () => {
+  const usage = response_id => ({ type: "token_usage_record", payload: { response_id } })
+  const rows = rollout([
+    user("检查文件"), call("a"), call("b"), output("a"), output("b"),
+    user("<subagent_notification>已完成</subagent_notification>"), usage("first"),
+    call("c"), output("c"), usage("first"),
+    assistant("检查中"), call("d"), output("d"), assistant("检查完毕"), usage("first"), usage("final"), event("task_complete"),
+  ])
+  assert.equal(inspectSessionRows(rows).assistantTurns, 3)
+  assert.equal(buildSlices(rows).assistantTurns, 3)
+})
+
+test("重复用量记录可去重回放文本，迟到时仍保留下一次响应", () => {
+  const usage = response_id => ({ type: "token_usage_record", payload: { response_id } })
+  const rows = [user("检查文件"), assistant("检查中"), usage("first"), assistant("检查中"), usage("first")]
+  assert.equal(inspectSessionRows(rows).assistantTurns, 1)
+  rows[3] = assistant("检查完成")
+  rows.push(usage("second"))
+  assert.equal(inspectSessionRows(rows).assistantTurns, 2)
+})
+
+test("Shell 与补丁工具的独立响应计入助手轮次并核对结果配对", () => {
+  for (const type of ["local_shell_call", "shell_call", "apply_patch_call"]) {
+    const rows = twoTurnSession({ assistants: 14, tool: false })
+    rows.splice(3, 0, call("a", type), { type: "token_usage_record", payload: { response_id: "one" } }, output("a", type + "_output"))
+    assert.equal(inspectSessionRows(rows).assistantTurns, 15, type)
+    assert.equal(buildSlices(rows).slices[0]?.toolCalls, 1, type)
+    rows[3].payload = { type, id: "a" }
+    assert.equal(buildSlices(rows).slices[0]?.assistantTurns, 15, type)
+    rows.splice(5, 1)
+    assert.equal(toolPairing(rows).unmatchedToolCalls, 1, type)
+  }
+})
+
 test("独立内建搜索按响应计一轮，整场、分段和切片的调用数一致", () => {
   const rows = twoTurnSession({ assistants: 14, tool: false })
   rows.splice(3, 0,
@@ -173,6 +207,22 @@ test("独立内建搜索按响应计一轮，整场、分段和切片的调用�
   assert.equal(metrics.toolCalls, 1)
   assert.equal(metrics.segments[0].toolCalls, 1)
   assert.equal(buildSlices(rows).slices[0].assistantTurns, 15)
+  for (const type of ["file_search_call", "mcp_call", "image_generation_call", "code_interpreter_call", "tool_search_call"]) {
+    rows[3].payload = { type, execution: "server", status: "completed" }
+    const server = inspectSessionRows(rows)
+    assert.equal(server.assistantTurns, 15, type)
+    assert.equal(server.toolCalls, 1, type)
+    assert.equal(server.unmatchedToolCalls, 0, type)
+    assert.equal(server.distinctToolNames, 1, type)
+    rows[3].payload.status = "in_progress"
+    assert.equal(buildSlices(rows).slices.length, 0, type)
+    rows[3].payload.call_id = "pending"
+    assert.equal(buildSlices(rows).slices.length, 0, type)
+  }
+  rows[3].payload.status = "completed"
+  rows.splice(4, 0, { type: "response_item", payload: { type: "tool_search_output", execution: "server", tools: [] } })
+  assert.equal(inspectSessionRows(rows).assistantTurns, 15)
+  assert.equal(buildSlices(rows).slices.length, 1)
 })
 
 test("工具时序：先到的输出孤立，后到的同 ID 调用仍缺输出，拒绝切片", () => {
@@ -503,6 +553,14 @@ test("纯图片附件是真实用户轮次，纯附件包装没有请求时排�
   }
   assert.equal(contentText(imageMessage.payload.content), "[image attachment]")
   assert.equal(isRealUser(contentText(imageMessage.payload.content)), true)
+  const image = imageMessage.payload.content[2]
+  const wrap = text => ({ type: "input_text", text })
+  assert.equal(contentText([{ text: "检查文件" }]), "检查文件")
+  assert.equal(isRealUser(contentText([wrap("<app-context>"), image, wrap("</app-context>")])), false)
+  assert.equal(isRealUser(contentText([wrap("<app-context>x</app-"), wrap("context>检查日志")])), true)
+  assert.equal(isRealUser(contentText([{ type: "input_file", file_id: "data" }])), true)
+  assert.equal(isRealUser(contentText([{ type: "input_text", text: "[Compacted context]\nprior" }, image])), false)
+  assert.equal(isRealUser(contentText([{ type: "input_text", text: "[T3 Code: agent]" }, image])), false)
   const rows = rollout([
     { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
     imageMessage,
@@ -530,6 +588,7 @@ test("真实上下文命令、本地路径手稿与协作代理消息不误计�
   const rows = rollout([
     { type: "session_meta", payload: { id: SESSION_ID, thread_source: "user" } },
     user("继续"),
+    user("<environment_context><cwd>/repo</cwd></environment_context>\n继续审查认证刷新"),
     { type: "response_item", payload: { type: "agent_message", role: "assistant", content: [{ type: "input_text", text: "协作代理消息" }] } },
     { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "`F:\\Temp\\handoff.md`" }] } },
     user("Message Type: NEW_TASK\nPayload: 子任务"),
@@ -540,7 +599,7 @@ test("真实上下文命令、本地路径手稿与协作代理消息不误计�
     user("Provider error: upstream disconnected"),
   ])
   const plan = buildSlices(rows)
-  assert.equal(plan.userTurns, 1)
+  assert.equal(plan.userTurns, 2)
   assert.equal(plan.assistantTurns, 0)
 })
 
@@ -700,6 +759,7 @@ test("原请求中断后续跑完成，切片保留两次尝试且只计算一�
   t.after(cleanup)
   const rows = twoTurnSession()
   rows.splice(5, 0, assistant("中断前已获取证据"), event("task_started"), rows[1])
+  rows[1] = user("<environment_context>初始环境</environment_context>第一轮真实提问")
   writeSession(home, rows)
   const out = join(home, "out")
   const result = run(["--codex-home", home, "--out", out, "--apply"], { stdout: () => {} })
@@ -807,6 +867,12 @@ test("默认拦截纯继续/水话与 0 回复轮次，--allow-trivial-users 可
     event("task_complete"),
   ])
   assert.equal(buildSlices(zeroReply).slices.length, 0)
+})
+
+test("handoff 技能块和真实请求合并后允许正常切片", () => {
+  const rows = twoTurnSession()
+  rows[1] = user("<skill><name>handoff</name></skill>检查登录错误")
+  assert.equal(buildSlices(rows).slices.length, 1)
 })
 
 test("前向终结扫描不吞入后续注入的 handoff 技能轮次", () => {

@@ -24,7 +24,7 @@ import {
   matchAccountProfile, normalizeAccountKeyId, normalizeAccountProfiles, normalizePausedKeys,
 } from "../src/options.mjs"
 import { resolveProxyEnv } from "../src/proxy.mjs"
-import { codexRolloutFiles, findCodexSessionFiles, inspectSessionRows, parseJsonLines, sessionIdFor } from "./quality-slices.mjs"
+import { codexRolloutFiles, findCodexSessionFiles, inspectSessionRows, parseJsonLines, rolloutEventType, sessionIdFor } from "./quality-slices.mjs"
 
 export const DEFAULT_QUALITY_API = "https://free.pirten.com/contribute/quality"
 export const PIRTEN_QUALITY_ORIGIN = "https://free.pirten.com"
@@ -1333,16 +1333,22 @@ function sessionCandidates(codexHome, record, opts) {
     let model = ""
     let userTurns = 0
     let calls = 0
-    for (const { type, payload, timestamp } of rows) {
-      if (!record && type === "response_item" && payload?.role === "user" && isRealUser(contentText(payload.content))) userTurns++
-      if (type === "session_meta" || type === "turn_context" || type === "token_usage_record") {
+    const responses = new Set()
+    for (const row of rows) {
+      const { type, payload, timestamp } = row
+      const event = rolloutEventType(row)
+      if (!record && type === "response_item" && payload?.type === "message" && payload.role === "user" && isRealUser(contentText(payload.content))) userTurns++
+      if (type === "session_meta" || type === "turn_context" || event === "token_usage_record") {
         model = payload?.model || model
       }
       // A pending tool step has usage, but no task_complete yet. Check historical events as the thread may have continued.
-      const event = type === "event_msg" ? payload?.type : type
       if (event !== "task_complete" && event !== "turn_aborted" && event !== "token_usage_record") continue
       if (model && !isPirtenModelRef(model)) continue
-      if (event === "token_usage_record") calls++
+      if (!record && event === "token_usage_record") {
+        const id = payload?.response_id
+        if (!id || !responses.has(id)) calls++
+        if (id) responses.add(id)
+      }
       const time = Date.parse(timestamp)
       if (!Number.isFinite(time) || time < start || time >= end) continue
       const previous = bySession.get(sessionId)

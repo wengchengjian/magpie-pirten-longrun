@@ -9,16 +9,16 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.38` |
+| 当前版本 | `0.1.40` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
-分支        feat/curated-pool-denylist-issue-tracker
-版本        0.1.39
-本批新增    新增固定高置信度开源仓库池（60 仓，默认启用）、全局持久化拒绝列表 repo-denylist.json（安全/授权/许可拦截自动拉黑）与单仓深度 Issue Tracker（track 模式：Monorepo 子包路由、独立 git worktree 并发、超时自动续跑与外部 PR 闭环）。
+分支        fix/issue-35-turn-counts
+版本        0.1.40
+本批修复    #35 合并用户消息触发工具交接，统一运行时与离线扫描的用户轮数判定，按响应归组并行工具。
 ```
 
 | 资产 | 数量 |
@@ -26,7 +26,7 @@
 | `src/` 模块 | 18 个 |
 | `tests/` | 24 个文件（`node --test` 全过） |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 59 条 |
+| AGENTS-REFERENCE.md 坑表 | 60 条 |
 
 本批（`0.1.30`）合入 Issue Farming（`--preset issue`）与 PR 生命周期、跨轮 S 档质量编排、48 并发与并行账号探测、后台仓库预取、跨客户端中断会话恢复、稳定 AGENTS 指令共享前缀对齐，并保留主线 `0.1.29` 的连续工具交接与 Shell/补丁/工具搜索配对修复。
 
@@ -57,6 +57,7 @@
 
 ## 三、下一步
 
+- 改动消息识别或轮数统计时，回归合并消息的 90 次工具交接、调用触限兜底及并行工具计数。
 - 变更分组登录或模型路由时，运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对目录、鉴权与跨分组拦截。
 - 在 Magpie 的交接模型下拉框中核对路由组刷新、选中后自动保存和重新打开后的回显。按 `UPDATING.md` 经 PR 合并到 `main`。
 - 合并到 `main` 后，从合并提交推送版本标签，由 `release.yml` 创建 GitHub Release，并执行五项发布验证。

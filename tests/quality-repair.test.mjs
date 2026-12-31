@@ -201,18 +201,32 @@ test("本地扫描和历史快照按响应计数并过滤系统注入", async ()
   const { dir, file, rows } = await fixture()
   try {
     const timestamp = "2026-12-28T08:48:28Z"
+    rows[2].payload.content = "<environment_context>workspace</environment_context>检查并发处理"
     rows.splice(3, 0,
-      { timestamp, type: "response_item", payload: { type: "function_call", call_id: "c" } },
+      { timestamp, type: "response_item", payload: { type: "function_call", id: "c" } },
       { timestamp, type: "token_usage_record", payload: { response_id: "r" } },
       { timestamp, type: "response_item", payload: { type: "function_call_output", call_id: "c", output: "ok" } },
     )
     await writeFile(file, jsonl(rows))
     const summary = summarizeRollout(file)
     assert.equal(summary.firstUser, "检查并发处理")
+    assert.equal(summary.realUserTurns, 1)
+    assert.equal(summary.rawUserEvents.length, 2)
     assert.equal(summary.assistantTurns, 3)
+    assert.equal(summary.orphanToolOutputs, 0)
+    assert.equal(summary.unmatchedToolCalls, 0)
     assert.equal(planLocalScans([summary], { minAssistants: 3 }).length, 1)
     const match = matchRecordToRollouts({ recorded_at: "2026-12-28T09:13:55Z", user_turns: 1 }, [summary])
     assert.equal(match.snapshot.assistantTurns, 3)
+    rows.splice(3, 3,
+      { timestamp, type: "response_item", payload: { type: "tool_search_call", execution: "server", status: "completed" } },
+      { timestamp, type: "event_msg", payload: { type: "token_usage_record", response_id: "server-search" } },
+    )
+    await writeFile(file, jsonl(rows))
+    const server = summarizeRollout(file)
+    assert.equal(server.assistantTurns, 3)
+    assert.deepEqual(server.usageTimes, [Date.parse(timestamp)])
+    assert.equal(server.unmatchedToolCalls, 0)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -1393,15 +1407,17 @@ test("快速解析保留 800 字符后的 call_id 与助手轮次", async () => 
     await writeFile(file, jsonl([
       { timestamp: iso(0), type: "session_meta", payload: { id: sid, session_id: sid, timestamp: iso(0), cwd: "fixture-project" } },
       { timestamp: iso(0), type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
-      { timestamp: iso(500), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "检查" }] } },
+      { payload: { type: "message", role: "user", content: [{ type: "input_text", text: "检查" }] }, timestamp: iso(500), type: "response_item" },
       { timestamp: iso(1_000), type: "response_item", payload: { type: "function_call", name: "exec_command", arguments: "A".repeat(1_200), call_id: "call_long_1" } },
       { timestamp: iso(2_000), type: "token_usage_record", payload: { response_id: "resp_1" } },
+      { timestamp: iso(2_100), type: "token_usage_record", payload: { response_id: "resp_1" } },
       { timestamp: iso(2_500), type: "response_item", payload: { type: "function_call_output", output: "X".repeat(1_200), call_id: "call_long_1" } },
       { timestamp: iso(3_000), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "完成" }] } },
-      { timestamp: iso(3_500), type: "token_usage_record", payload: { response_id: "resp_2" } },
+      { type: "token_usage_record", payload: { response_id: "resp_2" }, timestamp: iso(3_500) },
       { timestamp: iso(3_600), type: "event_msg", payload: { type: "task_complete", last_agent_message: "完成" } },
     ]))
     const summary = summarizeRollout(file)
+    assert.equal(summary.realUserTurns, 1)
     assert.equal(summary.assistantTurns, 2)
     assert.equal(summary.unmatchedToolCalls, 0)
     assert.equal(summary.orphanToolOutputs, 0)
