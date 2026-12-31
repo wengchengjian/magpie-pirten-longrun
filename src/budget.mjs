@@ -1,4 +1,4 @@
-import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, historyRanges, isModelItem, isPairedToolCall, recentExchanges, redactRefs, safeFoldCut } from "./continuation.mjs"
+import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, checkpointText, historyRanges, isModelItem, isPairedToolCall, recentExchanges, redactRefs, safeFoldCut } from "./continuation.mjs"
 
 const MAX_ARCHIVE_DEPTH = 6
 const TOOL_HEAD = 250
@@ -14,13 +14,6 @@ export function estimateTokens(value) {
     if (text.charCodeAt(index) >= 0x2e80) cjk++
   }
   return Math.ceil(cjk * 1.5 + (text.length - cjk) * 0.33)
-}
-
-function isCheckpoint(item) {
-  if (!isObject(item) || item.role !== "user" || !Array.isArray(item.content) || item.content.length === 0) return false
-  const first = item.content[0]
-  return isObject(first) && first.type === "input_text" && typeof first.text === "string"
-    && first.text.startsWith(CHECKPOINT_HEADER) && first.text.endsWith(CHECKPOINT_FOOTER)
 }
 
 function isToolOutput(item) {
@@ -162,7 +155,7 @@ function crossInstructionRanges(input) {
 
 // Only the suffix after a rebuilt checkpoint already has to be sent again.
 export function planToolPreviews(input, original, protectedRanges = []) {
-  const checkpoint = input.findIndex((item, index) => item !== original[index] && isCheckpoint(item))
+  const checkpoint = input.findIndex((item, index) => item !== original[index] && checkpointText(item) !== null)
   if (checkpoint < 0) return []
   const end = safeFoldCut(input, 3)
   const protectedIndexes = new Set()
@@ -281,8 +274,8 @@ function restoreAttachments(value, attachments) {
 
 function archiveLines(item, meta = null) {
   if (!isObject(item)) return [JSON.stringify({ item })]
-  if (isCheckpoint(item)) {
-    const inner = item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length)
+  const inner = checkpointText(item)
+  if (inner !== null) {
     const lines = []
     for (const raw of inner.split("\n")) {
       try {
@@ -313,13 +306,13 @@ function flatten(items) {
   let omitted = 0
   let checkpointNumber = 0
   for (const item of items) {
-    if (!isCheckpoint(item)) {
+    const inner = checkpointText(item)
+    if (inner === null) {
       flat.push(item)
       meta.push(null)
       continue
     }
     checkpointNumber++
-    const inner = item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length)
     const attachments = item.content.slice(1)
     let recordIndex = 0
     for (const raw of inner.split("\n")) {

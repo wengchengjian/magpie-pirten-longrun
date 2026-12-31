@@ -173,11 +173,25 @@ test("工具结果先于用量记录时保留响应边界，未标识的工具�
   assert.equal(buildSlices(rows).assistantTurns, 3)
 })
 
+test("工具结果与用量记录之间的推理项不截断响应", () => {
+  const rows = rollout([
+    user("检查文件"), call("a"), output("a"),
+    { type: "response_item", payload: { type: "reasoning", summary: [] } },
+    { type: "token_usage_record", payload: { response_id: "first" } },
+    assistant("完成"), event("task_complete"),
+  ])
+  assert.equal(inspectSessionRows(rows).assistantTurns, 2)
+  assert.equal(buildSlices(rows).assistantTurns, 2)
+})
+
 test("重复用量记录可去重回放文本，迟到时仍保留下一次响应", () => {
   const usage = response_id => ({ type: "token_usage_record", payload: { response_id } })
   const rows = [user("检查文件"), assistant("检查中"), usage("first"), assistant("检查中"), usage("first")]
   assert.equal(inspectSessionRows(rows).assistantTurns, 1)
+  assert.equal(inspectSessionRows([...rows, usage("second")]).assistantTurns, 2)
   rows[3] = assistant("检查完成")
+  assert.equal(inspectSessionRows(rows).assistantTurns, 2)
+  assert.equal(buildSlices(rows).assistantTurns, 2)
   rows.push(usage("second"))
   assert.equal(inspectSessionRows(rows).assistantTurns, 2)
 })

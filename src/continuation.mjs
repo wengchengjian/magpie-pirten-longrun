@@ -418,13 +418,22 @@ export function hasInstructions(item) {
   return protectedMessage(item) && readableText(item).trim().length > 0;
 }
 
-function isCheckpoint(item) {
-  if (!message(item) || item.role !== 'user' || !Array.isArray(item.content) || item.content.length === 0) return false;
+function checkpointBody(text) {
+  if (!text.endsWith(CHECKPOINT_FOOTER)) return null;
+  text = text.replace(/\r\n/g, '\n');
+  if (!text.startsWith(CHECKPOINT_HEADER) || text.length < CHECKPOINT_HEADER.length + CHECKPOINT_FOOTER.length) return null;
+  return text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length);
+}
+
+export function checkpointText(item) {
+  if (!message(item) || item.role !== 'user' || !Array.isArray(item.content)) return null;
   var first = item.content[0];
-  return object(first) && first.type === 'input_text' && typeof first.text === 'string'
-    && first.text.indexOf(CHECKPOINT_HEADER) === 0
-    && first.text.length >= CHECKPOINT_HEADER.length + CHECKPOINT_FOOTER.length
-    && first.text.slice(-CHECKPOINT_FOOTER.length) === CHECKPOINT_FOOTER;
+  if (!object(first) || first.type !== 'input_text' || typeof first.text !== 'string') return null;
+  return checkpointBody(first.text);
+}
+
+function isCheckpoint(item) {
+  return checkpointText(item) !== null;
 }
 
 function summaryText(text) {
@@ -441,7 +450,8 @@ export function compactedSummary(item) {
 
 export function userRequestText(text) {
   var request = parseUserContext(text).text;
-  if (matchesCompactionPrompt(request) || summaryText(request) !== null || request.startsWith(CHECKPOINT_HEADER)) return '';
+  var normalized = request.replace(/\r\n/g, '\n');
+  if (normalized === COMPACT_PROMPT || summaryText(normalized) !== null || normalized.startsWith(CHECKPOINT_HEADER)) return '';
   return request;
 }
 
@@ -608,8 +618,7 @@ function cleanArchivedValue(value, depth, maxDepth = MAX_ARCHIVE_DEPTH) {
   return copy || value;
 }
 
-function mapCheckpointText(text, transform, fallback) {
-  var inner = text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length);
+function mapCheckpointText(text, inner, transform, fallback) {
   var rawLines = inner.split('\n');
   var lines = [];
   var changed = false;
@@ -645,9 +654,10 @@ function omitToolOutput(item) {
 }
 
 function sanitizeCheckpointItem(item, omit) {
-  if (!isCheckpoint(item)) return item;
+  var inner = checkpointText(item);
+  if (inner === null) return item;
   var text = item.content[0].text;
-  var cleaned = mapCheckpointText(text, function (entry) {
+  var cleaned = mapCheckpointText(text, inner, function (entry) {
     return cleanArchivedValue(omit ? omitToolOutput(entry) : entry, 0);
   }, redactRefs);
   if (cleaned === text) return item;
@@ -1002,8 +1012,9 @@ export function buildCompactionSummary(input, rawOptions, summaryLimit) {
   if (Array.isArray(input)) {
     for (var index = 0; index < input.length; index++) {
       var item = input[index];
-      if (isCheckpoint(item)) {
-        var records = checkpointRecords(checkpointText(item));
+      var inner = checkpointText(item);
+      if (inner !== null) {
+        var records = checkpointRecords(inner);
         for (var row = 0; row < records.length; row++) {
           var archived = records[row].item;
           if (Number.isSafeInteger(archived.omitted_records) && archived.omitted_records > 0) omitted += archived.omitted_records;
@@ -1097,10 +1108,6 @@ function checkpointRecords(inner) {
   return records;
 }
 
-function checkpointText(item) {
-  return item.content[0].text.slice(CHECKPOINT_HEADER.length, -CHECKPOINT_FOOTER.length);
-}
-
 export function checkpoint(items, options) {
   var priorCheckpoints = options && options.priorCheckpoints || 0;
   var sourceId = options && options.sourceId || ('c' + (priorCheckpoints + 1));
@@ -1108,8 +1115,9 @@ export function checkpoint(items, options) {
   var nestedAttachments = [];
   for (var i = 0; i < items.length; i++) {
     var item = items[i];
-    if (isCheckpoint(item)) {
-      var prior = checkpointRecords(checkpointText(item));
+    var inner = checkpointText(item);
+    if (inner !== null) {
+      var prior = checkpointRecords(inner);
       for (var j = 0; j < prior.length; j++) {
         var priorRecord = prior[j];
         var priorSource = typeof priorRecord.source === 'string' && priorRecord.source
@@ -1498,8 +1506,9 @@ function buildRedactor(options, hits) {
     if (typeof text !== 'string') return text;
     text = neutralizeClientPlaceholders(text);
     if (text.length < 5 && !custom.length && !terms.length && !guardRedact) return text;
-    if (text.startsWith(CHECKPOINT_HEADER) && text.endsWith(CHECKPOINT_FOOTER)) {
-      return mapCheckpointText(text, function (entry, index) {
+    var inner = checkpointBody(text);
+    if (inner !== null) {
+      return mapCheckpointText(text, inner, function (entry, index) {
         return redactValue(entry, redactText, false, hits, hits && path + '.records[' + index + ']', undefined, options.redactSecrets);
       }, function (raw) { return redactText(raw, path); });
     }

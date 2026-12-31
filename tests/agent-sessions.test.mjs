@@ -65,6 +65,7 @@ test("合并前导注入块时三种用户分类保持一致", () => {
     ["<skill>x</skill>[Compacted context]\n历史记录", false],
     ["<app-context>meta</app-context>" + COMPACT_PROMPT, false],
     [CHECKPOINT_HEADER + "old" + CHECKPOINT_FOOTER, false],
+    [(CHECKPOINT_HEADER + "old" + CHECKPOINT_FOOTER).replaceAll("\n", "\r\n"), false],
     ["<environment_context>meta</environment_context>Delegated task finished. Read the result", false],
     ["<app-context>meta</app-context>[$skill](SKILL.md)", false],
     ["[$skill](SKILL.md)<skill>rule</skill>", false],
@@ -133,7 +134,9 @@ test("OpenCode v1 与 v2 SQLite 支持扫描与高质量切片校验", async () 
     const insMsg2 = db.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)")
     const insPart2 = db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
     let seq = 1
-    insMsg2.run("m_u1", "ses_v2_main", "user", seq++, baseMs + 1000, baseMs + 1000, JSON.stringify({ text: "排查 OpenCode 连接池泄漏" }))
+    insMsg2.run("m_u1", "ses_v2_main", "user", seq++, baseMs + 1000, baseMs + 1000, "{}")
+    insPart2.run("m_u1", "ses_v2_main", 0, "text", null, baseMs + 1000, baseMs + 1000, JSON.stringify({ type: "text", text: "<app-context>x</app-" }))
+    insPart2.run("m_u1", "ses_v2_main", 1, "text", null, baseMs + 1000, baseMs + 1000, JSON.stringify({ type: "text", text: "context>排查 OpenCode 连接池泄漏" }))
     for (let i = 0; i < 14; i++) {
       const mid = `m_a1_${i}`
       const finish = i === 13 ? "stop" : "tool-calls"
@@ -175,7 +178,8 @@ test("OpenCode v1 与 v2 SQLite 支持扫描与高质量切片校验", async () 
     const insMsg1 = db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)")
     const insPart1 = db.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)")
     insMsg1.run("v1_u1", "ses_v1_main", baseMs - 90_000, baseMs - 90_000, JSON.stringify({ role: "user" }))
-    insPart1.run("p1_u1", "v1_u1", "ses_v1_main", baseMs - 90_000, baseMs - 90_000, JSON.stringify({ type: "text", text: "优化构建脚本" }))
+    insPart1.run("p1_u1", "v1_u1", "ses_v1_main", baseMs - 90_000, baseMs - 90_000, JSON.stringify({ type: "text", text: "<app-context>x</app-" }))
+    insPart1.run("p2_u1", "v1_u1", "ses_v1_main", baseMs - 89_999, baseMs - 89_999, JSON.stringify({ type: "text", text: "context>优化构建脚本" }))
     for (let i = 0; i < 14; i++) {
       const mid = `v1_a1_${i}`
       insMsg1.run(mid, "ses_v1_main", baseMs - 89_000 + i * 1000, baseMs - 88_500 + i * 1000, JSON.stringify({
@@ -424,7 +428,9 @@ test("DSH 多帧 zstd 会话与 ZCode SQLite 会话支持扫描、子代理过�
       { type: "session", version: 4, id: "session-dsh-main-1", createdAt: baseMs, cwd: "fixture-dsh", delegationDepth: 0 },
       { type: "request/header", seq: 1, time: baseMs + 100, data: { header: { config: { provider: "magpie", model: "auto/deepseek-v4.1-flash" } } } },
       { type: "turn/start", seq: 2, time: baseMs + 200, data: { turn: 1 } },
-      { type: "user/message", seq: 3, time: baseMs + 210, data: { source: { kind: "user" }, content: [{ type: "text", text: "排查多帧 zstd 读取性能" }] } },
+      { type: "user/message", seq: 3, time: baseMs + 210, data: { source: { kind: "user" }, content: [
+        { type: "text", text: "<environment_context>x</environment_" }, { type: "text", text: "context>排查多帧 zstd 读取性能" },
+      ] } },
       // 注入的运行时上下文应被忽略
       { type: "user/message", seq: 4, time: baseMs + 215, data: { source: { kind: "runtime" }, content: [{ type: "text", text: "Current runtime context. snapshot" }] } },
       { type: "assistant/message", seq: 5, time: baseMs + 300, data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "tool-call", id: "dsh_c1", name: "pwsh" }] } } },

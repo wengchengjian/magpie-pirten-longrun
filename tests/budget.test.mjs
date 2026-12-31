@@ -240,7 +240,7 @@ test("重复预算裁剪累计省略数量，摘要明确告知历史缺失", ()
     ...Array.from({ length: 100 }, () => ({ item: { role: "assistant", content: "x".repeat(500) } })),
   ]
   const text = CHECKPOINT_HEADER + records.map((record) => JSON.stringify(record)).join("\n") + CHECKPOINT_FOOTER
-  const checkpoint = { role: "user", content: [{ type: "input_text", text }] }
+  const checkpoint = { role: "user", content: [{ type: "input_text", text: text.replaceAll("\n", "\r\n") }] }
   const result = enforceTokenBudget([checkpoint, { role: "user", content: "LATEST" }], { maxTokens: 4_000 })
   const cleaned = sanitizeCheckpoints(result.input)
   const rewritten = cleaned[0].content[0].text
