@@ -356,9 +356,10 @@ test("别名存储在未强制时复用原别名，强制轮换并发去重且�
     clock++
     const folded = store.reserve(identity, { force: true, previousAlias: first.alias })
     assert.notEqual(folded.alias, first.alias)
-    const concurrent = store.reserve(identity, { force: true, previousAlias: first.alias })
+    const concurrent = store.reserve(identity, { force: true, previousAlias: first.alias, stageCheck: true })
     assert.equal(concurrent.alias, folded.alias)
     assert.equal(concurrent.rotated, true)
+    assert.equal(store.current(identity).stageChecked, undefined)
 
     const raw = await readFile(join(dir, "sessions.json"), "utf8")
     const state = JSON.parse(raw)

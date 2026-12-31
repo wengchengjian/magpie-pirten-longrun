@@ -345,6 +345,7 @@ function validateState(value) {
   for (const [key, row] of Object.entries(value.sessions)) {
     if (!/^[a-f0-9]{64}$/.test(key) || !isObject(row) || !/^[0-9a-f-]{36}$/i.test(row.alias)
       || !Number.isSafeInteger(row.count) || row.count < 0
+      || (row.stageChecked !== undefined && typeof row.stageChecked !== "boolean")
       || (row.lastRequestHash !== undefined && !/^[a-f0-9]{64}$/.test(row.lastRequestHash))
       || (row.handoff !== undefined && (!Number.isSafeInteger(row.handoff?.index) || row.handoff.index < 0
         || !/^[a-f0-9]{64}$/.test(row.handoff.hash)
@@ -581,6 +582,7 @@ export function createAliasStore({
       previousAlias = null,
       handoff,
       requestHash,
+      stageCheck = false,
       sessionIdentity = "",
       ownerIdentities = null,
       accountKey = "",
@@ -596,6 +598,7 @@ export function createAliasStore({
         ? { alias: randomUUID(), count: 1, lastSeen: timestamp, handoff }
         : { ...old, count: old.count + 1, lastSeen: timestamp }
       if (requestHash) row.lastRequestHash = requestHash
+      if (stageCheck && !force) row.stageChecked = true
       const sessions = { ...state.sessions }
       delete sessions[key]
       sessions[key] = row

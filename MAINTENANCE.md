@@ -9,7 +9,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.49` |
+| 当前版本 | `0.1.51` |
 | 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,8 +17,11 @@
 
 ```text
 分支        feat/cross-platform
-版本        0.1.49
+版本        0.1.51
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
+本批改动    主会话和已启用的编码子代理第 50～60 次请求间按别名检查阶段进度，工具交接时提示接续待办。
+缓存复用    工具摘录按出站大小计算，临时阶段提示只计入当次预算，裁剪时为后续追加预留空间。
+预算恢复    250K 重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。
 ```
 
 | 资产 | 数量 |
@@ -26,7 +29,7 @@
 | `src/` 模块 | 18 个 |
 | `tests/` | 24 个文件 |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 62 条 |
+| AGENTS-REFERENCE.md 坑表 | 63 条 |
 
 本批（`0.1.30`）合入 Issue Farming（`--preset issue`）与 PR 生命周期、跨轮 S 档质量编排、48 并发与并行账号探测、后台仓库预取、跨客户端中断会话恢复、稳定 AGENTS 指令共享前缀对齐，并保留主线 `0.1.29` 的连续工具交接与 Shell/补丁/工具搜索配对修复。
 
@@ -57,7 +60,9 @@
 
 ## 三、下一步
 
+- 调整缓存策略后，运行 `node --test --test-name-pattern="可复用前缀占输入|阶段检查恰逢|重建检查点后按出站|250K" tests/plugin.test.mjs` 验证本地回放。用 `node scripts/cache-metrics.mjs --live` 查看正常使用产生的实际命中率。
 - 改动沙箱时在 Windows 和 Linux 运行 `node --test tests/container-sandbox.test.mjs`，macOS 仅模拟验证 Podman 虚拟机选择。
+- 用 `session_handoff` 的 `stage_check` 和 `handoff` 核对每段交接，收尾时按 README 预览 `quality-repair` 候选。
 - 调整并发调度时，使用本地模拟时钟复测 #39 的跨午夜暂停、同账号多槽位和恢复首批并发。
 - 改动消息识别或轮数统计时，回归合并消息的 90 次工具交接、调用触限兜底、跨块标签、CRLF 检查点和重复用量记录。
 - 变更分组登录或模型路由时，运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对目录、鉴权与跨分组拦截。

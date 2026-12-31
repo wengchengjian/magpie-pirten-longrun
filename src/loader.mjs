@@ -25,6 +25,8 @@ import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
 const MIN_CODEX_VERSION = [0, 178, 0]
+const STAGE_CHECK_START = 50
+const STAGE_CHECK_END = 60
 const WARN_AFTER_REQUESTS = 70
 const HANDOFF_AFTER_REQUESTS = 75
 const TOOL_HANDOFF_DEADLINE = 90
@@ -39,6 +41,9 @@ const INTERNAL_SUMMARY_METADATA = "magpie_pirten_summary"
 const INTERNAL_SUMMARY_HEADER = "x-pirten-longrun-summary"
 const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425"
 const MAIN_SESSION_ONLY = "LongRun 仅接收主会话和子代理的编码请求（包括结构化 Guardian 自动审批）。标题生成、采样、记忆和普通审查等后台任务请选择其他模型；自动审批如需独立模型，请在 Magpie Agents 页面配置，或将 approvals_reviewer 设为 user。"
+const STAGE_CHECK = "阶段检查：结合已有证据核对原目标、已验证结果和待办，在下一次进度汇报时简记结论。"
+const GOAL_CHECK = "若阶段已验收且仍有待办，可在自然边界简记下一步，保持 Goal 活跃交由客户端续跑。否则按原任务继续。"
+const TOOL_RESUME = "核对交接摘要和本组工具结果，复用已有验证结果，从第一项未完成的工作继续。"
 const CONTEXT_BUDGET_INSTRUCTIONS = "<context_budget>\n"
   + "批量命令控制总输出。先定位再读相关行，日志、测试和 diff 先看统计与关键错误，截断后缩小范围。\n"
   + "按依赖逐项完成并验证，达标即转下一项。\n"
@@ -50,7 +55,6 @@ const SENSITIVE_RETRY_PATTERN = {
   replacement: "$1[REDACTED_OPAQUE]",
 }
 const BUDGET_TTL_MS = 2 * 60 * 60 * 1000
-const BUDGET_MAX_ENTRIES = 512
 const MAX_ARCHIVED_PREFIXES = 16
 const LOCAL_ANCHORS_MAX = 12_000
 const PAUSED_KEY_COOLDOWN_SEC = 600
@@ -255,7 +259,9 @@ function requestSource(headers, body) {
     }
   }
   const childId = headers.get("x-magpie-subagent") || sources.map(meta => meta["x-magpie-subagent"]).find(nonempty)
-  if (!guardian && !childId && !subagent && ![...threadSources, ...requestKinds].some(kind => SUBAGENT_KINDS.has(kind))) return {}
+  if (!guardian && !childId && !subagent && ![...threadSources, ...requestKinds].some(kind => SUBAGENT_KINDS.has(kind))) {
+    return { goal: triggers[0] === "goal" }
+  }
 
   const root = headers.get("x-magpie-session") || headers.get("session-id") || headers.get("session_id")
   const threadId = childId || sources.flatMap(meta => [meta.thread_id, meta["thread-id"]])
@@ -549,6 +555,7 @@ function toolHandoff(input, items, index, options, previous, allowLegacyRecovery
       ...input.slice(0, from).filter(isSessionInstruction),
       ...expandCompactionItems([{ type: "compaction_summary", summary }]),
       ...stripVaultReferences(input.slice(from, end)),
+      ...(options.guardian ? [] : [{ role: "developer", content: TOOL_RESUME }]),
       ...input.slice(end),
     ],
   }
@@ -805,7 +812,6 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     prompt: pluginOptions.compactionPrompt,
   }
   const internalSummaryToken = randomUUID()
-  const budgets = new Map()
   const prefixes = new Map()
   const compacted = new Map()
   const recovered = new Map()
@@ -1008,33 +1014,6 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     )
   }
 
-  const pruneBudgets = () => {
-    const cutoff = Date.now() - BUDGET_TTL_MS
-    for (const [key, row] of budgets) if (row.until < cutoff) budgets.delete(key)
-    while (budgets.size > BUDGET_MAX_ENTRIES) budgets.delete(budgets.keys().next().value)
-  }
-
-  const learnedBudget = (scope) => {
-    const row = budgets.get(scope)
-    if (!row) return undefined
-    if (row.until < Date.now()) {
-      budgets.delete(scope)
-      return undefined
-    }
-    return row.cap
-  }
-
-  const tightenBudget = (scope, tokens) => {
-    pruneBudgets()
-    const floor = Math.min(48_000, maxInputTokens)
-    const candidate = Math.max(floor, Math.min(maxInputTokens, Math.floor(tokens * 0.78)))
-    const previous = learnedBudget(scope)
-    const next = previous === undefined ? candidate : Math.min(previous, candidate)
-    budgets.set(scope, { cap: next, until: Date.now() + BUDGET_TTL_MS })
-    return next
-  }
-
-  // Apply the same edits to fresh arrays only after checking the full, unabridged budget.
   function applyPreviews(input, previews) {
     for (const { index, output } of previews) input[index] = { ...input[index], output }
     return input
@@ -1042,15 +1021,16 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
 
   function prepareInput(input, overheadTokens, recovery) {
     const { scope, maxTokens, forceTurns, vaultRecovery, sensitiveRecovery } = recovery
-    const reuse = !forceTurns && !vaultRecovery && !sensitiveRecovery
+    const cacheable = !vaultRecovery && !sensitiveRecovery
     const saved = prefixes.get(scope)
     // Whether a developer instruction is repeated depends on the original tail too.
-    if (reuse && saved && input.length >= saved.length
+    if (cacheable && !forceTurns && saved && input.length >= saved.length
       && sessionHash(JSON.stringify(input.slice(0, saved.length))) === saved.hash) {
-      const combined = saved.prefix.concat(input.slice(saved.end))
+      const combined = applyPreviews(saved.prefix.concat(input.slice(saved.end)), saved.previews)
       if (countModelTurns(combined) < triggerTurns && overheadTokens + estimateTokens(combined) <= maxTokens) {
+        recovery.pendingPrefix = saved
         recovery.rewriteReason = ""
-        return applyPreviews(combined, saved.previews)
+        return combined
       }
     }
 
@@ -1065,17 +1045,16 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       maxTailTurns: folded ? forceTurns ?? retainedTurns : undefined,
     })
     recovery.rewriteReason = folded ? "folded" : (budgeted.changed ? "budget_trimmed" : "")
-    prefixes.delete(scope)
-    if (reuse && budgeted.tokens <= maxTokens && (folded || budgeted.changed)) {
+    recovery.pendingPrefix = undefined
+    if (cacheable && budgeted.tokens <= maxTokens && (folded || budgeted.changed)) {
       // Only retain the rewritten prefix. The native tail always comes from the current request.
       const output = budgeted.input
       let tail = 0
       while (tail < output.length && output.at(-1 - tail) === input.at(-1 - tail)) tail++
       const end = input.length - tail
-      const hash = sessionHash(JSON.stringify(input.slice(0, input.length)))
+      const hash = sessionHash(JSON.stringify(input))
       const previews = planToolPreviews(output, input, budgeted.protectedRanges)
-      prefixes.set(scope, { length: input.length, end, hash, prefix: output.slice(0, output.length - tail), previews })
-      if (prefixes.size > MAX_ARCHIVED_PREFIXES) prefixes.delete(prefixes.keys().next().value)
+      recovery.pendingPrefix = { length: input.length, end, hash, prefix: output.slice(0, output.length - tail), previews }
       return applyPreviews(output, previews)
     }
     return budgeted.input
@@ -1092,9 +1071,11 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       if (recovery.omitBefore) input = sanitizeCheckpoints(input, recovery.omitBefore)
       if (vaultRecovery) input = stripVaultReferences(input)
       input = alignSharedPrefix(input)
-      const overheadTokens = estimateTokens([next.instructions ?? "", next.tools ?? []])
+      const stage = recovery.stagePrompt && { role: "developer", content: recovery.stagePrompt }
+      let overheadTokens = estimateTokens([next.instructions ?? "", next.tools ?? []])
+      if (stage) overheadTokens += estimateTokens([stage])
       const prepared = prepareInput(input, overheadTokens, recovery)
-      next.input = stringInput ? prepared[0].content : sanitizeCheckpoints(prepared)
+      next.input = stringInput ? prepared[0].content : sanitizeCheckpoints(stage ? [...prepared, stage] : prepared)
     }
     const include = Array.isArray(next.include) ? next.include : []
     if (!include.includes("reasoning.encrypted_content")) next.include = [...include, "reasoning.encrypted_content"]
@@ -1142,6 +1123,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
   }
 
   function retrySensitiveSession(original, recovery) {
+    recovery.stagePrompt = ""
     recovery.sensitiveRecovery = true
     if (Array.isArray(original.input) && !recovery.omitBefore) {
       const cut = sensitiveOmitCut(original.input)
@@ -1433,7 +1415,8 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     const transcript = original.input
     const session = store.current(scope)
     const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
-    const currentInput = handoffInput(transcript, session?.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
+    const handoffOptions = source.guardian ? { ...redactOptions, guardian: true } : redactOptions
+    const currentInput = handoffInput(transcript, session?.handoff, handoffOptions, pluginOptions.allowLegacyHandoffRecovery)
     const { input, turns } = restoreHistory(currentInput ?? transcript, session)
     const request = items.findLast(item => !isSessionInstruction(item))
     const newRequest = isRealUserMessage(request)
@@ -1441,12 +1424,18 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     // The incoming request only counts in the session that receives it.
     const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
     const boundary = { scope, accountKey, source, input, ...(currentInput && previousTurns) }
+    const requestCount = (session?.count ?? 0) + 1
+    const stageCheck = requestCount >= STAGE_CHECK_START && requestCount <= STAGE_CHECK_END
+      && !session.stageChecked && turns.userTurns < 2 && turns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
+      && isPairedToolOutput(request) && !source.guardian
+    const recovery = { scope, maxTokens: maxInputTokens }
     const reserve = (previousAlias, handoff, reason) => {
       const previous = store.current(scope)
       const next = store.reserve(scope, {
-        force: Boolean(reason), previousAlias, handoff, requestHash,
+        force: Boolean(reason), previousAlias, handoff, requestHash, stageCheck,
         sessionIdentity: identity, ownerIdentities: ownerIds, accountKey, keyHint,
       })
+      recovery.owner = store.current(scope)
       if (reason && previous?.alias === previousAlias && next.alias !== previousAlias) {
         logHandoff({
           ...boundary, action: "handoff", reason, previousAlias, alias: next.alias, requestCount: previous.count,
@@ -1513,7 +1502,10 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     const rawInput = original.input
     const restored = recoverPrefix(rawInput, alias)
     original.input = restored.input
-    const recovery = { scope, maxTokens: learnedBudget(scope) ?? maxInputTokens }
+    if (stageCheck) {
+      recovery.stagePrompt = STAGE_CHECK + (source.goal ? GOAL_CHECK : "按原计划继续当前任务。")
+      logHandoff({ ...boundary, ...turns, action: "stage_check", reason: source.goal ? "goal" : "progress", alias, requestCount })
+    }
     let prepared = prepareBody(original, recovery)
     let contextRetries = 0
     let vaultRetries = 0
@@ -1542,7 +1534,15 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
         body: rewritten.body,
         rewriteReason,
       })
-      const recordUsage = payload => cacheMetrics.recordTurn(cacheTurn, payload)
+      const onComplete = payload => {
+        if (payload && !payload.error && (!payload.status || payload.status === "completed")
+          && recovery.pendingPrefix !== prefixes.get(scope) && store.current(scope) === recovery.owner) {
+          prefixes.delete(scope)
+          if (recovery.pendingPrefix) prefixes.set(scope, recovery.pendingPrefix)
+          if (prefixes.size > MAX_ARCHIVED_PREFIXES) prefixes.delete(prefixes.keys().next().value)
+        }
+        cacheMetrics.recordTurn(cacheTurn, payload)
+      }
       let response
       try {
         response = await globalThis.fetch(shape.url, {
@@ -1560,7 +1560,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       let inspected
       try {
         inspected = contentType.includes("text/event-stream")
-          ? await inspectStream(response, { startupTimeoutMs: streamStartupTimeoutMs, onComplete: recordUsage })
+          ? await inspectStream(response, { startupTimeoutMs: streamStartupTimeoutMs, onComplete })
           : response.ok
             ? { response, limit: null }
             : await probeNonStream(response)
@@ -1576,7 +1576,7 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       }
       if (!inspected.limit) {
         if (response.ok && !contentType.includes("text/event-stream")) {
-          void inspected.response.clone().json().then(recordUsage, () => recordUsage(null))
+          void inspected.response.clone().json().then(onComplete, () => onComplete(null))
         }
         if (response.ok && recovery.sensitiveRecovery && !handedOff && Array.isArray(rawInput)) {
           recovered.set(alias, {
@@ -1642,12 +1642,13 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
         }
       } else if (kind === "call_100" || kind === "turn_100") {
         if (handedOff) return boundaryResponse(kind)
-        const handoff = prepareHandoff(items, redactOptions)
+        const handoff = prepareHandoff(items, handoffOptions)
         if (!handoff) return boundaryResponse(kind)
         const next = reserve(alias, handoff.boundary, kind)
         if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse("handoff_mismatch")
         original.input = Array.isArray(transcript) ? handoff.input : transcript
         recovery.omitBefore = 0
+        recovery.stagePrompt = ""
         activeHandoff = next.handoff
         alias = next.alias
         clearTurnState = true
@@ -1656,8 +1657,8 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
       } else if (kind === "context_250k") {
         if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
         contextRetries++
-        const learned = tightenBudget(scope, estimateTokens(prepared))
-        recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), learned))
+        const target = Math.max(48_000, Math.floor(estimateTokens(prepared) * 0.78))
+        recovery.maxTokens = Math.max(4000, Math.min(Math.floor(recovery.maxTokens * 0.62), target))
         recovery.forceTurns = retainedTurns
       } else {
         return boundaryResponse(kind)
