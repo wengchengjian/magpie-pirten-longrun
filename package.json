@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.31",
+  "version": "0.1.35",
   "description": "Magpie provider plugin for continuing Pirten Responses conversations past its 100-call, 100-turn, and 250K-context limits.",
   "type": "module",
   "main": "./index.mjs",
@@ -77,6 +77,9 @@
       "silentFollowupMode": "off",
       "silentFollowupIdleMs": 45000,
       "silentFollowupMinAssistants": 1,
+      "contentGuardMode": "off",
+      "contentGuardTerms": [],
+      "contentGuardPatterns": [],
       "strictAccountBinding": true,
       "accountProfiles": {}
     }

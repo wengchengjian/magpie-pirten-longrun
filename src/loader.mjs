@@ -5,7 +5,7 @@ import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   alignSharedPrefix, buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
-  compactedSummary, expandCompactionItems, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
+  compactedSummary, expandCompactionItems, inspectResponsesBody, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
@@ -63,6 +63,7 @@ const BOUNDARY_MESSAGES = {
   compaction_unsupported: "Pirten rejected the compaction handoff after local conversion; start a new session to continue.",
   reasoning_incomplete: "Pirten rejected the reasoning settings after local cleanup; retry with reasoning enabled or start a new session.",
   sensitive_blocked: "Pirten rejected the request as sensitive or containing auth-header code after local redaction; remove those snippets and retry or start a new session.",
+  restricted_content: "Pirten 已中止当前上游会话（restricted_content，检测到企业内部项目或版权限制内容，账号未受影响）。该会话已冻结；LongRun 不会轮换 alias 重试，以免连续产生 fail。请清理版权/保密声明、私有域名或组织信息后，在独立个人项目中新开会话继续。可在发请求前把 contentGuardMode 设为 \"block\" 或 \"redact\" 减少再次触线。",
 }
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -816,6 +817,23 @@ export function createLoader({ store, options = {} } = {}) {
     } catch {}
   }
 
+  const contentGuardHits = (body) => pluginOptions.contentGuardMode === "block"
+    ? inspectResponsesBody(body, pluginOptions).hits
+    : []
+  const contentGuardResponse = (body) => {
+    const hits = contentGuardHits(body)
+    if (!hits.length) return null
+    debug("content_guard_blocked: %s", hits.join(", "))
+    return errorResponse(
+      "LongRun 出站内容守卫已在本地拦截（content_guard_blocked，未发送到 Pirten，账号未受影响）。"
+        + "命中（字段、规则、字符数）：" + hits.join("，") + "。"
+        + "请清理版权/保密声明、私有域名、组织关键词或私有仓库标记，或调整 contentGuardTerms / contentGuardPatterns；"
+        + "也可将 contentGuardMode 设为 \"redact\" 或 \"off\"。",
+      400,
+      "invalid_request",
+    )
+  }
+
   const silentFollowup = createSilentFollowupScheduler({
     mode: pluginOptions.silentFollowupMode,
     idleMs: pluginOptions.silentFollowupIdleMs,
@@ -844,6 +862,7 @@ export function createLoader({ store, options = {} } = {}) {
         return { ok: false, error: "account_changed" }
       }
       const redacted = redactResponsesBody(body, redactOptions).body
+      if (contentGuardHits(redacted).length) return { ok: false, error: "content_guard_blocked" }
       const outHeaders = cleanHeaders(headers, latestAuth.key, { json: true })
       const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
       let res
@@ -1235,6 +1254,8 @@ export function createLoader({ store, options = {} } = {}) {
     if (issue) return errorResponse(issue, 400, "invalid_request")
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
+    const guarded = contentGuardResponse(original)
+    if (guarded) return guarded
     const transcript = original.input
     const foreground = silentFollowup.beginRequest(scope)
     try {
@@ -1334,6 +1355,8 @@ export function createLoader({ store, options = {} } = {}) {
       }
 
       for (;;) {
+        const guardedPrepared = contentGuardResponse(prepared)
+        if (guardedPrepared) return guardedPrepared
         const activeAccountKey = sessionHash(String(current.key))
         const rewritten = rewriteRequestForAlias({
           headers: shape.headers,

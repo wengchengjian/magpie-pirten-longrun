@@ -34,6 +34,9 @@ export const DEFAULT_OPTIONS = Object.freeze({
   silentFollowupMode: "off",
   silentFollowupIdleMs: 45_000,
   silentFollowupMinAssistants: 1,
+  contentGuardMode: "off",
+  contentGuardTerms: Object.freeze([]),
+  contentGuardPatterns: Object.freeze([]),
   strictAccountBinding: true,
   accountProfiles: Object.freeze({}),
 })
@@ -252,6 +255,21 @@ export function normalizeOptions(raw = {}) {
   if (source.redactSecrets !== undefined && typeof source.redactSecrets !== "boolean") {
     throw new Error("redactSecrets must be a boolean")
   }
+  const contentGuardMode = source.contentGuardMode === undefined
+    ? DEFAULT_OPTIONS.contentGuardMode
+    : String(source.contentGuardMode).trim()
+  if (contentGuardMode !== "off" && contentGuardMode !== "block" && contentGuardMode !== "redact") {
+    throw new Error('contentGuardMode must be "off", "block", or "redact"')
+  }
+  const contentGuardTerms = source.contentGuardTerms ?? DEFAULT_OPTIONS.contentGuardTerms
+  if (!Array.isArray(contentGuardTerms) || contentGuardTerms.some((item) => typeof item !== "string")) {
+    throw new Error("contentGuardTerms must be an array of strings")
+  }
+  const contentGuardPatterns = source.contentGuardPatterns ?? DEFAULT_OPTIONS.contentGuardPatterns
+  if (!Array.isArray(contentGuardPatterns) || contentGuardPatterns.some((item) =>
+    typeof item !== "string" && !(object(item) && typeof item.pattern === "string"))) {
+    throw new Error("contentGuardPatterns must be an array of regex strings or pattern objects")
+  }
   if (source.strictAccountBinding !== undefined && typeof source.strictAccountBinding !== "boolean") {
     throw new Error("strictAccountBinding must be a boolean")
   }
@@ -301,6 +319,9 @@ export function normalizeOptions(raw = {}) {
       1,
       98,
     ),
+    contentGuardMode,
+    contentGuardTerms: [...contentGuardTerms],
+    contentGuardPatterns: [...contentGuardPatterns],
     strictAccountBinding,
     accountProfiles,
   }

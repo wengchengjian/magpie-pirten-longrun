@@ -68,6 +68,7 @@
 - 撞到 `invalid_vault_reference` / `历史上下文引用无效` 时，清理所有历史引用后沿用原 alias 重试一次；撞到 `Incomplete reasoning settings...` 时，清理 reasoning 项后沿用原 alias 重试一次。每次错误类型最多重试一次，耗尽返回 400 `invalid_request`。
 - 上游拦截敏感内容时，插件在原会话先加强脱敏，仍被拦截时再省略旧工具输出（含检查点内的输出）。每步只在正文有变化时重试一次。多次提问时保留最近一次提问后的工具结果，单次长任务保留最后一组工具结果，调用与结果的配对关系始终保留。
 - 恢复成功后，插件用会话别名和历史指纹校验后续请求，只对匹配的前缀复用处理方式。恢复记录在内存中最多保留 16 条，有效期 2 小时。仍失败时返回 400 `invalid_request`，列出至多 5 个本地命中的字段、规则和长度。上游实际命中原因需另行核实。可在 Magpie 切换模型继续，插件选项 `redactSecrets: false` 仅关闭本地内置文本规则。
+- 上游返回「本会话已检测到企业内部项目或版权限制内容，会话已中止」时，插件将其单独归类为 `restricted_content`，提示上游会话已冻结且不会轮换 alias 重试，避免连续产生 fail。
 - 请求自动确保 `include` 包含 `reasoning.encrypted_content`，保留已有 `include` 项且不重复添加；原样保留 `reasoning` 对象及 `disabled`、`persistent` 等客户端档位。
 
 ### 编码请求校验
@@ -98,6 +99,7 @@
 - 不接受 `previous_response_id` / `conversation` 续链；插件要求完整 `input` 历史并会移除这两个字段。
 - 发往 Pirten 的非文本媒体块统一替换为文本占位；`compaction` 元数据、`context_management` 压缩配置和历史压缩项会在出站前转换或清理。
 - 默认开启出站自动脱敏，递归覆盖 `instructions`、消息与工具输出、`tools` / `additional_tools`、`metadata` / `client_metadata` 及各类调用参数；覆盖 PEM/PGP、JWT、常见 token、连接串、凭据赋值、认证头与私钥块。认证头定义会连同头名、Bearer/Basic 前缀和后续拼接值整段移除，JSON 中的认证头字段直接删除，避免上游仍把它识别为认证头代码；普通权限比较与策略文案不受影响，同时保留 Magpie `{{...}}` 占位符、协议 ID、签名与加密字段。Codex 提示中的客户端模板变量（如 `{{plugin_id}}`、`{{connector_id}}`）会在出站前改写为 `<plugin_id>` / `<connector_id>`，避免被上游误判为脱敏占位符。不会修改原请求对象，上兆请求的脱敏耗时约十几毫秒。
+- 可选出站内容守卫（默认关闭）在发往 Pirten 前检测常见版权/保密声明头、私有仓库标记及 `contentGuardTerms` / `contentGuardPatterns` 配置的组织名、私有域名或正则。`block` 命中时本地返回 400，给出字段、规则和字符数且不访问上游；`redact` 在发送前将命中片段替换为空格，不新增 `{{...}}` 占位符。静默补轮次发送前也会经过同一守卫。
 
 ## 子代理
 
@@ -172,6 +174,7 @@ Magpie 会把 `plugins.json` 中本插件条目的 `options` 作为插件函数�
 
 ```bash
 magpie plugin options magpie-pirten-longrun '{"compactionMode":"model","compactionModel":"openkodo/deepseek-v4.1-flash-1214","compactionEffort":"low","qualityRepairModel":"pirten-longrun/gpt-6.3-astra"}'
+magpie plugin options magpie-pirten-longrun '{"contentGuardMode":"block","contentGuardTerms":["acme.internal","Acme Corp"],"contentGuardPatterns":["INTERNAL-[0-9]+"]}'
 magpie plugin options magpie-pirten-longrun off
 ```
 
@@ -191,9 +194,14 @@ magpie plugin options magpie-pirten-longrun off
 | `silentFollowupMode` | `"off"` | 空闲静默补第 2 轮开关：`"off"` 关闭、`"subagent"` 仅对编码子代理与 T3 Code 子线程生效、`"all"` 对全部单轮长会话生效 |
 | `silentFollowupIdleMs` | `45000` | 会话产出最终纯文本回复后的空闲等待毫秒数（10~600000）；期间若收到同会话新请求则自动取消 |
 | `silentFollowupMinAssistants` | `1` | 触发静默补轮次前（含刚完成的最终回复）所需的最少助手轮数（1~98，默认 1：检测到任意低质量单轮/短轨迹会话即在空闲后自动补齐，可按需调高） |
+| `contentGuardMode` | `"off"` | 出站内容守卫：`"off"` 关闭；`"block"` 在发往 Pirten 前本地拦截并返回 400；`"redact"` 在发送前将命中片段替换为空格 |
+| `contentGuardTerms` | `[]` | `block` / `redact` 使用的自定义高风险字面关键词（如组织名、私有域名），不区分大小写，最多 64 项、每项最多 256 字符 |
+| `contentGuardPatterns` | `[]` | `block` / `redact` 使用的自定义正则规则，格式与 `redactPatterns` 相同（字符串或 `{pattern,flags,replacement}`），最多 32 项、模式最多 256 字符 |
 | `strictAccountBinding` | `true` | 多账号严格绑定开关：同一会话锁定在发起时的 key（拒绝跨 key 路由与跨 key 重试/静默补轮次），且配置多个 key 时强制每把 key 1 对 1 映射到已登录的浏览器 Profile，缺映射或登录态缺失/过期时返回 400 拒绝路由 |
 | `accountProfiles` | `{}` | key 末 4 位（或 SHA-256 前缀，禁止填完整 `sk-` 密钥）到浏览器 Profile 的 1 对 1 映射表，例如 `{"d124":"Chrome/Default","182b":"Chrome/Profile 3"}`；可在 LongRun 设置面板编辑，或运行 `npm run pirten-quality -- --map-accounts` 自动生成 |
 | `redactSecrets` | `true` | 出站自动脱敏开关（布尔值）；设为 `false` 仅关闭本地内置文本脱敏规则，不影响客户端模板占位符改写与上游敏感内容检查 |
+
+`contentGuardMode` 为 `block` / `redact` 时共用内置规则（常见版权/保密声明头、私有仓库标记）与 `contentGuardTerms` / `contentGuardPatterns`；内置规则是启发式的，可能误伤，默认 `off`。`redact` 默认将内容守卫命中片段替换为空格，不新增 `{{...}}` 占位符，且不受 `redactSecrets: false` 关闭；`block` 的本地 400 诊断只列出字段路径、规则和字符数。
 
 开启 `silentFollowupMode`（如 `"subagent"`）后，插件在返回原始回复给客户端时零阻塞、零修改；仅当会话产出完整纯文本收尾（无工具调用、未截断）、真实用户轮数仍为 1、助手轮数达到阈值且空闲满 `silentFollowupIdleMs` 后，才按 FIFO 串行排队并复用原 `alias`、`tool_choice: "none"` 静默补发 1 条随机只读复核提示（从 `qualityRepairPrompts` 抽取、不写回客户端会话，出站同样走脱敏，每个上游会话在同一插件进程内最多触发 1 次；前台有在飞请求时以最高 60 秒的指数退避持续顺延，单会话最长等待 30 分钟；等待期间若账号密钥发生变化则直接取消，防止跨账号误发）。同时内置**按账号（`keyHash`）隔离的错误码冷却与熔断保护**：前台或静默请求任一端收到 `429` 时按 `max(Retry-After, 60s)` 指数退避（连续 2 次清空该账号待发队列），收到 `401`、认证类 `403` 或连续 2 次 `5xx`/网络异常时立即熔断并清空待发队列，直到该账号后续出现正常 `200 OK` 才恢复，绝不往报错接口上盲发；单会话安全策略 `403`（如“该会话已被安全策略屏蔽”或“请求存在安全风险”）只拒绝当前请求，不触发账号级熔断，也不清空其他会话的待发队列。
 

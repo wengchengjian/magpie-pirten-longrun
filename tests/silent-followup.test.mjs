@@ -222,6 +222,24 @@ test("SSE 编码子代理收尾空闲后复用同一 alias 静默补发只读第
   })
 })
 
+test("内容守卫 block 模式中止含受限回复的静默补轮次发送", async () => {
+  await withLoader({ silentFollowupMode: "all", contentGuardMode: "block" }, async ({ fetch, guardEvents }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Confidential roadmap" }] }],
+      })
+    }
+    const res = await sendRequest(fetch, makeToolHistory(14), { "session-id": "guard-followup" }, { stream: false })
+    assert.equal(res.status, 200)
+    assert.equal(await waitFor(() => guardEvents.some(event => event.action === "failed")), true)
+    assert.equal(guardEvents.find(event => event.action === "failed")?.error, "content_guard_blocked")
+    assert.equal(sent.length, 1)
+  })
+})
+
 test("subagent 模式覆盖 T3 Code 子线程但不触碰普通主会话；all 模式覆盖主会话", async () => {
   await withLoader({ silentFollowupMode: "subagent" }, async ({ fetch }) => {
     const sent = []

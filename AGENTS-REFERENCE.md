@@ -107,6 +107,7 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 52 | | **编排器显示已派发，子进程只预览，或同账号槽位互相覆盖状态** | 每个槽位独立启动 `task-runner --apply --concurrency 1`，清单、状态、日志与隔离目录按槽位分开。检查 `node --test tests/quality-orchestrator.test.mjs`，确认解析后的 `apply` 为真、每个进程只接一个任务，慢任务结束前已有下一轮任务启动。 | `scripts/quality-orchestrator.mjs` · `tests/quality-orchestrator.test.mjs` |
 | 53 | | **并发收尾时误用其他槽位或账号的结算，导致误提交、续审、换库或虚增通过率** | 工程验收前把收尾时间按账号登记到共享台账，同账号记录在 ±2 秒窗口内重叠时保留待核。账号错配统一暂停，恢复时用原会话复检。批量复核逐条使用 `quality.codexHome`。运行 `node --test tests/quality-orchestrator.test.mjs tests/task-runner.test.mjs`，检查慢验收、混合暂停、错配复检和同名会话用例。 | `scripts/task-runner.mjs` · `skills/pirten-quality/scripts/recheck.mjs` |
 | 54 | **重放历史时本地交接失配被误报成上游 100 轮限制** | 工具指纹按稳定内容校验。失配时只有历史完整且越过原交接点的真实续问可以用摘要另起一段。用 `node --test --test-name-pattern "工具交接" tests/plugin.test.mjs` 检查等价重放、失配拒绝及重启续问。 | `src/loader.mjs` · `tests/plugin.test.mjs` |
+| 58 | **Pirten 返回 400「本会话已检测到企业内部项目或版权限制内容，会话已中止」仍被当作普通错误，或企业/版权内容误触上游导致连续 fail** | 将新文案单独归类为 `restricted_content`，直接返回会话冻结提示且不轮换 alias 重试；可选 `contentGuardMode`（`block` / `redact`）在发往 Pirten 前检测常见版权/保密声明、私有仓库标记及 `contentGuardTerms`/`contentGuardPatterns`。`block` 本地返回 400 并报告命中的字段、规则与字符数；`redact` 用空格替换命中片段且不新增 `{{...}}` 占位符；默认 `off` 不改变既有出站内容。判据：`node --test tests/continuity.test.mjs tests/continuation.test.mjs tests/plugin.test.mjs tests/silent-followup.test.mjs` 相关用例通过 | `src/continuity.mjs` · `src/continuation.mjs` · `src/loader.mjs` · `src/options.mjs` · README「插件参数」 |
 
 
 ---

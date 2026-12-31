@@ -17,6 +17,7 @@ const TURN_LIMIT = "Pirten: 当前会话已达 100 轮上限，请新开会话�
 const CONTEXT_LIMIT = "Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"
 const SENSITIVE_BLOCK = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
 const SENSITIVE_SESSION_BLOCK = "Magpie Pirten 长程 LongRun: 本会话已检测到疑似密钥或登录凭据，后续请求已自动中止；请清理后新开会话继续（账号未受影响）"
+const RESTRICTED_CONTENT_BLOCK = "Magpie Pirten 长程 LongRun: 本会话已检测到企业内部项目或版权限制内容，会话已中止。若判为未通过，可能影响通过率和并发档位。请清理后在独立个人项目中新开会话继续。"
 const COMPACT_PROMPT = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\n" +
   "Include:\n- Current progress and key decisions made\n" +
   "- Important context, constraints, or user preferences\n" +
@@ -1591,6 +1592,102 @@ test("SSE 错误事件中的会话级敏感拦截同样触发强脱敏并轮换�
     assert.equal(seen.length, 2)
     assert.notEqual(seen[0].headers.get("session-id"), seen[1].headers.get("session-id"))
     assert.equal(JSON.stringify(seen[1].body).includes(opaque), false)
+  })
+})
+
+test("上游企业或版权限制内容 400 只提示会话冻结，不轮换 alias 重试", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push({ headers: new Headers(init.headers), body: parseBody(init) })
+      return jsonError(RESTRICTED_CONTENT_BLOCK)
+    }
+    const response = await send(loader, [{ role: "user", content: "inspect project" }], {
+      "session-id": "restricted-session",
+    })
+    assert.equal(response.status, 400)
+    const payload = await response.json()
+    assert.equal(payload.error.code, "invalid_request")
+    assert.match(payload.error.message, /restricted_content/)
+    assert.match(payload.error.message, /冻结/)
+    assert.match(payload.error.message, /不会轮换 alias/)
+    assert.equal(seen.length, 1)
+  })
+})
+
+test("SSE 错误事件中的企业版权限制内容同样只提示会话冻结，不轮换 alias", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get("session-id"))
+      const sse = `event: response.failed\ndata: ${JSON.stringify({
+        type: "response.failed",
+        response: { error: { type: "invalid_request_error", message: RESTRICTED_CONTENT_BLOCK } },
+      })}\n\n`
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    const response = await send(loader, [{ role: "user", content: "inspect" }], {
+      "session-id": "restricted-sse-session",
+    })
+    assert.equal(response.status, 400)
+    assert.match((await response.json()).error.message, /不会轮换 alias/)
+    assert.equal(seen.length, 1)
+  })
+})
+
+test("内容守卫 block 模式在本地拦截企业版权内容和自定义域名，绝不访问上游", async () => {
+  await withPlugin(async ({ loader }) => {
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return Response.json({ status: "completed", output: [] })
+    }
+    const response = await send(loader, [{
+      role: "user",
+      content: "Copyright 2026 Example Corp. All rights reserved. connect acme.internal ticket INTERNAL-42",
+    }], { "session-id": "content-guard-block" })
+    assert.equal(response.status, 400)
+    const payload = await response.json()
+    assert.equal(payload.error.code, "invalid_request")
+    assert.match(payload.error.message, /本地/)
+    assert.match(payload.error.message, /input\[0\]\.content COPYRIGHT\(/)
+    assert.match(payload.error.message, /input\[0\]\.content GUARD_TERM\(13\)/)
+    assert.match(payload.error.message, /input\[0\]\.content CUSTOM\(/)
+    assert.equal(payload.error.message.includes("acme.internal"), false)
+    assert.equal(payload.error.message.includes("Copyright 2026"), false)
+    assert.equal(calls, 0)
+  }, {
+    contentGuardMode: "block",
+    contentGuardTerms: ["acme.internal"],
+    contentGuardPatterns: ["INTERNAL-[0-9]+"],
+  })
+})
+
+test("内容守卫 redact 模式在发送前清除误触内容且不引入双花括号占位符", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const response = await send(loader, [{
+      role: "user",
+      content: "keep this task. Copyright 2026 Example Corp. All rights reserved. connect acme.internal",
+    }], { "session-id": "content-guard-redact" })
+    assert.equal(response.status, 200)
+    assert.equal(seen.length, 1)
+    const text = JSON.stringify(seen[0])
+    for (const marker of [
+      "Copyright 2026 Example Corp. All rights reserved.",
+      "acme.internal",
+    ]) {
+      assert.equal(text.includes(marker), false, marker)
+    }
+    assert.equal(text.includes("{{"), false)
+    assert.match(text, /keep this task/)
+  }, {
+    contentGuardMode: "redact",
+    contentGuardTerms: ["acme.internal"],
   })
 })
 
