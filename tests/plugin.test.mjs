@@ -6,6 +6,7 @@ import { join } from "node:path"
 
 import { MagpiePirtenLongRunPlugin } from "../index.mjs"
 import { estimateTokens } from "../src/budget.mjs"
+import { compareOutboundPrefix, fingerprintOutboundPrefix } from "../src/cache-metrics.mjs"
 import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, countModelTurns, countRealUserTurns } from "../src/continuation.mjs"
 import { sessionHash } from "../src/continuity.mjs"
 
@@ -292,6 +293,36 @@ test("请求发往正确 Responses 地址、使用最新 key 与 Codex UA，并�
     const state = await readFile(join(dir, "sessions.json"), "utf8")
     assert.equal(state.includes("sk-pirten-test-secret"), false)
     assert.equal(state.includes(root), false)
+  })
+})
+
+test("固定注入上下文规则，保留原指令并在连续请求中保持稳定", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const headers = { "x-magpie-session": "context-budget-session" }
+    const instructions = "Work as a coding assistant."
+    const first = { role: "user", content: "first task" }
+    const input = [
+      first,
+      { role: "assistant", content: "done" },
+      { role: "user", content: "second task" },
+    ]
+    await send(loader, [first], headers, { instructions })
+    await send(loader, input, headers, { instructions })
+    await send(loader, input, headers, { instructions: seen[0].instructions })
+
+    assert.equal(seen.length, 3)
+    const [initial, followup] = seen.map(fingerprintOutboundPrefix)
+    assert.ok(compareOutboundPrefix(initial, followup).prefixStable)
+    assert.equal(seen[0].prompt_cache_key, seen[1].prompt_cache_key)
+    assert.match(seen[0].instructions, /^<context_budget>\n.*总输出/)
+    assert.ok(seen[0].instructions.endsWith("</context_budget>\n\n" + instructions))
+    assert.equal(seen[1].instructions, seen[0].instructions)
+    assert.equal(seen[2].instructions, seen[0].instructions)
   })
 })
 
@@ -2416,6 +2447,7 @@ test("Codex 自动审批 Guardian 以独立只读子代理放行，并与主会�
     assert.equal(seen[1].body.prompt_cache_key, seen[2].body.prompt_cache_key)
     assert.notEqual(seen[1].body.prompt_cache_key, seen[0].body.prompt_cache_key)
     assert.equal(seen[3].body.prompt_cache_key, seen[0].body.prompt_cache_key)
+    assert.equal(seen[1].body.instructions, guardianBody.instructions)
     assert.equal(seen[1].body.text.format.schema.properties.outcome.type, "string")
     assert.equal(seen[1].body.input.some(item => item.type === "additional_tools"), true)
     assert.equal(seen[1].headers.has("x-codex-guardian"), true)
@@ -3692,7 +3724,8 @@ test("默认折叠保留开头的编码指令、工具声明和最近 15 轮真�
     const input = [coding, ...conversation(40), coding, ...conversation(45), ...tail]
     await send(loader, input, {}, { instructions, tools })
     assert.deepEqual(sent.input[0], coding)
-    assert.equal(sent.instructions, instructions)
+    assert.match(sent.instructions, /^<context_budget>/)
+    assert.ok(sent.instructions.endsWith("</context_budget>\n\n" + instructions))
     assert.deepEqual(sent.tools, tools)
     assert.equal(countModelTurns(sent.input), 15)
     assert.deepEqual(sent.input.slice(-tail.length), tail)

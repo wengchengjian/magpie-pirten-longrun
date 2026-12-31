@@ -39,6 +39,11 @@ const INTERNAL_SUMMARY_METADATA = "magpie_pirten_summary"
 const INTERNAL_SUMMARY_HEADER = "x-pirten-longrun-summary"
 const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425"
 const MAIN_SESSION_ONLY = "LongRun 仅接收主会话和子代理的编码请求（包括结构化 Guardian 自动审批）。标题生成、采样、记忆和普通审查等后台任务请选择其他模型；自动审批如需独立模型，请在 Magpie Agents 页面配置，或将 approvals_reviewer 设为 user。"
+const CONTEXT_BUDGET_INSTRUCTIONS = "<context_budget>\n"
+  + "批量命令控制总输出。先定位再读相关行，日志、测试和 diff 先看统计与关键错误，截断后缩小范围。\n"
+  + "按依赖逐项完成并验证，达标即转下一项。\n"
+  + "交接简记目标、约束、改动位置、验证结果和待办。续接时复用有效证据，核对变化，从未完成项继续。\n"
+  + "</context_budget>"
 const SENSITIVE_RETRY_PATTERN = {
   pattern: "(^|[^A-Za-z0-9])([A-Za-z0-9_+/=-]{24,})(?=$|[^A-Za-z0-9])",
   flags: "g",
@@ -1421,6 +1426,10 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
     const guarded = contentGuardResponse(original)
     if (guarded) return guarded
+    const instructions = original.instructions ?? ""
+    if (!source.guardian && typeof instructions === "string" && !instructions.startsWith("<context_budget>")) {
+      original.instructions = instructions ? CONTEXT_BUDGET_INSTRUCTIONS + "\n\n" + instructions : CONTEXT_BUDGET_INSTRUCTIONS
+    }
     const transcript = original.input
     const session = store.current(scope)
     const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
