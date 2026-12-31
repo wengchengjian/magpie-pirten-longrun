@@ -121,6 +121,20 @@ test("上游敏感内容拦截可识别，区分请求级与会话级冻结，�
   }), { status: 500 }), false)
 })
 
+test("上游企业或版权限制内容拦截单独分类为 restricted_content，不走敏感会话轮换", () => {
+  const restricted = "Magpie Pirten 长程 LongRun: 本会话已检测到企业内部项目或版权限制内容，会话已中止。若判为未通过，可能影响通过率和并发档位。请清理后在独立个人项目中新开会话继续。"
+  assert.equal(classifyLimit(restricted), "restricted_content")
+  assert.equal(classifyLimit("", "restricted_content_blocked"), "restricted_content")
+  assert.equal(isSensitiveSessionBlock(restricted), false)
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: restricted },
+  }), { status: 400 }), "restricted_content")
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message: restricted },
+  }), { status: 400 }), false)
+  assert.equal(classifyLimit("版权限制说明文档"), null)
+})
+
 test("单会话安全策略拒绝文案可识别，不按账号认证失败处理", () => {
   assert.equal(isSafetyPolicyBlock("Magpie Pirten 长程 LongRun: 该会话已被安全策略屏蔽，请新开会话继续（不影响你的其他会话）"), true)
   assert.equal(isSafetyPolicyBlock("OpenAI 判这条请求有安全风险，已退回。改一下提示词再发，或者新开会话；不影响你的其他会话。"), true)

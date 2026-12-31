@@ -103,6 +103,51 @@ export function loadAccountProfilesOption({ pluginOptionsFile = "", stateDir = "
   return mergeEffectiveProfiles(autoProfiles, manualProfiles)
 }
 
+function magpieFilesDir(env = process.env) {
+  const explicit = String(env?.MAGPIE_DATA_DIR || "").trim()
+  if (explicit && existsSync(join(explicit, "caller-keys.json"))) return explicit
+  const bin = env?.MAGPIE_BIN || "magpie"
+  const result = process.platform === "win32" && !/[\\/]|(\.exe)$/i.test(bin)
+    ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", bin, "data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env })
+    : spawnSync(bin, ["data"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env })
+  const filesDir = String(result?.stdout || "")
+    .split(/\r?\n/)
+    .map((line) => /^\s*files:\s*(.+)$/.exec(line)?.[1]?.trim())
+    .find(Boolean)
+  return filesDir && existsSync(join(filesDir, "caller-keys.json")) ? filesDir : ""
+}
+
+function gatewayBindingHints(entry) {
+  const values = [entry?.id, entry?.accountId, entry?.keyHint, entry?.name]
+  if (Array.isArray(entry?.accounts)) values.push(...entry.accounts)
+  else if (entry?.accounts && typeof entry.accounts === "object") values.push(...Object.keys(entry.accounts))
+  return values.map((value) => String(value || "").trim().toLowerCase()).filter(Boolean)
+}
+
+export function resolveGatewayKeyBinding({ gatewayKeyFile, env = process.env } = {}) {
+  const key = String(gatewayKeyFile || "").trim()
+  if (!key) return null
+  const dataDir = magpieFilesDir(env)
+  if (!dataDir) return null
+  let suppliedKey
+  try {
+    suppliedKey = readFileSync(key, "utf8").trim()
+  } catch {
+    return null
+  }
+  let entries
+  try {
+    entries = JSON.parse(readFileSync(join(dataDir, "caller-keys.json"), "utf8"))
+  } catch {
+    return null
+  }
+  const record = Array.isArray(entries)
+    ? entries.find((entry) => entry && String(entry.secret || "").trim() === suppliedKey)
+    : null
+  if (!record) return null
+  return { hints: gatewayBindingHints(record) }
+}
+
 export function resolveProfileForKey(keySuffix, { accountProfiles = null, pluginOptionsFile = "", stateDir = "", env = process.env } = {}) {
   const normalizedKey = normalizeAccountKeyId(keySuffix, "--key")
   const map = accountProfiles
@@ -678,6 +723,10 @@ async function fetchSingleAccountQuality(resolvedAuth, opts, request, proxy) {
     const failedNetwork = result?.status !== 0
     const failedHttp = httpStatus > 0 && (httpStatus < 200 || httpStatus >= 300)
     if (failedNetwork || failedHttp) {
+      const bodyText = String(result?.stdout || "")
+      if (httpStatus === 403 && /cloudflare|attention required|just a moment|<!doctype html|<html/i.test(bodyText)) {
+        throw new Error("Pirten quality API temporarily blocked by Cloudflare (HTTP 403); back off and retry later")
+      }
       const detail = errorDetail(
         data?.error?.message
           || result?.stderr
@@ -746,7 +795,7 @@ async function fetchSingleAccountQuality(resolvedAuth, opts, request, proxy) {
     seenCursors.add(nextCursor)
     cursor = nextCursor
   }
-  if (!complete) throw new Error("quality API pagination exceeded 50 pages")
+  if (!complete && maxPages >= 50) throw new Error("quality API pagination exceeded 50 pages")
 
   const recent = dedupeRecords(recentRows)
   const retractable = dedupeRecords(retractableRows)

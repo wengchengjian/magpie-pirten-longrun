@@ -1,11 +1,13 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { existsSync, readFileSync, utimesSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { chmodSync, existsSync, readFileSync, utimesSync, writeFileSync } from "node:fs"
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 
 import {
+  accountKeyForRecord,
   buildClaudeResumeArgs,
   buildPrompt,
   buildResumeArgs,
@@ -23,6 +25,7 @@ import {
   planLocalScans,
   planRepairs,
   qualityRecordKey,
+  repairHomeForAccount,
   resolveModel,
   run,
   scanRollouts,
@@ -74,6 +77,38 @@ test("质量记录按复合键去重，筛选 fail + 可修复低质量原因（
   assert.deepEqual(selectRepairRecords(updated, { recordedAt: active.recorded_at }), [active])
 })
 
+test("--include-pending 仅纳入可修复原因的 pending 记录", () => {
+  const rows = [
+    { recorded_at: "2026-12-28T09:13:55Z", reason_code: "few_user_turns", verdict: "fail", user_turns: 1, assistant_turns: 22 },
+    { recorded_at: "2026-12-28T09:20:00Z", reason_code: "short_trajectory", verdict: "pending", user_turns: 2, assistant_turns: 8 },
+    { recorded_at: "2026-12-28T09:25:00Z", reason_code: "few_user_turns", verdict: "pending", user_turns: 1, assistant_turns: 20 },
+    { recorded_at: "2026-12-28T09:30:00Z", reason_code: "incomplete", verdict: "pending", user_turns: 2, assistant_turns: 12 },
+    { recorded_at: "2026-12-28T09:35:00Z", reason_code: "few_user_turns", verdict: "pending", user_turns: 1, assistant_turns: 20, retracted: true },
+  ]
+  assert.deepEqual(selectRepairRecords(rows).map((row) => row.verdict), ["fail"])
+  assert.deepEqual(selectRepairRecords(rows, { includePending: true }).map((row) => `${row.verdict}:${row.reason_code}`), [
+    "fail:few_user_turns",
+    "pending:short_trajectory",
+    "pending:few_user_turns",
+  ])
+  assert.equal(parseArgs(["--include-pending"]).includePending, true)
+})
+
+test("多账号归属与 repair-home 解析按记录账号严格匹配", () => {
+  const profiles = { "182b": "Chrome/Profile 3", "3552": "Chrome/Profile 4" }
+  assert.equal(accountKeyForRecord({ account_source: "browser:Chrome/Profile 3" }, profiles), "182b")
+  assert.equal(accountKeyForRecord({ account_source: "browser:Chrome/Profile 4" }, profiles), "3552")
+  assert.equal(accountKeyForRecord({ account_source: "browser:Chrome/Default" }, profiles), "")
+  assert.equal(accountKeyForRecord({}, profiles), "")
+  const repairRoot = join(tmpdir(), "magpie-pirten-longrun", "repair-homes")
+  assert.equal(
+    repairHomeForAccount(join(repairRoot, "182b"), "3552"),
+    join(repairRoot, "3552"),
+  )
+  const isolatedHome = join(tmpdir(), "magpie-pirten-longrun", "isolated-codex-home")
+  assert.equal(repairHomeForAccount(isolatedHome, "182b"), isolatedHome)
+})
+
 test("续审撤回优先：同键副本无论先后都只选中独立失败记录", () => {
   const failure = { recorded_at: "2026-12-28T09:13:55Z", judged_at: "2026-12-28T11:12:06Z", reason_code: "few_user_turns", verdict: "fail", user_turns: 1, assistant_turns: 22 }
   const retracted = { ...failure, retracted: true }
@@ -103,6 +138,39 @@ test("preflight 跳过工作目录含 Cargo.toml 的 Rust 会话", async () => {
     assert.equal(result.summary.selected, 1)
     assert.equal(result.summary.wouldApply, 0)
     assert.match(result.summary.results[0].reason, /Rust project/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("preflight 跳过尾部真实用户消息尚未收尾的活跃会话", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qr-active-session-"))
+  const sessions = join(dir, "sessions", "2026", "12", "31")
+  const sid = "aaaaaaaa-bbbb-7ccc-8ddd-000000000099"
+  await mkdir(sessions, { recursive: true })
+  try {
+    const file = join(sessions, `rollout-${sid}.jsonl`)
+    await writeFile(file, jsonl([
+      { timestamp: "2026-12-31T05:00:00.000Z", type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture" } },
+      { timestamp: "2026-12-31T05:00:01.000Z", type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: "2026-12-31T05:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "仍在执行的会话" }] } },
+      { timestamp: "2026-12-31T05:00:03.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "处理中" }] } },
+    ]))
+    assert.equal(summarizeRollout(file).taskOpen, true)
+    const result = await run(["--direct", "--session", sid, "--codex-home", dir, "--state", join(dir, "state.json")], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(result.summary.skipped, 1)
+    assert.match(result.summary.results[0].reason, /active task/)
+    const stale = new Date(Date.now() - 31 * 60 * 1000)
+    utimesSync(file, stale, stale)
+    const staleResult = await run(["--direct", "--session", sid, "--codex-home", dir, "--state", join(dir, "state.json")], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+    })
+    assert.equal(staleResult.summary.skipped, 0)
+    assert.equal(staleResult.summary.wouldApply, 1)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -528,6 +596,94 @@ test("apply 成功后写入 applied，第二次执行不再调用续跑", async 
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("--include-pending 可修复判定中且可修复的低质量会话，默认干跑仍不选 pending", async () => {
+  const { dir, file, rows } = await fixture()
+  const state = join(dir, "state.json")
+  const record = {
+    recorded_at: "2026-12-28T09:13:55Z",
+    judged_at: "",
+    user_turns: 1,
+    assistant_turns: 2,
+    reason_code: "few_user_turns",
+    verdict: "pending",
+  }
+  let calls = 0
+  const deps = {
+    scanRollouts: () => [summarizeRollout(file)],
+    fetchQuality: () => [record],
+    ensureUnarchived: () => "",
+    executeResume: () => {
+      calls++
+      writeFileSync(file, jsonl([
+        ...rows,
+        { timestamp: "2026-12-28T14:55:15.465Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "短复核" }] } },
+        { timestamp: "2026-12-28T14:55:22.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "回答" }] } },
+        { timestamp: "2026-12-28T14:55:23.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "回答" } },
+      ]))
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 10 }
+    },
+  }
+  const base = ["--apply", "--state", state, "--codex-home", dir, "--limit", "1"]
+  const ignored = await run(base, { stdout: () => {} }, deps)
+  assert.equal(ignored.summary.selected, 0)
+  const applied = await run([...base, "--include-pending"], { stdout: () => {} }, deps)
+  assert.equal(applied.exitCode, 0)
+  assert.equal(applied.summary.applied, 1)
+  assert.equal(calls, 1)
+  const again = await run([...base, "--include-pending"], { stdout: () => {} }, deps)
+  assert.equal(again.summary.skipped, 1)
+  assert.equal(calls, 1)
+})
+
+test("--all-accounts 校验会话归属，并把 repair-home 切换到记录所属账号", async () => {
+  const { dir, file, rows } = await fixture()
+  const state = join(dir, "state.json")
+  const scanHome = join(dir, "repair-homes", "3552")
+  await mkdir(scanHome, { recursive: true })
+  const record = {
+    recorded_at: "2026-12-28T09:13:55Z",
+    judged_at: "",
+    user_turns: 1,
+    assistant_turns: 2,
+    reason_code: "few_user_turns",
+    verdict: "fail",
+    account_source: "browser:Chrome/Profile 3",
+  }
+  let ownerKey = "3552"
+  let calls = 0
+  let captured
+  const deps = {
+    accountProfiles: { "182b": "Chrome/Profile 3", "3552": "Chrome/Profile 4" },
+    resolveSessionOwner: () => ({ key: ownerKey }),
+    scanRollouts: () => [summarizeRollout(file)],
+    fetchQuality: () => [record],
+    ensureUnarchived: () => "",
+    verifyNewUserTurn: () => ({ added: true }),
+    executeResume: (match) => {
+      calls++
+      captured = match
+      writeFileSync(file, jsonl([
+        ...rows,
+        { timestamp: "2026-12-28T14:55:15.465Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "短复核" }] } },
+        { timestamp: "2026-12-28T14:55:23.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "回答" } },
+      ]))
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 10 }
+    },
+  }
+  const argv = ["--all-accounts", "--apply", "--state", state, "--codex-home", scanHome, "--limit", "1"]
+  const mismatch = await run(argv, { stdout: () => {} }, deps)
+  assert.equal(mismatch.summary.skipped, 1)
+  assert.match(mismatch.summary.results[0].reason, /does not match record account 182b/)
+  assert.equal(calls, 0)
+
+  ownerKey = "182b"
+  const matched = await run(argv, { stdout: () => {} }, deps)
+  assert.equal(matched.summary.applied, 1)
+  assert.equal(calls, 1)
+  assert.equal(captured.accountKey, "182b")
+  assert.equal(captured.codexHome, join(dir, "repair-homes", "182b"))
 })
 
 test("CLI 超时但用户轮次已写入时标 partial，后续 --retry-failed 不重复补", async () => {
@@ -1132,6 +1288,481 @@ test("扫描优化：mtime 预剪枝、非 Pirten 预筛、大 reasoning/tool_ou
     assert.equal(second.summary.selected, 1)
     assert.equal(second.summary.scanStats.filesParsed, 0)
     assert.ok(second.summary.scanStats.cacheHits >= 2)
+  } finally {
+    clearScanCaches()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("只允许 codex/claude 客户端，并解析有界并发数", () => {
+  const defaults = parseArgs([], undefined, {})
+  assert.deepEqual(defaults.clients, ["codex", "claude"])
+  assert.equal(defaults.concurrency, 4)
+  assert.deepEqual(parseArgs(["--client", "all"], undefined, {}).clients, ["codex", "claude"])
+  assert.deepEqual(parseArgs(["--client", "resumable"], undefined, {}).clients, ["codex", "claude"])
+  assert.deepEqual(parseArgs(["--client", "claude"], undefined, {}).clients, ["claude"])
+  assert.throws(() => parseArgs(["--client", "opencode"], undefined, {}), /only codex and claude/)
+  assert.throws(() => parseArgs(["--concurrency", "0"], undefined, {}), /positive integer/)
+  assert.equal(parseArgs(["--concurrency", "20"], undefined, {}).concurrency, 10)
+})
+
+test("scanRollouts worker pool ignores inherited --input-type", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quality-repair-worker-"))
+  try {
+    const sessions = join(dir, "sessions", "2026", "12", "31")
+    await mkdir(sessions, { recursive: true })
+    for (let index = 0; index < 20; index++) {
+      const sessionId = `00000000-0000-7000-8000-${String(index).padStart(12, "0")}`
+      const file = join(sessions, "rollout-" + sessionId + ".jsonl")
+      await writeFile(file, JSON.stringify({
+        timestamp: "2026-12-31T08:00:00.000Z",
+        type: "session_meta",
+        payload: { id: sessionId, session_id: sessionId, timestamp: "2026-12-31T08:00:00.000Z", cwd: "fixture-project" },
+      }) + "\n")
+    }
+    const moduleUrl = new URL("../scripts/quality-repair.mjs", import.meta.url).href
+    const child = spawnSync(process.execPath, [
+      "--input-type=module",
+      "--eval",
+      `const { scanRollouts } = await import(${JSON.stringify(moduleUrl)});
+       const rows = scanRollouts(${JSON.stringify(dir)}, { client: "codex", minMtimeMs: 0 });
+       console.log(JSON.stringify({ count: rows.length }));`,
+    ], {
+      encoding: "utf8",
+      timeout: 15_000,
+    })
+    assert.equal(child.signal, null, child.stderr)
+    assert.equal(child.status, 0, child.stderr)
+    assert.deepEqual(JSON.parse(child.stdout.trim()), { count: 20 })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("pending 快照按已完成助手响应匹配，且不放开 fail 记录", () => {
+  const base = Date.parse("2026-12-31T08:00:00Z")
+  const pirten = "pirten-longrun/gpt-6.3-astra"
+  const summary = {
+    sessionId: "pending-zero-assistant",
+    file: "fixture.jsonl",
+    models: [pirten],
+    threadSource: "user",
+    events: [
+      { role: "user", text: "真实提问", time: base + 1_000 },
+      { role: "assistant", text: "处理中", time: base + 3_000 },
+    ],
+    rawUserEvents: [base, base + 1_000],
+    usageTimes: [base + 3_500],
+    taskCompletes: [],
+  }
+  const record = {
+    recorded_at: new Date(base + 3_200).toISOString(),
+    reason_code: "short_trajectory",
+    verdict: "pending",
+    user_turns: 2,
+    assistant_turns: 0,
+  }
+  const match = matchRecordToRollouts(record, [summary], { toleranceMs: 30_000 })
+  assert.equal(match.status, "matched")
+  assert.equal(match.matchType, "pending_snapshot")
+  assert.equal(match.snapshot.rawUserTurns, 2)
+  assert.equal(match.snapshot.assistantTurns, 0)
+  assert.equal(match.snapshot.lastUserMs, base + 1_000)
+  assert.equal(match.deltaMs, 2_200)
+  const inFlight = matchRecordToRollouts({ ...record, assistant_turns: 1 }, [summary], { toleranceMs: 30_000 })
+  assert.equal(inFlight.status, "matched")
+  assert.equal(inFlight.matchType, "window_fallback")
+  const staleSummary = { ...summary, usageTimes: [base + 120_000] }
+  const staleRecord = { ...record, recorded_at: new Date(base + 60_000).toISOString() }
+  assert.equal(matchRecordToRollouts(staleRecord, [staleSummary], { toleranceMs: 30_000 }).status, "unmatched")
+  assert.equal(matchRecordToRollouts({ ...record, verdict: "fail" }, [summary], { toleranceMs: 30_000 }).status, "unmatched")
+})
+
+test("快速解析保留 800 字符后的 call_id 与助手轮次", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quality-repair-long-call-"))
+  try {
+    const sessions = join(dir, "sessions", "2026", "12", "31")
+    const sid = "01a2bbd6-1da6-7d73-b79a-e13b64a12ae5"
+    const file = join(sessions, "rollout-" + sid + ".jsonl")
+    await mkdir(sessions, { recursive: true })
+    const base = Date.parse("2026-12-31T08:00:00Z")
+    const iso = (offset) => new Date(base + offset).toISOString()
+    await writeFile(file, jsonl([
+      { timestamp: iso(0), type: "session_meta", payload: { id: sid, session_id: sid, timestamp: iso(0), cwd: "fixture-project" } },
+      { timestamp: iso(0), type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: iso(500), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "检查" }] } },
+      { timestamp: iso(1_000), type: "response_item", payload: { type: "function_call", name: "exec_command", arguments: "A".repeat(1_200), call_id: "call_long_1" } },
+      { timestamp: iso(2_000), type: "token_usage_record", payload: { response_id: "resp_1" } },
+      { timestamp: iso(2_500), type: "response_item", payload: { type: "function_call_output", output: "X".repeat(1_200), call_id: "call_long_1" } },
+      { timestamp: iso(3_000), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "完成" }] } },
+      { timestamp: iso(3_500), type: "token_usage_record", payload: { response_id: "resp_2" } },
+      { timestamp: iso(3_600), type: "event_msg", payload: { type: "task_complete", last_agent_message: "完成" } },
+    ]))
+    const summary = summarizeRollout(file)
+    assert.equal(summary.assistantTurns, 2)
+    assert.equal(summary.unmatchedToolCalls, 0)
+    assert.equal(summary.orphanToolOutputs, 0)
+    assert.deepEqual(summary.usageTimes, [base + 2_000, base + 3_500])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("匹配索引保持精确完成与历史快照语义，处理乱序和同时间事件", () => {
+  const base = Date.parse("2026-12-30T12:00:00Z")
+  const pirten = "pirten-longrun/gpt-6.3-astra"
+  const rollouts = [
+    {
+      sessionId: "session-a",
+      models: [pirten],
+      events: [
+        { role: "assistant", time: base + 30_000 },
+        { role: "user", time: base },
+        { role: "assistant", time: base + 40_000 },
+        { role: "user", time: base + 45_000 },
+      ],
+      taskCompletes: [],
+    },
+    {
+      sessionId: "session-done",
+      models: [pirten],
+      events: [
+        { role: "user", time: base + 59_000 },
+        { role: "assistant", time: base + 60_000 },
+        { role: "user", time: base + 65_000 },
+      ],
+      taskCompletes: [{ time: base + 70_000 }],
+    },
+    {
+      sessionId: "session-same-time",
+      models: [pirten],
+      events: [
+        { role: "user", time: base + 100_000 },
+        { role: "assistant", time: base + 100_000 },
+        { role: "user", time: base + 100_000 },
+      ],
+      taskCompletes: [],
+    },
+    {
+      sessionId: "session-exact",
+      models: [pirten],
+      events: [
+        { role: "user", time: base + 199_000 },
+        { role: "assistant", time: base + 200_000 },
+      ],
+      taskCompletes: [{ time: base + 200_200 }],
+    },
+    {
+      sessionId: "session-decoy",
+      models: [pirten],
+      events: [
+        { role: "user", time: base + 198_000 },
+        { role: "user", time: base + 199_000 },
+        { role: "assistant", time: base + 200_300 },
+      ],
+      taskCompletes: [],
+    },
+  ]
+  const record = (offsetMs, userTurns, assistantTurns) => ({
+    recorded_at: new Date(base + offsetMs).toISOString(),
+    judged_at: "2026-12-30T13:00:00Z",
+    reason_code: "few_user_turns",
+    verdict: "fail",
+    user_turns: userTurns,
+    assistant_turns: assistantTurns,
+  })
+  const records = [
+    record(35_000, 1, 1),
+    record(50_000, 2, 2),
+    record(50_000, 1, 1),
+    record(60_500, 1, 1),
+    record(100_500, 2, 1),
+    record(200_300, 1, 99),
+    record(200_300, 2, 1),
+  ]
+  const opts = { recordedAt: "", matchToleranceMs: 30_000, exactOnly: false }
+  const plans = planRepairs(records, rollouts, opts)
+  assert.deepEqual(plans.map((plan) => plan.status), [
+    "matched",
+    "matched",
+    "unmatched",
+    "already_remediated",
+    "matched",
+    "matched",
+    "unmatched",
+  ])
+  assert.deepEqual(plans.map((plan) => plan.summary?.sessionId || ""), [
+    "session-a",
+    "session-a",
+    "",
+    "session-done",
+    "session-same-time",
+    "session-exact",
+    "",
+  ])
+  assert.equal(plans[0].deltaMs, 5_000)
+  assert.equal(plans[1].deltaMs, 10_000)
+  assert.equal(plans[4].deltaMs, 500)
+  assert.equal(plans[5].matchType, "task_complete")
+  assert.equal(plans[6].candidates.length, 1)
+  for (let i = 0; i < records.length; i++) {
+    const direct = matchRecordToRollouts(records[i], rollouts, {
+      toleranceMs: opts.matchToleranceMs,
+      exactOnly: opts.exactOnly,
+    })
+    assert.equal(plans[i].status, direct.status)
+    assert.equal(plans[i].summary?.sessionId || "", direct.summary?.sessionId || "")
+    assert.equal(plans[i].deltaMs, direct.deltaMs)
+  }
+  const ambiguous = planRepairs([records[5]], [
+    ...rollouts,
+    { ...rollouts[3], sessionId: "session-exact-2", taskCompletes: [{ time: base + 200_400 }] },
+  ], opts)
+  assert.equal(ambiguous[0].status, "ambiguous")
+})
+
+test("注入用户消息计入远程轮次口径，并用于同秒完成消歧与历史快照匹配", () => {
+  const base = Date.parse("2026-12-31T08:00:00Z")
+  const pirten = "pirten-longrun/gpt-6.3-astra"
+  const withInjected = {
+    sessionId: "with-injected",
+    models: [pirten],
+    events: [
+      { role: "user", text: "真实提问", time: base + 1_000 },
+      { role: "assistant", text: "回复", time: base + 2_000 },
+    ],
+    rawUserEvents: [base, base + 1_000],
+    taskCompletes: [{ time: base + 2_000 }],
+  }
+  const plain = {
+    ...withInjected,
+    sessionId: "plain",
+    rawUserEvents: [base + 1_000],
+  }
+  const record = {
+    recorded_at: new Date(base + 2_100).toISOString(),
+    judged_at: "2026-12-31T09:00:00Z",
+    reason_code: "short_trajectory",
+    verdict: "fail",
+    user_turns: 2,
+    assistant_turns: 1,
+  }
+  const exact = matchRecordToRollouts(record, [withInjected, plain])
+  assert.equal(exact.status, "matched")
+  assert.equal(exact.summary.sessionId, "with-injected")
+  assert.equal(exact.snapshot.userTurns, 1)
+  assert.equal(exact.snapshot.rawUserTurns, 2)
+
+  const fallback = matchRecordToRollouts(record, [{
+    ...withInjected,
+    taskCompletes: [],
+  }])
+  assert.equal(fallback.status, "matched")
+  assert.equal(fallback.matchType, "window_fallback")
+  assert.equal(fallback.summary.sessionId, "with-injected")
+})
+
+test("并发修复达到配置并发度，单个失败不影响其他任务且全部落盘", async () => {
+  clearScanCaches()
+  const dir = await mkdtemp(join(tmpdir(), "qr-concurrent-"))
+  const sessions = join(dir, "sessions", "2026", "12", "31")
+  const statePath = join(dir, "state.json")
+  await mkdir(sessions, { recursive: true })
+  const base = Date.parse("2026-12-31T05:00:00Z")
+  const records = []
+  const sessionIds = []
+  try {
+    for (let index = 0; index < 6; index++) {
+      const sid = `aaaaaaaa-bbbb-7ccc-8ddd-${String(index).padStart(12, "0")}`
+      sessionIds.push(sid)
+      const completeAt = base + index * 3_000
+      await writeFile(join(sessions, `rollout-2026-12-31T05-00-00-${sid}.jsonl`), jsonl([
+        { timestamp: new Date(completeAt - 60_000).toISOString(), type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture" } },
+        { timestamp: new Date(completeAt - 59_000).toISOString(), type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+        { timestamp: new Date(completeAt - 50_000).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `并发会话 ${index}` }] } },
+        { timestamp: new Date(completeAt - 10_000).toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "完成" }] } },
+        { timestamp: new Date(completeAt).toISOString(), type: "event_msg", payload: { type: "task_complete", last_agent_message: "完成" } },
+      ]))
+      records.push({
+        recorded_at: new Date(completeAt + 200).toISOString(),
+        judged_at: "2026-12-31T06:00:00Z",
+        reason_code: "few_user_turns",
+        verdict: "fail",
+        user_turns: 1,
+        assistant_turns: 1,
+      })
+    }
+    let active = 0
+    let maxActive = 0
+    const executeResume = async (match) => {
+      active++
+      maxActive = Math.max(maxActive, active)
+      try {
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 50))
+        if (match.summary.sessionId.endsWith("002")) throw new Error("simulated failure")
+        const row = {
+          timestamp: "2026-12-31T05:10:00.000Z",
+          type: "response_item",
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "[quality-repair] 并发复核" }] },
+        }
+        writeFileSync(match.summary.file, readFileSync(match.summary.file, "utf8") + jsonl([row]))
+        return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 50 }
+      } finally {
+        active--
+      }
+    }
+    const result = await run([
+      "--apply", "--limit", "6", "--concurrency", "3",
+      "--codex-home", dir, "--state", statePath, "--json",
+    ], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+      fetchQuality: () => records,
+      ensureUnarchived: () => "",
+      executeResume,
+    })
+    assert.equal(result.exitCode, 1)
+    assert.equal(result.summary.concurrency, 3)
+    assert.equal(result.summary.applied, 5)
+    assert.equal(result.summary.failed, 1)
+    assert.equal(maxActive, 3)
+    assert.deepEqual(result.summary.results.map((item) => item.sessionId), sessionIds)
+    assert.equal(result.summary.results[2].status, "failed")
+    assert.match(result.summary.results[2].reason, /simulated failure/)
+    const state = JSON.parse(readFileSync(statePath, "utf8"))
+    assert.equal(Object.keys(state.records).length, 6)
+    records.forEach((item, index) => {
+      assert.equal(state.records[qualityRecordKey(item)].outcome, index === 2 ? "failed" : "applied")
+    })
+    assert.equal(existsSync(`${statePath}.lock`), false)
+  } finally {
+    clearScanCaches()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("同一批中同一会话只修复一次，其余记录标为 deferred", async () => {
+  clearScanCaches()
+  const dir = await mkdtemp(join(tmpdir(), "qr-session-dedupe-"))
+  const sessions = join(dir, "sessions", "2026", "12", "31")
+  const statePath = join(dir, "state.json")
+  await mkdir(sessions, { recursive: true })
+  const sid = "bbbbbbbb-cccc-7ddd-8eee-000000000001"
+  const base = Date.parse("2026-12-31T05:00:00Z")
+  const second = base + 10_000
+  try {
+    const file = join(sessions, `rollout-2026-12-31T05-00-00-${sid}.jsonl`)
+    await writeFile(file, jsonl([
+      { timestamp: new Date(base - 60_000).toISOString(), type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture" } },
+      { timestamp: new Date(base - 59_000).toISOString(), type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: new Date(base - 50_000).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "同一会话两次完成" }] } },
+      { timestamp: new Date(base - 1_000).toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "第一次" }] } },
+      { timestamp: new Date(base).toISOString(), type: "event_msg", payload: { type: "task_complete", last_agent_message: "第一次" } },
+      { timestamp: new Date(second - 1_000).toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "第二次" }] } },
+      { timestamp: new Date(second).toISOString(), type: "event_msg", payload: { type: "task_complete", last_agent_message: "第二次" } },
+    ]))
+    const records = [
+      { recorded_at: new Date(base + 200).toISOString(), judged_at: "2026-12-31T06:00:00Z", reason_code: "few_user_turns", verdict: "fail", user_turns: 1, assistant_turns: 1 },
+      { recorded_at: new Date(second + 200).toISOString(), judged_at: "2026-12-31T06:00:00Z", reason_code: "few_user_turns", verdict: "fail", user_turns: 1, assistant_turns: 2 },
+    ]
+    let calls = 0
+    const result = await run([
+      "--apply", "--limit", "2", "--concurrency", "2",
+      "--codex-home", dir, "--state", statePath,
+    ], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+      fetchQuality: () => records,
+      ensureUnarchived: () => "",
+      executeResume: async () => {
+        calls++
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 20))
+        const row = {
+          timestamp: "2026-12-31T06:00:00.000Z",
+          type: "response_item",
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "[quality-repair] 去重复核" }] },
+        }
+        writeFileSync(file, readFileSync(file, "utf8") + jsonl([row]))
+        return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 20 }
+      },
+    })
+    assert.equal(result.exitCode, 0)
+    assert.equal(result.summary.selected, 2)
+    assert.equal(result.summary.applied, 1)
+    assert.equal(result.summary.deferred, 1)
+    assert.equal(calls, 1)
+    assert.deepEqual(result.summary.results.map((item) => item.status), ["applied", "deferred"])
+    assert.match(result.summary.results[1].reason, /already scheduled/)
+    const state = JSON.parse(readFileSync(statePath, "utf8"))
+    assert.equal(state.records[qualityRecordKey(records[0])].outcome, "applied")
+    assert.equal(state.records[qualityRecordKey(records[1])], undefined)
+  } finally {
+    clearScanCaches()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("默认续跑路径通过异步子进程执行并验证新增用户轮次", async () => {
+  clearScanCaches()
+  const dir = await mkdtemp(join(tmpdir(), "qr-async-cli-"))
+  const sessions = join(dir, "sessions", "2026", "12", "31")
+  const statePath = join(dir, "state.json")
+  await mkdir(sessions, { recursive: true })
+  const sid = "cccccccc-dddd-7eee-8fff-000000000001"
+  const base = Date.parse("2026-12-31T05:00:00Z")
+  try {
+    const file = join(sessions, `rollout-2026-12-31T05-00-00-${sid}.jsonl`)
+    await writeFile(file, jsonl([
+      { timestamp: new Date(base - 60_000).toISOString(), type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture" } },
+      { timestamp: new Date(base - 59_000).toISOString(), type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: new Date(base - 50_000).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "真实子进程测试" }] } },
+      { timestamp: new Date(base - 1_000).toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "完成" }] } },
+      { timestamp: new Date(base).toISOString(), type: "event_msg", payload: { type: "task_complete", last_agent_message: "完成" } },
+    ]))
+    const fakeScript = join(dir, "fake-codex.mjs")
+    await writeFile(fakeScript, `
+import { appendFileSync } from "node:fs"
+const args = process.argv.slice(2)
+if (args[0] !== "exec" || args[1] !== "resume") process.exit(2)
+if (process.env.CODEX_HOME !== ${JSON.stringify(dir)}) process.exit(3)
+appendFileSync(${JSON.stringify(file)}, JSON.stringify({
+  timestamp: "2026-12-31T05:10:00.000Z",
+  type: "response_item",
+  payload: { type: "message", role: "user", content: [{ type: "input_text", text: "[quality-repair] 子进程复核" }] },
+}) + "\\n")
+process.stdout.write("ok")
+`)
+    let codexBin = fakeScript
+    if (process.platform === "win32") {
+      codexBin = join(dir, "fake-codex.cmd")
+      await writeFile(codexBin, `@ECHO off\r\n"%~dp0\\${basename(fakeScript)}" %*\r\n`)
+    } else {
+      codexBin = join(dir, "fake-codex")
+      await writeFile(codexBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeScript)} "$@"\n`)
+      chmodSync(codexBin, 0o755)
+    }
+    const record = {
+      recorded_at: new Date(base + 200).toISOString(),
+      judged_at: "2026-12-31T06:00:00Z",
+      reason_code: "few_user_turns",
+      verdict: "fail",
+      user_turns: 1,
+      assistant_turns: 1,
+    }
+    const result = await run([
+      "--apply", "--limit", "1", "--concurrency", "1",
+      "--codex-home", dir, "--state", statePath, "--codex", codexBin,
+    ], { stdout: () => {} }, {
+      loadPluginOptions: () => ({}),
+      env: {},
+      fetchQuality: () => [record],
+    })
+    assert.equal(result.exitCode, 0)
+    assert.equal(result.summary.applied, 1)
+    const users = readFileSync(file, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line))
+      .filter((row) => row.payload?.role === "user")
+    assert.equal(users.length, 2)
+    assert.equal(users[1].payload.content[0].text, "[quality-repair] 子进程复核")
   } finally {
     clearScanCaches()
     await rm(dir, { recursive: true, force: true })

@@ -5,7 +5,7 @@ import { debuglog, isDeepStrictEqual } from "node:util"
 import { errorResponse } from "./http.mjs"
 import {
   alignSharedPrefix, buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, foldResponsesInput, hasInstructions,
-  compactedSummary, expandCompactionItems, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
+  compactedSummary, expandCompactionItems, inspectResponsesBody, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, metadataObject,
   recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
@@ -57,11 +57,13 @@ const HOP_HEADERS = new Set([
 const BOUNDARY_MESSAGES = {
   call_100: "Pirten 已结束本会话的调用。请保留工作进度，在新会话中用任务摘要和下一步请求继续。",
   turn_100: "Pirten 已结束本会话的对话。请保留工作进度，在新会话中用任务摘要和下一步请求继续。",
+  handoff_mismatch: "LongRun 无法核对本次历史与已保存的交接点。请在原会话中发送下一步请求，或用任务摘要开启新会话。",
   context_250k: "压缩后 Pirten 仍无法容纳本次输入。请缩短工具输出或在新会话中用任务摘要继续。",
   vault_invalid: "Pirten rejected the historical context references after local cleanup; start a new session to continue.",
   compaction_unsupported: "Pirten rejected the compaction handoff after local conversion; start a new session to continue.",
   reasoning_incomplete: "Pirten rejected the reasoning settings after local cleanup; retry with reasoning enabled or start a new session.",
   sensitive_blocked: "Pirten rejected the request as sensitive or containing auth-header code after local redaction; remove those snippets and retry or start a new session.",
+  restricted_content: "Pirten 已中止当前上游会话（restricted_content，检测到企业内部项目或版权限制内容，账号未受影响）。该会话已冻结；LongRun 不会轮换 alias 重试，以免连续产生 fail。请清理版权/保密声明、私有域名或组织信息后，在独立个人项目中新开会话继续。可在发请求前把 contentGuardMode 设为 \"block\" 或 \"redact\" 减少再次触线。",
 }
 
 const isObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
@@ -335,21 +337,58 @@ function matchingCompaction(input, summaryHash) {
   return [...input.slice(0, prefix.index).filter(isSessionInstruction), ...input.slice(prefix.index)]
 }
 
+// Empty reasoning references may disappear when the client restores its history.
+function replayItem(item) {
+  return item?.type !== "reasoning"
+    || item.summary?.some(part => typeof part?.text === "string" && part.text.length > 0)
+}
+
+function taskHash(items) {
+  return sessionHash(messageText(items.find(isRealUserMessage)))
+}
+
+function toolReplayHash(prefix) {
+  const items = stripVaultReferences(prefix).map(item => {
+    if (!item?.id || (!item.role && !item.call_id)) return item // id may be the only tool pairing key
+    const { id, ...stable } = item
+    return stable
+  })
+  return sessionHash(JSON.stringify(items, (_, value) => {
+    if (!isObject(value)) return value
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+  }))
+}
+
 // Start with the task summary and the last complete parallel tool group. The client
 // may append more groups later, so reconstruct only through the recorded output.
-function toolHandoff(input, items, index, options) {
-  const prefix = items.slice(0, index + 1)
+function toolHandoff(input, items, index, options, previous, allowLegacyRecovery = false) {
+  let prefix = items.slice(0, index + 1)
+  const hash = sessionHash(JSON.stringify(prefix))
+  let boundary = previous
+  if (!previous) {
+    const stable = prefix.filter(replayItem)
+    const replay = { index: stable.length - 1, hash: toolReplayHash(stable), taskHash: taskHash(stable) }
+    boundary = { index, hash, replay }
+  } else if (hash !== previous.hash) {
+    if (previous.replay) {
+      prefix = items.filter(replayItem).slice(0, previous.replay.index + 1)
+      if (toolReplayHash(prefix) !== previous.replay.hash) return null
+    } else if (!allowLegacyRecovery || !Number.isSafeInteger(index) || index < 0 || index >= items.length) {
+      return null
+    }
+  }
+  if (!isPairedToolOutput(prefix.at(-1))) return null
   const safe = []
   if (!completeToolPairs(prefix, safe)) return null
-  const start = safe.lastIndexOf(true, index)
-  if (start <= 0 || start === index) return null
+  const start = safe.lastIndexOf(true, prefix.length - 1)
+  if (start <= 0 || start === prefix.length - 1) return null
   const history = prefix.slice(0, start)
   if (!history.some(item => isRealUserMessage(item) || compactedSummary(item))) return null
   const summary = buildCompactionSummary(history, options)
-  const from = input.indexOf(items[start])
-  const end = input.indexOf(items[index]) + 1
+  const from = input.indexOf(prefix[start])
+  const end = input.indexOf(prefix.at(-1)) + 1
   return {
-    boundary: { index, hash: sessionHash(JSON.stringify(prefix)) },
+    boundary,
     input: [
       ...input.slice(0, from).filter(isSessionInstruction),
       ...expandCompactionItems([{ type: "compaction_summary", summary }]),
@@ -360,12 +399,13 @@ function toolHandoff(input, items, index, options) {
 }
 
 // Bind the new session to both the summary and the actual request, even for repeated "continue" prompts.
-function prepareHandoff(input, options, previous) {
-  // Client instructions may be reinserted between turns, so count only conversation items.
+function prepareHandoff(input, options, previous, allowLegacyRecovery = false) {
   const items = input.filter(item => !isSessionInstruction(item))
   const index = previous?.index ?? items.length - 1
   const request = items[index]
-  if (isPairedToolOutput(request)) return toolHandoff(input, items, index, options)
+  if (previous?.replay || isPairedToolOutput(request)) {
+    return toolHandoff(input, items, index, options, previous, allowLegacyRecovery)
+  }
   if (!isRealUserMessage(request)) return null
   const history = items.slice(0, index)
   if (!completeToolPairs(history)) return null
@@ -381,9 +421,9 @@ function prepareHandoff(input, options, previous) {
   return { input: [...instructions, { ...request, content }, ...input.slice(position + 1)], boundary }
 }
 
-function handoffInput(input, boundary, options) {
+function handoffInput(input, boundary, options, allowLegacyRecovery = false) {
   if (!boundary || !Array.isArray(input)) return input
-  const handoff = prepareHandoff(input, options, boundary)
+  const handoff = prepareHandoff(input, options, boundary, allowLegacyRecovery)
   if (handoff?.boundary.hash === boundary.hash) return handoff.input
   return matchingCompaction(input, boundary.summaryHash)
 }
@@ -782,6 +822,23 @@ export function createLoader({ store, options = {} } = {}) {
     } catch {}
   }
 
+  const contentGuardHits = (body) => pluginOptions.contentGuardMode === "block"
+    ? inspectResponsesBody(body, pluginOptions).hits
+    : []
+  const contentGuardResponse = (body) => {
+    const hits = contentGuardHits(body)
+    if (!hits.length) return null
+    debug("content_guard_blocked: %s", hits.join(", "))
+    return errorResponse(
+      "LongRun 出站内容守卫已在本地拦截（content_guard_blocked，未发送到 Pirten，账号未受影响）。"
+        + "命中（字段、规则、字符数）：" + hits.join("，") + "。"
+        + "请清理版权/保密声明、私有域名、组织关键词或私有仓库标记，或调整 contentGuardTerms / contentGuardPatterns；"
+        + "也可将 contentGuardMode 设为 \"redact\" 或 \"off\"。",
+      400,
+      "invalid_request",
+    )
+  }
+
   const silentFollowup = createSilentFollowupScheduler({
     mode: pluginOptions.silentFollowupMode,
     idleMs: pluginOptions.silentFollowupIdleMs,
@@ -810,6 +867,7 @@ export function createLoader({ store, options = {} } = {}) {
         return { ok: false, error: "account_changed" }
       }
       const redacted = redactResponsesBody(body, redactOptions).body
+      if (contentGuardHits(redacted).length) return { ok: false, error: "content_guard_blocked" }
       const outHeaders = cleanHeaders(headers, latestAuth.key, { json: true })
       const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
       let res
@@ -1069,7 +1127,7 @@ export function createLoader({ store, options = {} } = {}) {
   function rememberHistory(original, scope, session, summary, summaryHash = handoffSummaryHash(summary)) {
     if (!session || !Array.isArray(original.input)) return
     const history = compactionHistoryInput(stripMediaBlocks(stripCompactionContext(original).input), compaction.prompt)
-    const current = handoffInput(history, session.handoff, redactOptions)
+    const current = handoffInput(history, session.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
     if (!current) return
     const clean = redactResponsesBody({ input: current }, redactOptions).body
     const { input, turns } = restoreHistory(clean.input, session)
@@ -1201,20 +1259,21 @@ export function createLoader({ store, options = {} } = {}) {
     if (issue) return errorResponse(issue, 400, "invalid_request")
     original = stripCompactionContext(original)
     if (Array.isArray(original.input)) original.input = stripMediaBlocks(original.input)
+    const guarded = contentGuardResponse(original)
+    if (guarded) return guarded
     const transcript = original.input
     const foreground = silentFollowup.beginRequest(scope)
     try {
       const session = store.current(scope)
       const items = Array.isArray(transcript) ? transcript : [{ role: "user", content: transcript }]
-      const currentInput = handoffInput(transcript, session?.handoff, redactOptions)
-      if (!currentInput) return boundaryResponse("turn_100")
-      const { input, turns } = restoreHistory(currentInput, session)
+      const currentInput = handoffInput(transcript, session?.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
+      const { input, turns } = restoreHistory(currentInput ?? transcript, session)
       const request = items.findLast(item => !isSessionInstruction(item))
       const newRequest = isRealUserMessage(request)
       const requestHash = newRequest ? sessionHash(JSON.stringify([scope, turns, messageText(request)])) : undefined
       // The incoming request only counts in the session that receives it.
       const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
-      const boundary = { scope, accountKey, source, input, ...previousTurns }
+      const boundary = { scope, accountKey, source, input, ...(currentInput && previousTurns) }
       const reserve = (previousAlias, handoff, reason) => {
         const previous = store.current(scope)
         const next = store.reserve(scope, {
@@ -1234,7 +1293,19 @@ export function createLoader({ store, options = {} } = {}) {
       let initial
       let reason
       const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
-      if (!session && compactionPrefix(items)) {
+      if (!currentInput) {
+        // An unverified replay can only start a separate segment at a fresh user request.
+        const { replay, index } = session.handoff
+        const history = items.filter(item => !isSessionInstruction(item) && replayItem(item))
+        if (!newRequest || source.guardian || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
+          || history.length - 1 <= (replay?.index ?? index) || (replay && replay.taskHash !== taskHash(history))
+          || history.some(item => compactedSummary(item) !== null)) {
+          return boundaryResponse("handoff_mismatch")
+        }
+        initial = prepareHandoff(items, redactOptions)
+        if (!initial) return boundaryResponse("handoff_mismatch")
+        reason = "history_changed"
+      } else if (!session && compactionPrefix(items)) {
         initial = newRequest && prepareHandoff(items, redactOptions)
         if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
       } else if (!source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
@@ -1259,7 +1330,7 @@ export function createLoader({ store, options = {} } = {}) {
       }
       let handedOff = Boolean(session && initial)
       const reservation = reserve(session?.alias, initial?.boundary, handedOff ? reason : undefined)
-      if (initial && reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("turn_100")
+      if (initial && reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("handoff_mismatch")
       let activeHandoff = reservation.handoff
       let alias = reservation.alias
       let clearTurnState = reservation.rotated
@@ -1289,6 +1360,8 @@ export function createLoader({ store, options = {} } = {}) {
       }
 
       for (;;) {
+        const guardedPrepared = contentGuardResponse(prepared)
+        if (guardedPrepared) return guardedPrepared
         const activeAccountKey = sessionHash(String(current.key))
         const rewritten = rewriteRequestForAlias({
           headers: shape.headers,
@@ -1450,7 +1523,7 @@ export function createLoader({ store, options = {} } = {}) {
           const handoff = prepareHandoff(items, redactOptions)
           if (!handoff) return boundaryResponse(kind)
           const next = reserve(alias, handoff.boundary, kind)
-          if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse(kind)
+          if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse("handoff_mismatch")
           original.input = Array.isArray(transcript) ? handoff.input : transcript
           recovery.omitBefore = 0
           activeHandoff = next.handoff

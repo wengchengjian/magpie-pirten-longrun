@@ -22,10 +22,7 @@ import {
   SUPPORTED_CLIENTS,
 } from "../src/agent-sessions.mjs"
 import {
-  buildOpenCodeResumeArgs,
-  buildPiResumeArgs,
   matchRecordToRollouts,
-  run as runRepair,
 } from "../scripts/quality-repair.mjs"
 import {
   parseArgs as parseSliceArgs,
@@ -51,7 +48,7 @@ test("parseClientList 支持 all、resumable、逗号分隔列表并拒绝未知
   assert.throws(() => parseClientList("unknown-agent"), /unsupported client/)
 })
 
-test("OpenCode v1 与 v2 SQLite 支持扫描、续跑参数构建、--any-model 过滤与高质量切片校验", async () => {
+test("OpenCode v1 与 v2 SQLite 支持扫描与高质量切片校验", async () => {
   let sqlite
   try { sqlite = require("node:sqlite") } catch { return }
   const { dir, cleanup } = makeTempDir("agent-opencode-")
@@ -171,30 +168,6 @@ test("OpenCode v1 与 v2 SQLite 支持扫描、续跑参数构建、--any-model 
     const recs = readOpenCodeDb(dbPath)
     assert.equal(recs.length, 3)
 
-    // quality-repair --scan-local --any-model 命中 v2 与 v1 主会话并排除子代理
-    const repairDry = await runRepair(["--scan-local", "--any-model", "--opencode-db", dbPath], { stdout: () => {} }, {
-      loadPluginOptions: () => ({}),
-      env: {},
-    })
-    assert.equal(repairDry.exitCode, 0)
-    assert.equal(repairDry.summary.selected, 2)
-    assert.equal(repairDry.summary.wouldApply, 2)
-    assert.deepEqual(repairDry.summary.results.map((r) => r.sessionId).sort(), ["ses_v1_main", "ses_v2_main"])
-
-    // OpenCode 续跑参数严格校验 Pirten 模型，并支持可选 provider 前缀
-    assert.deepEqual(
-      buildOpenCodeResumeArgs({ provider: "pirten-longrun", model: "gpt-6.3-astra", prompt: "追问", sessionId: "ses_v2_main" }),
-      ["run", "--session", "ses_v2_main", "-m", "pirten-longrun/gpt-6.3-astra", "追问"],
-    )
-    assert.deepEqual(
-      buildOpenCodeResumeArgs({ provider: "pirten-longrun", model: "gpt-6.3-astra", prompt: "追问", sessionId: "ses_v2_main", opencodeModelPrefix: "magpie" }),
-      ["run", "--session", "ses_v2_main", "-m", "magpie/pirten-longrun/gpt-6.3-astra", "追问"],
-    )
-    assert.throws(
-      () => buildOpenCodeResumeArgs({ provider: "openkodo", model: "deepseek-v4.1-flash-1214", prompt: "x", sessionId: "ses_v2_main" }),
-      /Pirten/,
-    )
-
     // quality-slices 可从 OpenCode SQLite 直接切片并通过落盘校验
     const sliced = runSlices(["--opencode-db", dbPath, "--out", outDir, "--apply"], { stdout: () => {} })
     assert.equal(sliced.exitCode, 0)
@@ -252,10 +225,6 @@ test("多 Agent 统一兼容：Pi、Qoder CN、WorkBuddy、Antigravity 与 Gemin
       { type: "message", timestamp: "2026-12-28T10:05:10.000Z", message: { role: "assistant", provider: "opencode-go", model: "deepseek-v4-pro", stopReason: "stop", content: [{ type: "text", text: "异常分支已核对完毕" }] } },
     ]))
     assert.equal(readPiRollout(piFile).summary.meaningfulUserTurns, 2)
-    assert.deepEqual(
-      buildPiResumeArgs({ provider: "pirten-longrun", model: "gpt-6.3-astra", effort: "low", prompt: "复核", sessionId: piId, file: piFile }),
-      ["-p", "--session", piFile, "--model", "pirten-longrun/gpt-6.3-astra:low", "复核"],
-    )
 
     // 2. Qoder CN (Claude 兼容格式)
     const qDir = join(qoderCnHome, "projects", "demo")
@@ -362,29 +331,6 @@ test("多 Agent 统一兼容：Pi、Qoder CN、WorkBuddy、Antigravity 与 Gemin
       ],
     }))
     assert.equal(readGeminiSession(gemFile).summary.meaningfulUserTurns, 2)
-
-    // quality-repair --scan-local --any-model：Pi 可续跑 (would_apply)，只读客户端安全标 skipped (read-only)
-    const repairDry = await runRepair([
-      "--scan-local", "--any-model",
-      "--pi-home", piHome,
-      "--qoder-cn-home", qoderCnHome,
-      "--workbuddy-home", wbHome,
-      "--antigravity-home", agHome,
-      "--gemini-home", geminiHome,
-    ], { stdout: () => {} }, {
-      loadPluginOptions: () => ({}),
-      env: {},
-    })
-    assert.equal(repairDry.exitCode, 0)
-    assert.equal(repairDry.summary.selected, 5)
-    assert.equal(repairDry.summary.wouldApply, 1)
-    assert.equal(repairDry.summary.skipped, 4)
-    assert.equal(repairDry.summary.results.find((r) => r.client === "pi").status, "would_apply")
-    for (const ro of ["qoder-cn", "workbuddy", "antigravity", "gemini"]) {
-      const row = repairDry.summary.results.find((r) => r.client === ro)
-      assert.equal(row.status, "skipped")
-      assert.match(row.reason, /read-only/)
-    }
 
     // quality-slices：5 个 Agent 全部可产出通过严格落盘校验的切片
     const parsedSlice = parseSliceArgs([
@@ -548,15 +494,6 @@ test("DSH 多帧 zstd 会话与 ZCode SQLite 会话支持扫描、子代理过�
 
     const expectedCount = hasSqlite ? 2 : 1
     const cliFlags = ["--dsh-home", dshHome, ...(hasSqlite ? ["--zcode-db", zcodeDb] : [])]
-
-    const repairDry = await runRepair(["--scan-local", "--any-model", ...cliFlags], { stdout: () => {} }, {
-      loadPluginOptions: () => ({}),
-      env: {},
-    })
-    assert.equal(repairDry.exitCode, 0)
-    assert.equal(repairDry.summary.selected, expectedCount)
-    assert.equal(repairDry.summary.skipped, expectedCount)
-    assert.ok(repairDry.summary.results.every((r) => /read-only/.test(r.reason)))
 
     const sliced = runSlices([...cliFlags, "--out", outDir, "--apply"], { stdout: () => {} })
     assert.equal(sliced.exitCode, 0)
@@ -803,6 +740,7 @@ test("Claude 注入用户消息不进入 events，真实用户快照仍可唯一
     const summary = summarizeClaudeLikeRollout(file)
     assert.equal(summary.realUserTurns, 1)
     assert.equal(summary.events.filter((event) => event.role === "user").length, 1)
+    assert.equal(summary.rawUserEvents.length, 2)
     const match = matchRecordToRollouts({
       recorded_at: "2026-12-28T12:00:07.000Z",
       user_turns: 1,

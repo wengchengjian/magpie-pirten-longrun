@@ -54,9 +54,10 @@
 
 ---
 
-## 5. 空闲仓库回收与持久状态结构
+## 5. 仓库、编译缓存回收与持久状态结构
 
 - **自动/手动回收**：每轮结束自动按 `cleanup.idleMs`（默认 24h）、`cleanup.maxRepos`（默认 32）、`cleanup.minAgeMs`（默认 1h）清理托管克隆与过期 `.tmp`，手动执行 `node scripts/quality-orchestrator.mjs cleanup --campaign "$campaign" --json`。活动、排队、失败（`keepFailed: true`）、待核、持锁、`paused_*` 与 `stopped_gracefully` 关联仓库始终受保护。
+- 每轮收尾（`cleanup.enabled` 默认开启）和手动 `cleanup` 都会回收共享的 Go、sccache、Zig 和 Node.js 编译缓存。`cleanup.minAgeMs` 默认保护最近 1 小时的条目。用 `status --json` 查看 `lastCleanup.removedBuildCacheBytes` 和 `summary.cleanedBuildCacheBytes`。轮次重叠时按最早在途任务的启动时间计算保护期。容器模式或在途任务缺少启动时间时，`lastCleanup.buildCachesSkipped` 记录跳过原因。
 - **持久目录布局**：
   - 共享选型池（推荐跨账号共享）：`~/pirten-quality-campaigns/repo-catalog.json`（持久化保存候选仓库元数据、已核验 `ready` 栈/测试命令以及永久 `rejected` 淘汰记录，后续轮次 0 次 GitHub 搜索直接取未用仓；显式 `--refresh-catalog` 才重搜补货）
   - Campaign 根：`orchestrator-state.json`、`progress.json`、`repo-ledger.json`、`repo-catalog.json`（未指定共享路径时默认落在此处）、`accounts/<shard>/isolated-codex-home/`、`repos/<owner>--<name>/`

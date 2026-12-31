@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   CHECKPOINT_FOOTER, CHECKPOINT_HEADER, alignSharedPrefix, buildCompactionSummary, countModelTurns, foldResponsesInput,
-  hasInstructions, isAgentsInstruction, isCompactionRequest, onProvider, redactResponsesBody, sanitizeCheckpoints,
+  hasInstructions, inspectResponsesBody, isAgentsInstruction, isCompactionRequest, onProvider, redactResponsesBody, sanitizeCheckpoints,
 } from "../src/continuation.mjs"
 
 const message = (role, text) => ({
@@ -312,6 +312,66 @@ test("提示词模板变量在中和后出站，同时保留 Magpie 原生占位
   assert.equal(unredacted.instructions, "keep <connector_id>")
   assert.deepEqual(unredacted.headers, { authorization: "Bearer test-token", api_key: "test-key" })
   assert.equal(JSON.stringify(unredacted).includes("{{plugin_id}}"), false)
+})
+
+test("内容守卫默认关闭，block 模式报告字段、原因与字符数", () => {
+  const body = {
+    instructions: "Copyright 2026 Example Corp. All rights reserved.",
+    input: [
+      message("user", "PROPRIETARY roadmap"),
+      message("user", "private-repository checkout"),
+      message("user", "connect acme.internal"),
+      message("user", "ticket INTERNAL-42"),
+    ],
+  }
+  const options = {
+    contentGuardMode: "block",
+    contentGuardTerms: ["acme.internal"],
+    contentGuardPatterns: ["INTERNAL-[0-9]+"],
+  }
+  const before = structuredClone(body)
+  assert.deepEqual(inspectResponsesBody(body, {}).hits, [])
+  assert.deepEqual(inspectResponsesBody({ input: "Explain why Copyright law differs by region." }, options).hits, [])
+  const inspected = inspectResponsesBody(body, options)
+  assert.equal(inspected.hits.length, 5)
+  assert.match(inspected.hits[0], /^instructions COPYRIGHT\(/)
+  assert.match(inspected.hits[1], /^input\[0\]\.content\[0\]\.text CONFIDENTIAL\(/)
+  assert.match(inspected.hits[2], /^input\[1\]\.content\[0\]\.text PRIVATE_REPO\(/)
+  assert.match(inspected.hits[3], /^input\[2\]\.content\[0\]\.text GUARD_TERM\(13\)/)
+  assert.match(inspected.hits[4], /^input\[3\]\.content\[0\]\.text CUSTOM\(/)
+  assert.deepEqual(body, before)
+})
+
+test("内容守卫 redact 模式清除企业版权内容且不生成占位符", () => {
+  const body = {
+    instructions: "Copyright 2026 Example Corp. All rights reserved.",
+    input: [
+      message("user", "keep this task; PROPRIETARY roadmap"),
+      message("user", "private-repository checkout"),
+      message("user", "connect acme.internal with INTERNAL-42"),
+    ],
+  }
+  const options = {
+    contentGuardMode: "redact",
+    redactSecrets: false,
+    contentGuardTerms: ["acme.internal"],
+    contentGuardPatterns: ["INTERNAL-[0-9]+"],
+  }
+  const before = structuredClone(body)
+  const result = redactResponsesBody(body, options).body
+  assert.deepEqual(body, before)
+  const text = JSON.stringify(result)
+  for (const marker of [
+    "Copyright 2026 Example Corp. All rights reserved.",
+    "PROPRIETARY",
+    "private-repository",
+    "acme.internal",
+    "INTERNAL-42",
+  ]) {
+    assert.equal(text.includes(marker), false, marker)
+  }
+  assert.equal(text.includes("{{"), false)
+  assert.match(result.input[0].content[0].text, /keep this task/)
 })
 
 test("onProvider 对字符串 input 也会脱敏并保留折叠能力", () => {
