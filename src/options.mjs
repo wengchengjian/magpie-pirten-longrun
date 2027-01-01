@@ -1,5 +1,6 @@
 import { PROVIDER, RESPONSES_MODELS } from "./context.mjs"
 import { COMPACT_PROMPT } from "./continuation.mjs"
+import { DEFAULT_SUBAGENT_MODEL, subagentSettings } from "./subagent-routing.mjs"
 
 export const PIR_PROVIDER_IDS = Object.freeze([PROVIDER, "pirten", "pirten-2"])
 export const DEFAULT_COMPACTION_PROMPT = COMPACT_PROMPT
@@ -34,8 +35,13 @@ export const DEFAULT_OPTIONS = Object.freeze({
   contentGuardMode: "redact",
   contentGuardTerms: Object.freeze([]),
   contentGuardPatterns: Object.freeze([]),
+  redactSecrets: true,
+  redactTerms: Object.freeze([]),
+  redactPatterns: Object.freeze([]),
   strictAccountBinding: true,
   allowSubagents: false,
+  subagentModel: DEFAULT_SUBAGENT_MODEL,
+  subagentEffort: "",
   allowLegacyHandoffRecovery: false,
   accountProfiles: Object.freeze({}),
   pausedKeys: Object.freeze([]),
@@ -293,8 +299,20 @@ export function normalizeOptions(raw = {}) {
   if (typeof compactionEffort !== "string" || /\s/.test(compactionEffort.trim())) {
     throw new Error("compactionEffort must be a string without whitespace, or empty to omit")
   }
-  if (source.redactSecrets !== undefined && typeof source.redactSecrets !== "boolean") {
+  const redactSecrets = source.redactSecrets === undefined
+    ? DEFAULT_OPTIONS.redactSecrets
+    : source.redactSecrets
+  if (typeof redactSecrets !== "boolean") {
     throw new Error("redactSecrets must be a boolean")
+  }
+  const redactTerms = source.redactTerms ?? DEFAULT_OPTIONS.redactTerms
+  if (!Array.isArray(redactTerms) || redactTerms.some((item) => typeof item !== "string")) {
+    throw new Error("redactTerms must be an array of strings")
+  }
+  const redactPatterns = source.redactPatterns ?? DEFAULT_OPTIONS.redactPatterns
+  if (!Array.isArray(redactPatterns) || redactPatterns.some((item) =>
+    typeof item !== "string" && !(object(item) && typeof item.pattern === "string"))) {
+    throw new Error("redactPatterns must be an array of regex strings or pattern objects")
   }
   const contentGuardMode = source.contentGuardMode === undefined
     ? DEFAULT_OPTIONS.contentGuardMode
@@ -357,8 +375,12 @@ export function normalizeOptions(raw = {}) {
     contentGuardMode,
     contentGuardTerms: [...contentGuardTerms],
     contentGuardPatterns: [...contentGuardPatterns],
+    redactSecrets,
+    redactTerms: [...redactTerms],
+    redactPatterns: [...redactPatterns],
     strictAccountBinding,
     allowSubagents,
+    ...subagentSettings(source),
     allowLegacyHandoffRecovery,
     accountProfiles,
     pausedKeys,

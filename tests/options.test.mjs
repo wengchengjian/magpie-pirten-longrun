@@ -27,6 +27,9 @@ test("默认压缩为本地模式，质量补全仅使用 Pirten 模型", () => 
   assert.equal(DEFAULT_OPTIONS.contentGuardMode, "redact")
   assert.deepEqual(DEFAULT_OPTIONS.contentGuardTerms, [])
   assert.deepEqual(DEFAULT_OPTIONS.contentGuardPatterns, [])
+  assert.equal(DEFAULT_OPTIONS.redactSecrets, true)
+  assert.deepEqual(DEFAULT_OPTIONS.redactTerms, [])
+  assert.deepEqual(DEFAULT_OPTIONS.redactPatterns, [])
   assert.ok(DEFAULT_QUALITY_REPAIR_PROMPTS.length >= 6)
   assert.equal(new Set(DEFAULT_QUALITY_REPAIR_PROMPTS).size, DEFAULT_QUALITY_REPAIR_PROMPTS.length)
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_QUALITY_REPAIR_PROMPTS[0])
@@ -98,6 +101,19 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.throws(() => normalizeOptions({ compactionMode: "remote" }), /compactionMode/)
   assert.throws(() => normalizeOptions({ redactSecrets: "false" }), /redactSecrets/)
   assert.equal(normalizeOptions({ redactSecrets: false }).redactSecrets, false)
+  assert.throws(() => normalizeOptions({ redactTerms: "secret" }), /redactTerms/)
+  assert.throws(() => normalizeOptions({ redactPatterns: "token" }), /redactPatterns/)
+  assert.throws(() => normalizeOptions({ redactPatterns: [{ flags: "g" }] }), /redactPatterns/)
+  const redaction = normalizeOptions({
+    redactSecrets: false,
+    redactTerms: ["internal"],
+    redactPatterns: [{ label: "ROUTE", pattern: "ops-key=\\S+", flags: "gi", replacement: "[CUSTOM]" }],
+  })
+  assert.equal(redaction.redactSecrets, false)
+  assert.deepEqual(redaction.redactTerms, ["internal"])
+  assert.deepEqual(redaction.redactPatterns, [
+    { label: "ROUTE", pattern: "ops-key=\\S+", flags: "gi", replacement: "[CUSTOM]" },
+  ])
   assert.equal(normalizeOptions({ contentGuardMode: "block" }).contentGuardMode, "block")
   assert.deepEqual(normalizeOptions({
     contentGuardMode: "redact",
@@ -110,6 +126,12 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.equal(normalizeOptions().strictAccountBinding, true)
   assert.equal(normalizeOptions().allowSubagents, false)
   assert.equal(normalizeOptions({ allowSubagents: true }).allowSubagents, true)
+  assert.equal(normalizeOptions().subagentModel, "auto/deepseek-v4.1-flash")
+  assert.equal(normalizeOptions({ subagentModel: " group/workers " }).subagentModel, "group/workers")
+  for (const subagentModel of ["", "deepseek", "pirten/a", "PIRTEN-2/b", "pirten-longrun/c", "auto/gpt-6.3-astra", "group/auto-gpt-6-2-sol"]) {
+    assert.throws(() => normalizeOptions({ subagentModel }), /subagentModel/)
+  }
+  assert.throws(() => normalizeOptions({ subagentEffort: "invalid" }), /subagentEffort/)
   assert.equal(normalizeOptions().allowLegacyHandoffRecovery, false)
   assert.deepEqual(normalizeOptions().accountProfiles, {})
   assert.deepEqual(normalizeOptions().pausedKeys, [])
@@ -155,6 +177,8 @@ test("LongRun 供应商面板随插件打包，选项默认值和可选模型符
   const html = await readFile(new URL(`../${panel.file}`, import.meta.url), "utf8")
   assert.ok(html.includes('src="_magpie/bridge.js"'))
   assert.ok(html.includes('name="allowSubagents"'))
+  assert.ok(html.includes('name="subagentModel"'))
+  assert.ok(html.includes('name="subagentEffort"'))
   assert.ok(html.includes('name="strictAccountBinding"'))
   assert.ok(!html.includes("accountProfiles"))
   assert.ok(!html.includes("Chrome/Profile"))
@@ -184,7 +208,7 @@ async function mountSettings(options, catalog, { withKeyToggles = false } = {}) 
   const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
   const fields = []
   for (const name of ["compactionMode", "compactionModel", "customModel", "routingModel", "routingChoice",
-    "allowSubagents", "qualityRepairModel", "qualityRepairEffort", "strictAccountBinding", "pausedKeys"]) {
+    "allowSubagents", "subagentModel", "subagentEffort", "qualityRepairModel", "qualityRepairEffort", "strictAccountBinding", "pausedKeys"]) {
     const value = name === "pausedKeys" ? "" : DEFAULT_OPTIONS[name] ?? ""
     fields[name] = Object.assign(new EventTarget(), {
       name, value: String(value), reportValidity: () => true, focus() {},
@@ -256,6 +280,33 @@ async function mountSettings(options, catalog, { withKeyToggles = false } = {}) 
     blur: name => fields[name].dispatchEvent(new Event("blur")),
   }
 }
+
+test("开启仅外部子代理后校验、保存并回读目标模型与推理强度", async () => {
+  let stored = { strictAccountBinding: false }
+  const options = {
+    get: async () => ({ ...stored }),
+    set: async values => { normalizeOptions(values); stored = { ...values } },
+  }
+  const editor = await mountSettings(options)
+  assert.equal(editor.fields.subagentModel.disabled, true)
+  editor.change("allowSubagents", "true")
+  assert.equal(editor.fields.subagentModel.disabled, false)
+  editor.input("subagentModel", "pirten-longrun/gpt-6.3-astra")
+  editor.button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.match(editor.output.textContent, /非 Pirten/)
+  assert.equal(stored.allowSubagents, undefined)
+  editor.input("subagentModel", " group/workers ")
+  editor.change("subagentEffort", "high")
+  editor.button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.deepEqual(stored, { strictAccountBinding: false, allowSubagents: true, subagentModel: "group/workers", subagentEffort: "high" })
+  const reopened = await mountSettings(options)
+  assert.equal(reopened.fields.subagentModel.value, "group/workers")
+  assert.equal(reopened.fields.subagentEffort.value, "high")
+  reopened.change("allowSubagents", "false")
+  assert.equal(reopened.fields.subagentEffort.disabled, true)
+})
 
 test("多账号设置只暴露会话锁定语义，不显示 Profile 映射", async () => {
   const editor = await mountSettings({ get: async () => ({ strictAccountBinding: false }) })

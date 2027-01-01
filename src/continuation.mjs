@@ -65,41 +65,48 @@ export var CHECKPOINT_HEADER = 'Earlier conversation as JSON records. Some recor
 export var CHECKPOINT_FOOTER = '\n</magpie-pirten-longrun-checkpoint>';
 var MAX_REDACT_TERMS = 64;
 var MAX_REDACT_PATTERNS = 32;
-var MAX_REDACT_PATTERN_LENGTH = 256;
+var MAX_REDACT_PATTERN_LENGTH = 1024;
 var AUTH_HEADER_KEY_RE = /^(?:proxy[-_])?authorization$/i;
 var AUTH_HEADER_FIELD_RE = /\b(?:proxy[-_])?authorization\b(?:\\?["'\x60])?(?:\s*\])?\s*(?:[:：]|=(?![=>]))(?![ \t]*(?:string|boolean|number|true|false|null|undefined)[ \t]*(?:[,;}]|$))/i;
-var AUTH_HEADER_SETTER_RE = /\b(?:(?:set|add|append)(?:request)?(?:header)?|header)\s*\(\s*(?:\\?["'\x60]|HttpHeaders\.)(?:proxy[-_])?authorization(?:\\?["'\x60])?\s*,/i;
+var AUTH_HEADER_SETTER_RE = /\b(?:(?:set|add|append)(?:request)?(?:header)?|header)\s*\(\s*(?:\\?["'\x60]|HttpHeaders\.)(?:(?:proxy[-_])?authorization|cookie|x[-_](?:goog[-_])?api[-_]?key|api[-_]?key|x[-_](?:auth|access|session|refresh|csrf)[-_]token)(?:\\?["'\x60])?\s*,/i;
+var SENSITIVE_KEY_SOURCE = String.raw`(?:[A-Za-z0-9]+[-_]){0,3}(?:secret[-_]?access[-_]?key|api[-_]?key(?:[-_]?id)?|access[-_]?key(?:[-_]?id)?|secret[-_]?key|private[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|ssh[-_]?key|pgp[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|session[-_]?token|id[-_]?token|csrf[-_]?token|api[-_]?secret|client[-_]?secret|app[-_]?secret|webhook[-_]?secret|token|secret|pass(?:word|phrase|wd|code)?|pwd|credential|credentials|cookie|cookies|auth(?:orization|entication)?|oauth|bearer|login|signin|jwt|otp|totp)`;
+var SENSITIVE_VALUE_SOURCE = String.raw`(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:Bearer|Basic|Token|Digest)[ \t]+[^\s,;)}"'\x60]+|[^\s,;)}"'\x60{\[\]()]+)(?:[ \t]*\+[ \t]*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[A-Za-z0-9_$.]+))*`;
+var QUOTED_SECRET_ASSIGN_RE = new RegExp(String.raw`(^|[^A-Za-z0-9_-])(["'\x60])(` + SENSITIVE_KEY_SOURCE + String.raw`)\2([ \t]*[:=：][ \t]*)` + SENSITIVE_VALUE_SOURCE, 'gi');
+var PLAIN_SECRET_ASSIGN_RE = new RegExp(String.raw`(^|[^A-Za-z0-9_-])(` + SENSITIVE_KEY_SOURCE + String.raw`)(["'\x60]?[ \t]*[:=：][ \t]*)` + SENSITIVE_VALUE_SOURCE, 'gi');
+var BRACKET_SECRET_ASSIGN_RE = new RegExp(String.raw`(^|[^A-Za-z0-9_-])(["'\x60])(` + SENSITIVE_KEY_SOURCE + String.raw`)\2[ \t]*\][ \t]*=[ \t]*` + SENSITIVE_VALUE_SOURCE, 'gi');
+var PLACEHOLDER_SECRET_KEY_RE = new RegExp(String.raw`(^|[^A-Za-z0-9_-])(["'\x60]?)(` + SENSITIVE_KEY_SOURCE + String.raw`)(["'\x60]?)([ \t]*[:=：][ \t]*)(["'\x60]?)$`, 'i');
 var SECRET_RULES = [
-  { regex: /-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
-  { regex: /-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
-  { regex: /(^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED_JWT]' },
-  { regex: /(^|[^A-Za-z0-9_])(sk-(?:proj|svcacct|admin|ant|or)-[A-Za-z0-9_-]{4,})/g, replacement: '$1[REDACTED_KEY]' },
-  { regex: /(^|[^A-Za-z0-9_-])(sk-(?:[A-Za-z0-9_-]{4,}|\*{2,}))/g, replacement: '$1[REDACTED_KEY]' },
-  { regex: /(^|[^A-Za-z0-9_])((?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED_KEY]' },
-  { regex: /(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]{20,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9_]{16,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])(github_pat_[A-Za-z0-9_]{20,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])(glpat-[A-Za-z0-9_-]{16,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])(hf_[A-Za-z0-9]{20,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])(npm_[A-Za-z0-9]{20,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])(xox[baprs]-[A-Za-z0-9-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])((?:AKIA|ASIA)[0-9A-Z]{16})(?=$|[^A-Za-z0-9_])/g, replacement: '$1[REDACTED_KEY]' },
-  { regex: /(^|[^A-Za-z0-9_])(AIza[0-9A-Za-z_-]{20,})/g, replacement: '$1[REDACTED_KEY]' },
-  { regex: /(^|[^A-Za-z0-9_])((?:\+?86[-\s]?)?1[3-9](?:[-\s]?\d){9})(?=$|[^\d])/g, replacement: '$1[REDACTED_PII]' },
-  { regex: /(^|[^A-Za-z0-9_.-])([A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g, replacement: '$1[REDACTED_PII]' },
-  { regex: /(^|[^A-Za-z0-9])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])/g, replacement: '$1[REDACTED_PII]' },
-  { regex: /(\bBearer\s+)([A-Za-z0-9._~+\/=-]{8,})/gi, replacement: '[REDACTED_HEADER]' },
-  { regex: /(^|[^A-Za-z0-9_-])("?)(authorization|proxy-authorization)("?\s*:\s*"?basic\s+)([A-Za-z0-9+\/]{8,}={0,2})("?)/gi, replacement: '$1[REDACTED_HEADER]$6' },
-  { regex: /(^|[^A-Za-z0-9_-])((?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqp(?:s)?|rabbitmq|https?):\/\/)([^@\s\/\x00]{1,256}):([^@\s\x00]{1,256})@/gi, replacement: '$1$2[REDACTED_CREDENTIALS]@' },
-  { regex: /(^|[^A-Za-z0-9_-])("?)([A-Za-z0-9_.-]{0,63}(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|cookie))("?\s*(?:=|:)\s*"?)([^"\s,;}\]]{8,})("?)/gi, replacement: '$1$2$3$4[REDACTED_VALUE]$6' },
-  { regex: /(^|[^A-Za-z0-9_-])("?)((?:set-)?cookie)("?\s*:\s*")([^"\r\n]+)(")/gi, replacement: '$1$2$3$4[REDACTED_HEADER]$6' },
-  { regex: /(^|\n)([ \t]*(?:set-)?(?:proxy-)?(?:authorization|cookie)[ \t]*:[ \t]*)([^\r\n]+)/gi, replacement: '$1$2[REDACTED_HEADER]' },
-  { regex: /(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])(pypi-[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])(dop_v1_[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED_TOKEN]' },
-  { regex: /(^|[^A-Za-z0-9_])((?:mysql|mariadb|redis|rediss|postgres(?:ql)?|mongodb(?:\+srv)?|amqp(?:s)?|rabbitmq|https?):\/\/[^\s\/:]+:[^\s@\/]+@[^\s\/]+)/gi, replacement: '$1[REDACTED_CREDENTIALS]' },
-  { regex: /(^|\s)(sshpass\s+-p\s+)([^\s]{1,256})/gi, replacement: '$1$2[REDACTED_PASSWORD]' },
-  { regex: /(^|\s)(-u\s+)([^\s]{4,})/gi, replacement: '$1$2[REDACTED_PASSWORD]' },
+  { label: 'HEADER', regex: /(^|\n)[ \t]*(?:(?:set-)?(?:proxy-)?(?:authorization|cookie)|api[-_]?key|x[-_](?:goog[-_])?api[-_]?key|x[-_](?:auth|access|session|refresh|csrf)[-_]token)[ \t]*:[^\r\n]*/gi, replacement: '$1[REDACTED]' },
+  { label: 'PRIVATE_KEY', regex: /-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----/g, replacement: '[REDACTED]' },
+  { label: 'PRIVATE_KEY', regex: /-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----/g, replacement: '[REDACTED]' },
+  { label: 'VALUE', regex: QUOTED_SECRET_ASSIGN_RE, replacement: '$1$2[REDACTED]$2$4$2[REDACTED]$2' },
+  { label: 'VALUE', regex: PLAIN_SECRET_ASSIGN_RE, replacement: '$1[REDACTED]' },
+  { label: 'HEADER', regex: BRACKET_SECRET_ASSIGN_RE, replacement: '$1$2[REDACTED]$2] = [REDACTED]' },
+  { label: 'HEADER', regex: /\bBearer\b(?:[ \t]+[^\s,;)}"'\x60]+)?/gi, replacement: '[REDACTED]' },
+  { label: 'VALUE', regex: /(?:登录|账户|账号|访问|支付|API[ \t]*)?(?:密码|口令|密钥|私钥|秘钥|令牌|凭据|凭证|验证码)[ \t]*(?:是|为|[:=：])[ \t]*[^\s，。；,;]*/gi, replacement: '[REDACTED]' },
+  { label: 'JWT', regex: /(^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED]' },
+  { label: 'KEY', regex: /(^|[^A-Za-z0-9_])(sk-(?:proj|svcacct|admin|ant|or)-[A-Za-z0-9_-]{4,})/g, replacement: '$1[REDACTED]' },
+  { label: 'KEY', regex: /(^|[^A-Za-z0-9_-])(sk-(?:[A-Za-z0-9_-]{4,}|\*{2,}))/g, replacement: '$1[REDACTED]' },
+  { label: 'KEY', regex: /(^|[^A-Za-z0-9_])((?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]{20,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9_]{16,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(github_pat_[A-Za-z0-9_]{20,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(glpat-[A-Za-z0-9_-]{16,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(hf_[A-Za-z0-9]{20,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(npm_[A-Za-z0-9]{20,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(xox[baprs]-[A-Za-z0-9-]{10,})/g, replacement: '$1[REDACTED]' },
+  { label: 'KEY', regex: /(^|[^A-Za-z0-9_])((?:AKIA|ASIA)[0-9A-Z]{16})(?=$|[^A-Za-z0-9_])/g, replacement: '$1[REDACTED]' },
+  { label: 'KEY', regex: /(^|[^A-Za-z0-9_])(AIza[0-9A-Za-z_-]{20,})/g, replacement: '$1[REDACTED]' },
+  { label: 'CREDENTIALS', regex: /(^|[^A-Za-z0-9_-])((?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqp(?:s)?|rabbitmq|https?):\/\/)([^@\s\/\x00]{1,256}):([^@\s\x00]{1,256})@/gi, replacement: '$1$2[REDACTED]@' },
+  { label: 'CREDENTIALS', regex: /(^|[^A-Za-z0-9_])((?:mysql|mariadb|redis|rediss|postgres(?:ql)?|mongodb(?:\+srv)?|amqp(?:s)?|rabbitmq|https?):\/\/[^\s\/:]+:[^\s@\/]+@[^\s\/]+)/gi, replacement: '$1[REDACTED]' },
+  { label: 'PII', regex: /(^|[^A-Za-z0-9_])((?:\+?86[-\s]?)?1[3-9](?:[-\s]?\d){9})(?=$|[^\d])/g, replacement: '$1[REDACTED]' },
+  { label: 'PII', regex: /(^|[^A-Za-z0-9_.-])([A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g, replacement: '$1[REDACTED]' },
+  { label: 'PII', regex: /(^|[^A-Za-z0-9])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]{10,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(pypi-[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED]' },
+  { label: 'TOKEN', regex: /(^|[^A-Za-z0-9_])(dop_v1_[A-Za-z0-9]{12,})/g, replacement: '$1[REDACTED]' },
+  { label: 'PASSWORD', regex: /(^|\s)(sshpass\s+-p\s+)([^\s]{1,256})/gi, replacement: '$1$2[REDACTED]' },
+  { label: 'PASSWORD', regex: /(^|\s)(-u\s+)([^\s]{4,})/gi, replacement: '$1$2[REDACTED]' },
 ];
 
 var CONTENT_GUARD_RULES = [
@@ -163,12 +170,14 @@ function normalizePatternList(raw, defaultReplacement) {
     var pattern = null;
     var flags = 'g';
     var replacement = defaultReplacement === undefined ? '[REDACTED_PATTERN]' : defaultReplacement;
+    var label = '';
     if (typeof entry === 'string') {
       pattern = entry;
     } else if (object(entry) && typeof entry.pattern === 'string') {
       pattern = entry.pattern;
       if (typeof entry.flags === 'string') flags = entry.flags;
       if (typeof entry.replacement === 'string') replacement = entry.replacement;
+      if (typeof entry.label === 'string' && /^[A-Za-z0-9_-]{1,24}$/.test(entry.label)) label = entry.label;
     }
     if (!pattern || pattern.length > MAX_REDACT_PATTERN_LENGTH) continue;
     var safeFlags = 'g';
@@ -176,7 +185,9 @@ function normalizePatternList(raw, defaultReplacement) {
       var ch = flags.charAt(j);
       if ((ch === 'i' || ch === 'm' || ch === 's' || ch === 'u') && safeFlags.indexOf(ch) === -1) safeFlags += ch;
     }
-    result.push({ pattern: pattern, flags: safeFlags, replacement: replacement });
+    var item = { pattern: pattern, flags: safeFlags, replacement: replacement };
+    if (label) item.label = label;
+    result.push(item);
   }
   return result;
 }
@@ -1409,7 +1420,11 @@ function compileCustomRules(patterns) {
   var rules = [];
   for (var i = 0; i < patterns.length; i++) {
     try {
-      rules.push({ regex: new RegExp(patterns[i].pattern, patterns[i].flags), replacement: patterns[i].replacement });
+      rules.push({
+        label: patterns[i].label || 'CUSTOM',
+        regex: new RegExp(patterns[i].pattern, patterns[i].flags),
+        replacement: patterns[i].replacement,
+      });
     } catch (error) {
       // Ignore invalid user regex entries so one bad rule cannot block requests.
     }
@@ -1428,16 +1443,15 @@ function contentGuardRules(options) {
   }
   var custom = compileCustomRules(options.contentGuardPatterns);
   for (var j = 0; j < custom.length; j++) {
-    rules.push({ label: 'CUSTOM', regex: custom[j].regex, replacement: custom[j].replacement });
+    rules.push({ label: custom[j].label || 'CUSTOM', regex: custom[j].regex, replacement: custom[j].replacement });
   }
   return rules;
 }
 
 var PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g;
 var CLIENT_TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
-var SENSITIVE_KEY_RE = /(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|token|secret|pass(?:word|phrase|wd)|pwd|credential|credentials|authorization|proxy[_-]?authorization|cookie)$/i;
-var MASKED_SECRET = '[REDACTED_VALUE]';
-var MASKED_AUTH_HEADER = '[REDACTED_HEADER]';
+var SENSITIVE_KEY_RE = /(?:^|[_-])(?:secret[_-]?access[_-]?key|api[_-]?key(?:[_-]?id)?|access[_-]?key(?:[_-]?id)?|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|ssh[_-]?key|pgp[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|csrf[_-]?token|api[_-]?secret|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|token|secret|pass(?:word|phrase|wd|code)?|pwd|credential|credentials|cookie|cookies|auth(?:orization|entication)?|oauth|bearer|login|signin|jwt|otp|totp)$/i;
+var MASKED_AUTH_HEADER = '[REDACTED]';
 
 function splitPlaceholders(text) {
   var parts = [];
@@ -1476,9 +1490,11 @@ function recordHit(hits, path, rule, length) {
 
 function buildRedactor(options, hits) {
   var guardRedact = options.contentGuardMode === 'redact';
-  var rules = options.redactSecrets ? SECRET_RULES.slice() : [];
   var custom = compileCustomRules(options.redactPatterns);
-  for (var i = 0; i < custom.length; i++) rules.push(custom[i]);
+  var rules = custom.slice();
+  if (options.redactSecrets) {
+    for (var ri = 0; ri < SECRET_RULES.length; ri++) rules.push(SECRET_RULES[ri]);
+  }
   if (guardRedact) {
     var guard = contentGuardRules(options);
     for (var gi = 0; gi < guard.length; gi++) rules.push(guard[gi]);
@@ -1499,7 +1515,7 @@ function buildRedactor(options, hits) {
     return markers ? markers.join(' ') : MASKED_AUTH_HEADER;
   };
   var redactHeaders = function (text, path) {
-    if (!/authorization/i.test(text)) return text;
+    if (!/(?:authorization|cookie|x[-_](?:goog[-_])?api[-_]?key|api[-_]?key|x[-_](?:auth|access|session|refresh|csrf)[-_]token)/i.test(text)) return text;
     var continued = false;
     return text.split(/(\r?\n)/).map(function (line) {
       if (!line || line === '\r' || line === '\n') return line;
@@ -1572,11 +1588,9 @@ function buildRedactor(options, hits) {
           rule.regex.lastIndex = 0;
           var match = rule.regex.exec(segment);
           if (match) {
-            var builtIn = rule.label === undefined
-              && (SECRET_RULES.includes(rule) || rule.replacement === '$1[REDACTED_OPAQUE]');
-            var label = rule.label || (builtIn ? /REDACTED_([A-Z_]+)/.exec(rule.replacement)[1] : 'CUSTOM');
+            var label = rule.label || 'CUSTOM';
             var length = match[0].length;
-            if (builtIn) {
+            if (typeof rule.replacement === 'string') {
               for (var ref of rule.replacement.matchAll(/\$(\d)/g)) length -= (match[ref[1]] || '').length;
             }
             recordHit(hits, path, label, length);
@@ -1595,6 +1609,13 @@ function buildRedactor(options, hits) {
     }
     return segment;
   };
+  var redactPlaceholderPrefix = function (chunk, path) {
+    return chunk.replace(PLACEHOLDER_SECRET_KEY_RE, function (match, lead, open, key, close, sep, valueOpen) {
+      recordHit(hits, path, 'VALUE', match.length - lead.length);
+      if (!open) return lead + '[REDACTED]';
+      return lead + open + '[REDACTED]' + close + sep + valueOpen;
+    });
+  };
   return function redactText(text, path) {
     if (typeof text !== 'string') return text;
     text = neutralizeClientPlaceholders(text);
@@ -1605,7 +1626,7 @@ function buildRedactor(options, hits) {
         return redactValue(entry, redactText, false, hits, hits && path + '.records[' + index + ']', undefined, options.redactSecrets);
       }, function (raw) { return redactText(raw, path); });
     }
-    if (options.redactSecrets && /authorization/i.test(text)) {
+    if (options.redactSecrets && /(?:authorization|cookie|x[-_](?:goog[-_])?api[-_]?key|api[-_]?key|x[-_](?:auth|access|session|refresh|csrf)[-_]token)/i.test(text)) {
       var structured = redactHeadersInJson(text, path);
       text = structured === undefined ? redactHeaders(text, path) : structured;
     }
@@ -1620,7 +1641,11 @@ function buildRedactor(options, hits) {
         next += parts[i].placeholder;
         continue;
       }
-      next += redactSegment(parts[i].text, path);
+      var chunk = parts[i].text;
+      if (options.redactSecrets && i + 1 < parts.length && parts[i + 1].placeholder !== undefined) {
+        chunk = redactPlaceholderPrefix(chunk, path);
+      }
+      next += redactSegment(chunk, path);
     }
     return next;
   };
@@ -1635,7 +1660,7 @@ function redactEncodedSecrets(text, path, redactSegment) {
     var cleaned = redactSegment(decoded, path);
     if (cleaned === decoded) return token;
     changed = true;
-    return '[REDACTED_ENCODED]';
+    return '[REDACTED]';
   });
   try {
     var decodedUrl = decodeURIComponent(text);
@@ -1643,7 +1668,7 @@ function redactEncodedSecrets(text, path, redactSegment) {
       var cleanedUrl = redactSegment(decodedUrl, path);
       if (cleanedUrl !== decodedUrl) {
         changed = true;
-        text = '[REDACTED_ENCODED]';
+        text = '[REDACTED]';
       }
     }
   } catch (error) {}
@@ -1684,18 +1709,6 @@ var REDACT_SKIP_KEYS = {
   'x-opencode-session': true,
 };
 
-function maskSensitiveText(text) {
-  if (onlyPlaceholders(text)) return text;
-  if (text.indexOf('{{') === -1) return MASKED_SECRET;
-  var parts = splitPlaceholders(text);
-  var masked = [];
-  for (var i = 0; i < parts.length; i++) {
-    if (parts[i].placeholder !== undefined) masked.push(parts[i].placeholder);
-    else if (parts[i].text.trim()) masked.push(MASKED_SECRET);
-  }
-  return masked.length ? masked.join(' ') : text;
-}
-
 var DIAGNOSTIC_FIELDS = new Set(['input', 'output', 'content', 'text', 'instructions', 'arguments', 'tools',
   'additional_tools', 'metadata', 'client_metadata', 'name', 'description', 'parameters', 'summary', 'reasoning']);
 
@@ -1723,12 +1736,12 @@ function redactValue(value, redactText, scanIds, hits, path, parentKey, redactSe
       delete copy[key];
       continue;
     }
-    if (redactSecrets && SENSITIVE_KEY_RE.test(key) && typeof value[key] === 'string' && value[key]) {
-      var masked = maskSensitiveText(value[key]);
-      if (masked !== value[key]) {
-        recordHit(hits, field, 'VALUE', value[key].length);
+    if (redactSecrets && parentKey !== 'properties' && SENSITIVE_KEY_RE.test(key)) {
+      var sensitive = value[key];
+      if (sensitive !== null && typeof sensitive !== 'boolean' && !(typeof sensitive === 'string' && onlyPlaceholders(sensitive))) {
+        if (hits) recordHit(hits, field, 'VALUE', typeof sensitive === 'string' ? sensitive.length : JSON.stringify(sensitive).length);
         if (!copy) copy = clone(value);
-        copy[key] = masked;
+        delete copy[key];
       }
       continue;
     }
