@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { freemem, homedir } from "node:os"
 import { dirname, join, parse, resolve } from "node:path"
@@ -10,6 +11,8 @@ export const DEFAULT_DOCKERFILE = fileURLToPath(new URL("../docker/pirten-sandbo
 export const CONTAINER_WORKDIR = "/workspace"
 export const CONTAINER_CODEX_HOME = "/home/sandbox/.codex"
 export const CONTAINER_HOST_CODEX_HOME = "/home/sandbox/.codex-host"
+export const CONTAINER_CONTEXT_MODE_DATA_DIR = `${CONTAINER_CODEX_HOME}/context-mode-data`
+export const CONTAINER_RTK_DB_PATH = `${CONTAINER_CODEX_HOME}/rtk/history.db`
 export const CONTAINER_INTERNAL_NETWORK = "pirten-sandbox-internal"
 export const CONTAINER_MODEL_PROXY_PORT = 18765
 export const CONTAINER_MODEL_PROXY_SCRIPT = fileURLToPath(new URL("./sandbox-model-proxy.mjs", import.meta.url))
@@ -21,6 +24,29 @@ const DEFAULT_MEMORY = "4g"
 const DEFAULT_CPUS = "2"
 const DEFAULT_PIDS_LIMIT = 256
 const WORKSPACE_VOLUME_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/
+const CONTAINER_HOOKS_FILE = `${CONTAINER_CODEX_HOME}/hooks.json`
+const CONTEXT_MODE_HOOK_COMMAND = '"/usr/local/bin/node" "/usr/local/lib/node_modules/context-mode/hook.mjs" --agent codex'
+const CONTAINER_CODEX_HOOKS = Object.freeze({
+  PreToolUse: [
+    { matcher: "Bash", hooks: [{ type: "command", command: "rtk hook codex" }] },
+    {
+      matcher: "^(Bash|apply_patch|mcp__context_mode__ctx_.*)$",
+      hooks: [{ type: "command", command: CONTEXT_MODE_HOOK_COMMAND, timeout: 5 }],
+    },
+  ],
+  PostToolUse: [
+    {
+      matcher: "^(Bash|apply_patch|mcp__context_mode__ctx_.*)$",
+      hooks: [{ type: "command", command: CONTEXT_MODE_HOOK_COMMAND, timeout: 5 }],
+    },
+  ],
+  SessionStart: [
+    { hooks: [{ type: "command", command: CONTEXT_MODE_HOOK_COMMAND, timeout: 5 }] },
+  ],
+  UserPromptSubmit: [
+    { hooks: [{ type: "command", command: CONTEXT_MODE_HOOK_COMMAND, timeout: 5 }] },
+  ],
+})
 
 const CODEX_HOME_FUNCTIONS_SH = `
 stage_codex_home() {
@@ -30,7 +56,7 @@ stage_codex_home() {
       cp "$CODEX_HOST_HOME/$file" "$CODEX_HOME/$file"
     fi
   done
-  for dir in sessions archived_sessions; do
+  for dir in sessions archived_sessions context-mode-data rtk; do
     if [ -d "$CODEX_HOST_HOME/$dir" ]; then
       mkdir -p "$CODEX_HOME/$dir"
       cp -R "$CODEX_HOST_HOME/$dir/." "$CODEX_HOME/$dir/"
@@ -38,7 +64,7 @@ stage_codex_home() {
   done
 }
 sync_codex_home() {
-  for dir in sessions archived_sessions; do
+  for dir in sessions archived_sessions context-mode-data rtk; do
     if [ -d "$CODEX_HOME/$dir" ]; then
       rm -rf "$CODEX_HOST_HOME/$dir"
       mkdir -p "$CODEX_HOST_HOME/$dir"
@@ -269,6 +295,50 @@ export function resolveContainerProxyEnv({ engine = "podman", env = process.env,
   }
 }
 
+function snakeCaseEvent(name) {
+  let out = ""
+  for (const ch of name) {
+    const upper = ch >= "A" && ch <= "Z"
+    out += upper ? (out === "" ? "" : "_") + ch.toLowerCase() : ch
+  }
+  return out
+}
+
+function sortObjectKeys(value) {
+  if (Array.isArray(value)) return value.map(sortObjectKeys)
+  if (!value || typeof value !== "object") return value
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortObjectKeys(value[key])]))
+}
+
+function hookTrustHash(eventName, group, hook) {
+  const timeoutFallback = eventName === "SessionEnd" || eventName === "Interrupt" ? 1 : 600
+  const rawTimeout = Number(hook.timeout)
+  const timeout = Number.isFinite(rawTimeout) && rawTimeout >= 1
+    ? (eventName === "SessionEnd" || eventName === "Interrupt" ? Math.min(3, rawTimeout) : rawTimeout)
+    : timeoutFallback
+  const identity = {
+    event_name: snakeCaseEvent(eventName),
+    hooks: [{ ...hook, timeout, async: false }],
+  }
+  if (group.matcher !== undefined) identity.matcher = group.matcher
+  return `sha256:${createHash("sha256").update(JSON.stringify(sortObjectKeys(identity))).digest("hex")}`
+}
+
+function containerHookTrustTomlLines() {
+  const lines = []
+  for (const [eventName, groups] of Object.entries(CONTAINER_CODEX_HOOKS)) {
+    groups.forEach((group, groupIndex) => {
+      group.hooks.forEach((hook, hookIndex) => {
+        const key = `${CONTAINER_HOOKS_FILE}:${snakeCaseEvent(eventName)}:${groupIndex}:${hookIndex}`
+        lines.push(`[hooks.state.${JSON.stringify(key)}]`)
+        lines.push(`trusted_hash = ${JSON.stringify(hookTrustHash(eventName, group, hook))}`)
+        lines.push("")
+      })
+    })
+  }
+  return lines
+}
+
 export function buildMinimalCodexConfigToml({
   gatewayBaseOrigin,
   sandboxMode = "workspace-write",
@@ -297,7 +367,7 @@ export function buildMinimalCodexConfigToml({
     'forced_login_method = "api"',
     'web_search = "disabled"',
     "agents.enabled = false",
-    "skills.include_instructions = false",
+    `skills.include_instructions = ${containerIsolation ? "true" : "false"}`,
     `openai_base_url = ${JSON.stringify(`${origin}/backend-api/codex`)}`,
     "",
     `[model_providers.${provider}]`,
@@ -306,6 +376,17 @@ export function buildMinimalCodexConfigToml({
     "requires_openai_auth = true",
     `base_url = ${JSON.stringify(`${origin}/v1`)}`,
     ...(hostWindows && isReadOnly ? ["", "[windows]", 'sandbox = "unelevated"'] : []),
+    ...(containerIsolation ? [
+      "",
+      "[mcp_servers.context-mode]",
+      'command = "/usr/local/bin/node"',
+      'args = ["/usr/local/lib/node_modules/context-mode/server.mjs", "--agent", "codex"]',
+      'env = { CODEX_HOME = "/home/sandbox/.codex" }',
+      'default_tools_approval_mode = "approve"',
+      'omit_tools_from = ["deferred"]',
+      "",
+      ...containerHookTrustTomlLines(),
+    ] : []),
     "",
   ]
   return lines.join("\n")
@@ -478,6 +559,8 @@ function buildContainerBaseArgs({
     "-w", CONTAINER_WORKDIR,
     "-e", `CODEX_HOME=${CONTAINER_CODEX_HOME}`,
     "-e", `CODEX_HOST_HOME=${CONTAINER_HOST_CODEX_HOME}`,
+    "-e", `CONTEXT_MODE_DATA_DIR=${CONTAINER_CONTEXT_MODE_DATA_DIR}`,
+    "-e", `RTK_DB_PATH=${CONTAINER_RTK_DB_PATH}`,
     "-e", "HOME=/home/sandbox",
     "-e", "GIT_TERMINAL_PROMPT=0",
     "-e", "GIT_CONFIG_NOSYSTEM=1",

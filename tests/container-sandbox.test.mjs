@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import { createHash } from "node:crypto"
 import { createServer, request } from "node:http"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer as createNetServer } from "node:net"
@@ -15,10 +16,12 @@ import {
   buildContainerSessionStartArgs,
   buildContainerStopArgs,
   buildInstallPlan,
+  CONTAINER_CONTEXT_MODE_DATA_DIR,
   CONTAINER_HOST_CODEX_HOME,
   CONTAINER_INTERNAL_NETWORK,
   CONTAINER_MODEL_PROXY_PORT,
   CONTAINER_MODEL_PROXY_SCRIPT,
+  CONTAINER_RTK_DB_PATH,
   deepSanitizeEnv,
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
@@ -32,6 +35,21 @@ import { enrichBuildStep, rewriteLoopbackProxyForContainer, runSetup } from "../
 import {
   buildCodexExecArgs, buildCodexResumeArgs, buildPresetTasks, createIsolatedExecRunner, parseCliArgs,
 } from "../scripts/task-runner.mjs"
+
+function sortKeysDeep(value) {
+  if (Array.isArray(value)) return value.map(sortKeysDeep)
+  if (!value || typeof value !== "object") return value
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortKeysDeep(value[key])]))
+}
+
+function snakeEventName(name) {
+  let out = ""
+  for (const ch of name) {
+    const upper = ch >= "A" && ch <= "Z"
+    out += upper ? (out === "" ? "" : "_") + ch.toLowerCase() : ch
+  }
+  return out
+}
 
 test("deepSanitizeEnv 深度剥离宿主凭据环境变量并注入匿名 Git 与隔离目录", () => {
   const dirtyEnv = {
@@ -166,6 +184,78 @@ test("隔离 CODEX_HOME 使用显式账号网关 Key 而不是宿主 auth.json",
   }
 })
 
+test("container 隔离启用预装技能、context-mode MCP 与 rtk/context-mode hooks 信任", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-container-tools-"))
+  try {
+    const prepared = prepareIsolatedCodexHome({
+      dir,
+      gatewayBaseOrigin: "http://127.0.0.1:3425",
+      containerIsolation: true,
+    })
+    const toml = await readFile(prepared.configPath, "utf8")
+    assert.match(toml, /^skills\.include_instructions = true$/m)
+    assert.match(toml, /^\[mcp_servers\.context-mode\]$/m)
+    assert.match(toml, /^command = "\/usr\/local\/bin\/node"$/m)
+    assert.match(toml, /^args = \["\/usr\/local\/lib\/node_modules\/context-mode\/server\.mjs", "--agent", "codex"\]$/m)
+    assert.match(toml, /^env = \{ CODEX_HOME = "\/home\/sandbox\/\.codex" \}$/m)
+    assert.match(toml, /^default_tools_approval_mode = "approve"$/m)
+    assert.match(toml, /^omit_tools_from = \["deferred"\]$/m)
+
+    const hooksDoc = JSON.parse(await readFile(new URL("../docker/sandbox-hooks.json", import.meta.url), "utf8"))
+    const entries = Object.entries(hooksDoc.hooks)
+    assert.ok(entries.length >= 4)
+    assert.equal(hooksDoc.hooks.PreToolUse.length, 2)
+    assert.equal(hooksDoc.hooks.PreToolUse[0].hooks[0].command, "rtk hook codex")
+    assert.equal(
+      hooksDoc.hooks.PreToolUse[1].hooks[0].command,
+      '"/usr/local/bin/node" "/usr/local/lib/node_modules/context-mode/hook.mjs" --agent codex',
+    )
+    let trustedCount = 0
+    for (const [eventName, groups] of entries) {
+      groups.forEach((group, groupIndex) => {
+        group.hooks.forEach((hook, hookIndex) => {
+          trustedCount++
+          const timeoutFallback = eventName === "SessionEnd" || eventName === "Interrupt" ? 1 : 600
+          const rawTimeout = Number(hook.timeout)
+          const timeout = Number.isFinite(rawTimeout) && rawTimeout >= 1
+            ? (eventName === "SessionEnd" || eventName === "Interrupt" ? Math.min(3, rawTimeout) : rawTimeout)
+            : timeoutFallback
+          const identity = {
+            event_name: snakeEventName(eventName),
+            hooks: [{ ...hook, timeout, async: false }],
+          }
+          if (group.matcher !== undefined) identity.matcher = group.matcher
+          const hash = createHash("sha256").update(JSON.stringify(sortKeysDeep(identity))).digest("hex")
+          const key = `/home/sandbox/.codex/hooks.json:${snakeEventName(eventName)}:${groupIndex}:${hookIndex}`
+          assert.ok(
+            toml.includes(`[hooks.state."${key}"]\ntrusted_hash = "sha256:${hash}"`),
+            `missing trusted hook state for ${key}`,
+          )
+        })
+      })
+    }
+    assert.equal(trustedCount, 5)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("沙盒镜像预装 rtk、context-mode 与固定提交的通用工程技能", async () => {
+  const dockerfile = await readFile(new URL("../docker/pirten-sandbox.Dockerfile", import.meta.url), "utf8")
+  assert.match(dockerfile, /^FROM node:24-bookworm-slim$/m)
+  assert.match(dockerfile, /^ARG RTK_VERSION=1\.4\.0$/m)
+  assert.match(dockerfile, /^ARG CONTEXT_MODE_VERSION=2\.2\.26$/m)
+  assert.match(dockerfile, /^ARG SKILLS_REF=[0-9a-f]{40}$/m)
+  assert.match(dockerfile, /context-mode@\$\{CONTEXT_MODE_VERSION\}/)
+  assert.match(dockerfile, /sha256sum -c -/)
+  assert.match(dockerfile, /rtk telemetry disable/)
+  assert.match(dockerfile, /context-mode-data/)
+  assert.match(dockerfile, /sandbox-hooks\.json/)
+  assert.match(dockerfile, /engineering\/diagnosing-bugs/)
+  assert.match(dockerfile, /productivity\/writing-for-agents/)
+  assert.doesNotMatch(dockerfile, /oss-autopilot|magpie-skills|feibi-tuning|reverse-skill/)
+})
+
 test("Windows 隔离 host 首轮沙箱参数规范为 danger-full-access", () => {
   assert.equal(normalizeHostSandboxMode("workspace-write", { platform: "win32", isolation: "host" }), "danger-full-access")
   assert.equal(normalizeHostSandboxMode("workspace-write", { platform: "linux", isolation: "host" }), "workspace-write")
@@ -192,6 +282,10 @@ test("buildContainerRunArgs 为 Podman/Docker 注入非特权隔离参数与最�
   assert.ok(!podmanArgs.includes("D:/campaign/isolated-codex-home:/home/sandbox/.codex:rw"))
   assert.ok(podmanArgs.includes("CODEX_HOME=/home/sandbox/.codex"))
   assert.ok(podmanArgs.includes(`CODEX_HOST_HOME=${CONTAINER_HOST_CODEX_HOME}`))
+  assert.ok(podmanArgs.includes(`CONTEXT_MODE_DATA_DIR=${CONTAINER_CONTEXT_MODE_DATA_DIR}`))
+  assert.ok(podmanArgs.includes(`RTK_DB_PATH=${CONTAINER_RTK_DB_PATH}`))
+  const wrapper = podmanArgs.find((arg) => String(arg).includes("stage_codex_home"))
+  assert.match(wrapper, /for dir in sessions archived_sessions context-mode-data rtk/)
   assert.ok(podmanArgs.includes("HTTPS_PROXY=http://host.containers.internal:7897"))
   assert.ok(podmanArgs.some((a) => a.startsWith("NO_PROXY=") && a.includes("host.containers.internal")))
   assert.ok(!podmanArgs.includes("--add-host=host.docker.internal:host-gateway"))

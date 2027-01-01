@@ -119,7 +119,7 @@ node scripts/quality-orchestrator.mjs track finalize "<owner/repo>" 42,58 [--acc
 
 `finalize` 必须传 `--summary`：由 Leader 根据完整 `git diff` 写清根因、解决办法与验证结果，不能只复述 Worker 最后一轮输出。PR 正文先读取目标仓库的 PR 模板并逐项填写；仓库没有可用模板时再用 `Root Cause` / `Solution` / `Verification` 通用结构，同时保留验证结果、diff 统计与底部的“AI assistance from GPT 6.3 Astra”披露。除用户明确要求外，不追改已提交的历史 PR。
 
-- **多轮轨迹与训练数据分桶（与代码交付分离）**：完整 SFT 流程为 `track send`（Turn 1）→ 基于真实 diff `track reply`（Turn 2）→ 待会话完成后运行 `node scripts/split-worker-sessions.mjs --campaign <campaignDir> --out-dir <dir> --json`。按 alias 节点逐段读取 `trainingGate`，`--out-dir` 自动将可回放 JSONL 写入 `<dir>/sft/`、`<dir>/preference/`、`<dir>/rejected/`，并在 `report.json` 输出 `datasetDirs` 与 `trainingGateSummary`；只有 `accepted_for_sft=true` 的段进入正向 SFT，`accepted_for_preference=true` 进入失败恢复/偏好对，`rejected=true` 不入库。不得把整条交接 rollout 当单条样本，也不得用最终 PR 通过替代轨迹门禁；远端匹配仅作审计。
+- **多轮轨迹与训练数据分桶（与代码交付分离）**：完整 SFT 流程为 `track send`（Turn 1）→ 基于真实 diff `track reply`（Turn 2）→ 待会话完成后运行 `node scripts/split-worker-sessions.mjs --campaign <campaignDir> --out-dir <dir> --json`。按 alias 节点逐段读取 `trainingGate`，`--out-dir` 自动将可回放 JSONL 写入 `<dir>/sft/`、`<dir>/preference/`、`<dir>/rejected/`，并在 `report.json` 输出 `datasetDirs` 与 `trainingGateSummary`；只有 `accepted_for_sft=true` 的段进入正向 SFT，`accepted_for_preference=true` 进入失败恢复/偏好对，`rejected=true` 不入库。会话正文命中自动化痕迹（`automation_trace_leak`）直接拒绝；`write_stdin`/`sleep` 轮询占比过高或连续轮询（`mechanical_polling`）不得进 SFT。不得把整条交接 rollout 当单条样本，也不得用最终 PR 通过替代轨迹门禁；远端匹配仅作审计。
 
 ### Step 5 · 战报交付与无人值守回退
 
