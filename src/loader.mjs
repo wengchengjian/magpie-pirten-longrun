@@ -52,7 +52,8 @@ const CONTEXT_BUDGET_INSTRUCTIONS = "<context_budget>\n"
 const SENSITIVE_RETRY_PATTERN = {
   pattern: "(^|[^A-Za-z0-9])([A-Za-z0-9_+/=-]{24,})(?=$|[^A-Za-z0-9])",
   flags: "g",
-  replacement: "$1[REDACTED_OPAQUE]",
+  replacement: "$1[REDACTED]",
+  label: "OPAQUE",
 }
 const BUDGET_TTL_MS = 2 * 60 * 60 * 1000
 const MAX_ARCHIVED_PREFIXES = 16
@@ -208,7 +209,7 @@ const BACKGROUND_KINDS = new Set([
   "ambient_suggestions", "ambient_suggestion_safety", "luna_reserve", "provider_test", "connection_check",
 ])
 
-function requestSource(headers, body) {
+export function requestSource(headers, body) {
   if (/^magpie-(router|search|vision|advisor|review|action-check|translate|group-draft|image)[/]/i.test(headers.get("user-agent"))) {
     return { background: "user-agent=magpie" }
   }
@@ -258,17 +259,24 @@ function requestSource(headers, body) {
       return blocked("turn_trigger", kind)
     }
   }
-  const childId = headers.get("x-magpie-subagent") || sources.map(meta => meta["x-magpie-subagent"]).find(nonempty)
-  if (!guardian && !childId && !subagent && ![...threadSources, ...requestKinds].some(kind => SUBAGENT_KINDS.has(kind))) {
+  const childId = sources.flatMap(meta => [meta["x-magpie-subagent"], meta["x-claude-code-agent-id"]]).find(nonempty)
+  const worker = childId || subagent || [...threadSources, ...requestKinds].some(kind => SUBAGENT_KINDS.has(kind))
+  if (worker || body.__longrun_subagent === true) return { subagent: true }
+  if (!guardian) {
     return { goal: triggers[0] === "goal" }
   }
 
   const root = headers.get("x-magpie-session") || headers.get("session-id") || headers.get("session_id")
-  const threadId = childId || sources.flatMap(meta => [meta.thread_id, meta["thread-id"]])
+  const threadId = sources.flatMap(meta => [meta.thread_id, meta["thread-id"]])
     .find(value => nonempty(value) && value.trim() !== root)
-  return guardian
-    ? { guardian: true, subagent: true, threadId: threadId?.trim() }
-    : { subagent: true, threadId: threadId?.trim() }
+  return { guardian: true, subagent: true, threadId: threadId?.trim() }
+}
+
+function subagentError(source, options) {
+  if (!source.subagent) return null
+  if (!options.allowSubagents) return errorResponse(SUBAGENT_DISABLED_MESSAGE, 400, "invalid_request")
+  if (source.guardian) return null
+  return errorResponse("LongRun 编码子代理仅限外部模型。请检查 Magpie 子代理路由和目标模型，已阻止回落到 Pirten。", 400, "invalid_request")
 }
 
 function hasCodingTool(tools) {
@@ -1108,10 +1116,8 @@ export function createLoader({
     if (!body) return errorResponse("Gemini 请求需要有效的 JSON 对象。", 400, "invalid_request")
     const source = requestSource(headers, body)
     if (source.background) return errorResponse(MAIN_SESSION_ONLY, 400, "invalid_request")
-    if (source.subagent && !pluginOptions.allowSubagents) {
-      debug("subagent blocked (neon): allowSubagents=false")
-      return errorResponse(SUBAGENT_DISABLED_MESSAGE, 400, "invalid_request")
-    }
+    const blocked = subagentError(source, pluginOptions)
+    if (blocked) return blocked
     const counting = url.pathname.endsWith(":countTokens")
     const request = counting && body.generateContentRequest ? body.generateContentRequest : body
     if (!pluginOptions.allowSubagents && Array.isArray(request.tools)) {
@@ -1313,11 +1319,9 @@ export function createLoader({
       debug("background: %s", source.background)
       return errorResponse(MAIN_SESSION_ONLY + " 来源判定：" + source.background, 400, "invalid_request")
     }
-    if (source.subagent && !pluginOptions.allowSubagents) {
-      debug("subagent blocked: allowSubagents=false")
-      return errorResponse(SUBAGENT_DISABLED_MESSAGE, 400, "invalid_request")
-    }
-    debug("source=%s", source.guardian ? "guardian_review" : source.subagent ? "subagent" : "main")
+    const blocked = subagentError(source, pluginOptions)
+    if (blocked) return blocked
+    debug("source=%s", source.guardian ? "guardian_review" : "main")
     const identity = identityKey(shape.headers, original, source)
     const ownerIds = bindingIdentities(shape.headers, original, source)
     scheduleProfileDiscovery(current.key, accountKey, keyHint)
@@ -1681,6 +1685,8 @@ export function createLoader({
         const { accountKey, hint } = registerObservedAccount(fresh.key)
         const pausedError = pausedKeyResponse(fresh.key, accountKey, hint)
         if (pausedError) return pausedError
+        const blocked = subagentError(requestSource(shape.headers, metadataObject(bodyText(shape.body)) || {}), pluginOptions)
+        if (blocked) return blocked
         return directFetch(shape, cleanHeaders(shape.headers, fresh.key))
       },
     }

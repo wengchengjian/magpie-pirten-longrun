@@ -5,6 +5,7 @@ const feedback = document.querySelector("output")
 const compressionStatus = document.querySelector("#compressionStatus")
 const routingSettings = document.querySelector("#routingSettings")
 const routingChoices = document.querySelector("#routingChoices")
+const subagentModels = document.querySelector("#subagentModels")
 const routingCatalogStatus = document.querySelector("#routingCatalogStatus")
 const routingRefresh = document.querySelector("#routingRefresh")
 const repairSummary = document.querySelector("#repairSummary")
@@ -127,9 +128,9 @@ function values() {
   if (fields.strictAccountBinding) {
     out.strictAccountBinding = fields.strictAccountBinding.value !== "false"
   }
-  if (fields.allowSubagents) {
-    out.allowSubagents = fields.allowSubagents.value === "true"
-  }
+  out.allowSubagents = fields.allowSubagents.value === "true"
+  out.subagentModel = fields.subagentModel.value.trim()
+  out.subagentEffort = fields.subagentEffort.value
   if (fields.pausedKeys) {
     try {
       out.pausedKeys = parsePausedKeysText(fields.pausedKeys.value)
@@ -147,6 +148,8 @@ function changes(compressionOnly = false) {
 }
 
 function update() {
+  fields.subagentModel.disabled = fields.allowSubagents.value !== "true"
+  fields.subagentEffort.disabled = fields.subagentModel.disabled
   fields.compactionModel.disabled = fields.compactionMode.value === "local"
   fields.customModel.hidden = Boolean(fields.compactionModel.value)
   fields.customModel.disabled = fields.compactionModel.disabled || fields.customModel.hidden
@@ -297,9 +300,15 @@ function routingCatalogGroups() {
   return groups
 }
 
+function externalModel(ref) {
+  return modelReference.test(ref) && ref.replace(unsafeRoutingId, "") === ref
+    && !/^(?:magpie\/)?(?:pirten(?:-longrun|-2)?\/|(?:auto\/|group\/auto-)(?:gpt-6[.-]3-astra|gpt-6[.-]2-sol|gemini-4-neon-high)(?:$|\[|#))/i.test(ref)
+}
+
 function showRoutingCatalog() {
   const catalog = routingCatalogGroups()
   const groups = new Map([...catalog, ...pastedRoutingChoices])
+  subagentModels?.replaceChildren(...[...groups].filter(([id]) => externalModel(id)).map(([id, label]) => new Option(label, id)))
   if (groups.size > 0) {
     const selected = fields.routingModel.value.trim()
     fields.routingChoice.replaceChildren(new Option("请选择路由组…", ""))
@@ -525,7 +534,12 @@ async function persist(compressionOnly) {
       return
     }
   }
-  const model = values().compactionModel
+  const { compactionModel: model, subagentModel } = values()
+  if (!compressionOnly && !fields.subagentModel.disabled && !externalModel(subagentModel)) {
+    status.textContent = "请填写非 Pirten 的子代理模型，格式为 供应商 ID/模型 ID。"
+    fields.subagentModel.focus()
+    return
+  }
   const routingInputActive = !fields.routingModel.disabled
   const routingModel = /^(?:group|auto)\//.test(model)
   if ((routingInputActive || routingModel) && !isSafeRoutingReference(model)) {

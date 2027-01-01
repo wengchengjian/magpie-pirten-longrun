@@ -1625,29 +1625,22 @@ test("工具搜索交接保留嵌套参数结构并移除不透明引用", async
   })
 })
 
-test("编码子代理在窗口内首个完整工具结果检查阶段，自动审批跳过", async () => {
+test("自动审批跳过阶段检查，编码子代理回落不计入 Pirten 请求", async () => {
   const events = []
   await withPlugin(async ({ loader }) => {
-    const child = { "x-magpie-subagent": "child-stage" }
-    const guardian = { "x-codex-guardian": "reviewer" }
     const input = heavyHistory(18, 8).slice(0, -1)
-    const next = heavyHistory(19, 8).slice(-3, -1)
-    let body
+    let calls = 0
     globalThis.fetch = async (_url, init) => {
-      body = parseBody(init)
+      calls++
+      assert.equal(parseBody(init).input.some(item => item.role === "developer"), false)
       return Response.json({ status: "completed", output: [] })
     }
-    for (const headers of [child, guardian]) {
-      for (let request = 1; request <= 60; request++) {
-        const history = request < 50 ? input : request < 60 ? [...input, { role: "assistant", content: "检查中" }] : [...input, ...next]
-        assert.equal((await send(loader, history, headers)).status, 200)
-        if (headers === child && request === 60) {
-          assert.match(body.input.at(-1).content, /阶段检查/)
-          assert.deepEqual(body.input.slice(-3, -1), next)
-        } else assert.equal(body.input.some(item => item.role === "developer"), false)
-      }
+    for (let request = 1; request <= 60; request++) {
+      assert.equal((await send(loader, input, { "x-codex-guardian": "reviewer" })).status, 200)
     }
-    assert.deepEqual(events.map(event => [event.action, event.source, event.requestCount]), [["stage_check", "subagent", 60]])
+    assert.equal((await send(loader, input, { "x-magpie-subagent": "child" })).status, 400)
+    assert.equal(calls, 60)
+    assert.deepEqual(events, [])
   }, { allowSubagents: true, handoffLog: event => events.push(event) })
 })
 
@@ -2012,6 +2005,25 @@ test("认证头拦截按敏感内容重试一次，首次出站即清除认证�
     assert.equal(JSON.stringify(seen[0]).includes(opaqueToken), true)
     assert.equal(JSON.stringify(seen[1]).includes(opaqueToken), false)
   }, {}, "pirten-test-key")
+})
+
+test("插件选项可配置脱敏规则，自定义规则先于内置规则执行", async () => {
+  await withPlugin(async ({ loader }) => {
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const response = await send(loader, [{ role: "user", content: "route ops-key=topsecret and token=abc123" }])
+    assert.equal(response.status, 200)
+    const text = JSON.stringify(seen[0])
+    assert.equal(text.includes("ops-key"), false)
+    assert.equal(text.includes("topsecret"), false)
+    assert.equal(text.includes("[CUSTOM_ROUTE]"), true)
+    assert.equal(text.includes("token"), false)
+  }, {
+    redactPatterns: [{ label: "ROUTE", pattern: "ops-key=\\S+", flags: "gi", replacement: "[CUSTOM_ROUTE]" }],
+  }, "pirten-test-key")
 })
 
 test("连续报错后重新压缩仍保留已执行的脱敏和引用清理", async () => {
@@ -2784,71 +2796,63 @@ test("超长单条消息裁剪后追加仍复用前缀，撤回重复指令后�
   })
 })
 
-test("编码子代理按线程独立续跑，主会话和同级子代理互不影响", async () => {
-  await withPlugin(async ({ loader }) => {
-    const requests = []
-    globalThis.fetch = async (_url, init) => {
-      requests.push({ headers: new Headers(init.headers), body: parseBody(init) })
-      return Response.json({ status: "completed", output: [] })
-    }
-    const task = [{ role: "user", content: "运行测试" }]
-    const spawn = { "x-openai-subagent": "collab_spawn", "x-magpie-subagent": "child-a", "thread-id": "session-root" }
-    const child = { thread_source: "subagent", thread_id: "child-b" }
+test("Magpie 路由前仅改派 Pirten 编码子代理，保留各协议的工具和流式请求", async () => {
+  const { magpie } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
+  const hooks = await import(new URL(magpie.hooks, new URL("../", import.meta.url)))
+  const middleware = await import(new URL(magpie.middleware, new URL("../", import.meta.url)))
+  const options = { allowSubagents: true, subagentModel: "group/workers", subagentEffort: "high" }
+  function route(body, kind = "subagent", config = options) {
+    const protocol = body.messages ? "anthropic" : "responses"
+    const ctx = { protocol, model: body.model, options: config }
+    const marked = hooks.onRequest(structuredClone(body), { ...ctx, kind }) ?? body
+    assert.equal(marked.model, body.model)
+    return middleware.onRequest(structuredClone(marked), { ...ctx, reject(status, message) { throw Error(status + message) } }) ?? marked
+  }
+  const codex = { model: "pirten-longrun/" + MODEL, stream: true, input: conversation(1), tools: codingTools, reasoning: { effort: "persistent", summary: "auto" } }
+  const claude = { model: "pirten-2/" + MODEL + "[1m]", stream: false, messages: conversation(1), tools: [{ name: "Agent" }] }
+  assert.deepEqual(route(codex), { ...codex, model: options.subagentModel, reasoning: { effort: "high", summary: "auto" } })
+  assert.deepEqual(route(claude), { ...claude, model: options.subagentModel, output_config: { effort: "high" } })
+  for (const model of ["pirten/" + MODEL, "auto/" + MODEL, "group/auto-gpt-6-3-astra"]) {
+    assert.equal(route({ ...codex, model }).model, options.subagentModel)
+  }
+  assert.equal(route({ ...codex, client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_source: "subagent" }) } }, "").model, options.subagentModel)
+  assert.deepEqual(route(codex, ""), codex)
+  assert.deepEqual(route(codex, "subagent", {}), codex)
+  for (const model of ["google/gemini", "other/" + MODEL, "group/workers"]) {
+    assert.deepEqual(route({ ...codex, model }), { ...codex, model })
+  }
+  for (const thread_source of ["guardian_review", "thread_title"]) {
+    const background = { ...codex, metadata: { thread_source } }
+    assert.deepEqual(route(background, ""), background)
+  }
+  assert.equal(route(claude, "subagent", { allowSubagents: true }).model, "auto/deepseek-v4.1-flash")
+  assert.throws(() => route(codex, "subagent", { ...options, subagentModel: "pirten/" + MODEL }), /400/)
+})
+
+test("仅外部子代理模式在别名、压缩和 Pirten 出站前拦截遗漏或回落的子请求", async () => {
+  await withPlugin(async ({ loader, dir, plugin }) => {
+    let calls = 0
+    globalThis.fetch = async () => { calls++; return Response.json({ status: "completed", output: [] }) }
     for (const [headers, extra] of [
-      [{}],
-      [spawn],
-      [{ "thread-id": "session-root" }, { client_metadata: { "x-codex-turn-metadata": JSON.stringify(child) } }],
-      [{ "x-magpie-subagent": "child-a", "x-magpie-parent-subagent": "parent" }],
-      [{}, { client_metadata: { "x-codex-turn-metadata": { ...child, subagent_kind: "thread_spawn" } } }],
-      [{}],
+      [{ "x-openai-subagent": "collab_spawn" }],
+      [{ "x-magpie-subagent": "child", "x-magpie-parent-subagent": "parent" }],
+      [{ "x-claude-code-agent-id": "worker" }],
+      [{ "x-codex-guardian": "reviewer", "x-openai-subagent": "thread_spawn" }],
+      [{}, { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_source: "subagent" }) } }],
+      [{}, { metadata: { subagent_kind: "agent_job" } }],
     ]) {
-      const response = await send(loader, task, headers, extra)
-      assert.equal(response.status, 200)
-    }
-    assert.equal(requests[1].headers.has("x-magpie-subagent"), false)
-    assert.equal(requests[3].headers.has("x-magpie-parent-subagent"), false)
-    const keys = requests.map(({ body }) => body.prompt_cache_key)
-    assert.equal(JSON.parse(requests[2].body.client_metadata["x-codex-turn-metadata"]).thread_id, keys[2])
-    assert.equal(requests[4].body.client_metadata["x-codex-turn-metadata"].thread_id, keys[4])
-    assert.equal(new Set(keys).size, 3)
-    assert.deepEqual(keys, [keys[0], keys[1], keys[2], keys[1], keys[2], keys[0]])
-  }, { allowSubagents: true })
-})
-
-test("仅有子代理类型时按任务区分，同一任务的后续轮次复用别名", async () => {
-  await withPlugin(async ({ loader }) => {
-    const keys = []
-    globalThis.fetch = async (_url, init) => {
-      keys.push(parseBody(init).prompt_cache_key)
-      return Response.json({ status: "completed", output: [] })
-    }
-    const task = [{ role: "user", content: "检查构建" }]
-    await send(loader, task)
-    await send(loader, task, { "x-openai-subagent": "collab_spawn", "thread-id": "session-root" })
-    await send(loader, [{ role: "user", content: "检查测试" }], {}, { client_metadata: { thread_source: "subagent" } })
-    await send(loader, [...task, { role: "user", content: "继续" }], {}, { metadata: { subagent_kind: "thread_spawn" } })
-    assert.equal(new Set(keys).size, 3)
-    assert.equal(keys[3], keys[1])
-  }, { allowSubagents: true })
-})
-
-test("子代理编码任务通过同一套输入、指令和工具校验", async () => {
-  await withPlugin(async ({ loader }) => {
-    globalThis.fetch = async () => Response.json({ status: "completed", output: [] })
-    const task = [{ role: "user", content: "修复测试" }]
-    const headers = { "x-openai-subagent": "agent_job", "thread-id": "child" }
-    const extra = { client_metadata: { "x-codex-turn-metadata": JSON.stringify({ subagent_kind: "thread_spawn" }) } }
-    for (const [input, overrides, hint] of [
-      [[], {}, /输入/],
-      [task, { instructions: undefined }, /指令/],
-      [task, { tools: [] }, /工具/],
-      [[{ type: "function_call", call_id: "pending", name: "exec_command" }], {}, /工具结果/],
-    ]) {
-      const response = await send(loader, input, headers, { ...extra, ...overrides })
+      const response = await send(loader, conversation(1), headers, extra)
       assert.equal(response.status, 400)
-      assert.match((await response.json()).error.message, hint)
+      assert.match((await response.json()).error.message, /外部模型/)
     }
-    assert.equal((await send(loader, task, headers, extra)).status, 200)
+    const neon = await plugin.auth.loader(async () => ({ type: "api", key: "mock", metadata: { pirtenGroup: "gemini" } }))
+    const response = await neon.fetch(neon.baseURL + "/models/gemini-4-neon-high:generateContent", {
+      method: "POST", headers: { "x-magpie-caller-agent": "opencode", "x-magpie-subagent": "worker" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "work" }] }] }),
+    })
+    assert.equal(response.status, 400)
+    assert.equal(calls, 0)
+    await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })
   }, { allowSubagents: true })
 })
 
@@ -3946,7 +3950,7 @@ test("压缩模型、档位和提示可配置，模型失败时回退本地摘�
   })
 })
 
-test("后台压缩请求在模型摘要前被拒绝，编码子代理压缩正常走模型摘要", async () => {
+test("后台与回落子代理的压缩请求都在模型摘要前被拒绝", async () => {
   await withPlugin(async ({ loader }) => {
     let calls = 0
     globalThis.fetch = async () => {
@@ -3964,12 +3968,12 @@ test("后台压缩请求在模型摘要前被拒绝，编码子代理压缩正�
     assert.equal(calls, 0)
     assert.match((await blocked.json()).error.message, /仅接收主会话和子代理的编码请求/)
 
-    const allowed = await send(loader, [
+    const child = await send(loader, [
       { role: "user", content: "SUBAGENT_TASK compact me" },
       { role: "user", content: COMPACT_PROMPT },
     ], { "x-magpie-subagent": "child" }, { tools: [], stream: false })
-    assert.equal(allowed.status, 200)
-    assert.equal(calls, 1)
+    assert.equal(child.status, 400)
+    assert.equal(calls, 0)
   }, {
     allowSubagents: true,
     compactionMode: "model",

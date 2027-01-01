@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.63",
+  "version": "0.1.64",
   "description": "Pirten Responses continuation runtime for Codex and Magpie, keeping long conversations past call, turn, and context limits, with a standalone local server.",
   "type": "module",
   "main": "./index.mjs",
@@ -59,6 +59,8 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "magpie": {
+    "hooks": "./src/subagent-hooks.mjs",
+    "middleware": "./src/subagent-routing.mjs",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTcyNTU0Ii8+PGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjOTNjNWZkIiBzdHJva2Utd2lkdGg9IjEwIiBzdHJva2UtbGluZWNhcD0icm91bmQiPjxwYXRoIGQ9Ik0zMCA0NWg1OGExOCAxOCAwIDAgMSAwIDM2SDQwYTE3IDE3IDAgMCAwIDAgMzRoNTgiLz48cGF0aCBkPSJNNzQgMzBsMTYgMTUtMTYgMTUiLz48L2c+PC9zdmc+",
     "maxConcurrency": 4,
     "name": "Magpie Pirten 长程 LongRun",
@@ -87,8 +89,13 @@
       "contentGuardMode": "redact",
       "contentGuardTerms": [],
       "contentGuardPatterns": [],
+      "redactSecrets": true,
+      "redactTerms": [],
+      "redactPatterns": [],
       "strictAccountBinding": true,
       "allowSubagents": false,
+      "subagentModel": "auto/deepseek-v4.1-flash",
+      "subagentEffort": "",
       "allowLegacyHandoffRecovery": false,
       "accountProfiles": {},
       "pausedKeys": []

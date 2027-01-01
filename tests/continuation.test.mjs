@@ -378,25 +378,25 @@ test("脱敏递归覆盖工具、元数据与调用参数，并保留 Magpie 占
   assert.equal(text.includes(safe), true)
   assert.equal(result.body.tools[0].function.name, "run")
   assert.equal(result.body.input[1].call_id, "ts1")
-  assert.equal(result.body.metadata.note, "client_secret=[REDACTED_VALUE]")
-  assert.equal(result.body.metadata.api_key, "[REDACTED_VALUE]")
+  assert.equal(result.body.metadata.note, "[REDACTED]")
+  assert.equal(Object.hasOwn(result.body.metadata, "api_key"), false)
   assert.equal(Object.hasOwn(result.body.metadata, "authorization"), false)
-  assert.equal(result.body.metadata.access_token, "[REDACTED_VALUE]")
+  assert.equal(Object.hasOwn(result.body.metadata, "access_token"), false)
   assert.equal(result.body.metadata.client_secret, safe)
   assert.equal(Object.hasOwn(result.body.metadata, "proxy_authorization"), false)
-  assert.equal(result.body.metadata.passphrase, "[REDACTED_VALUE]")
+  assert.equal(Object.hasOwn(result.body.metadata, "passphrase"), false)
   const parsed = JSON.parse(result.body.input[4].content[0].text)
   assert.equal(parsed.path, "keep-this-field")
   assert.equal(parsed.mode, "keep")
   assert.equal(Object.hasOwn(parsed, "authorization"), false)
   assert.equal(Object.hasOwn(parsed, "proxy-authorization"), false)
-  assert.equal(parsed.note, "token=[REDACTED_VALUE]")
-  assert.equal(parsed.passphrase, "[REDACTED_VALUE]")
-  assert.equal(parsed.cookie, "[" + "REDACTED_HEADER" + "]")
-  assert.equal(result.body.input[5].content[0].text, "Cookie: [" + "REDACTED_HEADER" + "]")
+  assert.equal(parsed.note, "[REDACTED]")
+  assert.equal(Object.hasOwn(parsed, "passphrase"), false)
+  assert.equal(Object.hasOwn(parsed, "cookie"), false)
+  assert.equal(result.body.input[5].content[0].text, "[REDACTED]")
   const stringInput = redactResponsesBody({ input: "Bearer " + bearerSecret, metadata: { token: tokenSecret } })
-  assert.equal(stringInput.body.input, "[" + "REDACTED_HEADER" + "]")
-  assert.equal(stringInput.body.metadata.token, "[REDACTED_VALUE]")
+  assert.equal(stringInput.body.input, "[REDACTED]")
+  assert.equal(Object.hasOwn(stringInput.body.metadata, "token"), false)
   assert.equal(/"authorization"\s*:/i.test(text), false)
   assert.equal(/\bbearer\b/i.test(text), false)
 })
@@ -497,9 +497,9 @@ test("onProvider 对字符串 input 也会脱敏并保留折叠能力", () => {
   const secret = ["api", "secret", "1234"].join("-")
   const body = { instructions: "api_key=" + secret, input: "Bearer " + secret, metadata: { token: secret } }
   const result = onProvider(body, { protocol: "responses", provider: { id: "pirten-longrun" }, options: {} })
-  assert.equal(result.input, "[" + "REDACTED_HEADER" + "]")
-  assert.equal(result.instructions, "api_key=[REDACTED_VALUE]")
-  assert.equal(result.metadata.token, "[REDACTED_VALUE]")
+  assert.equal(result.input, "[REDACTED]")
+  assert.equal(result.instructions, "[REDACTED]")
+  assert.equal(Object.hasOwn(result.metadata, "token"), false)
 })
 
 test("onProvider 将共享固定指令前置并保持已对齐输入原样透传", () => {
@@ -750,6 +750,89 @@ test("严格脱敏识别常见编码形式中的凭据，且不引入双花括�
   assert.equal(text.includes(encoded), false)
   assert.equal(text.includes(encodedUrl), false)
   assert.equal(text.includes("{{"), false)
+})
+
+test("严格脱敏整段清除短值、引号值、请求头名、Bearer 与中文凭据赋值", () => {
+  const cases = [
+    ["pwd=abc123", /pwd|abc123/i],
+    ["secret=abc123", /secret|abc123/i],
+    ["token=abc123", /token|abc123/i],
+    ["pass: 'abc'", /pass|abc/i],
+    ["auth: 'abc'", /auth|abc/i],
+    ["login: 'abc'", /login|abc/i],
+    ["api_key='abc'", /api_key|abc/i],
+    ["apiKey = 'magpie-test'", /apikey|magpie-test/i],
+    ["access_token: 'abc'", /access_token|abc/i],
+    ["client_secret = 'abc'", /client_secret|abc/i],
+    ["private_key: 'abc'", /private_key|abc/i],
+    ["session_token = 'abc'", /session_token|abc/i],
+    ["x-goog-api-key: 'abc'", /x-goog-api-key|abc/i],
+    ["x-auth-token: 'abc'", /x-auth-token|abc/i],
+    ["x-api-key: magpie", /x-api-key|magpie/i],
+    ["const headers = { 'x-api-key': 'local-value' }", /x-api-key|local-value/i],
+    ["headers.set('x-api-key', 'local-value')", /x-api-key|local-value/i],
+    ["headers['authorization'] = 'local-value'", /authorization|local-value/i],
+    ["Bearer abc", /bearer|abc/i],
+    ["口令是 abc123", /口令|abc123/i],
+    ["Cookie: sid=abc123; theme=light", /cookie|sid|abc123/i],
+    ["credentials: 'include'", /credentials|include/i],
+  ]
+  for (const [input, forbidden] of cases) {
+    const output = redactResponsesBody({ input }).body.input
+    assert.equal(forbidden.test(output), false, input + " => " + output)
+    assert.equal(output.includes("[REDACTED]"), true, input + " => " + output)
+  }
+
+  const sample = redactResponsesBody({
+    input: "const h = { 'x-api-key': 'local-value', mode: 'keep' }",
+    metadata: { api_key: "short", token: 12345, pass: "x", keep: "ok" },
+  }).body
+  assert.equal(sample.metadata.keep, "ok")
+  for (const key of ["api_key", "token", "pass"]) assert.equal(Object.hasOwn(sample.metadata, key), false)
+  assert.equal(sample.input.includes("mode: 'keep'"), true)
+  assert.equal(sample.input.includes("REDACTED_"), false)
+
+  const parsed = JSON.parse(redactResponsesBody({
+    input: JSON.stringify({ api_key: "abc", note: "token=xyz", keep: true }),
+  }).body.input)
+  assert.equal(parsed.keep, true)
+  assert.equal(Object.hasOwn(parsed, "api_key"), false)
+  assert.equal(parsed.note, "[REDACTED]")
+
+  const plain = "Authorization policies; const authorizationStatus = true; task-manager; input_tokens:5 output_tokens:1 max_output_tokens: 4096; bypassCache: true; tokenizer: cl100k"
+  assert.equal(redactResponsesBody({ input: plain }).body.input, plain)
+})
+
+test("脱敏规则可配置：自定义规则先于内置执行、支持 label 且关闭内置后仍生效", () => {
+  const hits = []
+  const extended = redactResponsesBody(
+    { input: "route ops-key=topsecret and token=abc123" },
+    { redactPatterns: [{ label: "ROUTE", pattern: "ops-key=\\S+", flags: "gi", replacement: "[CUSTOM_ROUTE]" }] },
+    hits,
+  ).body.input
+  assert.equal(extended.includes("ops-key"), false)
+  assert.equal(extended.includes("topsecret"), false)
+  assert.equal(extended.includes("[CUSTOM_ROUTE]"), true)
+  assert.equal(extended.includes("token"), false)
+  assert.ok(hits.some((hit) => hit.includes("ROUTE(")))
+
+  const override = redactResponsesBody(
+    { input: "token=abc123 rest" },
+    { redactPatterns: [{ label: "CUSTOM", pattern: "token=abc123", flags: "g", replacement: "[CUSTOM_ALL]" }] },
+  ).body.input
+  assert.equal(override, "[CUSTOM_ALL] rest")
+
+  const customOnly = redactResponsesBody(
+    { input: "token=abc123 and sample" },
+    { redactSecrets: false, redactPatterns: ["token=abc123"], redactTerms: ["sample"] },
+  ).body.input
+  assert.equal(customOnly, "[REDACTED_PATTERN] and [REDACTED_TERM]")
+
+  const open = String.fromCharCode(123).repeat(2)
+  const close = String.fromCharCode(125).repeat(2)
+  const native = open + "API_KEY_" + "deadbeef" + close
+  const keyed = redactResponsesBody({ input: "keep token=" + native + " and " + native }).body.input
+  assert.equal(keyed, "keep [REDACTED]" + native + " and " + native)
 })
 
 test("内容守卫覆盖禁止提交、明确保密与企业内部项目声明", () => {
@@ -1046,8 +1129,8 @@ test("短前缀脱敏规则（sk-** / sk-***）不会被长度阈值跳过", () 
       { role: "user", content: "sk-***" },
     ],
   }).body
-  assert.equal(result.input[0].content, "[REDACTED_KEY]")
-  assert.equal(result.input[1].content, "[REDACTED_KEY]")
+  assert.equal(result.input[0].content, "[REDACTED]")
+  assert.equal(result.input[1].content, "[REDACTED]")
 })
 
 test("共享前缀对齐：固定指令前置，记忆与易变会话上下文后置且幂等", () => {
