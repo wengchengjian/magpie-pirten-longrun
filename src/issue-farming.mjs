@@ -93,7 +93,7 @@ const SKIP_TEST_PATTERNS = [
 
 const TEST_FILE_PATH_RE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.go$|test_[^/]+\.py$/i
 const ASSERTION_LINE_RE = /\b(?:assert(?:\.\w+)?|expect\s*\(|should\.|t\.(?:Error|Fatal|Fail)|pytest\.raises|self\.assert\w+)\b/
-const NO_AI_PR_POLICY_RE = /\b(?:no\s+(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?|code|contributions?)|do\s+not\s+submit\s+(?:ai|llm)[- ]generated|(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?|contributions?)\s+(?:are|will\s+be)\s+(?:not\s+allowed|prohibited|forbidden|rejected|closed)|ban(?:ned|ning)?\s+(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?))\b/i
+const NO_AI_PR_POLICY_RE = /\b(?:no\s+(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?|code|contributions?)|do\s+not\s+submit\s+(?:ai|llm)[- ]generated|(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?|contributions?)\s+(?:are|will\s+be)\s+(?:not\s+allowed|prohibited|forbidden|rejected|closed)|ban(?:ned|ning)?\s+(?:ai|llm)[- ]generated\s+(?:prs?|pull\s+requests?)|(?:don['’]?t|do\s+not)\s+(?:open|submit|create)\s+(?:a\s+)?(?:prs?|pull\s+requests?)\b[^.\n]{0,120}\b(?:(?:(?:entirely|largely|fully|mostly)(?:\s+or\s+(?:entirely|largely|fully|mostly))?\s+)?generated\s+by\s+(?:ai|llm)|(?:ai|llm)[- ]generated|autonomous\s+agents?))\b/i
 const NO_EXTERNAL_PR_POLICY_RE = /(?:暂不接受外部\s*(?:Pull\s*Request|PR)|不接受(?:任何)?外部\s*(?:Pull\s*Request|PR)|外部\s*PR\s*会被.{0,16}自动关闭|\b(?:not\s+accepting\s+(?:any\s+)?external\s+(?:prs?|pull\s+requests?)|does\s+not\s+accept\s+(?:any\s+)?external\s+(?:prs?|pull\s+requests?)|no\s+external\s+(?:prs?|pull\s+requests?)|external\s+(?:prs?|pull\s+requests?)\s+(?:are|will\s+be)\s+(?:automatically\s+)?(?:closed|rejected|not\s+accepted))\b)/i
 const DCO_SIGNOFF_RE = /\b(?:Developer\s+Certificate\s+of\s+Origin|Signed-off-by:|git\s+commit\s+-s|--signoff)\b/i
 
@@ -728,18 +728,31 @@ export function detectRepoPolicySignals(texts = []) {
   return { noAiPrs, noAiMatch, noExternalPrs, noExternalPrsMatch, requiresDcoSignoff }
 }
 
+function stripHtmlComments(text) {
+  return String(text || "").replace(/<!--[\s\S]*?-->/g, "").trim()
+}
+
 export function readRepoContributionGuide(repoDir) {
   if (!repoDir || !existsSync(repoDir)) return null
   let contributingExcerpt = ""
   let agentGuideExcerpt = ""
+  let prTemplate = ""
   const policyTexts = []
-  for (const rel of ["CONTRIBUTING.md", "CONTRIBUTING.en.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md"]) {
+  for (const rel of ["CONTRIBUTING.md", "contributing.md", "CONTRIBUTING.en.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md"]) {
     const abs = join(repoDir, rel)
     if (existsSync(abs)) {
       try {
         const raw = readFileSync(abs, "utf8")
         policyTexts.push(raw.slice(0, 16_000))
         if (!contributingExcerpt) contributingExcerpt = sanitizeIssueBody(raw, 650)
+      } catch {}
+    }
+  }
+  for (const rel of ["AI_POLICY.md", "ai_policy.md", ".github/AI_POLICY.md", "docs/AI_POLICY.md"]) {
+    const abs = join(repoDir, rel)
+    if (existsSync(abs)) {
+      try {
+        policyTexts.push(readFileSync(abs, "utf8").slice(0, 16_000))
       } catch {}
     }
   }
@@ -754,12 +767,20 @@ export function readRepoContributionGuide(repoDir) {
     }
   }
   let prTemplateChecklist = []
-  for (const rel of [".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md", "pull_request_template.md"]) {
+  for (const rel of [
+    ".github/pull_request_template.md",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "pull_request_template.md",
+    "PULL_REQUEST_TEMPLATE.md",
+    "docs/pull_request_template.md",
+    "docs/PULL_REQUEST_TEMPLATE.md",
+  ]) {
     const abs = join(repoDir, rel)
     if (existsSync(abs)) {
       try {
         const text = readFileSync(abs, "utf8")
         policyTexts.push(text.slice(0, 8_000))
+        prTemplate = stripHtmlComments(text).slice(0, 6_000)
         prTemplateChecklist = text
           .split(/\r?\n/)
           .map((l) => l.trim())
@@ -814,12 +835,13 @@ export function readRepoContributionGuide(repoDir) {
       }
     } catch {}
   }
-  if (!contributingExcerpt && !agentGuideExcerpt && !prTemplateChecklist.length && !extraChecks.length && !ciChecks.length && !policy.noAiPrs && !policy.noExternalPrs && !policy.requiresDcoSignoff) {
+  if (!contributingExcerpt && !agentGuideExcerpt && !prTemplate && !prTemplateChecklist.length && !extraChecks.length && !ciChecks.length && !policy.noAiPrs && !policy.noExternalPrs && !policy.requiresDcoSignoff) {
     return null
   }
   return {
     contributingExcerpt,
     agentGuideExcerpt,
+    prTemplate,
     prTemplateChecklist,
     extraChecks,
     ciChecks,
@@ -1010,6 +1032,9 @@ export function buildIssueTaskPrompts({ repo, issue, verifyCmd, repoContext = nu
   const contributingHint = contributionGuide?.contributingExcerpt
     ? `\n仓库贡献规范摘录（请遵守其代码与测试约定）：\n${contributionGuide.contributingExcerpt}\n`
     : ""
+  const prTemplateHint = contributionGuide?.prTemplate
+    ? `\n仓库 PR 模板（最终总结与 PR 正文优先按此模板字段作答）：\n${contributionGuide.prTemplate}\n`
+    : ""
   const commentsBlock = issue.commentsExcerpt
     ? `\nRecent Discussion Comments:\n${issue.commentsExcerpt}\n`
     : ""
@@ -1038,7 +1063,7 @@ export function buildIssueTaskPrompts({ repo, issue, verifyCmd, repoContext = nu
     `1) 按仓库原有代码风格实施最小化、清晰的根因修复（严禁修改第 1 阶段测试文件的任何内容、格式或行尾，不做无关重构、不改无关格式、不引入新依赖）；`,
     `2) ${verifyLine} ${extraCheckHint} 若验证失败，分析报错并自主纠偏直至稳定通过；`,
     `3) 检查 \`git diff\` 与 \`git status\`，确认改动完全聚焦于该 Issue、无调试残留（如 debugger / .only() / DEBUG 日志）、无敏感信息、无无关 lockfile 或构建产物；`,
-    `4) 用简洁结构化格式汇总：Root Cause（根因）、Fix（改动点与文件）、Verification（验证命令与结果），供 Draft PR 正文使用。不要自行执行 git commit / git push / gh pr create。`,
+    `4) 按仓库 PR 规范汇总供 Draft PR 使用：仓库有 PR 模板时先逐项回答模板字段，并在对应字段中写清根因、解决办法/改动与验证结果；无模板时使用 Root Cause、Solution、Verification 结构。${prTemplateHint}不要自行执行 git commit / git push / gh pr create。`,
   ].join("\n")
 
   return { prompt, followUpPrompt }
@@ -1203,28 +1228,151 @@ export function buildPrTitle(issue) {
   return title.length <= 96 ? title : `${title.slice(0, 93).trimEnd()}...`
 }
 
-export function buildPrBody({
-  issue,
-  verifyCmd = "",
-  diffStat = "",
-  summaryText = "",
-  draft = true,
-  extraCheckResults = [],
-  prTemplateChecklist = [],
-} = {}) {
-  const lines = [
-    `Fixes #${issue.number}`,
-    ``,
-    `## Summary`,
-  ]
-  const trimmedSummary = String(summaryText || "").trim()
-  if (trimmedSummary) {
-    lines.push(trimmedSummary.slice(0, 1800))
-  } else {
-    lines.push(`Resolves #${issue.number} (${issue.title}).`)
+const PR_SUMMARY_SECTION_ALIASES = [
+  ["rootCause", /^(?:root\s*cause|cause|根因|原因)$/i],
+  ["solution", /^(?:fix|solution|changes?|implementation|approach|解决办法|解决方案|修复|改动)$/i],
+  ["verification", /^(?:verification(?:\s+results?)?|tests?(?:\s+results?)?|validation|验证|测试)$/i],
+  ["attention", /^(?:attention|review(?:\s+notes?)?|notes?|risks?|concerns?|caveats?|注意事项|风险)$/i],
+  ["other", /^(?:summary|overview)$/i],
+]
+
+function normalizeSummaryLabel(label) {
+  return String(label || "")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/[*_`]/g, "")
+    .replace(/[:：?？\s]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+}
+
+function extractSummaryLabel(line, allowedLabels = null) {
+  const trimmed = String(line || "").trim()
+  if (!trimmed) return null
+  let match = trimmed.match(/^#{1,6}\s+(.+?)\s*#*\s*$/)
+  if (match) return { label: normalizeSummaryLabel(match[1]), rest: "" }
+  match = trimmed.match(/^(?:[-*]\s+)?\*\*([^*]{1,120}?)\*\*\s*(.*)$/)
+  if (match) {
+    const inner = match[1].trim()
+    const after = (match[2] || "").trim()
+    if (!after || /[:：]$/.test(inner) || /^[:：]/.test(after)) {
+      const label = normalizeSummaryLabel(inner)
+      if (label) return { label, rest: after.replace(/^[:：]\s*/, "") }
+    }
   }
-  lines.push(``)
-  lines.push(`## Verification`)
+  match = trimmed.match(/^([A-Za-z\u4e00-\u9fff][^:：\n]{0,48}?)\s*[:：]\s*(.*)$/)
+  if (match) {
+    const label = normalizeSummaryLabel(match[1])
+    const allowed = allowedLabels?.has(label) || PR_SUMMARY_SECTION_ALIASES.some(([, re]) => re.test(label))
+    if (label && allowed) return { label, rest: (match[2] || "").trim() }
+  }
+  return null
+}
+
+function parsePrSummary(summaryText, allowedLabels = null) {
+  const raw = String(summaryText || "").replace(/\r\n/g, "\n").trim()
+  const buckets = { rootCause: [], solution: [], verification: [], attention: [], other: [] }
+  const named = new Map()
+  if (!raw) return { raw, rootCause: "", solution: "", verification: "", attention: "", other: "", named }
+  let current = { semantic: "other", label: "", lines: [] }
+  const flush = () => {
+    const content = current.lines.join("\n").replace(/\n{3,}/g, "\n\n").trim()
+    if (!content) return
+    if (current.semantic) buckets[current.semantic].push(content)
+    if (current.label) named.set(current.label, content)
+  }
+  for (const line of raw.split("\n")) {
+    const parsed = extractSummaryLabel(line, allowedLabels)
+    if (parsed) {
+      flush()
+      const alias = PR_SUMMARY_SECTION_ALIASES.find(([, re]) => re.test(parsed.label))
+      const templateOnly = !alias && allowedLabels?.has(parsed.label)
+      current = {
+        semantic: alias ? alias[0] : templateOnly ? "" : "other",
+        label: parsed.label,
+        lines: parsed.rest ? [parsed.rest] : [],
+      }
+    } else {
+      current.lines.push(line.trimEnd())
+    }
+  }
+  flush()
+  const section = (key) => buckets[key].join("\n\n").trim()
+  return {
+    raw,
+    rootCause: section("rootCause"),
+    solution: section("solution"),
+    verification: section("verification"),
+    attention: section("attention"),
+    other: section("other"),
+    named,
+  }
+}
+
+function parsePrTemplateFields(prTemplate) {
+  const fields = []
+  let current = null
+  for (const rawLine of String(prTemplate || "").split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let label = ""
+    let heading = ""
+    const headingMatch = line.match(/^#{1,6}\s+(.+?)\s*#*\s*$/)
+    if (headingMatch) {
+      label = normalizeSummaryLabel(headingMatch[1])
+      heading = line
+    } else {
+      const boldMatch = line.match(/^(\*\*[^*]{1,120}?\*\*)\s*(.*)$/)
+      if (boldMatch) {
+        const inner = boldMatch[1].slice(2, -2).trim()
+        const after = (boldMatch[2] || "").trim()
+        if (!after || /[:：]$/.test(inner) || /^[:：]/.test(after)) {
+          label = normalizeSummaryLabel(inner)
+          heading = boldMatch[1]
+        }
+      }
+    }
+    if (label && !/^(?:note|notes|important|warning|tip)s?\b/.test(label)) {
+      current = { heading, label, checkboxes: [] }
+      fields.push(current)
+      continue
+    }
+    if (current && /^-\s*\[\s*\]/.test(line)) current.checkboxes.push(line)
+  }
+  return fields
+}
+
+function classifyPrTemplateField(field) {
+  if (field.checkboxes.length > 0) return "checklist"
+  const label = field.label
+  if (/\b(?:checklist|check\s*list)\b/.test(label)) return "checklist"
+  if (/\b(?:attention|review(?:er)?|concerns?|risks?|caveats?|notes?|breaking(?:\s+changes?)?)\b/.test(label)) return "attention"
+  if (/\b(?:issue|issues|ticket|bug)\b/.test(label)) return "issue"
+  if (/\b(?:test|tests|testing|verification|verify|validation|checks?|lint|ci)\b/.test(label)) return "verification"
+  if (/\b(?:motivation|root\s*cause|why|background|context|problem)\b/.test(label)) return "motivation"
+  if (/^(?:summary|overview)\b/.test(label)) return "summary"
+  if (/\b(?:change|changes|solution|implementation|summary|description|approach|details?|what\s+did\s+you|what\s+does\s+this\s+pr\s+do)\b/.test(label)) return "changes"
+  return "other"
+}
+
+function labeledSummaryBlock(label, text) {
+  const clean = String(text || "").trim()
+  if (!clean) return ""
+  return clean.includes("\n") ? `**${label}:**\n${clean}` : `**${label}:** ${clean}`
+}
+
+function renderStructuredSummary(summary, lead = "") {
+  return [
+    String(lead || summary.other || "").trim(),
+    labeledSummaryBlock("Root Cause", summary.rootCause),
+    labeledSummaryBlock("Solution", summary.solution),
+  ]
+    .filter(Boolean)
+    .join("\n\n")
+}
+
+function renderVerificationText({ verifyCmd, extraCheckResults, summaryVerification }) {
+  const lines = []
   if (verifyCmd) {
     lines.push(`- Ran \`${verifyCmd}\` — passed after fix and regression tests.`)
   } else {
@@ -1233,11 +1381,111 @@ export function buildPrBody({
   for (const chk of extraCheckResults || []) {
     if (chk?.ok) lines.push(`- Ran \`${chk.command}\` (${chk.name}) — passed.`)
   }
-  if (Array.isArray(prTemplateChecklist) && prTemplateChecklist.length > 0) {
-    lines.push(``)
-    lines.push(`## Checklist`)
-    for (const item of prTemplateChecklist) lines.push(item)
+  if (summaryVerification) lines.push(``, String(summaryVerification).trim())
+  return lines.join("\n").trim()
+}
+
+export function buildPrBody({
+  issue,
+  verifyCmd = "",
+  diffStat = "",
+  summaryText = "",
+  draft = true,
+  extraCheckResults = [],
+  prTemplateChecklist = [],
+  prTemplate = "",
+} = {}) {
+  const fields = parsePrTemplateFields(prTemplate)
+  const allowedLabels = new Set(fields.map((field) => field.label))
+  const summary = parsePrSummary(summaryText, allowedLabels)
+  const verificationText = renderVerificationText({
+    verifyCmd,
+    extraCheckResults,
+    summaryVerification: summary.verification,
+  })
+  const lines = []
+  const checklist = Array.isArray(prTemplateChecklist) ? prTemplateChecklist : []
+  const issueTitle = String(issue?.title || "").replace(/\s+/g, " ").trim()
+  const issueReference = `Fixes #${issue.number}${issueTitle ? ` — ${issueTitle}` : ""}`
+
+  if (fields.length > 0) {
+    let issueRendered = false
+    let verificationRendered = false
+    let checklistRendered = false
+    const hasSummaryField = fields.some((field) => classifyPrTemplateField(field) === "summary")
+    for (const field of fields) {
+      let kind = classifyPrTemplateField(field)
+      let content = summary.named.get(field.label) || ""
+      if (field.checkboxes.length > 0) {
+        kind = "checklist"
+        content = field.checkboxes.join("\n")
+        checklistRendered = true
+      }
+      if (kind === "issue") {
+        issueRendered = true
+        if (!content) {
+          content = issueReference
+        } else if (!new RegExp(`\\bFixes\\s+#${issue.number}\\b`, "i").test(content)) {
+          content = `Fixes #${issue.number}\n\n${content}`
+        }
+      } else if (kind === "verification") {
+        verificationRendered = true
+        content =
+          content && content !== summary.verification
+            ? `${content}\n\n${verificationText}`
+            : verificationText
+      } else if (kind === "changes") {
+        if (!content) {
+          content =
+            hasSummaryField && summary.solution
+              ? labeledSummaryBlock("Solution", summary.solution)
+              : renderStructuredSummary(summary)
+        } else {
+          content = renderStructuredSummary(summary, content)
+        }
+        if (!content) content = summary.raw || issueReference
+      } else if (kind === "summary") {
+        content = renderStructuredSummary(summary, content) || summary.raw || issueReference
+      } else if (kind === "motivation") {
+        content = [content, labeledSummaryBlock("Root Cause", summary.rootCause)].filter(Boolean).join("\n\n")
+        if (!content) content = summary.other || summary.raw || issueReference
+      } else if (kind === "attention") {
+        content = content || summary.attention || "No additional review concerns noted."
+      } else if (kind === "checklist") {
+        if (!content) {
+          content = checklist.join("\n")
+          checklistRendered = content.length > 0
+        }
+      }
+      if (!content) content = "Not specified."
+      lines.push(field.heading, "", content.slice(0, 1800), "")
+    }
+    if (!verificationRendered) {
+      lines.push(`## Verification`, verificationText, ``)
+    }
+    if (!checklistRendered && checklist.length > 0) {
+      lines.push(`## Checklist`, ...checklist, ``)
+    }
+    if (!issueRendered) {
+      lines.unshift(`Fixes #${issue.number}`, ``)
+    }
+  } else {
+    lines.push(`Fixes #${issue.number}`, ``)
+    const hasStructuredSummary = Boolean(
+      summary.rootCause || summary.solution || summary.attention || summary.verification,
+    )
+    if (summary.other || !hasStructuredSummary) {
+      lines.push(`## Summary`, (summary.other || `Resolves #${issue.number} (${issue.title}).`).slice(0, 1800), ``)
+    }
+    if (summary.rootCause) lines.push(`## Root Cause`, summary.rootCause.slice(0, 1800), ``)
+    if (summary.solution) lines.push(`## Solution`, summary.solution.slice(0, 1800), ``)
+    if (summary.attention) lines.push(`## Review Notes`, summary.attention.slice(0, 1800), ``)
+    lines.push(`## Verification`, verificationText, ``)
+    if (checklist.length > 0) {
+      lines.push(`## Checklist`, ...checklist, ``)
+    }
   }
+  while (lines.length && lines[lines.length - 1] === "") lines.pop()
   if (diffStat && String(diffStat).trim()) {
     lines.push(``)
     lines.push(`<details>`)
@@ -1251,8 +1499,8 @@ export function buildPrBody({
   lines.push(``)
   lines.push(
     draft
-      ? `> Draft PR prepared with AI assistance; verified locally with passing tests. Please review before marking Ready for Review.`
-      : `> PR prepared with AI assistance; verified locally with passing tests.`,
+      ? `> Draft PR prepared with AI assistance from GPT 6.3 Astra; verified locally with passing tests. Please review before marking Ready for Review.`
+      : `> PR prepared with AI assistance from GPT 6.3 Astra; verified locally with passing tests.`,
   )
   return lines.join("\n") + "\n"
 }
@@ -1412,6 +1660,7 @@ export async function submitIssuePr({
     draft,
     extraCheckResults,
     prTemplateChecklist: guide?.prTemplateChecklist || [],
+    prTemplate: guide?.prTemplate || "",
   })
   const draftFile = draftDir
     ? writeLocalPrDraft({

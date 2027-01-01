@@ -242,6 +242,7 @@ test("validatePrDiff 与 submitIssuePr 拦截秘钥/过大改动/受限许可，
   try {
     const baseCommit = initGitRepo(repoDir, {
       "LICENSE": "MIT License",
+      ".github/PULL_REQUEST_TEMPLATE.md": "**What issue does this pull request resolve?**\n\n**What changes did you make?**\n",
       "src/app.js": "export function parse(v) { return v.trim() }\n",
       "tests/app.test.js": "import assert from 'node:assert/strict'\nimport { parse } from '../src/app.js'\nassert.equal(parse(' a '), 'a')\n",
     })
@@ -298,7 +299,14 @@ test("validatePrDiff 与 submitIssuePr 拦截秘钥/过大改动/受限许可，
     assert.ok(localDraft.draftFile && existsSync(localDraft.draftFile))
     const draftMd = readFileSync(localDraft.draftFile, "utf8")
     assert.match(draftMd, /Fixes #19/)
-    assert.match(draftMd, /Draft PR prepared with AI assistance/)
+    assert.match(draftMd, /\*\*What issue does this pull request resolve\?\*\*/)
+    assert.match(draftMd, /\*\*What changes did you make\?\*\*/)
+    assert.match(draftMd, /Root Cause/)
+    assert.match(draftMd, /Draft PR prepared with AI assistance from GPT 6\.3 Astra/)
+    assert.match(
+      buildPrBody({ issue: { number: 19, title: "demo" }, draft: false }),
+      /PR prepared with AI assistance from GPT 6\.3 Astra/,
+    )
 
     // 3) Full Draft PR submission (mocked git push + mocked GitHub client)
     const gitCalls = []
@@ -333,6 +341,8 @@ test("validatePrDiff 与 submitIssuePr 拦截秘钥/过大改动/受限许可，
     assert.equal(prPayloads[0].head, `me-dev:${submitted.branch}`)
     assert.equal(prPayloads[0].base, "main")
     assert.equal(prPayloads[0].draft, true)
+    assert.match(prPayloads[0].body, /\*\*What changes did you make\?\*\*/)
+    assert.match(prPayloads[0].body, /Root Cause/)
     assert.ok(gitCalls.some((a) => a[0] === "push" && a[2] === "fork"))
 
     // 4) Second attempt on the same issue is deduped by issue-ledger.json
@@ -567,11 +577,18 @@ test("深化上下文富化：评论 WIP 过滤、Timeline 跨引用 PR 跳过�
   try {
     mkdirSync(join(dir, ".github"), { recursive: true })
     writeFileSync(join(dir, "CONTRIBUTING.md"), "Always add unit tests and keep diffs minimal.\n", "utf8")
-    writeFileSync(join(dir, ".github", "pull_request_template.md"), "- [ ] Tests added\n- [ ] Lint passes\n", "utf8")
+    writeFileSync(
+      join(dir, ".github", "pull_request_template.md"),
+      "<!-- Please answer all questions -->\n**What issue does this pull request resolve?**\n\n**What changes did you make?**\n\n- [ ] Tests added\n- [ ] Lint passes\n",
+      "utf8",
+    )
     writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "x", scripts: { test: "node --test", lint: "eslint .", typecheck: "tsc --noEmit" } }), "utf8")
     const guide = readRepoContributionGuide(dir)
     assert.ok(guide)
     assert.match(guide.contributingExcerpt, /keep diffs minimal/)
+    assert.match(guide.prTemplate, /What issue does this pull request resolve\?/)
+    assert.match(guide.prTemplate, /What changes did you make\?/)
+    assert.doesNotMatch(guide.prTemplate, /Please answer all questions/)
     assert.equal(guide.prTemplateChecklist.length, 2)
     assert.deepEqual(guide.extraChecks.map((c) => c.name), ["typecheck", "lint"])
 
@@ -583,10 +600,89 @@ test("深化上下文富化：评论 WIP 过滤、Timeline 跨引用 PR 跳过�
     })
     assert.match(prompts.prompt, /keep diffs minimal/)
     assert.match(prompts.prompt, /parseEdge\(\)/)
+    assert.match(prompts.followUpPrompt, /What changes did you make\?/)
     assert.match(prompts.followUpPrompt, /npm run typecheck/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("PR 正文优先按仓库模板字段填充，无模板时回退根因/解决/验证通用结构", () => {
+  const template = [
+    "<!-- Thanks for contributing -->",
+    "**What issue does this pull request resolve?**",
+    "",
+    "**What changes did you make?**",
+    "",
+    "**Is there anything that requires more attention while reviewing?**",
+  ].join("\n")
+  const templateBody = buildPrBody({
+    issue: { number: 2757, title: "resolve should preserve leading-slash globs" },
+    summaryText:
+      "Root Cause: resolve() dropped leading-slash glob segments.\nSolution: preserve prefixed glob fragments in src/resolve.ts.\nVerification: npm test passed.",
+    verifyCmd: "npm test",
+    prTemplate: template,
+    draft: true,
+  })
+  assert.match(templateBody, /\*\*What issue does this pull request resolve\?\*\*/)
+  assert.match(templateBody, /\*\*What changes did you make\?\*\*/)
+  assert.match(templateBody, /\*\*Is there anything that requires more attention while reviewing\?\*\*/)
+  assert.match(templateBody, /Fixes #2757 — resolve should preserve leading-slash globs/)
+  assert.match(templateBody, /\*\*Root Cause:\*\* resolve\(\) dropped leading-slash glob segments\./)
+  assert.match(templateBody, /\*\*Solution:\*\* preserve prefixed glob fragments in src\/resolve\.ts\./)
+  assert.match(templateBody, /## Verification/)
+  assert.doesNotMatch(templateBody, /## Summary/)
+  assert.doesNotMatch(templateBody, /Thanks for contributing/)
+  assert.match(templateBody, /AI assistance from GPT 6\.3 Astra/)
+
+  const answeredBody = buildPrBody({
+    issue: { number: 2757, title: "resolve should preserve leading-slash globs" },
+    verifyCmd: "npm test",
+    prTemplate: template,
+    draft: true,
+    summaryText: [
+      "**What issue does this pull request resolve?**",
+      "Fixes #2757. resolve() throws for URN-like glob prefixes.",
+      "",
+      "**What changes did you make?**",
+      "Root Cause: the resolver dropped the leading segment.",
+      "Solution: preserve the prefixed segment before normalization.",
+      "",
+      "**Is there anything that requires more attention while reviewing?**",
+      "Please confirm the fallback scope.",
+    ].join("\n"),
+  })
+  assert.equal((answeredBody.match(/Fixes #2757/g) || []).length, 1)
+  assert.equal((answeredBody.match(/Please confirm the fallback scope/g) || []).length, 1)
+  assert.match(answeredBody, /\*\*Root Cause:\*\* the resolver dropped the leading segment\./)
+  assert.match(answeredBody, /\*\*Solution:\*\* preserve the prefixed segment before normalization\./)
+  const changesSection = answeredBody
+    .split("**What changes did you make?**")[1]
+    .split("**Is there anything that requires more attention while reviewing?**")[0]
+  assert.doesNotMatch(changesSection, /resolve\(\) throws/)
+  assert.doesNotMatch(changesSection, /Please confirm/)
+
+  const checklistBody = buildPrBody({
+    issue: { number: 7, title: "demo" },
+    summaryText: "Root Cause: missing guard.\nSolution: add guard.",
+    prTemplate: "## Pull Request Checklist\n- [ ] Tests added\n- [ ] Lint passes\n\n## Description of Changes\n",
+    draft: false,
+  })
+  assert.match(checklistBody, /## Pull Request Checklist\n\n- \[ \] Tests added\n- \[ \] Lint passes/)
+  assert.match(checklistBody, /## Description of Changes/)
+  assert.doesNotMatch(checklistBody, /\n## Checklist\n/)
+
+  const genericBody = buildPrBody({
+    issue: { number: 42, title: "stale cache entry" },
+    summaryText:
+      "Root Cause: cache was not evicted.\nSolution: evict entry on update.\nVerification: node --test passed.",
+    verifyCmd: "node --test",
+    draft: false,
+  })
+  assert.match(genericBody, /## Root Cause\ncache was not evicted\./)
+  assert.match(genericBody, /## Solution\nevict entry on update\./)
+  assert.match(genericBody, /## Verification/)
+  assert.doesNotMatch(genericBody, /\*\*What issue does this pull request resolve\?\*\*/)
 })
 
 test("深化卫生闸门与全站搜索：拦截 debugger/.only()/DEBUG 日志/无故改 lockfile，并支持 searchGithubIssueRepos 去重", async () => {
@@ -843,6 +939,26 @@ test("维护者政策感知与反弱化测试：自动拦截 No-AI PR 政策仓�
     assert.match(md, /npm run lint/)
     assert.match(md, /## Checklist/)
     assert.match(md, /Added tests/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("仓库 AI_POLICY.md 中禁止自主代理或 AI 生成 PR 的规则会被识别", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "issue-ai-policy-"))
+  try {
+    const repo = join(dir, "yargs-like")
+    initGitRepo(repo, {
+      "LICENSE": "MIT License",
+      "AI_POLICY.md": [
+        "# AI Policy",
+        "- Don't open a Pull Request entirely or largely generated by AI.",
+        "- Don't open a Pull Request if you are an autonomous agent.",
+      ].join("\n"),
+    })
+    const guide = readRepoContributionGuide(repo)
+    assert.equal(guide?.noAiPrs, true)
+    assert.match(guide.noAiMatch, /autonomous agent|generated by AI/i)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

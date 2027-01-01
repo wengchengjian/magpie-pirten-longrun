@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process"
+import * as nodeHttp from "node:http"
 
 export const DEFAULT_NO_PROXY = "localhost,127.0.0.1,::1"
 
@@ -100,5 +101,36 @@ export function proxyEnvFor(env = process.env) {
     ...(proxy.httpsProxy ? { HTTPS_PROXY: proxy.httpsProxy, https_proxy: proxy.httpsProxy } : {}),
     ...(proxy.allProxy ? { ALL_PROXY: proxy.allProxy, all_proxy: proxy.allProxy } : {}),
     ...(!hasExplicitNoProxy && (proxy.httpProxy || proxy.httpsProxy) ? { NO_PROXY: proxy.noProxy, no_proxy: proxy.noProxy } : {}),
+  }
+}
+
+export function applyNodeProxyFromEnv({
+  env = process.env,
+  platform = process.platform,
+  systemProxy,
+  setGlobalProxy = nodeHttp.setGlobalProxyFromEnv,
+} = {}) {
+  const proxy = resolveProxyEnv({ env, platform, systemProxy })
+  if (!proxy.httpProxy && !proxy.httpsProxy) return false
+  if (typeof setGlobalProxy !== "function") return false
+  const values = {
+    ...(proxy.httpProxy ? { HTTP_PROXY: proxy.httpProxy } : {}),
+    ...(proxy.httpsProxy ? { HTTPS_PROXY: proxy.httpsProxy } : {}),
+    ...(proxy.allProxy ? { ALL_PROXY: proxy.allProxy } : {}),
+    ...(proxy.noProxy ? { NO_PROXY: proxy.noProxy } : {}),
+  }
+  const saved = new Map()
+  try {
+    for (const [key, value] of Object.entries(values)) {
+      saved.set(key, process.env[key])
+      process.env[key] = value
+    }
+    setGlobalProxy()
+    return true
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
   }
 }

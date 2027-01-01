@@ -181,6 +181,127 @@ test("inspectSessionRows 识别 exec 包装中的 apply_patch 与测试自纠偏
   assert.equal(metrics.engineeringDepth, "s_tier")
 })
 
+test("inspectSessionRows 从 exec 包装的嵌套 input_text 中读取 exit_code", () => {
+  const wrapCall = (id, input) => ({
+    type: "response_item",
+    payload: { type: "custom_tool_call", call_id: id, name: "exec", input },
+  })
+  const wrapJsonOutput = (id, payload) => ({
+    type: "response_item",
+    payload: {
+      type: "custom_tool_call_output",
+      call_id: id,
+      output: [
+        { type: "input_text", text: "Script completed\nWall time 1.0 seconds\nOutput:\n" },
+        { type: "input_text", text: JSON.stringify(payload) },
+      ],
+    },
+  })
+  const rows = rollout([
+    { type: "session_meta", payload: { session_id: SESSION_ID, cwd: "fixture" } },
+    user("从红灯修到绿灯"),
+    event("task_started"),
+    wrapCall("red", 'await tools.exec_command({cmd:"nub exec --node vitest run"})'),
+    wrapJsonOutput("red", { exit_code: 1, output: "Tests 3 failed" }),
+    wrapCall("edit", "await tools.apply_patch(`*** Begin Patch\\n*** Update File: src/a.mjs\\n*** End Patch`)"),
+    wrapJsonOutput("edit", { exit_code: 0, output: "Success" }),
+    wrapCall("green", 'await tools.exec_command({cmd:"nub exec --node vitest run"})'),
+    wrapJsonOutput("green", { exit_code: 0, output: "Tests 3 passed" }),
+    assistant("已修复并重跑通过"),
+    event("task_complete"),
+  ])
+  const metrics = inspectSessionRows(rows)
+  assert.equal(metrics.testRunCalls, 2)
+  assert.equal(metrics.testRunFailed, 1)
+  assert.equal(metrics.testRunPassed, 1)
+  assert.equal(metrics.selfCorrectionCycles, 1)
+  assert.equal(metrics.engineeringDepth, "s_tier")
+})
+
+test("inspectSessionRows 从纯 Vitest 摘要与 write_stdin 续读中识别自纠偏", () => {
+  const wrapCall = (id, input) => ({
+    type: "response_item",
+    payload: { type: "custom_tool_call", call_id: id, name: "exec", input },
+  })
+  const wrapOutput = (id, ...parts) => ({
+    type: "response_item",
+    payload: {
+      type: "custom_tool_call_output",
+      call_id: id,
+      output: parts.map((text) => ({ type: "input_text", text })),
+    },
+  })
+  const rows = rollout([
+    { type: "session_meta", payload: { session_id: SESSION_ID, cwd: "fixture" } },
+    user("复现 Vitest 失败并修到通过"),
+    event("task_started"),
+    wrapCall("red", 'await tools.exec_command({cmd:"nub exec --node vitest run"})'),
+    wrapOutput("red", "Script completed\nWall time 1.0 seconds\nOutput:\n", [
+      " Test Files  3 failed | 1 passed (4)",
+      "      Tests  3 failed | 1 passed | 684 skipped (688)",
+    ].join("\n")),
+    wrapCall("edit", "await tools.apply_patch(`*** Begin Patch\\n*** Update File: src/a.mjs\\n*** End Patch`)"),
+    wrapOutput("edit", "Script completed\nWall time 0.0 seconds\nOutput:\n", "{}"),
+    wrapCall("green-start", 'await tools.exec_command({cmd:"nub exec --node vitest run"})'),
+    wrapOutput("green-start", "Script completed\nWall time 1.0 seconds\nOutput:\n", '{"session_id":42,"output":""}'),
+    wrapCall("green-done", 'await tools.write_stdin({session_id:42})'),
+    wrapOutput("green-done", "Script completed\nWall time 1.0 seconds\nOutput:\n", JSON.stringify({
+        exit_code: 0,
+        output: " Test Files  4 passed (4)\n      Tests  4 passed | 684 skipped (688)\n",
+      })),
+    assistant("已复现并修复通过"),
+    event("task_complete"),
+  ])
+  const metrics = inspectSessionRows(rows)
+  assert.equal(metrics.testRunFailed, 1)
+  assert.equal(metrics.testRunPassed, 1)
+  assert.equal(metrics.selfCorrectionCycles, 1)
+  assert.equal(metrics.hasSelfCorrection, true)
+  assert.equal(metrics.engineeringDepth, "s_tier")
+})
+
+test("inspectSessionRows 从纯 Jest 摘要中识别自纠偏", () => {
+  const wrapCall = (id, input) => ({
+    type: "response_item",
+    payload: { type: "custom_tool_call", call_id: id, name: "exec", input },
+  })
+  const wrapOutput = (id, ...parts) => ({
+    type: "response_item",
+    payload: {
+      type: "custom_tool_call_output",
+      call_id: id,
+      output: parts.map((text) => ({ type: "input_text", text })),
+    },
+  })
+  const rows = rollout([
+    { type: "session_meta", payload: { session_id: SESSION_ID, cwd: "fixture" } },
+    user("复现 Jest 失败并修到通过"),
+    event("task_started"),
+    wrapCall("red", 'await tools.exec_command({cmd:"npx cross-env TZ=Europe/London npx jest"})'),
+    wrapOutput("red", "Script completed\nWall time 1.0 seconds\nOutput:\n", [
+      "Test Suites: 1 failed, 1 total",
+      "Tests:       1 failed, 2 passed, 3 total",
+      "Snapshots:   0 total",
+    ].join("\n")),
+    wrapCall("edit", "await tools.apply_patch(`*** Begin Patch\\n*** Update File: src/a.mjs\\n*** End Patch`)"),
+    wrapOutput("edit", "Script completed\nWall time 0.0 seconds\nOutput:\n", "{}"),
+    wrapCall("green", 'await tools.exec_command({cmd:"npx cross-env TZ=Europe/London npx jest"})'),
+    wrapOutput("green", "Script completed\nWall time 1.0 seconds\nOutput:\n", [
+      "Test Suites: 1 passed, 1 total",
+      "Tests:       1 skipped, 3 passed, 4 total",
+      "Snapshots:   0 total",
+    ].join("\n")),
+    assistant("已复现并修复通过"),
+    event("task_complete"),
+  ])
+  const metrics = inspectSessionRows(rows)
+  assert.equal(metrics.testRunFailed, 1)
+  assert.equal(metrics.testRunPassed, 1)
+  assert.equal(metrics.selfCorrectionCycles, 1)
+  assert.equal(metrics.hasSelfCorrection, true)
+  assert.equal(metrics.engineeringDepth, "s_tier")
+})
+
 test("轮次门槛与 assistant 上限严格生效，不补造用户消息", () => {
   assert.equal(buildSlices(twoTurnSession({ assistants: 14 })).slices.length, 0)
   assert.equal(buildSlices(twoTurnSession({ assistants: 15 })).slices.length, 1)

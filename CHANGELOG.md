@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.1.54 — 2027-01-01
+
+- 新增独立运行的 Pirten Responses 运行时（`src/runtime.mjs` / `scripts/pirten-runtime.mjs` / `npm run pirten-runtime`）：不再依赖 Magpie 即可提供本地 `/v1/responses` 与模型目录入口；支持“服务端固定 key + 本地随机 token”和“每个请求自带 `Authorization: Bearer <Pirten key>`”两种模式，SSE 原样流式透传并沿用别名续跑、交接、脱敏与预算控制；启动时自动继承环境变量或 Windows 系统代理并注入 Node 全局代理，避免 Node `fetch` 绕过系统代理直连触发 Cloudflare 地区拦截。
+- `track send` / `track reply` 与 `mission init` / `assign` / `reply`（含异步 Worker）支持每个 Worker 独立配置 Pirten key 文件：`--api-key-file <file>` 提供默认 key，`--worker-api-key-file worker-1=<file>` 或批量项 `apiKeyFile` 按 Worker 覆盖。每轮派发前重新读取 key 文件、校验 key 后缀与账号绑定、为该 Worker 启动独立运行时并记录无密钥的 `runtimeBinding` 审计；单次批次中任一 Worker 缺 key、变更不匹配或运行时启动失败时零 Worker 启动，不会静默回退 Magpie，下一轮换 key 文件立即生效。
+- 隔离 `CODEX_HOME` 支持独立运行时 provider（`pirten-longrun`）：使用 Codex 内置 `gpt-6.3-astra` 模型目录，不再复制或依赖 Magpie 模型目录；Worker 只持有本地运行时 token，上游 Pirten key 仅由运行时读取。原有 Magpie 插件入口与绑定/暂停能力继续可用。
+- `oss-autopilot` 技能明确派工前必须完成环境预检（submodule、依赖安装、构建、基线验证与 Node/ABI 固化），并同步到本机全局技能。
+- Worker 派发前增加硬约束：`track send` 在启动任何 Worker 前自动运行基线 `node ../../run-verify.cjs`，校验并记录 `runs/issue-N/environment.json` 与 `<campaign>/ENVIRONMENT.md`，失败时零 Worker 启动并给出 setup 提示；`mission assign`/`reply` 拒绝基线预检失败的环境；派发前校验提示词并拦截 `forbidden_worker_instruction`（要求装依赖/改 lockfile、包清单、测试配置或测试 runner/跳过或弱化测试）；所有 `track`/`mission` 派发自动追加 Worker 执行契约，禁止装依赖/升级包、改 lockfile/包清单/构建测试配置/测试 runner、跳过或弱化测试、用环境报错充当红灯，要求真实失败→源码修复→验证转绿后立即停止。
+- 新提交的 PR 描述底部自动声明由 GPT 6.3 Astra 协助并注明本地验证通过；历史已提交 PR 不追改。
+- PR 正文优先读取目标仓库 PR 模板并逐项填写；模板不可用时回退 Root Cause / Solution / Verification 通用结构，同时保留验证、diff 统计与 AI 协助声明。`track finalize` 的 `--summary` 明确要求 Leader 基于完整 diff 撰写，避免只复述 Worker 最后一轮输出。
+- `track brief` 自动生成 `<campaign>/run-verify.cjs`，并在 brief 中提供 `verifyScript: node ../../run-verify.cjs`。Worker 在 worktree 根目录直接运行该脚本即可复用最新 `brief.json` 的 `verifyCmd`，透传输出与退出码，避免手拼 Windows 引号、环境变量和长测试参数。
+- `track reply` 增加两条硬门禁：每个 Issue 最多 1 次自动续轮（第 3 轮直接拒绝）；续轮必须引用当前 diff 的文件/符号或 `verify.out` 的具体报错，`readyToFinalize=true` 时要求直接 finalize。checkpoint 的 gap 文案改为纯状态描述，不再提示额外补轮或补断言。
+- 新增 `scripts/split-worker-sessions.mjs`（`npm run worker-session-slices`）：按 `sessions.json` 的 alias 节点链与交接时间拆分长 Worker rollout，逐段还原用户/助手轮次、工具调用、改码、测试和自纠偏，并可写出独立 JSONL、匹配远端质量快照，避免把多次交接压缩误算成单一会话。
+- `split-worker-sessions` 新增训练数据门禁：逐段输出 `trainingGate`（`sft` / `preference` / `rejected`、`accepted_for_sft`、`accepted_for_preference`、`rejected`、`reasons`、`warnings`、`evidence`）与顶层 `trainingGateSummary`；校验自包含 alias 段、轮次门槛、源码/测试修改、真实失败→源码修复→最终转绿，并拦截依赖/锁文件/测试脚本/配置篡改、弱化断言、环境报错凑红、重复无进展和交接/合成续接碎片。只读搜索命令仅因参数含 `mocha` 等关键字时不再被误算为测试运行。`--out-dir` 按 `sft/`、`preference/`、`rejected/` 自动分桶落盘并通过 `datasetDirs` 暴露目录。远端匹配仅作审计，不参与本地准入。
+
 ## 0.1.53 — 2027-01-01
 
 - 修复 #49：压缩请求的历史形态与上次交接边界不一致时，仍登记本次生成的摘要指纹和轮次基线，避免摘要后原会话持续返回 `handoff_mismatch`；未由当前会话生成的旧摘要仍会被拒绝。

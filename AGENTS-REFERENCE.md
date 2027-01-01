@@ -118,6 +118,7 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 63 | **长会话追加后反复重建归档** | 先还原上次出站的工具摘录再核算预算。阶段检查只占当次预算，旧归档和原生消息共用裁剪目标。250K 重试成功后只复用归档前缀，后续追加恢复正常预算。仅在当前会话最新请求成功完成时保存前缀。运行 `node --test tests/budget.test.mjs tests/plugin.test.mjs` 验证。 | `src/loader.mjs` · `src/budget.mjs` |
 | 64 | **一个 Worker 被「收尾审阅 / 全面排查 / 修复发现的问题」拖到 100+ 助手轮，最后卡在 assistantTurns 上限** | 任务必须是有限交付物：1 个明确缺陷/交付物 + 具体文件/符号 + 可执行验收 + 完成即停止；首轮后最多 1 轮聚焦复核，只跟进具体 diff 或报错。`evaluateTaskDispatchComplexity` 对 `open_ended_task` 在 `track send`、`mission enqueue` 与 `mission assign` 硬拒绝，且 `--allow-low-complexity` 不可绕过；自动挖题生成的标题也必须为有限任务。判据：`node --test tests/issue-leader.test.mjs tests/leader-mission.test.mjs tests/mission-discover.test.mjs` 的开放式任务拒绝与有限任务放行用例全过，`discoverRepoHotspots` 生成的每个任务都能通过门禁。 | `src/issue-leader.mjs` · `src/leader-mission.mjs` · `src/mission-discover.mjs` · `skills/oss-autopilot/SKILL.md` |
 | 65 | **上下文压缩后原会话持续报 `handoff_mismatch`，无法继续** | 压缩请求的历史形态可能与常规请求或上次交接边界不同。`rememberHistory` 无法核验旧交接点时仍须登记本次生成的摘要指纹和轮次基线，但不缓存未核验尾部；后续只接受该摘要指纹，旧摘要或外部摘要仍被拒绝。判据：`node --test --test-name-pattern "压缩请求历史形态变化后仍登记本次摘要|交接后的压缩只接受当前会话生成的摘要" tests/plugin.test.mjs` 通过。 | `src/loader.mjs` · `tests/plugin.test.mjs` |
+| 66 | **独立运行时本地已收到请求，但上游立即返回 Cloudflare 403 `restricted region`** | Node `fetch` 默认不读取 Windows 系统代理。独立运行时启动时通过 `applyNodeProxyFromEnv` 解析环境变量或系统代理，临时注入 `http.setGlobalProxyFromEnv()` 并恢复调用环境，保留回环直连。判据：`node --test tests/standalone-runtime.test.mjs` 与真实单 Worker 全流程通过。 | `src/proxy.mjs` · `src/runtime.mjs` · `tests/standalone-runtime.test.mjs` |
 
 
 

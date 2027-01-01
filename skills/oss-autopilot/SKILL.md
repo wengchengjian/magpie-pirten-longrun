@@ -1,6 +1,6 @@
 ---
 name: oss-autopilot
-description: 通用的开源仓库 Issue 自动攻关、PR 生命周期闭环、固定长寿命多 Worker 无人值守复杂工程与 S 档质量编排技能。适用于：（1）一句话启动快速体验、沙箱模拟演示，或用固定长寿命 Worker 池对本地仓/GitHub 仓/SWE 数据集持续无人值守完成复杂多文件研发目标（discover/quickstart/init/enqueue/assign/wait/inspect/reply/complete/memory）；（2）针对任意 GitHub 开源仓库持续监控、分诊、在独立 worktree 中并发复现修复 Issue、自动提 Draft PR / 跟进 CI 与 Review 反馈，或对拒收外部 PR 的仓库自动降级产出本地 patch 与诊断报告；（3）查看/盯盘/控制 track 与 mission 进度；（4）对单个或全部账号执行精选开源池 S 档质量提升编排、仓库拒绝列表管理、只读验收复审与 pending 空闲会话修复。用户说「快速体验一下」「模拟跑一遍」「帮我冲 S 档」「用固定 worker 跑这个仓库」「无人值守刷复杂任务」「帮我找复杂开源任务跑起来」「自动修 GitHub issue 提 PR」「盯一下这个仓的 issue」「找判定中会话」「修复这条低质量对话」「提升某账号质量」「全账号提质」时立即使用；不用于协调者亲自手工改目标仓库代码或跑目标仓库测试。
+description: 通用的开源仓库 Issue 自动攻关、PR 生命周期闭环、固定长寿命多 Worker 无人值守复杂工程与 S 档质量编排技能。适用于：（1）一句话启动快速体验、沙箱模拟演示，或用固定长寿命 Worker 池对本地仓/GitHub 仓/SWE 数据集持续无人值守完成复杂多文件研发目标（discover/quickstart/init/enqueue/assign/wait/inspect/reply/complete/memory）；（2）针对任意 GitHub 开源仓库持续监控、分诊、在独立 worktree 中并发复现修复 Issue、自动提 Draft PR / 跟进 CI 与 Review 反馈，或对拒收外部 PR 的仓库自动降级产出本地 patch 与诊断报告；（3）查看/盯盘/控制 track 与 mission 进度；（4）对单个或全部账号执行精选开源池 S 档质量提升编排、仓库拒绝列表管理、只读验收复审与 pending 空闲会话修复。用户说「快速体验一下」「模拟跑一遍」「帮我冲 S 档」「用固定 worker 跑这个仓库」「无人值守刷复杂任务」「帮我找复杂开源任务跑起来」「自动修 GitHub issue 提 PR」「盯一下这个仓的 issue」「找判定中会话」「修复这条低质量对话」「提升某账号质量」「全账号提质」时立即使用；不用于协调者代写目标仓库源码或测试，但派工前的依赖安装、构建、基线验证与运行环境固化必须先完成。
 ---
 
 # OSS Autopilot —— 开源仓 Issue 自动攻关与质量编排手册
@@ -55,6 +55,8 @@ node scripts/quality-orchestrator.mjs track brief "<owner/repo>" [--issues 42,58
 - 优先选 `complexity.level=high/medium`、涉及跨文件状态/契约/并发/边界的真实工程问题，**主动跳过纯 typo / 文档 / 单行小修**（易落入 B 档）；
 - 若返回 `sessionMode=resume_existing`，**必须沿原 `sessionId` 续接**，绝不针对同一 Issue 重开新会话。
 
+**派前环境与账号前置硬门禁（零消耗前置）**：`brief` 会在 `<campaign>/run-verify.cjs` 自动生成验证入口，并在每个 brief 中给出 `verifyScript`（`node ../../run-verify.cjs`）。按仓库 CI 先完成 submodule、依赖安装、构建并统一 Node/npm/ABI/`PATH`/兼容 preload；随后 `track send` 会在启动任何 Worker 前**自动**运行基线 `node ../../run-verify.cjs`，校验 `baseCommit`、`verifyCmd` 与 `run-verify.cjs` 指纹并写入 `runs/issue-N/environment.json` 和 `<campaign>/ENVIRONMENT.md`。基线失败会以 `worker_environment_not_ready` 拒绝启动任何 Worker 并给出 setup 提示，修好环境后再 `send`。配置 `--api-key-file`、`--worker-api-key-file`、批量项 `apiKeyFile` 或 Worker 已保存 `runtimeBinding` 时，每个 `send` / `reply` 轮次前置都会重新读取该 Worker 的 key 文件、校验 key 末 4 位与账号绑定、启动独立运行时并记录无密钥 `runtimeBinding`；key 缺失、`worker_account_binding_mismatch` 或运行时启动失败时零 Worker 启动，下一轮改 key 文件立即生效，不再依赖 Magpie。每次 `send` / `reply` 还会自动追加不可绕过的 Worker 执行契约：禁止装依赖/升级包、改 lockfile/包清单/构建测试配置/测试 runner 脚本、跳过或弱化测试、用环境报错充当红灯；要求真实失败→源码修复→验证转绿后立即停止。
+
 ### Step 2 · 首轮派发：为每个 Worker 现写独一无二的 Turn 1（支持 `--batch` 多 Worker 并发）
 
 ```powershell
@@ -67,12 +69,14 @@ node scripts/quality-orchestrator.mjs track send "<owner/repo>" --batch "<batch.
 ```
 
 **Leader 起草 Turn 1 铁律**（工具内置反同质化门禁，违规会直接拒发）：
-1. **零模板**：禁止套用固定开头/固定清单，结合 `brief` 给出的真实目录、文件、最近提交与 Issue 症状，用自然资深工程师口吻描述问题、复现线索与验证命令；
+1. **零模板**：禁止套用固定开头/固定清单，结合 `brief` 给出的真实目录、文件、最近提交与 Issue 症状，用自然资深工程师口吻描述问题、复现线索与验证脚本（直接要求运行 brief 的 `verifyScript`，即 `node ../../run-verify.cjs`，不要粘贴原始 `verifyCmd`）；
 2. **单一有限交付物（禁止开放式任务）**：每个 Turn 1 只允许 1 个明确缺陷或交付物、指定文件/符号范围、可执行验收与「完成即停止」条件；严禁「全面审查/审计/重构」「核对所有调用方/所有路径」「定位边界隐患」「修复发现的问题」「尽可能/继续审查」等无限扩题要求，`open_ended_task` 门禁会硬拒绝且不可用 `--allow-low-complexity` 绕过；
 3. **让 Worker 独立定位**：给出清晰症状、限定文件/符号范围与验收标准，**不要**把行级补丁写死喂给 Worker，让 `gpt-6.3-astra` 在给定范围内追踪必要调用链、定位根因、实现修改并补齐回归测试；
 4. **跨题去同质**：同一批次与历史任务之间禁止复用相似句式（内置 n-gram 相似度 ≥ 72% 拦截），按问题性质自然切换切入角度（TDD 先复现 / 根因排查+契约加固 / 跨模块一致性修复）。
 
 ### Step 3 · 实时盯盘 + 聚焦复核 + 及时纠偏（`inspect` → `reply`，首轮 + 最多 1 轮聚焦复核）
+
+> 硬门禁：自动流程每个 Issue 最多 1 次 `reply`（第 3 轮直接拒绝）；`reply` 必须引用当前 diff 的文件/符号或 `verify.out` 的具体报错，`sTier.readyToFinalize=true` 时直接 `finalize`，不再续轮。
 
 每轮 `send` / `reply` 返回各 Worker 的完整检查点；Worker 运行中或静默期也应主动零开销巡检实时状态：
 
@@ -84,7 +88,7 @@ node scripts/quality-orchestrator.mjs track inspect "<owner/repo>" [42,58] --jso
 - **测试失败（`next=reply_fix_verify`）**：剖析真实报错栈与 diff 假定偏差，指出具体疑点让 Worker 自主修正重跑；
 - **跑偏/越界/弱化测试**：一旦发现无关重构、动了 lockfile/测试配置或删弱断言，立刻在 `reply` 点名文件要求清理回滚并聚焦根因；
 - **尚未改源码或只有单文件小改（`next=reply_implement_fix` / `reply_add_tests_or_multi_file`）**：只指定 1 个与当前 diff 直接相关的调用点或 1 条回归断言，写明文件/符号、验收与完成即停止，禁止要求排查所有调用方；
-- **已改通但需评审加固（`next=reply_review_and_deepen`）**：首轮后最多追加 1 轮聚焦复核，只针对当前 diff/报错中的 1 个具体风险，**点名具体修改文件、函数或断言**并限定 1 个修复目标与验收；验收通过立即 `finalize`，禁止「全面审查」「核对所有调用方」「修复发现的问题」等开放式扩题；
+- **已改通但需评审加固（`next=reply_review_and_deepen`）**：首轮后最多追加 1 轮聚焦复核，只针对当前 diff/报错中的 1 个具体风险，**点名具体修改文件、函数或断言**并限定 1 个修复目标与验收；验收通过立即 `finalize`，禁止「全面审查」「核对所有调用方」「修复发现的问题」等开放式扩题；`reply` 不引用当前 diff/报错证据会被硬拒绝，禁止用泛化复核凑轮；
 - **卡滞或超时（`stalled=true` / `next=intervene_stalled_worker`）**：绝不强杀、绝不重开新会话；先核对现场进展，再通过 `reply` 拆小步原位续接；
 - **轮次偏高（`assistantTurns >= 75`）**：及时引导收敛验证，防止无休止扩张；
 - **源码证实无需修改（`next=triage`）**：立刻止损记账并释放槽位，不硬凑假补丁：
@@ -104,10 +108,14 @@ node scripts/quality-orchestrator.mjs track reply "<owner/repo>" --batch "<repli
 当 Worker 返回 `sTier.readyToFinalize=true`（多文件改动 `≥2` 含源码+测试、验证全绿、有效多轮 `≥2`、助手深度 `≥15`、零悬空工具）后，执行终验交付：
 
 ```powershell
-node scripts/quality-orchestrator.mjs track finalize "<owner/repo>" 42,58 [--account "<key>"] [--auto-promote] [--pr-ready] --json --compact
+node scripts/quality-orchestrator.mjs track finalize "<owner/repo>" 42,58 [--account "<key>"] [--auto-promote] [--pr-ready] --summary "<基于完整 diff 的根因/解法/验证摘要>" --json --compact
 ```
 
 `finalize` 会依次执行：最终 `verifyCmd` → PR Diff 卫生/脱敏/防弱化测试门禁 → S 档本地门槛校验 → Pirten 模型远端 `--verify-session` 验收 → worktree 分支提交 → Draft PR（或降级模式本地 `.patch` + PR 草稿）。
+
+`finalize` 必须传 `--summary`：由 Leader 根据完整 `git diff` 写清根因、解决办法与验证结果，不能只复述 Worker 最后一轮输出。PR 正文先读取目标仓库的 PR 模板并逐项填写；仓库没有可用模板时再用 `Root Cause` / `Solution` / `Verification` 通用结构，同时保留验证结果、diff 统计与底部的“AI assistance from GPT 6.3 Astra”披露。除用户明确要求外，不追改已提交的历史 PR。
+
+- **多轮轨迹与训练数据分桶（与代码交付分离）**：完整 SFT 流程为 `track send`（Turn 1）→ 基于真实 diff `track reply`（Turn 2）→ 待会话完成后运行 `node scripts/split-worker-sessions.mjs --campaign <campaignDir> --out-dir <dir> --json`。按 alias 节点逐段读取 `trainingGate`，`--out-dir` 自动将可回放 JSONL 写入 `<dir>/sft/`、`<dir>/preference/`、`<dir>/rejected/`，并在 `report.json` 输出 `datasetDirs` 与 `trainingGateSummary`；只有 `accepted_for_sft=true` 的段进入正向 SFT，`accepted_for_preference=true` 进入失败恢复/偏好对，`rejected=true` 不入库。不得把整条交接 rollout 当单条样本，也不得用最终 PR 通过替代轨迹门禁；远端匹配仅作审计。
 
 ### Step 5 · 战报交付与无人值守回退
 
@@ -215,7 +223,7 @@ node "$skillDir/scripts/recheck.mjs" --state "$round/state.json"
 ## 5. 硬红线
 
 1. **绝不发验证性真实请求**到 `free.pirten.com`；验证编排只用单测、`plan` 和 mock。
-2. **协调者边界**：不亲自手工改目标仓库源码、写测试、装依赖或跑目标仓库测试，全部通过编排器在隔离环境中由 Worker 执行；Leader 只读 `brief` / `inspect` 产物并输出高质量工程指令。
+2. **协调者边界**：不代写目标仓库源码或测试；但派工前必须由协调者（或编排器 preflight）完成依赖安装、构建、基线测试与运行环境固化，确保 Worker 进入即能验证。Leader 只读 `brief` / `inspect` 产物并输出高质量工程指令。
 3. **S 档防降档红线**：禁用纯只读批量审查；禁止开放式任务与无限扩题（如全面审查、核对所有调用方、修复发现的问题）；禁止套固定模板首问/凑轮废话；禁止同一 Issue 反复开新会话刷失败（始终沿原 `sessionId` 续接）。
 4. **强制隔离与许可敬畏**：始终使用 `host` 或 `container` 隔离；copyleft 仓库必须获用户明确授权才传 `--allow-copyleft`；首次读浏览器登录态须获授权（完全访问模式免问）。
 5. **优雅停止**：一律使用 `track stop` 或 `stop` 写停机标记，绝不强杀正在写代码/提 PR 的子进程。

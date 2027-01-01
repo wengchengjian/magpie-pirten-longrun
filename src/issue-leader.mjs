@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import { isMeaningfulUser, isPirtenModelRef } from "./agent-sessions.mjs"
 import {
@@ -50,8 +51,10 @@ import {
 } from "./issue-tracker.mjs"
 import { DEFAULT_OPTIONS, DEFAULT_QUALITY_REPAIR_PROMPTS } from "./options.mjs"
 import { classifyRepoDenyReason, getDeniedRepoEntry, loadRepoDenylist, recordDeniedRepo } from "./repo-policy.mjs"
+import { resolvePirtenApiKeyBinding, standaloneCodexModel, startPirtenRuntimeServer } from "./runtime.mjs"
 
 export const LEADER_SESSION_VERSION = 1
+const VERIFY_RUNNER_SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), "verify-runner.cjs")
 export const DEFAULT_S_TIER_MIN_USER_TURNS = 2
 export const DEFAULT_S_TIER_MIN_ASSISTANTS = 15
 export const DEFAULT_S_TIER_MAX_ASSISTANTS = 100
@@ -60,8 +63,12 @@ export const DEFAULT_S_TIER_COMPLEX_MIN_SOURCE_FILES = 2
 export const DEFAULT_S_TIER_COMPLEX_MIN_TEST_FILES = 1
 export const DEFAULT_S_TIER_COMPLEX_MIN_FILES = 3
 export const DEFAULT_PROMPT_SIMILARITY_LIMIT = 0.72
+export const MAX_LEADER_USER_TURNS = 2
 export const MIN_LEADER_PROMPT_CHARS = 24
 export const DEFAULT_WORKER_STALL_WARN_MS = 5 * 60 * 1000
+export const WORKER_EXECUTION_CONTRACT_VERSION = 1
+const WORKER_CONTRACT_MARKER = `[Worker execution contract v${WORKER_EXECUTION_CONTRACT_VERSION}`
+const ENVIRONMENT_PREFLIGHT_VERSION = 1
 
 const SKIP_WALK_DIRS = new Set([
   ".git", "node_modules", "dist", "build", "out", "target", ".next", ".nuxt",
@@ -88,9 +95,37 @@ const BOILERPLATE_PREFIXES = [
 
 const MECHANICAL_FILLER_RE = /^(?:请?(?:继续|再?检查一下(?:边界)?|再看看|还有什么风险|有没有遗漏|帮我再核对一下|完善一下|优化一下|跑一下测试|修一下报错)[。！!?.？\s]*)$/i
 const VALID_TRIAGE_STATUSES = new Set(["already_fixed", "not_reproducible", "needs_info"])
+const FORBIDDEN_DEPENDENCY_DIRECTIVE_RE = /\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|ci|add)\b|\bpip(?:3)?\s+install\b|\buv\s+(?:pip\s+install|add)\b|\bpoetry\s+add\b|\bgo\s+get\b|\bcargo\s+add\b|\bdotnet\s+add\s+package\b|\bgem\s+install\b|(?:安装|装|升级|更新|拉取|下载)(?:一下)?(?:项目|仓库|缺失|缺少|必要|相关|所有)?的?依赖|(?:install|upgrade)\s+(?:missing\s+)?(?:dependencies|deps|packages)\b/gi
+const FORBIDDEN_CONFIG_DIRECTIVE_RE = /(?:修改|改动|更新|编辑|重写|删除|移除|生成|写入|改|edit|modify|update|change|rewrite|delete|remove|write)\s*(?:掉)?\s*(?:lockfile|锁文件|package(?:-lock)?\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|Cargo\.(?:toml|lock)|go\.(?:mod|sum|work)|jest\.config[^\s，。；;]*|vitest\.config[^\s，。；;]*|测试配置|测试脚本|测试框架|test\s*runner|测试运行器)/gi
+const FORBIDDEN_TEST_WEAKENING_RE = /(?:跳过|禁用|删除|删掉|弱化|忽略|注释掉|disable|skip|remove|delete|weaken|comment\s+out)\s*(?:掉)?\s*(?:失败的|既有|现有|原有)?\s*(?:测试|用例|断言|test|tests|assertion|assertions)|(?:添加|加上|使用|改成|改为|设为|标记为)\s*(?:\.skip|\.only|it\.skip|test\.skip|pytest\.mark\.skip)/gi
+const NEGATED_INSTRUCTION_RE = /(?:不要|禁止|不得|勿|无需|无须|(?<![特分区域类个])别|避免|不能|不许|严禁|do\s+not|don't|never|must\s+not|avoid|without)/i
 
 function isObject(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+function findUnnegatedDirective(text, pattern) {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`
+  const matcher = new RegExp(pattern.source, flags)
+  let match
+  while ((match = matcher.exec(text)) !== null) {
+    const prefix = text.slice(Math.max(0, match.index - 48), match.index)
+    const lastBreak = Math.max(
+      ...["。", "；", ";", "\n", "!", "！", "?", "？", ".", ",", "，"].map((char) => prefix.lastIndexOf(char)),
+    )
+    const clausePrefix = lastBreak >= 0 ? prefix.slice(lastBreak + 1) : prefix
+    if (!NEGATED_INSTRUCTION_RE.test(clausePrefix)) return match[0]
+    if (match[0].length === 0) matcher.lastIndex++
+  }
+  return ""
+}
+
+export function detectForbiddenWorkerInstruction(prompt = "") {
+  const text = String(prompt || "")
+  if (!text.trim()) return ""
+  return findUnnegatedDirective(text, FORBIDDEN_DEPENDENCY_DIRECTIVE_RE)
+    || findUnnegatedDirective(text, FORBIDDEN_CONFIG_DIRECTIVE_RE)
+    || findUnnegatedDirective(text, FORBIDDEN_TEST_WEAKENING_RE)
 }
 
 function writeJsonAtomic(filePath, data) {
@@ -108,6 +143,30 @@ function readJsonIfExists(filePath) {
   } catch {
     return null
   }
+}
+
+export function buildWorkerExecutionContract({ verifyCommand = "", turnIndex = 1 } = {}) {
+  const cleanVerify = String(verifyCommand || "").replace(/\s+/g, " ").trim().slice(0, 240)
+  const verifyLine = cleanVerify
+    ? `最后运行任务提供的验证入口 \`${cleanVerify}\` 确认；不得用更弱的过滤命令替代。`
+    : "最后运行任务指定的仓库既有验证命令确认。"
+  return [
+    `${WORKER_CONTRACT_MARKER} — hard constraints]`,
+    "- 使用预检通过的现有工具链与依赖；禁止运行依赖安装/升级命令（npm/pnpm/yarn/bun install|ci|add、pip install、go get、cargo add 等），禁止改动 lockfile、包清单、构建/测试/CI 配置或测试 runner/脚本。",
+    "- 仅在任务范围内做最小必要源码与回归测试修改；不得无关重构或格式化；不得删除、跳过、禁用或弱化既有测试与断言（禁止 .skip/.only、删断言、降低覆盖、改写既有失败用例绕过）。",
+    "- 按真实闭环推进：先让新增/现有回归断言真实失败，再修改源码使其通过并重跑；不得用缺依赖、命令不存在、配置/解析错误等环境失败充当红灯；同一失败命令不要无修改反复试探。",
+    `- ${verifyLine} 验收通过或目标达成后立即停止，不追加无关轮次或扩展题目。`,
+    ...(Number(turnIndex) > 1
+      ? ["- 本轮只处理上一条反馈指出的 1 个具体缺口；基于当前 diff/报错修改，禁止借机扩展范围或重写无关测试。"]
+      : []),
+  ].join("\n")
+}
+
+export function applyWorkerExecutionContract(prompt, options = {}) {
+  const raw = String(prompt || "").trim()
+  if (!raw) return raw
+  if (raw.includes(WORKER_CONTRACT_MARKER)) return raw
+  return `${raw}\n\n${buildWorkerExecutionContract(options)}`
 }
 
 function defaultGitExec(cwd, args, { gitBin = "git", env = process.env, timeoutMs = 120_000 } = {}) {
@@ -153,6 +212,217 @@ function briefPathForIssue(campaignDir, issueNumber) {
 
 function leaderSessionPathForIssue(campaignDir, issueNumber) {
   return join(runDirForIssue(campaignDir, issueNumber), "leader-session.json")
+}
+
+function environmentFileForIssue(campaignDir, issueNumber) {
+  return join(runDirForIssue(campaignDir, issueNumber), "environment.json")
+}
+
+function environmentDocPath(campaignDir) {
+  return join(resolve(campaignDir), "ENVIRONMENT.md")
+}
+
+function fileSha256(filePath) {
+  try {
+    return createHash("sha256").update(readFileSync(filePath)).digest("hex")
+  } catch {
+    return ""
+  }
+}
+
+function markdownCell(value) {
+  return String(value ?? "-").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim() || "-"
+}
+
+function suggestWorkspaceSetupCommand(worktreePath, workspaceRelPath = ".") {
+  const rel = String(workspaceRelPath || ".").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
+  const dir = !rel || rel === "." ? worktreePath : join(worktreePath, rel)
+  const has = (name) => existsSync(join(dir, name))
+  if (has("package.json")) {
+    if (has("pnpm-lock.yaml")) return "pnpm install --frozen-lockfile"
+    if (has("yarn.lock")) return "yarn install --frozen-lockfile"
+    if (has("package-lock.json")) return "npm ci"
+    return "npm install"
+  }
+  if (has("go.mod")) return "go mod download"
+  if (has("Cargo.toml")) return "cargo fetch"
+  if (has("uv.lock")) return "uv sync"
+  if (has("requirements.txt")) return "pip install -r requirements.txt"
+  if (has("pyproject.toml")) return "pip install -e ."
+  return ""
+}
+
+function summarizeEnvironmentPreflight(record) {
+  if (!record) return null
+  return {
+    ok: Boolean(record.ok),
+    issueNumber: record.issueNumber ?? null,
+    verifyCmd: record.verifyCmd || null,
+    verifyScript: record.verifyScript || null,
+    baseCommit: record.baseCommit || "",
+    verifyRunnerSha256: record.verifyRunnerSha256 || "",
+    setupSuggestion: record.setupSuggestion || null,
+    runtime: record.runtime || null,
+    checkedAt: record.checkedAt || null,
+    outputExcerpt: record.ok ? "" : String(record.outputExcerpt || "").slice(-800),
+  }
+}
+
+function writeCampaignEnvironmentDoc(campaignDir) {
+  const absCampaign = resolve(campaignDir)
+  const runsDir = join(absCampaign, "runs")
+  const records = []
+  if (existsSync(runsDir)) {
+    for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
+      const match = entry.isDirectory() && /^issue-(\d+)$/.exec(entry.name)
+      if (!match) continue
+      const record = readJsonIfExists(environmentFileForIssue(absCampaign, Number(match[1])))
+      if (record) records.push({ ...record, issueNumber: Number(record.issueNumber || match[1]) })
+    }
+  }
+  records.sort((left, right) => left.issueNumber - right.issueNumber)
+  const lines = [
+    "# ENVIRONMENT.md",
+    "",
+    "> 由 `track send` 的派发前环境预检自动生成；Worker 只使用这里记录的已预检环境与验证入口。",
+    "",
+    "| Issue | Ready | Verify | Base | Node | Checked at | Setup hint |",
+    "|---|---|---|---|---|---|---|",
+  ]
+  for (const record of records) {
+    lines.push(
+      `| #${record.issueNumber} | ${record.ok ? "✅" : "❌"}`
+      + ` | ${markdownCell(record.verifyScript || record.verifyCmd || "-")}`
+      + ` | ${markdownCell(String(record.baseCommit || "").slice(0, 10) || "-")}`
+      + ` | ${markdownCell(record.runtime?.node || "-")}`
+      + ` | ${markdownCell(record.checkedAt || "-")}`
+      + ` | ${markdownCell(record.setupSuggestion || "-")} |`,
+    )
+  }
+  if (!records.length) lines.push("| - | - | - | - | - | - | - |")
+  const filePath = environmentDocPath(absCampaign)
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  writeFileSync(tmp, lines.join("\n") + "\n", "utf8")
+  renameSync(tmp, filePath)
+  return filePath
+}
+
+export async function ensureIssueEnvironmentPreflight({
+  campaignDir,
+  brief,
+  runShell = defaultRunShell,
+  gitExec = defaultGitExec,
+  gitBin = "git",
+  env = process.env,
+  now = Date.now,
+} = {}) {
+  const absCampaign = resolve(String(campaignDir || ""))
+  const issueNumber = Number(brief?.issue?.number ?? brief?.issueNumber)
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
+    throw new Error("Worker environment preflight requires a valid issue number")
+  }
+  const worktreePath = String(brief?.worktreePath || "").trim()
+  if (!worktreePath || !existsSync(worktreePath)) {
+    throw new Error(`Worker environment preflight blocked issue #${issueNumber} (worktree_missing): ${worktreePath || "(empty)"}`)
+  }
+  const verifyCmd = String(brief?.verifyCmd || "").trim()
+  if (!verifyCmd) {
+    throw new Error(
+      `Worker environment preflight blocked issue #${issueNumber} (worker_verify_command_missing): configure a runnable verifyCmd before dispatching a Worker.`,
+    )
+  }
+  const runnerPath = join(absCampaign, "run-verify.cjs")
+  writeFileSync(runnerPath, readFileSync(VERIFY_RUNNER_SOURCE))
+  const verifyRunnerSha256 = fileSha256(runnerPath)
+  const verifyScript = String(brief?.verifyScript || "").trim() || "node ../../run-verify.cjs"
+  const preflightFile = environmentFileForIssue(absCampaign, issueNumber)
+  const cached = readJsonIfExists(preflightFile)
+  const runtime = {
+    node: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    abi: process.versions.modules || "",
+  }
+  if (
+    cached?.ok === true
+    && cached.issueNumber === issueNumber
+    && cached.worktreePath === worktreePath
+    && cached.baseCommit === String(brief?.baseCommit || "")
+    && cached.verifyCmd === verifyCmd
+    && cached.verifyScript === verifyScript
+    && cached.verifyRunnerSha256 === verifyRunnerSha256
+    && cached.runtime?.node === runtime.node
+    && cached.runtime?.platform === runtime.platform
+    && cached.runtime?.arch === runtime.arch
+    && cached.runtime?.abi === runtime.abi
+  ) {
+    return cached
+  }
+
+  let submoduleError = ""
+  if (existsSync(join(worktreePath, ".gitmodules"))) {
+    try {
+      gitExec(worktreePath, ["submodule", "update", "--init", "--recursive"], {
+        gitBin,
+        env,
+        timeoutMs: 10 * 60 * 1000,
+      })
+    } catch (error) {
+      submoduleError = String(error?.message || error)
+    }
+  }
+
+  let res
+  if (submoduleError) {
+    res = { status: 1, stdout: "", stderr: `git submodule update failed: ${submoduleError}`, timedOut: false }
+  } else {
+    try {
+      res = await runShell(verifyScript, { cwd: worktreePath, env, timeoutMs: 10 * 60 * 1000 })
+    } catch (error) {
+      res = { status: 1, stdout: "", stderr: String(error?.message || error), timedOut: false }
+    }
+  }
+  const exitCode = Number.isInteger(res?.status) ? res.status : (Number.isInteger(res?.exitCode) ? res.exitCode : 1)
+  const timedOut = Boolean(res?.timedOut)
+  const ok = exitCode === 0 && !timedOut && !submoduleError
+  const record = {
+    version: ENVIRONMENT_PREFLIGHT_VERSION,
+    ok,
+    issueNumber,
+    fullName: brief?.fullName || "",
+    worktreePath,
+    workspace: brief?.workspace?.relPath || ".",
+    baseCommit: String(brief?.baseCommit || ""),
+    verifyCmd,
+    verifyScript,
+    verifyRunnerSha256,
+    exitCode,
+    timedOut,
+    setupSuggestion: suggestWorkspaceSetupCommand(worktreePath, brief?.workspace?.relPath || ".") || null,
+    runtime,
+    checkedAt: new Date(now()).toISOString(),
+    outputExcerpt: compactVerifyOutput(res?.stdout, res?.stderr, 1600),
+  }
+  writeJsonAtomic(preflightFile, record)
+  writeCampaignEnvironmentDoc(absCampaign)
+  const latestBrief = readJsonIfExists(briefPathForIssue(absCampaign, issueNumber))
+  if (latestBrief) {
+    writeJsonAtomic(briefPathForIssue(absCampaign, issueNumber), {
+      ...latestBrief,
+      environmentFile: preflightFile,
+      environment: summarizeEnvironmentPreflight(record),
+    })
+  }
+  if (!ok) {
+    const setupHint = record.setupSuggestion ? ` Suggested setup: ${record.setupSuggestion}.` : ""
+    const timeoutHint = timedOut ? " (timed out)" : ""
+    throw new Error(
+      `Worker environment preflight blocked issue #${issueNumber} (worker_environment_not_ready):`
+      + ` baseline \`${verifyScript}\` exited ${exitCode}${timeoutHint}.${setupHint}`
+      + ` ${record.outputExcerpt || "No output captured."}`,
+    )
+  }
+  return record
 }
 
 // ---------------------------------------------------------------------------
@@ -241,6 +511,14 @@ export function validateLeaderPrompt(prompt, {
       }
     }
   }
+  const forbiddenInstruction = detectForbiddenWorkerInstruction(raw)
+  if (forbiddenInstruction) {
+    return {
+      ok: false,
+      violation: "forbidden_worker_instruction",
+      reason: `Prompt asks the Worker to perform a forbidden action (${forbiddenInstruction}); do not require dependency installation, lockfile/package/test-config/test-runner changes, or skipping/weakening tests. Fix the environment before dispatch and let the Worker make minimal scoped source+test changes.`,
+    }
+  }
 
   const hash = promptHash(raw)
   for (const prev of Array.isArray(sameSessionPrompts) ? sameSessionPrompts : []) {
@@ -291,6 +569,121 @@ export function validateLeaderPrompt(prompt, {
     maxSimilarity: Number(maxSimilarity.toFixed(3)),
     similarIssue,
     warnings,
+  }
+}
+
+const REPLY_EVIDENCE_STOPWORDS = new Set([
+  "actual", "array", "assert", "async", "await", "boolean", "break", "case", "catch", "class",
+  "console", "const", "continue", "default", "describe", "else", "equal", "error", "expect",
+  "expected", "export", "false", "from", "function", "import", "instanceof", "module", "null",
+  "number", "object", "process", "promise", "received", "require", "result", "return", "should",
+  "source", "strict", "string", "test", "tests", "this", "throw", "true", "typeof",
+  "undefined", "value", "values", "while", "with",
+])
+
+function normalizeEvidencePath(value) {
+  return String(value || "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .toLowerCase()
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function promptMentionsIdentifier(prompt, identifier) {
+  const token = String(identifier || "").trim()
+  if (!token) return false
+  return new RegExp(`(^|[^a-z0-9_$])${escapeRegExp(token)}(?![a-z0-9_$])`, "i").test(prompt)
+}
+
+function collectDiffEvidenceTokens(diffExcerpt) {
+  const tokens = new Set()
+  for (const line of String(diffExcerpt || "").split(/\r?\n/)) {
+    if (!/^[+-]/.test(line) || /^(?:\+\+\+|---)/.test(line)) continue
+    for (const match of line.matchAll(/[A-Za-z_$][A-Za-z0-9_$]{3,}/g)) {
+      const token = match[0]
+      if (token.length < 4 || REPLY_EVIDENCE_STOPWORDS.has(token.toLowerCase())) continue
+      tokens.add(token)
+    }
+  }
+  return [...tokens].slice(0, 200)
+}
+
+function collectVerifyEvidenceTokens(verifyResult) {
+  if (!verifyResult || verifyResult.passed !== false) return []
+  const output = String(verifyResult.outputExcerpt || "")
+  const tokens = new Set()
+  for (const match of output.matchAll(/(?:[A-Za-z]:)?[A-Za-z0-9_./\\-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|rb|php|cs|cpp|cc|c|h|hpp|json|ya?ml)(?::\d+(?::\d+)?)?/g)) {
+    const rawPath = normalizeEvidencePath(match[0]).replace(/:\d+(?::\d+)?$/, "")
+    if (rawPath.length >= 5) {
+      tokens.add(rawPath)
+      const base = rawPath.split("/").pop()
+      if (base && base.length >= 5) tokens.add(base)
+    }
+  }
+  for (const line of output.split(/\r?\n/)) {
+    if (!/(?:error|fail|expected|received|assert|not\s+ok|exception|timeout|✗|×)/i.test(line)) continue
+    for (const match of line.matchAll(/\b[A-Za-z_][A-Za-z0-9_]{4,}\b/g)) {
+      const token = match[0]
+      if (!REPLY_EVIDENCE_STOPWORDS.has(token.toLowerCase())) tokens.add(token)
+    }
+    const colonIndex = line.indexOf(":")
+    if (colonIndex >= 0) {
+      const detail = line.slice(colonIndex + 1).trim().toLowerCase().replace(/\s+/g, " ")
+      if (detail.length >= 12 && detail.length <= 180) tokens.add(detail)
+    }
+    const collapsed = line.trim().toLowerCase().replace(/\s+/g, " ")
+    if (collapsed.length >= 16 && collapsed.length <= 180) tokens.add(collapsed)
+  }
+  return [...tokens].slice(0, 120)
+}
+
+export function validateReplyEvidence(prompt, {
+  changedFiles = [],
+  diffExcerpt = "",
+  verifyResult = null,
+} = {}) {
+  const raw = String(prompt || "")
+  const promptLower = raw.toLowerCase().replace(/\\/g, "/")
+  const promptCollapsed = promptLower.replace(/\s+/g, " ")
+  const normalizedPaths = [...new Set(
+    (Array.isArray(changedFiles) ? changedFiles : []).map(normalizeEvidencePath).filter(Boolean),
+  )]
+  const baseCounts = new Map()
+  for (const file of normalizedPaths) {
+    const base = file.split("/").pop()
+    if (base) baseCounts.set(base, (baseCounts.get(base) || 0) + 1)
+  }
+  const matchedFiles = normalizedPaths.filter((file) => {
+    if (promptLower.includes(file)) return true
+    const base = file.split("/").pop() || ""
+    return base.length >= 5 && baseCounts.get(base) === 1 && promptLower.includes(base)
+  })
+  const matchedDiffSymbols = collectDiffEvidenceTokens(diffExcerpt)
+    .filter((token) => promptMentionsIdentifier(raw, token))
+  const matchedVerifyTokens = collectVerifyEvidenceTokens(verifyResult)
+    .filter((token) => {
+      const needle = token.toLowerCase()
+      return promptLower.includes(needle) || promptCollapsed.includes(needle.replace(/\s+/g, " "))
+    })
+  if (matchedFiles.length || matchedDiffSymbols.length || matchedVerifyTokens.length) {
+    return {
+      ok: true,
+      matched: {
+        files: matchedFiles.slice(0, 8),
+        diffSymbols: [...new Set(matchedDiffSymbols)].slice(0, 8),
+        verifyTokens: matchedVerifyTokens.slice(0, 8),
+      },
+    }
+  }
+  return {
+    ok: false,
+    violation: "reply_evidence_required",
+    reason: "Reply must cite a changed file or symbol from the current diff, or a concrete failing-test location/error from verify.out; generic follow-ups are blocked",
+    matched: { files: [], diffSymbols: [], verifyTokens: [] },
   }
 }
 
@@ -834,10 +1227,10 @@ export function evaluateWorkerCheckpoint({
     advisories.push(`only ${cumulativeFiles.sourceFiles.length} source file changed — check callers/types/adjacent modules for true S-tier complex multi-file depth`)
   }
   if (!multiTurn) {
-    gaps.push(`user turns ${meaningfulUserTurns}/${minUserTurns} — send one focused diff-grounded follow-up with a single concrete fix/assertion target and stop condition`)
+    gaps.push(`user turns ${meaningfulUserTurns}/${minUserTurns} — below S-tier threshold`)
   }
   if (assistantTurns < minAssistants) {
-    gaps.push(`assistant turns ${assistantTurns}/${minAssistants} — add one concrete assertion tied to the current diff, then stop`)
+    gaps.push(`assistant turns ${assistantTurns}/${minAssistants} — below S-tier depth threshold`)
   } else if (assistantTurns > maxAssistants) {
     gaps.push(`assistant turns ${assistantTurns} exceeds ${maxAssistants}`)
   }
@@ -846,10 +1239,10 @@ export function evaluateWorkerCheckpoint({
     gaps.push("Worker rollout shows 0 code edit tool calls — Worker must implement edits inside its own session")
   }
   if (!workerSelfVerified) {
-    gaps.push("Worker rollout shows 0 passing test runs inside its own session — instruct Worker to run verifyCmd directly")
+    gaps.push("Worker rollout shows 0 passing test runs inside its own session")
   }
   if (!workerSelfCorrected) {
-    gaps.push(`Worker rollout lacks an in-session red→fix→green self-correction cycle (engineeringDepth=${engineeringDepth}, need s_tier) — drive one focused failing-test→fix→green turn on a named target`)
+    gaps.push(`Worker rollout lacks an in-session red→fix→green self-correction cycle (engineeringDepth=${engineeringDepth}, below s_tier)`)
   }
   if (!cleanTools) gaps.push(`session has open turn or ${unmatchedToolCalls} unmatched tool calls`)
 
@@ -1075,6 +1468,7 @@ export async function prepareIssueBriefs({
   if (!parsed) throw new Error(`Invalid repository specification: ${repo}`)
   const absCampaign = resolve(campaignDir)
   mkdirSync(absCampaign, { recursive: true })
+  writeFileSync(join(absCampaign, "run-verify.cjs"), readFileSync(VERIFY_RUNNER_SOURCE))
   const mirrorDir = join(absCampaign, "mirror")
   const worktreesDir = join(absCampaign, "worktrees")
   const profileFile = join(absCampaign, "repo-profile.json")
@@ -1174,6 +1568,14 @@ export async function prepareIssueBriefs({
     })
     const ws = issue.workspace || profile?.workspaces?.find((w) => w.supported && w.toolchainReady && w.verifyCmd) || null
     const verifyCmd = ws?.verifyCmd || null
+    const verifyScript = verifyCmd ? "node ../../run-verify.cjs" : null
+    const environmentFile = environmentFileForIssue(absCampaign, issue.number)
+    const storedEnvironment = readJsonIfExists(environmentFile)
+    const environmentRecord = storedEnvironment
+      && storedEnvironment.baseCommit === String(wt.commit || "")
+      && storedEnvironment.verifyCmd === verifyCmd
+      ? storedEnvironment
+      : null
     const snapshot = collectWorktreeSnapshot(wt.worktreePath, ws?.relPath || ".", { gitBin, gitExec, env })
     const complexity = estimateIssueComplexity(issue, snapshot)
     const existingSession = readJsonIfExists(leaderSessionPathForIssue(absCampaign, issue.number))
@@ -1199,6 +1601,9 @@ export async function prepareIssueBriefs({
         ? { relPath: ws.relPath, name: ws.name, stack: ws.stack, verifyCmd, extraChecks: ws.extraChecks || [] }
         : { relPath: ".", name: "root", stack: "unknown", verifyCmd, extraChecks: [] },
       verifyCmd,
+      verifyScript,
+      environmentFile,
+      environment: summarizeEnvironmentPreflight(environmentRecord),
       contributionGuide: profile.contributionGuide || null,
       issue: {
         number: issue.number,
@@ -1242,7 +1647,7 @@ export async function prepareIssueBriefs({
     eligibleCount: queueSync.candidates.length,
     skippedSummary: queueSync.queue.skippedSummary,
     briefs,
-    sTierGuidance: "Author a unique, codebase-grounded Turn 1 prompt per issue with one concrete defect/deliverable, named files/symbols, executable acceptance, and a stop-when-done condition (never open-ended audits). Let the Worker independently locate root cause within that scope, implement changes + regression tests, and run verifyCmd; after inspecting diff/output, send at most one focused diff/error-grounded follow-up via `track reply`, and finalize immediately once acceptance passes.",
+    sTierGuidance: "Author a unique, codebase-grounded Turn 1 prompt per issue with one concrete defect/deliverable, named files/symbols, executable acceptance, and a stop-when-done condition (never open-ended audits). Before any Worker launches, `track send` runs the baseline preflight (`node ../../run-verify.cjs`) and records `<campaign>/ENVIRONMENT.md`; a failed baseline blocks dispatch with a setup hint. Every dispatched prompt receives an idempotent Worker execution contract forbidding dependency installs, lockfile/manifest/test-config/test-runner edits, test weakening, and environment-only red lights; require real assertion failure → source fix → green and stop immediately when done. Let the Worker independently locate root cause within that scope, implement changes + regression tests, and run the brief's verifyScript (`node ../../run-verify.cjs`) instead of pasting raw shell commands; after inspecting diff/output, send at most one focused diff/error-grounded follow-up via `track reply` (hard-enforced: reply must cite a current changed file/symbol or concrete verify.out error; ready sessions must finalize), and finalize immediately once acceptance passes.",
   }
 }
 
@@ -1262,6 +1667,11 @@ export async function runLeaderTurnBatch({
   allowNewWhileAtRisk = false,
   allowLowComplexity = false,
   gatewayKeyFile = "",
+  apiKeyFile = "",
+  accountId = "",
+  profile = "",
+  runtimeOptions = null,
+  startRuntime = startPirtenRuntimeServer,
   issueLedgerFile = "",
   execWorker = null,
   inspectSession = null,
@@ -1336,6 +1746,11 @@ export async function runLeaderTurnBatch({
       throw new Error(`Issue #${issueNumber} has no active Worker session yet; use \`track send\` for Turn 1`)
     }
     const turnIndex = (Number(existing?.turnCount) || 0) + 1
+    if (turnIndex > MAX_LEADER_USER_TURNS) {
+      throw new Error(
+        `Prompt rejected for issue #${issueNumber} (reply_turn_limit_reached): automatic Leader flow allows at most 1 focused follow-up (turn ${MAX_LEADER_USER_TURNS}); finalize or triage instead of padding turns`,
+      )
+    }
     const sameSessionPrompts = Array.isArray(existing?.turns) ? existing.turns.map((t) => t.prompt) : []
     const validation = validateLeaderPrompt(prompt, {
       turnIndex,
@@ -1346,6 +1761,44 @@ export async function runLeaderTurnBatch({
     })
     if (!validation.ok) {
       throw new Error(`Prompt rejected for issue #${issueNumber} (${validation.violation}): ${validation.reason}`)
+    }
+    if (turnIndex > 1) {
+      let sessionMetrics = null
+      if (typeof inspectSession === "function" && existing?.sessionId) {
+        try {
+          sessionMetrics = await inspectSession({
+            sessionId: existing.sessionId,
+            codexHome: existing.codexHome,
+            cwd: brief.worktreePath,
+          })
+        } catch {}
+      }
+      const checkpoint = evaluateWorkerCheckpoint({
+        brief,
+        sessionRecord: existing,
+        worktreePath: brief.worktreePath,
+        sessionMetrics,
+        verifyResult: existing?.lastVerify || null,
+        workerOutput: existing?.lastWorkerOutput || "",
+        includeDiff: true,
+        maxDiffChars: 16_000,
+        gitBin,
+        gitExec,
+        env,
+      })
+      if (checkpoint.sTier.readyToFinalize) {
+        throw new Error(
+          `Prompt rejected for issue #${issueNumber} (reply_not_needed_ready_to_finalize): session already meets S-tier acceptance; finalize it instead of adding another turn`,
+        )
+      }
+      const evidence = validateReplyEvidence(prompt, {
+        changedFiles: [...checkpoint.files.source, ...checkpoint.files.test, ...checkpoint.files.other],
+        diffExcerpt: checkpoint.diffExcerpt || "",
+        verifyResult: existing?.lastVerify || null,
+      })
+      if (!evidence.ok) {
+        throw new Error(`Prompt rejected for issue #${issueNumber} (${evidence.violation}): ${evidence.reason}`)
+      }
     }
     const complexityGate = evaluateTaskDispatchComplexity({
       title: brief.issue?.title || "",
@@ -1363,34 +1816,131 @@ export async function runLeaderTurnBatch({
       )
     }
     batchPrompts.push({ issueNumber, text: prompt })
-    preparedItems.push({ issueNumber, prompt, validation, complexityGate, brief, existing, turnIndex })
+    const runtimeApiKeyFile = String(
+      rawItem?.apiKeyFile
+      || apiKeyFile
+      || existing?.runtimeBinding?.apiKeyFile
+      || "",
+    ).trim()
+    const runtimeAccountId = String(
+      rawItem?.accountId
+      || accountId
+      || "",
+    ).trim()
+    const runtimeProfile = String(
+      rawItem?.profile
+      || profile
+      || existing?.runtimeBinding?.profile
+      || "",
+    ).trim()
+    preparedItems.push({
+      issueNumber,
+      prompt,
+      validation,
+      complexityGate,
+      brief,
+      existing,
+      turnIndex,
+      runtimeApiKeyFile,
+      runtimeAccountId,
+      runtimeProfile,
+    })
   }
 
-  // Phase 2: Execute Workers concurrently (isolated per worktree & CODEX_HOME)
-  const workerCount = Math.max(1, Math.min(Number(concurrency) || DEFAULT_TRACKER_CONCURRENCY, preparedItems.length))
-  const results = new Array(preparedItems.length)
-  let cursor = 0
+  const standaloneIssues = preparedItems.filter((entry) => entry.runtimeApiKeyFile)
+  if (standaloneIssues.length > 0 && standaloneIssues.length !== preparedItems.length) {
+    const missing = preparedItems
+      .filter((entry) => !entry.runtimeApiKeyFile)
+      .map((entry) => `#${entry.issueNumber}`)
+    throw new Error(
+      `worker_account_binding_not_ready: standalone runtime key is missing for ${missing.join(", ")}; provide apiKeyFile/--api-key-file or an existing runtimeBinding for every issue in a standalone batch`,
+    )
+  }
 
-  const executeOne = async (entry) => {
-    const { issueNumber, prompt, validation, brief, existing, turnIndex } = entry
+  const runtimeHandles = []
+  let results
+  try {
+    // Phase 1.4: Refresh per-Worker account/key binding and start its standalone runtime
+    // before any Worker launches. Runs on both `send` and `reply`.
+    for (const entry of preparedItems) {
+      if (!entry.runtimeApiKeyFile) continue
+      const resolved = resolvePirtenApiKeyBinding({
+        apiKeyFile: entry.runtimeApiKeyFile,
+        accountId: entry.runtimeAccountId,
+        profile: entry.runtimeProfile,
+        env,
+        now,
+      })
+      const runtime = await startRuntime({
+        port: 0,
+        apiKey: resolved.apiKey,
+        stateDir: join(runDirForIssue(absCampaign, entry.issueNumber), "runtime-state"),
+        options: runtimeOptions || {},
+        env,
+      })
+      runtimeHandles.push(runtime)
+      entry.runtime = runtime
+      entry.runtimeBinding = {
+        ...resolved.binding,
+        runtimeVersion: runtime?.version || null,
+        runtimeUrl: runtime?.url || "",
+        runtimePort: runtime?.port || null,
+      }
+    }
+
+    // Phase 1.5: Deterministic environment preflight BEFORE any Worker launches.
+    for (const entry of preparedItems) {
+      if (mode !== "send") continue
+      entry.environment = await ensureIssueEnvironmentPreflight({
+        campaignDir: absCampaign,
+        brief: entry.brief,
+        runShell,
+        gitExec,
+        gitBin,
+        env,
+        now,
+      })
+      entry.brief = {
+        ...entry.brief,
+        environment: summarizeEnvironmentPreflight(entry.environment),
+      }
+    }
+
+    // Phase 2: Execute Workers concurrently (isolated per worktree & CODEX_HOME)
+    const workerCount = Math.max(1, Math.min(Number(concurrency) || DEFAULT_TRACKER_CONCURRENCY, preparedItems.length))
+    results = new Array(preparedItems.length)
+    let cursor = 0
+
+    const executeOne = async (entry) => {
+    const {
+      issueNumber, prompt, validation, brief, existing, turnIndex, environment, runtime, runtimeBinding,
+    } = entry
+    const environmentSummary = environment
+      ? summarizeEnvironmentPreflight(environment)
+      : (existing?.environment || null)
     const runDir = runDirForIssue(absCampaign, issueNumber)
     mkdirSync(runDir, { recursive: true })
     const codexHome = join(runDir, "isolated-codex-home")
     const isolatedTmpDir = join(runDir, "tmp")
     mkdirSync(isolatedTmpDir, { recursive: true })
 
-    if (isolation !== "off") {
-      validateIsolationWorkspace(brief.worktreePath)
+    if (isolation !== "off" || runtime) {
+      if (isolation !== "off") validateIsolationWorkspace(brief.worktreePath)
+      const effectiveCodexModel = runtime ? standaloneCodexModel(existing?.model || model) : (existing?.model || model)
       prepareIsolatedCodexHome({
         dir: codexHome,
-        gatewayBaseOrigin: `http://127.0.0.1:${resolveGatewayPort(env)}`,
-        gatewayApiKey: readGatewayApiKeyFile(gatewayKeyFile),
-        hostWindows: process.platform === "win32",
+        gatewayBaseOrigin: runtime?.url || `http://127.0.0.1:${resolveGatewayPort(env)}`,
+        gatewayApiKey: runtime?.clientToken || readGatewayApiKeyFile(gatewayKeyFile),
+        hostWindows: process.platform === "win32" && isolation !== "off",
+        model: effectiveCodexModel,
+        providerId: runtime ? "pirten-longrun" : "magpie",
+        includeHostModelCatalog: !runtime,
       })
     }
 
     const effectiveModel = existing?.model || model || DEFAULT_OPTIONS.qualityRepairModel
     const effectiveEffort = existing?.effort || effort || "high"
+    const codexModel = runtime ? standaloneCodexModel(effectiveModel) : effectiveModel
     const hasSession = Boolean(existing?.sessionId)
     const workerMode = hasSession ? "resume" : "exec"
     const startedAt = new Date(now()).toISOString()
@@ -1413,6 +1963,8 @@ export async function runLeaderTurnBatch({
       baseCommit: brief.baseCommit,
       branch: brief.branch,
       verifyCmd: brief.verifyCmd,
+      environment: environmentSummary,
+      runtimeBinding: runtimeBinding || existing?.runtimeBinding || null,
       model: effectiveModel,
       effort: effectiveEffort,
       sessionId: existing?.sessionId || null,
@@ -1430,13 +1982,18 @@ export async function runLeaderTurnBatch({
     syncActiveLeaderState(absCampaign, parsed.fullName, ledgerFile, startedMs)
 
     onLog(`[issue-leader] #${issueNumber} ${workerMode} turn=${turnIndex} model=${effectiveModel}`)
+    const workerPrompt = applyWorkerExecutionContract(prompt, {
+      verifyCommand: brief.verifyScript || brief.verifyCmd || "",
+      turnIndex,
+    })
     const execRes = await execWorker({
       mode: workerMode,
       sessionId: existing?.sessionId || null,
-      prompt,
+      prompt: workerPrompt,
       cwd: brief.worktreePath,
       codexHome,
       model: effectiveModel,
+      codexModel,
       effort: effectiveEffort,
       sandbox,
       timeoutMs,
@@ -1497,6 +2054,8 @@ export async function runLeaderTurnBatch({
       durationMs: Math.max(0, finishedMs - startedMs),
       exitCode,
       timedOut,
+      workerContractVersion: WORKER_EXECUTION_CONTRACT_VERSION,
+      runtimeBinding: runtimeBinding || null,
       workerOutputTail: workerOutput.slice(-2400),
       verifyPassed: verifyResult ? verifyResult.passed : null,
     }
@@ -1512,6 +2071,8 @@ export async function runLeaderTurnBatch({
       baseCommit: brief.baseCommit,
       branch: brief.branch,
       verifyCmd: brief.verifyCmd,
+      environment: environmentSummary,
+      runtimeBinding: runtimeBinding || existing?.runtimeBinding || null,
       model: effectiveModel,
       effort: effectiveEffort,
       sessionId,
@@ -1572,16 +2133,21 @@ export async function runLeaderTurnBatch({
       turnExitCode: exitCode,
       turnTimedOut: timedOut,
       turnDurationMs: turnRecord.durationMs,
+      environment: environmentSummary,
+      runtimeBinding: runtimeBinding || null,
       promptWarnings: validation.warnings,
     }
   }
 
-  await Promise.all(Array.from({ length: workerCount }, async () => {
-    while (cursor < preparedItems.length) {
-      const idx = cursor++
-      results[idx] = await executeOne(preparedItems[idx])
-    }
-  }))
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (cursor < preparedItems.length) {
+        const idx = cursor++
+        results[idx] = await executeOne(preparedItems[idx])
+      }
+    }))
+  } finally {
+    await Promise.allSettled(runtimeHandles.map((runtime) => runtime?.close?.()))
+  }
 
   syncActiveLeaderState(absCampaign, parsed.fullName, ledgerFile, now())
 
@@ -1955,18 +2521,19 @@ export function buildExpertLeaderPrompt({
     "   - **禁止开放式任务**：每个 Turn 1 只允许 1 个明确缺陷或交付物、指定文件/符号范围、可执行验收与「完成即停止」条件；严禁「全面审查/审计/重构」「核对所有调用方/所有路径」「定位边界隐患」「修复发现的问题」「尽可能/继续审查」等无限扩题要求，`open_ended_task` 门禁会硬拒绝且不可用 `--allow-low-complexity` 绕过；",
     "   - 严禁对同一 Issue 重开新会话（`resume_existing` 一律原位续接）；",
     "   - 严禁空转或硬凑假补丁，源码证实已修/不可复现/缺信息时立即 `track triage` 诚实止损。",
-    "   - **零短会话铁律（绝对杜绝 1 轮用户或 <15 轮助手会话）**：只要池中仍有处于 `at_risk_short_session`（`u<2` 或 `a<15`）的 Pirten Worker，**永远先 `reply` 或复用原 `sessionId` 救过达标线**，严禁丢下短会话去开新会话；救援只追加 1 个与当前 diff 直接相关的有限验收项（指定文件/符号 + 1 条回归或 1 个具体报错 + 完成即停止），禁止用开放式会审扩题凑轮次，停机前也必须排空所有短会话。",
+    "   - **短会话不靠凑轮**：`at_risk_short_session`（`u<2` 或 `a<15`）优先用唯一一次、基于当前 diff/符号或 `verify.out` 报错的有限 follow-up 处理；系统硬限制每个 Issue 最多 1 次自动 `reply`，第 2 轮后仍未达 S 档就不得继续续轮或伪造达标，应如实标记未达 S 档并按需显式分诊，严禁用空泛复核扩题凑轮。",
+    "   - **Worker 前置硬约束**：每次 `track send` 在新会话启动前自动运行基线 `node ../../run-verify.cjs`，失败即零 Worker 启动并把环境记录/修复建议写入 `<campaign>/ENVIRONMENT.md`；派发链路还会自动追加不可被 Leader 绕过的 Worker 执行契约——禁止装依赖/升级包、改 lockfile/包清单/构建与测试配置/测试 runner 脚本、跳过或弱化测试、用环境报错凑红灯；要求真实断言红灯→源码修复→验证转绿→立即停止。",
     "4. **指挥官边界**：绝不亲自手工改目标仓源码或跑目标仓修复，全部交给隔离 Worker。",
     "",
     "## 二、极强主动性闭环（不要停下问「要不要继续」）",
     "除非命中硬门禁（copyleft 授权、拒收外部 PR 降级确认、多账号歧义、账号暂停/配额耗尽、或队列清空/达 PR 上限），否则自主连续推进全链路：",
     "1. **体检 + 精选**：`track <repo> --plan --json --compact` → 输出 5 行体检卡片 → `track brief <repo> --limit " + concurrency + " --json --compact`；",
-    "2. **并发立项（Turn 1）**：结合 `brief` 的真实文件树、最近提交与 Issue 症状，为每个 Worker 单独写自然工程需求（保留独立定位空间，不剧透行级补丁）；每条需求必须限定为 1 个明确缺陷/交付物 + 具体文件/符号 + 可执行验收 + 完成即停止，写 `--batch` JSON 后执行 `track send <repo> --batch <file> --concurrency " + concurrency + " --json --compact`；",
+    "2. **并发立项（Turn 1）**：先按仓库 CI 完成 submodule/依赖/构建与 Node/ABI/PATH 固化；结合 `brief` 的真实文件树、最近提交与 Issue 症状，为每个 Worker 单独写自然工程需求（保留独立定位空间，不剧透行级补丁）；每条需求必须限定为 1 个明确缺陷/交付物 + 具体文件/符号 + 可执行验收 + 完成即停止，验收统一要求运行 `brief.verifyScript`（`node ../../run-verify.cjs`），不要粘贴原始 `verifyCmd`，写 `--batch` JSON 后执行 `track send <repo> --batch <file> --concurrency " + concurrency + " --json --compact`；`send` 会在启动任何 Worker 前自动跑基线预检并把结果写入 `<campaign>/ENVIRONMENT.md`，基线未通时先修环境，禁止绕过；",
     "3. **实时盯盘与主动纠偏（Turn 2~N）**：随时用 `track inspect <repo> --json --compact` 监控各 Worker 的 `status`、`livePhase`、`elapsedSec`、`idleSec`、`stalled`、`files`、`diffExcerpt`、`verify`、`metrics` 与 `sTier.gaps`：",
-    "   - 测试失败（`reply_fix_verify`）：只针对真实报错栈与当前 diff 的 1 个失败点，指出关键疑点与验收命令，让 Worker 自主修正重验；",
+    "   - 测试失败（`reply_fix_verify`）：只针对真实报错栈与当前 diff 的 1 个失败点，指出关键疑点，让 Worker 自主修正后运行 `node ../../run-verify.cjs` 重验；",
     "   - 改动跑偏/越界/弱化测试：立刻点名文件要求回滚无关改动并聚焦根因；",
     "   - 改动过浅（`reply_implement_fix` / `reply_add_tests_or_multi_file`）：只指定 1 个与当前 diff 直接相关的调用点或 1 条回归断言，写明文件/符号、验收与完成即停止，禁止要求排查所有调用方；",
-    "   - 已过测试但深度不足（`reply_review_and_deepen`）：首轮后最多追加 1 轮聚焦复核，只针对当前 diff/报错中的 1 个具体风险，点名文件、函数或断言并限定 1 个修复目标与验收；验收通过立即 finalize，禁止全面审查、核对所有调用方或「修复发现的问题」；",
+    "   - 已过测试但深度不足（`reply_review_and_deepen`）：首轮后最多追加 1 轮聚焦复核（系统硬限制最多 1 次自动 reply，第 3 轮直接拒绝）；reply 必须引用当前 diff 文件/符号或 verify.out 的具体报错，readyToFinalize=true 时直接 finalize，禁止用空泛复核凑轮；",
     "   - 卡死/超时（`stalled=true` / `intervene_stalled_worker`）：不强杀、不重开，查看现场后原位 `reply` 拆小步续接；",
     "   - 轮次偏高（`assistantTurns >= 75`）：及时引导收敛验证，防短尾或触限；",
     "   - 无需修复（`triage`）：立刻 `track triage` 记账并释放槽位。",
@@ -2006,6 +2573,7 @@ export function triageLeaderIssues({
   // Prevent silently abandoning a Pirten Worker session that is below the S-tier floor (u<2 or a<15).
   if (!allowShortTriage) {
     const blocked = []
+    let replyLimitReached = false
     for (const issueNumber of targetIssues) {
       const rec = readJsonIfExists(leaderSessionPathForIssue(absCampaign, issueNumber))
       if (!rec?.sessionId || !isPirtenModelRef(rec.model)) continue
@@ -2013,11 +2581,15 @@ export function triageLeaderIssues({
       const a = Number(rec.sessionAssistantTurns ?? 0)
       if (u < DEFAULT_S_TIER_MIN_USER_TURNS || a < DEFAULT_S_TIER_MIN_ASSISTANTS) {
         blocked.push(`#${issueNumber}(u=${u}/${DEFAULT_S_TIER_MIN_USER_TURNS},a=${a}/${DEFAULT_S_TIER_MIN_ASSISTANTS})`)
+        if (Number(rec.turnCount || 0) >= MAX_LEADER_USER_TURNS) replyLimitReached = true
       }
     }
     if (blocked.length > 0) {
+      const remediation = replyLimitReached
+        ? `Automatic reply limit (${MAX_LEADER_USER_TURNS - 1}) is exhausted; pass --allow-short-triage to explicitly discard below-S-tier sessions instead of padding turns.`
+        : "Either send one bounded evidence-grounded follow-up (named file/symbol or concrete verify error + stop condition) in the same session, or pass --allow-short-triage to explicitly discard."
       throw new Error(
-        `Short-session guard blocked closing Pirten session(s) below S-tier floor on triage: ${blocked.join(", ")}. Either send one bounded follow-up (named file/symbol + one assertion or concrete fix + stop condition) in the same session, or pass --allow-short-triage to explicitly discard.`,
+        `Short-session guard blocked closing Pirten session(s) below S-tier floor on triage: ${blocked.join(", ")}. ${remediation}`,
       )
     }
   }

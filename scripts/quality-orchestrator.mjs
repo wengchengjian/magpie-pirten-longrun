@@ -161,6 +161,7 @@ import {
 import {
   findCodexSessionFiles,
   findLatestAgentSessionForCwd,
+  findLatestCodexSessionForCwd,
   inspectCodexSessionByContext,
 } from "./quality-slices.mjs"
 import { confirmPriorRepairs, run as runQualityRepairCli } from "./quality-repair.mjs"
@@ -426,6 +427,8 @@ export function parseOrchestratorCli(argv = []) {
     authTokenFile: "",
     gatewayKeyFile: "",
     gatewayKeysDir: "",
+    apiKeyFile: "",
+    workerApiKeyFiles: {},
     pluginOptionsFile: "",
     curatedRepos: false,
     repos: [],
@@ -634,6 +637,15 @@ export function parseOrchestratorCli(argv = []) {
     else if (arg === "--auth-token-file") options.authTokenFile = next()
     else if (arg === "--gateway-key-file") options.gatewayKeyFile = next()
     else if (arg === "--gateway-keys-dir") options.gatewayKeysDir = next()
+    else if (arg === "--api-key-file") options.apiKeyFile = next()
+    else if (arg === "--worker-api-key-file") {
+      const spec = next()
+      const eq = spec.indexOf("=")
+      if (eq <= 0 || eq === spec.length - 1) throw new Error("--worker-api-key-file must use <worker-id>=<key-file>")
+      const workerId = spec.slice(0, eq).trim()
+      if (!/^worker-\d+$/.test(workerId)) throw new Error(`invalid worker id in --worker-api-key-file: ${workerId}`)
+      options.workerApiKeyFiles[workerId] = spec.slice(eq + 1).trim()
+    }
     else if (arg === "--plugin-options-file") options.pluginOptionsFile = next()
     else if (arg === "--curated-repos") options.curatedRepos = true
     else if (arg === "--repos") {
@@ -5177,6 +5189,15 @@ function findGatewayKeyInDir(dir, accountId) {
   return ""
 }
 
+function resolveCliWorkerApiKeyFiles(raw) {
+  const out = {}
+  for (const [workerId, file] of Object.entries(raw || {})) {
+    const rawFile = String(file || "").trim()
+    if (rawFile) out[workerId] = resolve(rawFile)
+  }
+  return out
+}
+
 function resolveProfileEntryFromMap(requestedId, map) {
   const id = normalizeAccountKeyId(requestedId, "--account")
   if (Object.prototype.hasOwnProperty.call(map, id)) return { id, profile: map[id] }
@@ -5532,7 +5553,7 @@ function printOrchestratorHelp() {
     Each round and manual cleanup reclaim shared Go, sccache, Zig and Node.js build caches older than cleanup.minAgeMs on the host.
   node scripts/quality-orchestrator.mjs resume --campaign <dir> [--config <campaign.json>] [--json]
   node scripts/quality-orchestrator.mjs denylist [list | add <owner/repo> | remove <owner/repo> | clear] [--repo-denylist <file>] [--reason "..."] [--json]
-  node scripts/quality-orchestrator.mjs track <owner/repo|url> [--account <key>] [--plan] [--once] [--concurrency 2] [--max-active-prs 3] [--subsystem <a,b>] [--issues <1,2>] [--auto-promote] [--allow-copyleft] [--no-submit-pr] [--json] [--compact]
+  node scripts/quality-orchestrator.mjs track <owner/repo|url> [--account <key>] [--api-key-file <file>] [--plan] [--once] [--concurrency 2] [--max-active-prs 3] [--subsystem <a,b>] [--issues <1,2>] [--auto-promote] [--allow-copyleft] [--no-submit-pr] [--json] [--compact]
   node scripts/quality-orchestrator.mjs track [status | watch | stop | queue | skip | retry | summary] <owner/repo|url> [issue#,...] [--until-done] [--compact] [--json] [--reason "..."]
 
 Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tier + curated-pool):
@@ -5540,8 +5561,11 @@ Quick-Start Account & Source Options (zero-config mode, defaults to --tier s-tie
   --all-accounts              Target all mapped accounts from accountProfiles / auto-binding cache
   --browser-profile <name>    Explicit browser profile for single --account
   --auth-token-file <file>    Explicit Pirten auth_token file for single --account
-  --gateway-key-file <file>   Explicit Magpie gateway key file for single --account
-  --gateway-keys-dir <dir>    Directory containing per-account <id>.key / <id>.txt gateway keys (multi-account)
+  --api-key-file <file>       Upstream Pirten API key file for standalone runtime (default for all Workers)
+  --worker-api-key-file <worker-id>=<file>
+                              Per-Worker upstream Pirten API key file (repeatable; mission)
+  --gateway-key-file <file>   Optional Magpie adapter gateway key file for single --account
+  --gateway-keys-dir <dir>    Optional Magpie adapter directory containing per-account gateway keys
   --plugin-options-file <p>   Path to Magpie plugins.json or plugin options JSON
   --curated-repos             Use built-in high-confidence permissive OSS pool (default for quick-start)
   --repos <a/b,c/d>           Pin explicit GitHub repositories (owner/repo or URL; skips built-in pool unless --include-curated)
@@ -6096,6 +6120,18 @@ export async function runTrackCommand(options, {
   let selectedAccount = null
   const hasAccounts = (Array.isArray(options.accounts) && options.accounts.length > 0) || Boolean(options.allAccounts)
   if (hasAccounts) {
+    if (String(options.apiKeyFile || "").trim()) {
+      if (options.allAccounts) {
+        throw new Error("--all-accounts cannot be combined with --api-key-file; pass one --account or omit --account")
+      }
+      selectedAccount = {
+        id: normalizeAccountKeyId(options.accounts[0], "--account"),
+        profile: options.browserProfile || "",
+        authTokenFile: options.authTokenFile ? resolve(options.authTokenFile) : "",
+        gatewayKeyFile: options.gatewayKeyFile ? resolve(options.gatewayKeyFile) : "",
+        apiKeyFile: resolve(options.apiKeyFile),
+      }
+    } else {
     const loadProfiles = deps.loadProfiles || loadAccountProfilesOption
     const discovered = loadProfiles({ pluginOptionsFile: options.pluginOptionsFile || "", env }) || {}
     const pausedKeys = resolveEffectivePausedKeys(
@@ -6128,6 +6164,7 @@ export async function runTrackCommand(options, {
           : (findGatewayKeyInDir(options.gatewayKeysDir, resolved.id) || ""),
       }
     }
+    }
   }
 
   const pauseFile = suspensionFile(campaignDir, selectedAccount?.id || "default")
@@ -6145,6 +6182,7 @@ export async function runTrackCommand(options, {
     cwd,
     codexHome,
     model: workerModel,
+    codexModel,
     effort: workerEffort,
     sandbox,
     timeoutMs: workerTimeoutMs,
@@ -6155,7 +6193,7 @@ export async function runTrackCommand(options, {
       ? buildCodexResumeArgs({
           sessionId,
           prompt,
-          model: workerModel,
+          model: codexModel || workerModel,
           effort: workerEffort,
           extraArgs: process.platform === "win32" && isolation !== "off" && effectiveSandbox === "danger-full-access"
             ? ["--dangerously-bypass-approvals-and-sandbox"]
@@ -6163,7 +6201,7 @@ export async function runTrackCommand(options, {
         })
       : buildCodexExecArgs({
           prompt,
-          model: workerModel,
+          model: codexModel || workerModel,
           effort: workerEffort,
           sandbox: effectiveSandbox,
         })
@@ -6279,6 +6317,9 @@ export async function runTrackCommand(options, {
       allowNewWhileAtRisk: Boolean(options.leaderAllowNewWhileAtRisk),
       allowLowComplexity: Boolean(options.leaderAllowLowComplexity),
       gatewayKeyFile: selectedAccount?.gatewayKeyFile || options.gatewayKeyFile || "",
+      apiKeyFile: selectedAccount?.apiKeyFile || (options.apiKeyFile ? resolve(options.apiKeyFile) : ""),
+      accountId: selectedAccount?.id || "",
+      profile: selectedAccount?.profile || options.browserProfile || "",
       issueLedgerFile,
       execWorker: deps.execWorker || defaultExecCodexWorker,
       inspectSession: deps.inspectSession || defaultInspectCodexSession,
@@ -6743,6 +6784,12 @@ export async function runMissionCommand(options, {
       skipBaselineVerify: Boolean(options.missionSkipBaselineVerify),
       simulate: Boolean(options.missionSimulate),
       gatewayKeyFile: options.gatewayKeyFile || "",
+      apiKeyFile: options.apiKeyFile ? resolve(options.apiKeyFile) : "",
+      workerApiKeyFiles: resolveCliWorkerApiKeyFiles(options.workerApiKeyFiles),
+      accountId: Object.keys(options.workerApiKeyFiles || {}).length
+        ? ""
+        : (options.accounts?.[0] ? normalizeAccountKeyId(options.accounts[0], "--account") : ""),
+      accountProfile: options.browserProfile || "",
       repoDenylistFile: quickDenylist,
       client: deps.client || null,
       licenseChecker: deps.licenseChecker || detectRepoLicenseRisk,
@@ -6949,6 +6996,17 @@ export async function runMissionCommand(options, {
   let selectedAccount = null
   const hasAccounts = (Array.isArray(options.accounts) && options.accounts.length > 0) || Boolean(options.allAccounts)
   if (hasAccounts) {
+    const hasStandaloneKeys = Boolean(String(options.apiKeyFile || "").trim())
+      || Object.keys(options.workerApiKeyFiles || {}).length > 0
+    if (hasStandaloneKeys) {
+      selectedAccount = {
+        id: options.accounts?.[0] ? normalizeAccountKeyId(options.accounts[0], "--account") : "",
+        profile: options.browserProfile || "",
+        authTokenFile: options.authTokenFile ? resolve(options.authTokenFile) : "",
+        gatewayKeyFile: options.gatewayKeyFile ? resolve(options.gatewayKeyFile) : "",
+        apiKeyFile: options.apiKeyFile ? resolve(options.apiKeyFile) : "",
+      }
+    } else {
     const loadProfiles = deps.loadProfiles || loadAccountProfilesOption
     const discovered = loadProfiles({ pluginOptionsFile: options.pluginOptionsFile || "", env }) || {}
     const pausedKeys = resolveEffectivePausedKeys(
@@ -6971,19 +7029,23 @@ export async function runMissionCommand(options, {
         gatewayKeyFile: options.gatewayKeyFile ? resolve(options.gatewayKeyFile) : (findGatewayKeyInDir(options.gatewayKeysDir, resolved.id) || ""),
       }
     }
+    }
   }
 
   const defaultInspectSession = async ({ sessionId, codexHome, cwd }) => {
     return inspectCodexSessionByContext({ codexHome, sessionId, cwd })
   }
 
-  const defaultExecWorker = async ({ mode: workerMode, sessionId, prompt, cwd, codexHome, model: m, effort: eff, sandbox, timeoutMs: tMs, env: wEnv }) => {
+  const defaultExecWorker = async ({
+    mode: workerMode, sessionId, prompt, cwd, codexHome, model: m, codexModel, effort: eff, sandbox, timeoutMs: tMs, env: wEnv,
+  }) => {
+    const effectiveModel = codexModel || m
     const effectiveSandbox = normalizeHostSandboxMode(sandbox, { isolation })
     const args = workerMode === "resume"
       ? buildCodexResumeArgs({
           sessionId,
           prompt,
-          model: m,
+          model: effectiveModel,
           effort: eff,
           extraArgs: process.platform === "win32" && isolation !== "off" && effectiveSandbox === "danger-full-access"
             ? ["--dangerously-bypass-approvals-and-sandbox"]
@@ -6991,7 +7053,7 @@ export async function runMissionCommand(options, {
         })
       : buildCodexExecArgs({
           prompt,
-          model: m,
+          model: effectiveModel,
           effort: eff,
           sandbox: effectiveSandbox,
         })
@@ -7041,6 +7103,7 @@ export async function runMissionCommand(options, {
       resetDirty: Boolean(job.resetDirty),
       runVerify: job.runVerify ?? "auto",
       timeoutMs: job.timeoutMs || 30 * 60 * 1000,
+      apiKeyFile: job.apiKeyFile || "",
       execWorker: deps.execWorker || defaultExecWorker,
       inspectSession: deps.inspectSession || defaultInspectSession,
       runShell: deps.runShell,
@@ -7075,6 +7138,10 @@ export async function runMissionCommand(options, {
       sessionReuseMaxUsers: options.missionSessionReuseMaxUsers ?? DEFAULT_SESSION_REUSE_MAX_USERS,
       initialTasks,
       gatewayKeyFile: selectedAccount?.gatewayKeyFile || options.gatewayKeyFile || "",
+      apiKeyFile: options.apiKeyFile ? resolve(options.apiKeyFile) : (selectedAccount?.apiKeyFile || ""),
+      workerApiKeyFiles: resolveCliWorkerApiKeyFiles(options.workerApiKeyFiles),
+      accountId: Object.keys(options.workerApiKeyFiles || {}).length ? "" : (selectedAccount?.id || ""),
+      accountProfile: selectedAccount?.profile || options.browserProfile || "",
       repoDenylistFile,
       client: deps.client || null,
       licenseChecker: deps.licenseChecker || detectRepoLicenseRisk,
@@ -7165,6 +7232,8 @@ export async function runMissionCommand(options, {
       resetDirty: Boolean(options.missionResetDirty),
       runVerify: options.leaderVerify,
       timeoutMs: options.timeoutMs || 30 * 60 * 1000,
+      apiKeyFile: options.apiKeyFile ? resolve(options.apiKeyFile) : "",
+      workerApiKeyFiles: resolveCliWorkerApiKeyFiles(options.workerApiKeyFiles),
       spawnDetachedWorker: deps.spawnDetachedWorker || defaultSpawnDetachedWorker,
       execWorker: deps.execWorker || defaultExecWorker,
       inspectSession: deps.inspectSession || defaultInspectSession,
