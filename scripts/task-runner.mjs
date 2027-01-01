@@ -30,6 +30,11 @@ import { fileURLToPath } from "node:url"
 import { DEFAULT_OPTIONS } from "../src/options.mjs"
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
 import {
+  resolvePirtenApiKeyBinding,
+  standaloneCodexModel,
+  startPirtenRuntimeServer,
+} from "../src/runtime.mjs"
+import {
   buildContainerExecArgs,
   buildContainerRunArgs,
   buildContainerSessionStartArgs,
@@ -4173,6 +4178,7 @@ async function runTasksUnlocked({
       prSubmitter = submitIssuePr,
       feedbackPusher = pushPrFeedbackUpdate,
       expectedAccountSource = "",
+  runtimeBinding = null,
   apply = false,
   commitChanges = false,
   concurrency = 1,
@@ -4688,6 +4694,10 @@ async function runTasksUnlocked({
     const prev = state.tasks[task.id] || {}
     const taskQualityMode = normalizeQualityMode(task.qualityMode || runQualityMode)
     const taskTier = normalizeQualityTier(task.tier || runTier, "standard")
+    if (runtimeBinding && !isPirtenModelRef(task.model)) {
+      throw new Error(`standalone runtime requires a Pirten model; task "${task.id}" uses ${task.model}`)
+    }
+    const codexModel = task.codexModel || (runtimeBinding ? standaloneCodexModel(task.model) : task.model)
     const taskMaxSelfCorrections = Number.isSafeInteger(Number(maxSelfCorrections)) && maxSelfCorrections !== null
       ? Math.max(0, Number(maxSelfCorrections))
       : (Number.isSafeInteger(task.maxSelfCorrections) ? task.maxSelfCorrections : (task.requireDiff ? DEFAULT_MAX_SELF_CORRECTIONS : 0))
@@ -4778,6 +4788,8 @@ async function runTasksUnlocked({
       cwd: task.cwd,
       repoKey,
       model: task.model,
+      ...(codexModel !== task.model ? { codexModel } : {}),
+      ...(runtimeBinding ? { runtimeBinding } : {}),
       tier: taskTier,
       ...(task.focusAngle ? { focusAngle: task.focusAngle } : {}),
       ...(task.archetype ? { archetype: task.archetype } : {}),
@@ -5005,10 +5017,10 @@ async function runTasksUnlocked({
       }
       if (!resume || resumeFirst) {
         setLivePhase(task.issue ? "turn1_repro" : "turn1")
-        const { prompt, model, effort, sandbox } = task
+        const { prompt, effort, sandbox } = task
         const firstInvoke = resumeFirst
-          ? resumeInvoke({ id: sessionId, prompt, model, effort })
-          : { bin: codexBin, args: buildCodexExecArgs({ prompt, model, effort, sandbox }) }
+          ? resumeInvoke({ id: sessionId, prompt, model: codexModel, effort })
+          : { bin: codexBin, args: buildCodexExecArgs({ prompt, model: codexModel, effort, sandbox }) }
         const turn1TimeoutMs = stageTimeout()
         let liveOutputTail = ""
         const onLiveOutput = (chunk) => {
@@ -5072,7 +5084,7 @@ async function runTasksUnlocked({
         const followInvoke = resumeInvoke({
           id: sessionId,
           prompt,
-          model: task.model,
+          model: codexModel,
           effort: task.effort,
         })
         const followTimeout = stageTimeout()
@@ -5104,7 +5116,7 @@ async function runTasksUnlocked({
         const contInvoke = resumeInvoke({
           id: sessionId,
           prompt,
-          model: task.model,
+          model: codexModel,
           effort: task.effort,
         })
         const contStartedAt = Date.now()
@@ -5213,7 +5225,7 @@ async function runTasksUnlocked({
               const corrInvoke = resumeInvoke({
                 id: sessionId,
                 prompt: corrPrompt,
-                model: task.model,
+                model: codexModel,
                 effort: task.effort,
               })
               const corrTimeoutMs = stageTimeout()
@@ -5261,7 +5273,7 @@ async function runTasksUnlocked({
               const corrInvoke = resumeInvoke({
                 id: sessionId,
                 prompt: corrPrompt,
-                model: task.model,
+                model: codexModel,
                 effort: task.effort,
               })
               const corrTimeoutMs = stageTimeout()
@@ -6326,6 +6338,8 @@ export function parseCliArgs(argv) {
     containerMemory: "4g",
     containerCpus: "2",
     gatewayApiKeyFile: null,
+    apiKeyFile: null,
+    runtimeStateDir: null,
     timeoutMs: null,
     cooldownMs: DEFAULT_COOLDOWN_MS,
     maxRetries: DEFAULT_MAX_RETRIES,
@@ -6447,6 +6461,8 @@ export function parseCliArgs(argv) {
     else if (arg === "--container-memory") opts.containerMemory = next().trim()
     else if (arg === "--container-cpus") opts.containerCpus = next().trim()
     else if (arg === "--gateway-api-key-file") opts.gatewayApiKeyFile = next()
+    else if (arg === "--api-key-file") opts.apiKeyFile = next()
+    else if (arg === "--runtime-state-dir") opts.runtimeStateDir = next()
     else if (arg === "--timeout-ms") opts.timeoutMs = nextInteger(1_000)
     else if (arg === "--cooldown-ms") opts.cooldownMs = nextInteger()
     else if (arg === "--max-retries") opts.maxRetries = nextInteger()
@@ -6494,6 +6510,9 @@ export function parseCliArgs(argv) {
     throw new Error("--github-max-assistants must be an integer greater than or equal to --github-min-assistants")
   }
   if (opts.submitPr && opts.commitChanges === null) opts.commitChanges = true
+  if (opts.apiKeyFile && opts.gatewayApiKeyFile) {
+    throw new Error("--api-key-file and --gateway-api-key-file cannot be combined")
+  }
   const hasCuratedOrPinned = opts.curatedRepos || opts.repos.length > 0 || Boolean(opts.reposFile)
   if (opts.preset === "issue" && (opts.issueRepos.length || opts.issueSearch) && !opts.githubSearch && !hasCuratedOrPinned) opts.githubSearch = true
   if (opts.githubSearch || hasCuratedOrPinned) {
@@ -6567,6 +6586,8 @@ Options:
   --container-memory <m>  Container memory limit (default: 4g)
   --container-cpus <n>    Container CPU limit (default: 2)
   --gateway-api-key-file <file>  Isolated CODEX_HOME uses this gateway key instead of host auth.json
+  --api-key-file <file>  Run Codex through a standalone Pirten runtime using this upstream API key file
+  --runtime-state-dir <dir>  Standalone runtime alias/cache state directory (default: <state dir>/runtime-state)
   --timeout-ms <ms>     Per-stage timeout, capped by remaining task budget (default: ${DEFAULT_QUALITY_TIME_BUDGET_MS / 60_000}m for --github-search, ${DEFAULT_TIMEOUT_MS / 60_000}m otherwise)
   --cooldown-ms <ms>    Initial backoff on 429/rate-limit (default: ${DEFAULT_COOLDOWN_MS})
   --max-retries <N>     Retries on 429/rate-limit (default: ${DEFAULT_MAX_RETRIES})
@@ -6650,6 +6671,7 @@ export function createIsolatedExecRunner({
   containerMemory = "4g",
   containerCpus = "2",
   gatewayApiKey = "",
+  standaloneRuntime = null,
   isolatedCodexHome = "",
   readOnly = false,
   reuseContainer = null,
@@ -6665,11 +6687,17 @@ export function createIsolatedExecRunner({
   const gatewayPort = resolveGatewayPort(env)
   if (mode === "host") {
     const isHostWindows = platform === "win32"
+    const standalone = Boolean(standaloneRuntime)
     const prepared = prepareIsolatedCodexHome({
       dir: isolatedCodexHome,
-      gatewayBaseOrigin: `http://127.0.0.1:${gatewayPort}`,
-      gatewayApiKey,
+      gatewayBaseOrigin: standalone
+        ? `http://127.0.0.1:${standaloneRuntime.port}`
+        : `http://127.0.0.1:${gatewayPort}`,
+      gatewayApiKey: standalone ? standaloneRuntime.clientToken : gatewayApiKey,
       sandboxMode: readOnly ? "read-only" : "workspace-write",
+      model: standalone ? "gpt-6.3-astra" : "pirten-longrun/gpt-6.3-astra",
+      providerId: standalone ? "pirten-longrun" : "magpie",
+      includeHostModelCatalog: !standalone,
       hostWindows: isHostWindows,
     })
     const hostTmp = join(prepared.codexHome, "tmp")
@@ -6711,11 +6739,17 @@ export function createIsolatedExecRunner({
     && (runtime.podman?.provider || (runtime.hypervRunning && runtime.wslDisabled ? "hyperv" : ""))
     ? { ...env, CONTAINERS_MACHINE_PROVIDER: runtime.podman?.provider || "hyperv" }
     : env
+  const standalone = Boolean(standaloneRuntime)
   const prepared = prepareIsolatedCodexHome({
     dir: isolatedCodexHome,
-    gatewayBaseOrigin: `http://${gatewayHost}:${gatewayPort}`,
-    gatewayApiKey,
+    gatewayBaseOrigin: standalone
+      ? `http://${gatewayHost}:${standaloneRuntime.port}`
+      : `http://${gatewayHost}:${gatewayPort}`,
+    gatewayApiKey: standalone ? standaloneRuntime.clientToken : gatewayApiKey,
     sandboxMode: readOnly ? "read-only" : "workspace-write",
+    model: standalone ? "gpt-6.3-astra" : "pirten-longrun/gpt-6.3-astra",
+    providerId: standalone ? "pirten-longrun" : "magpie",
+    includeHostModelCatalog: !standalone,
   })
 
   const enableReuse = reuseContainer !== null ? Boolean(reuseContainer) : (baseRunner === runProcessAsync)
@@ -7266,34 +7300,92 @@ async function main() {
       throw new Error("gateway api key file must contain exactly one non-empty key")
     }
   }
-  const defaultIsolatedHome = join(dirname(stateFile), "isolated-codex-home")
-  let codexHome = resolve(opts.codexHome || (isolationMode !== "off" ? defaultIsolatedHome : (process.env.CODEX_HOME || join(homedir(), ".codex"))))
-  let isolatedExecRunner = runProcessAsync
-  if (opts.apply && isolationMode !== "off") {
-    const isolated = createIsolatedExecRunner({
-      isolation: isolationMode,
-      containerEngine: opts.containerEngine,
-      containerImage: opts.containerImage,
-      containerMemory: opts.containerMemory,
-      containerCpus: opts.containerCpus,
-      gatewayApiKey,
-      isolatedCodexHome: codexHome,
-      readOnly: resolveIsolationReadOnly({ manifestMode: Boolean(opts.tasks), preset: opts.preset, tasks }),
+  const standaloneKeyFile = opts.apiKeyFile ? resolve(opts.apiKeyFile) : ""
+  let standaloneResolved = null
+  if (standaloneKeyFile) {
+    standaloneResolved = resolvePirtenApiKeyBinding({
+      apiKeyFile: standaloneKeyFile,
+      accountId: opts.accountKey || "",
       env: process.env,
     })
-    isolatedExecRunner = isolated.execRunner
-    if (isolated.codexHome) codexHome = isolated.codexHome
-    log(`[task-runner] isolation=${isolated.mode}${isolated.engine ? ` engine=${isolated.engine} image=${opts.containerImage}` : ""} codexHome=${codexHome}`)
   }
   const minQualityAssistants = opts.githubMinAssistants
   const maxQualityAssistants = opts.githubMaxAssistants
   for (const task of tasks) {
+    if (standaloneResolved && !isPirtenModelRef(task.model)) {
+      throw new Error(`standalone runtime requires a Pirten model; task "${task.id}" uses ${task.model}`)
+    }
+    if (standaloneResolved) task.codexModel = standaloneCodexModel(task.model)
     const saved = task.qualityThresholds || {}
     task.qualityThresholds = {
       baseMinAssistants: saved.baseMinAssistants ?? minQualityAssistants,
       maxAssistants: saved.maxAssistants ?? maxQualityAssistants,
       baseMinToolCalls: saved.baseMinToolCalls ?? opts.minSessionToolCalls,
     }
+  }
+  const defaultIsolatedHome = join(dirname(stateFile), "isolated-codex-home")
+  const useIsolatedHome = isolationMode !== "off" || Boolean(standaloneResolved)
+  let codexHome = resolve(opts.codexHome || (useIsolatedHome ? defaultIsolatedHome : (process.env.CODEX_HOME || join(homedir(), ".codex"))))
+  let standaloneRuntime = null
+  let standaloneRuntimeStateDir = ""
+  if (standaloneResolved && opts.apply) {
+    standaloneRuntimeStateDir = resolve(opts.runtimeStateDir || join(dirname(stateFile), "runtime-state"))
+    standaloneRuntime = await startPirtenRuntimeServer({
+      port: 0,
+      host: isolationMode === "container" ? "0.0.0.0" : "127.0.0.1",
+      apiKey: standaloneResolved.apiKey,
+      stateDir: standaloneRuntimeStateDir,
+      env: process.env,
+    })
+  }
+  const runtimeBinding = standaloneResolved
+    ? {
+        ...standaloneResolved.binding,
+        ...(standaloneRuntime ? {
+          runtimeVersion: standaloneRuntime.version || null,
+          runtimeUrl: standaloneRuntime.url || "",
+          runtimePort: standaloneRuntime.port || null,
+          runtimeStateDir: standaloneRuntimeStateDir,
+        } : {}),
+      }
+    : null
+  let isolatedExecRunner = runProcessAsync
+  try {
+    if (opts.apply && isolationMode !== "off") {
+      const isolated = createIsolatedExecRunner({
+        isolation: isolationMode,
+        containerEngine: opts.containerEngine,
+        containerImage: opts.containerImage,
+        containerMemory: opts.containerMemory,
+        containerCpus: opts.containerCpus,
+        gatewayApiKey,
+        standaloneRuntime,
+        isolatedCodexHome: codexHome,
+        readOnly: resolveIsolationReadOnly({ manifestMode: Boolean(opts.tasks), preset: opts.preset, tasks }),
+        env: process.env,
+      })
+      isolatedExecRunner = isolated.execRunner
+      if (isolated.codexHome) codexHome = isolated.codexHome
+      log(`[task-runner] isolation=${isolated.mode}${isolated.engine ? ` engine=${isolated.engine} image=${opts.containerImage}` : ""} codexHome=${codexHome}`)
+    } else if (standaloneRuntime) {
+      prepareIsolatedCodexHome({
+        dir: codexHome,
+        gatewayBaseOrigin: standaloneRuntime.url,
+        gatewayApiKey: standaloneRuntime.clientToken,
+        model: "gpt-6.3-astra",
+        providerId: "pirten-longrun",
+        includeHostModelCatalog: false,
+      })
+      const standaloneEnv = { ...process.env, CODEX_HOME: codexHome }
+      isolatedExecRunner = (bin, args, runnerOpts = {}) => runProcessAsync(bin, args, {
+        ...runnerOpts,
+        env: { ...standaloneEnv, ...(runnerOpts.env || {}) },
+      })
+      log(`[task-runner] standalone runtime url=${standaloneRuntime.url} codexHome=${codexHome}`)
+    }
+  } catch (error) {
+    await standaloneRuntime?.close?.()
+    throw error
   }
   const maxQualityContinuations = opts.githubMaxContinuations
   const qualityTimeBudgetMs = opts.githubQualityTimeBudgetMs !== null && opts.githubQualityTimeBudgetMs !== undefined
@@ -7324,10 +7416,17 @@ async function main() {
     (taskProducer !== null && normalizeQualityMode(opts.qualityMode) === "strict")
     || tasks.some((task) => normalizeQualityMode(task.qualityMode || opts.qualityMode) === "strict")
   )
+  const resolveOptionalProfile = () => {
+    if (!opts.accountKey) return opts.browserProfile || ""
+    try {
+      return resolveProfileForKey(opts.accountKey, { pluginOptionsFile: opts.pluginOptionsFile, env: process.env }).profile
+    } catch (error) {
+      if (!standaloneResolved) throw error
+      return opts.browserProfile || ""
+    }
+  }
   const resolvedBrowserProfile = needsRemoteQuality
-    ? (opts.accountKey
-        ? resolveProfileForKey(opts.accountKey, { pluginOptionsFile: opts.pluginOptionsFile, env: process.env }).profile
-        : (opts.browserProfile || ""))
+    ? resolveOptionalProfile()
     : ""
   const remoteQualityInspector = needsRemoteQuality
     ? createRemoteQualityInspector({
@@ -7367,6 +7466,7 @@ async function main() {
         maxActivePrsPerRepo: opts.maxActivePrsPerRepo,
         allowCopyleft: Boolean(opts.allowCopyleft),
         expectedAccountSource: opts.expectedAccountSource,
+      runtimeBinding,
       apply: opts.apply,
       commitChanges: Boolean(opts.commitChanges),
       concurrency: opts.concurrency,
@@ -7390,6 +7490,7 @@ async function main() {
       onLog: log,
     })
   } finally {
+    await standaloneRuntime?.close?.()
     process.removeListener("SIGINT", stopOnSignal)
     process.removeListener("SIGTERM", stopOnSignal)
   }

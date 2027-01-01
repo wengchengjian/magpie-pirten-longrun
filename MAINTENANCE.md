@@ -9,7 +9,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.58` |
+| 当前版本 | `0.1.59` |
 | 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,12 +17,12 @@
 
 ```text
 分支        main
-版本        0.1.58
+版本        0.1.59
 发布流程    合并 main 后 release.yml 自动校验、打 tag、建 Release 并发布 npm；本地无需打包或推 tag。
 脚本门禁    合规/文档/评分卡拒绝非对象与损坏清单，保留 Git 原始文件名以检出中文路径断链。
 运行器      取消/超时互斥并在 close 后收尾，拒绝隐式布尔/数值转换；生成、分发与恢复清单保留布尔覆盖、零值和阈值，冲突远端判定统一 unknown。
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
-本批改动    多账号路由移除浏览器 Profile 门禁；自动对齐优先经 /api/v1/keys 按账号精确匹配 key 末 4 位，时间线仅兜底，冲突/过期 fail-closed；面板隐藏 Profile 配置，旧 accountProfiles 保持兼容。
+本批改动    独立运行时贯通全工具链：task-runner --api-key-file；quality-orchestrator 独立账号/快速启动/历史补轮；quality-repair 自动发现 runtime-state/runtimeBinding、自动匹配唯一完成/usage 事件并按 fork/rewind 策略在临时快照续跑；split-worker-sessions 与 cache-metrics 用 --campaign 聚合各 Worker 状态；pirten-quality 显式令牌下不强制 Profile 映射；allowLegacyHandoffRecovery 兼容重建历史丢失空工具输出块；保留多账号自动对齐与 fail-closed 绑定。
 节点链修复  sessions.json 保存历史 alias 节点；quality-repair 在临时 CODEX_HOME fork 并以原 alias 续接旧会话。
 缓存复用    工具摘录按出站大小计算，临时阶段提示只计入当次预算，裁剪时为后续追加预留空间。
 预算恢复    250K 重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。

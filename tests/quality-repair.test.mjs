@@ -14,6 +14,7 @@ import {
   clearScanCaches,
   dedupeQualityRecords,
   DEFAULT_SHORT_TRAJECTORY_PROMPTS,
+  discoverStandaloneRepairContext,
   extractPluginOptions,
   fetchQuality,
   isAutoMatchCandidate,
@@ -488,6 +489,53 @@ test("唯一完成事件可匹配，即使质量页的助手计数口径与本�
   }
   const record = { recorded_at: "2026-12-28T09:21:33Z", user_turns: 1, assistant_turns: 18, reason_code: "few_user_turns", verdict: "fail" }
   assert.equal(matchRecordToRollouts(record, [summary]).status, "matched")
+})
+
+test("唯一事件时间可跨轮次口径失配自动匹配，不依赖手工 --locate", () => {
+  const completedAt = Date.parse("2026-12-31T09:21:32.681Z")
+  const summary = {
+    models: ["pirten-longrun/gpt-6.3-astra"],
+    lastModel: "pirten-longrun/gpt-6.3-astra",
+    sessionId: "01a2bbd6-1b17-7372-8c7c-ed385348d033",
+    file: "fixture.jsonl",
+    events: [
+      { role: "user", text: "第一轮", time: Date.parse("2026-12-31T08:48:21Z") },
+      { role: "user", text: "第一轮补充", time: Date.parse("2026-12-31T08:48:25Z") },
+      { role: "user", text: "第一轮再次补充", time: Date.parse("2026-12-31T08:48:30Z") },
+      ...Array.from({ length: 30 }, (_, index) => ({
+        role: "assistant",
+        text: `完成 ${index}`,
+        time: Date.parse("2026-12-31T08:49:00Z") + index * 1000,
+      })),
+    ],
+    taskCompletes: [{ time: completedAt }],
+    usageTimes: [completedAt],
+  }
+  const record = {
+    recorded_at: "2026-12-31T09:21:33Z",
+    user_turns: 1,
+    assistant_turns: 7,
+    reason_code: "few_user_turns",
+    verdict: "fail",
+  }
+  const completion = matchRecordToRollouts(record, [summary])
+  assert.equal(completion.status, "matched")
+  assert.equal(completion.matchType, "task_complete")
+  assert.equal(completion.deltaMs, 319)
+
+  const usage = matchRecordToRollouts(
+    { ...record, assistant_turns: 24 },
+    [{ ...summary, taskCompletes: [{ time: completedAt - 60_000 }] }],
+  )
+  assert.equal(usage.status, "matched")
+  assert.equal(usage.matchType, "usage_event")
+  assert.equal(usage.deltaMs, 319)
+
+  const ambiguous = matchRecordToRollouts(record, [summary, {
+    ...summary,
+    sessionId: "01a2bbd6-1b17-7372-8c7c-ed385348d044",
+  }])
+  assert.equal(ambiguous.status, "ambiguous")
 })
 
 test("记录后被中止的继续不算已补，完成的后续轮次才算已补", () => {
@@ -2168,25 +2216,50 @@ async function writeNodeState(pluginStateDir, {
   createdAt = Date.parse("2026-12-31T10:00:00.000Z"),
   endedAt = null,
   count = 15,
+  previousNode = null,
 }) {
   await mkdir(pluginStateDir, { recursive: true })
   const rowKey = sessionHash(`${accountKey}\0${sessionId}`)
+  const lastSeen = endedAt || createdAt
+  const nodes = previousNode
+    ? [
+        {
+          alias: previousNode.alias,
+          index: 0,
+          parentAlias: null,
+          createdAt: previousNode.createdAt ?? 0,
+          endedAt: createdAt,
+          lastSeen: createdAt,
+          count: previousNode.count ?? 15,
+          reason: previousNode.reason || "legacy",
+        },
+        {
+          alias: nodeAlias,
+          index: 1,
+          parentAlias: previousNode.alias,
+          createdAt,
+          lastSeen,
+          count,
+          reason: "tool_limit",
+        },
+      ]
+    : [{
+        alias: nodeAlias,
+        index: 0,
+        parentAlias,
+        createdAt,
+        ...(endedAt === null ? {} : { endedAt }),
+        lastSeen,
+        count,
+      }]
   const state = {
     version: 1,
     sessions: {
       [rowKey]: {
         alias: nodeAlias,
         count,
-        lastSeen: endedAt || createdAt,
-        nodes: [{
-          alias: nodeAlias,
-          index: 0,
-          parentAlias,
-          createdAt,
-          ...(endedAt === null ? {} : { endedAt }),
-          lastSeen: endedAt || createdAt,
-          count,
-        }],
+        lastSeen,
+        nodes,
       },
     },
     owners: {
@@ -2527,6 +2600,227 @@ test("未传 --rewind-at 的节点修复也复制完整 rollout，原会话不�
   assert.equal(existsSync(captured.codexHome), false)
 })
 
+test("独立运行时隔离 CODEX_HOME 自动发现 key 与 runtime-state 并在临时快照续跑", async t => {
+  const root = await mkdtemp(join(tmpdir(), "quality-repair-standalone-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const runDir = join(root, "runs", "issue-42")
+  const codexHome = join(runDir, "isolated-codex-home")
+  const runtimeStateDir = join(runDir, "runtime-state")
+  const sessionDir = join(codexHome, "sessions", "2026", "12", "31")
+  await mkdir(sessionDir, { recursive: true })
+  const sid = "aaaaaaaa-1111-4111-8111-111111111111"
+  const nodeAlias = "bbbbbbbb-2222-4222-8222-222222222222"
+  const keyFile = join(root, "worker-d699.key")
+  await writeFile(keyFile, "sk-quality-repair-d699\n", "utf8")
+  await writeFile(join(runDir, "leader-session.json"), JSON.stringify({
+    runtimeBinding: { apiKeyFile: keyFile, keyHint: "d699" },
+  }), "utf8")
+  await writeNodeState(runtimeStateDir, {
+    accountKey: "c".repeat(64),
+    sessionId: sid,
+    nodeAlias,
+    ownerKey: "d699",
+    createdAt: Date.parse("2026-12-31T10:00:00.000Z"),
+    count: 2,
+  })
+  const rolloutFile = join(sessionDir, `rollout-${sid}.jsonl`)
+  const rows = [
+    {
+      timestamp: "2026-12-31T10:00:00.000Z",
+      type: "session_meta",
+      payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture", model: "pirten/gpt-6.3-astra" },
+    },
+    { timestamp: "2026-12-31T10:00:01.000Z", type: "turn_context", payload: { model: "pirten/gpt-6.3-astra" } },
+    {
+      timestamp: "2026-12-31T10:00:02.000Z",
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "先检查现有实现。" }] },
+    },
+    ...Array.from({ length: 2 }, (_, index) => ({
+      timestamp: new Date(Date.parse("2026-12-31T10:00:10.000Z") + index * 1000).toISOString(),
+      type: "response_item",
+      payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `已有回答 ${index}` }] },
+    })),
+    { timestamp: "2026-12-31T10:01:00.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "完成" } },
+  ]
+  await writeFile(rolloutFile, jsonl(rows), "utf8")
+  const staleConfig = [
+    'model = "gpt-6.3-astra"',
+    'model_provider = "pirten-longrun"',
+    'openai_base_url = "http://127.0.0.1:1/backend-api/codex"',
+    "[model_providers.pirten-longrun]",
+    'base_url = "http://127.0.0.1:1/v1"',
+    "",
+  ].join("\n")
+  await writeFile(join(codexHome, "config.toml"), staleConfig, "utf8")
+  await writeFile(join(codexHome, "auth.json"), '{"OPENAI_API_KEY":"stale-local-token"}\n', "utf8")
+  const original = readFileSync(rolloutFile, "utf8")
+  const started = []
+  const closed = []
+  let captured
+  const res = await run([
+    "--direct", "--session", sid, "--apply", "--key", "d699",
+    "--codex-home", codexHome, "--state", join(root, "repair-state.json"),
+  ], { stdout: () => {} }, {
+    loadPluginOptions: () => ({}),
+    env: {},
+    startRuntime: async (options) => {
+      started.push(options)
+      return {
+        version: 1,
+        url: "http://127.0.0.1:48123",
+        port: 48123,
+        clientToken: "local-repair-token",
+        close: async () => { closed.push(true) },
+      }
+    },
+    executeResume: (match) => {
+      captured = {
+        config: readFileSync(join(match.codexHome, "config.toml"), "utf8"),
+        auth: JSON.parse(readFileSync(join(match.codexHome, "auth.json"), "utf8")),
+        codexHome: match.codexHome,
+        node: match.node,
+        standalone: match.standaloneRuntime,
+      }
+      appendFileSync(
+        match.summary.file,
+        jsonl(repairRows(match.prompt, 13, Date.parse("2026-12-31T10:20:00.000Z"))),
+      )
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 5 }
+    },
+  })
+  assert.equal(res.exitCode, 0, JSON.stringify(res.summary))
+  assert.equal(res.summary.applied, 1)
+  assert.equal(started.length, 1)
+  assert.equal(started[0].apiKey, "sk-quality-repair-d699")
+  assert.equal(started[0].stateDir, runtimeStateDir)
+  assert.deepEqual(closed, [true])
+  assert.ok(captured)
+  assert.equal(captured.node.alias, nodeAlias)
+  assert.notEqual(captured.codexHome, codexHome)
+  assert.match(captured.config, /model = "gpt-6\.3-astra"/)
+  assert.match(captured.config, /model_provider = "pirten-longrun"/)
+  assert.match(captured.config, /base_url = "http:\/\/127\.0\.0\.1:48123\/v1"/)
+  assert.doesNotMatch(captured.config, /model_catalog_json/)
+  assert.match(captured.config, new RegExp(`"x-pirten-longrun-node" = "${nodeAlias}"`))
+  assert.equal(captured.auth.OPENAI_API_KEY, "local-repair-token")
+  assert.equal(captured.standalone.url, "http://127.0.0.1:48123")
+  assert.equal(readFileSync(rolloutFile, "utf8"), original)
+  assert.equal(readFileSync(join(codexHome, "config.toml"), "utf8"), staleConfig)
+  assert.equal(existsSync(captured.codexHome), false)
+})
+
+test("独立运行时修复上下文识别 task-runner 状态，并为无隔离 home 的显式 key 回落默认状态目录", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "quality-repair-standalone-context-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const keyFile = join(root, "task-d699.key")
+  await writeFile(keyFile, "sk-context-d699\n", "utf8")
+  const isolatedHome = join(root, "task", "isolated-codex-home")
+  const runtimeStateDir = join(root, "task", "runtime-state")
+  await mkdir(isolatedHome, { recursive: true })
+  await mkdir(runtimeStateDir, { recursive: true })
+  await writeFile(join(runtimeStateDir, "sessions.json"), '{"version":1,"sessions":{}}\n', "utf8")
+  await writeFile(join(root, "task", ".task-runner-state.json"), JSON.stringify({
+    version: 1,
+    tasks: {
+      task: {
+        id: "task",
+        runtimeBinding: {
+          apiKeyFile: keyFile,
+          runtimeStateDir,
+        },
+      },
+    },
+  }), "utf8")
+  const isolatedOpts = parseArgs([
+    "--codex-home", isolatedHome,
+    "--direct", "--session", "aaaaaaaa-1111-4111-8111-111111111111",
+  ], undefined, {})
+  const isolated = discoverStandaloneRepairContext(isolatedOpts, {})
+  assert.equal(isolated?.stateDir, runtimeStateDir)
+  assert.deepEqual(isolated?.candidateKeyFiles, [keyFile])
+
+  const defaultHome = join(root, "default-codex")
+  const defaultStateRoot = join(root, "state-root")
+  await mkdir(defaultHome, { recursive: true })
+  const env = { CODEX_HOME: defaultHome, MAGPIE_PIRTEN_LONGRUN_DIR: defaultStateRoot }
+  const defaultOpts = parseArgs([
+    "--api-key-file", keyFile,
+    "--direct", "--session", "bbbbbbbb-2222-4222-8222-222222222222",
+  ], undefined, env)
+  assert.equal(defaultOpts.codexHomeExplicit, false)
+  assert.equal(discoverStandaloneRepairContext(defaultOpts, env)?.stateDir, defaultStateRoot)
+
+  const claudeOnly = parseArgs(["--client", "claude", "--api-key-file", keyFile], undefined, env)
+  assert.equal(discoverStandaloneRepairContext(claudeOnly, env), null)
+})
+
+test("独立运行时并发修复共享同一个本地 runtime", async (t) => {
+  const { dir, file, rows } = await fixture()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const secondId = rows[0].payload.session_id.slice(0, -1) + "9"
+  const secondFile = file.replace(rows[0].payload.session_id, secondId)
+  const secondRows = structuredClone(rows)
+  secondRows[0].payload.session_id = secondId
+  secondRows.at(-1).timestamp = new Date(Date.parse(secondRows.at(-1).timestamp) + 2_000).toISOString()
+  await writeFile(secondFile, jsonl(secondRows))
+  const keyFile = join(dir, "d699.key")
+  await writeFile(keyFile, "sk-concurrent-repair-d699\n", "utf8")
+  let starts = 0
+  let closes = 0
+  const result = await run([
+    "--scan-local", "--apply", "--concurrency", "2", "--limit", "2",
+    "--api-key-file", keyFile,
+    "--codex-home", dir,
+    "--state", join(dir, "state.json"),
+  ], { stdout: () => {} }, {
+    env: {},
+    loadPluginOptions: () => ({}),
+    accountProfiles: {},
+    ensureUnarchived: () => "",
+    startRuntime: async () => {
+      starts++
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      return {
+        version: 1,
+        url: "http://127.0.0.1:48123",
+        port: 48123,
+        clientToken: "local-concurrent-token",
+        close: async () => { closes++ },
+      }
+    },
+    executeResume: async ({ summary, prompt }) => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      appendFileSync(summary.file, jsonl(repairRows(prompt)))
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 10 }
+    },
+  })
+  assert.equal(result.exitCode, 0, JSON.stringify(result.summary))
+  assert.equal(result.summary.applied, 2)
+  assert.equal(starts, 1)
+  assert.equal(closes, 1)
+})
+
+test("buildResumeArgs 独立运行时传裸模型，Magpie 模式保留 provider 前缀", () => {
+  const standalone = buildResumeArgs({
+    provider: "pirten-longrun",
+    model: "gpt-6.3-astra",
+    effort: "low",
+    prompt: "复核",
+    sessionId: "cccccccc-dddd-7eee-8fff-111111111111",
+    standalone: true,
+  })
+  assert.equal(standalone[standalone.indexOf("-m") + 1], "gpt-6.3-astra")
+  const magpie = buildResumeArgs({
+    provider: "pirten-longrun",
+    model: "gpt-6.3-astra",
+    effort: "low",
+    prompt: "复核",
+    sessionId: "cccccccc-dddd-7eee-8fff-111111111111",
+  })
+  assert.equal(magpie[magpie.indexOf("-m") + 1], "pirten-longrun/gpt-6.3-astra")
+})
+
 async function paginatedLineageFixture() {
   const dir = await mkdtemp(join(tmpdir(), "quality-repair-lineage-"))
   const codexHome = join(dir, "codex")
@@ -2630,6 +2924,48 @@ test("分页 rollout 按 meta 会话聚合，保留非 Pirten 首页与整条 li
   assert.equal(bySession[0].pageCount, 3)
 })
 
+test("分页聚合不会把同 meta 会话的子代理页混入主会话 lineage", async t => {
+  clearScanCaches()
+  const fixture = await paginatedLineageFixture()
+  t.after(async () => {
+    clearScanCaches()
+    await rm(fixture.dir, { recursive: true, force: true })
+  })
+  const subId = "99999999-9999-7999-8999-999999999999"
+  const subFile = join(
+    fixture.codexHome,
+    "sessions",
+    "2026",
+    "12",
+    "31",
+    `${subId}.jsonl`,
+  )
+  await writeFile(subFile, jsonl([
+    {
+      timestamp: "2026-12-31T12:07:19.000Z",
+      type: "session_meta",
+      payload: {
+        id: subId,
+        session_id: fixture.sid,
+        thread_source: "subagent",
+        history_mode: "paginated",
+        cwd: "fixture",
+        model: "pirten-longrun/gpt-6.2-sol",
+      },
+    },
+    { timestamp: "2026-12-31T12:08:00.000Z", type: "response_item", payload: { type: "message", role: "user", content: "子代理任务" } },
+    { timestamp: "2026-12-31T12:09:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: "子代理回复" } },
+    { timestamp: "2026-12-31T12:12:52.213Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "子代理完成" } },
+  ]))
+  const scanned = scanRollouts(fixture.codexHome, { client: "codex" })
+  const main = scanned.find((item) => item.sessionId === fixture.sid && item.threadSource === "user")
+  assert.ok(main)
+  assert.equal(main.pageCount, 3)
+  assert.equal(main.files.includes(subFile), false)
+  assert.equal(main.taskCompletes.some((item) => item.time === Date.parse("2026-12-31T12:12:52.213Z")), false)
+  assert.ok(scanned.some((item) => item.threadSource === "subagent" && item.pageId === subId))
+})
+
 test("分页长会话 pending 按当前页有效用户轮次匹配，不被整条聚合助手数拦截", async t => {
   clearScanCaches()
   const fixture = await paginatedLineageFixture()
@@ -2705,6 +3041,7 @@ test("分页长会话节点修复复制整条 lineage、用 meta ID 续跑并按
   assert.equal(dry.summary.wouldApply, 1, JSON.stringify(dry.summary.results))
   assert.equal(dry.summary.results[0].sessionId, fixture.sid)
   assert.equal(dry.summary.results[0].nodeAlias, nodeAlias)
+  assert.equal(dry.summary.results[0].repairMode, "fork")
   assert.equal(deps.captured, undefined)
 
   const applied = await run([...args, "--apply"], { stdout: () => {} }, deps)
@@ -2727,6 +3064,7 @@ test("分页长会话节点修复复制整条 lineage、用 meta ID 续跑并按
   assert.equal(entry.outcome, "applied")
   assert.equal(entry.session_id, fixture.sid)
   assert.equal(entry.node_alias, nodeAlias)
+  assert.equal(entry.repair_mode, "fork")
   assert.equal(entry.final_user_turns, 3)
   assert.equal(entry.final_assistant_turns, 24)
 })
@@ -2847,6 +3185,7 @@ test("分页长会话 --rewind-at --apply 只快照截断 lineage 并续跑目�
   assert.equal(res.exitCode, 0)
   assert.equal(res.summary.applied, 1)
   assert.equal(res.summary.results[0].nodeAlias, nodeAlias)
+  assert.equal(res.summary.results[0].repairMode, "rewind")
   assert.equal(res.summary.results[0].rewindTaskCompleteAt, "2026-12-31T16:00:04.000Z")
   const capturedFiles = [
     join(captured.codexHome, "sessions", "2026", "12", "31", basename(fixture.page1)),
@@ -2868,8 +3207,79 @@ test("分页长会话 --rewind-at --apply 只快照截断 lineage 并续跑目�
   const entry = loadState(statePath).records[`codex|${fixture.sid}`]
   assert.equal(entry.outcome, "applied")
   assert.equal(entry.node_alias, nodeAlias)
+  assert.equal(entry.repair_mode, "rewind")
   assert.equal(entry.rewind_at, cutoff)
   assert.equal(entry.rewind_task_complete_at, "2026-12-31T16:00:04.000Z")
   assert.equal(entry.final_user_turns, 3)
   assert.equal(entry.final_assistant_turns, 15)
+})
+
+test("自动匹配后按节点选择 fork，当前节点有后续完成点才选择 rewind", async t => {
+  clearScanCaches()
+  const fixture = await paginatedLineageFixture()
+  t.after(async () => {
+    clearScanCaches()
+    await rm(fixture.dir, { recursive: true, force: true })
+  })
+  const accountKey = "e".repeat(64)
+  const currentAlias = "66666666-6666-4666-8666-666666666666"
+  const historicalAlias = "77777777-7777-4777-8777-777777777777"
+  const record = {
+    recorded_at: "2026-12-31T16:00:04.000Z",
+    judged_at: "",
+    user_turns: 2,
+    assistant_turns: 2,
+    reason_code: "short_trajectory",
+    verdict: "fail",
+  }
+  const makeDeps = () => ({
+    loadPluginOptions: () => ({}),
+    env: { MAGPIE_PIRTEN_LONGRUN_DIR: join(fixture.dir, "plugin-state") },
+    accountProfiles: { node: "Chrome/Profile Test" },
+    resolveSessionOwner: () => ({ sessionId: fixture.sid, key: "node", keyHint: "…node" }),
+    fetchQuality: () => [record],
+    ensureUnarchived: () => "",
+    executeResume: () => {
+      throw new Error("dry-run must not resume")
+    },
+  })
+  const statePath = join(fixture.dir, "state.json")
+  const args = [
+    "--recorded-at", record.recorded_at,
+    "--codex-home", fixture.codexHome,
+    "--state", statePath,
+  ]
+
+  await writeNodeState(join(fixture.dir, "plugin-state"), {
+    accountKey,
+    sessionId: fixture.sid,
+    nodeAlias: currentAlias,
+    ownerKey: "node",
+    createdAt: Date.parse("2026-12-31T15:00:00.000Z"),
+    count: 16,
+  })
+  const rewind = await run(args, { stdout() {} }, makeDeps())
+  assert.equal(rewind.summary.wouldApply, 1, JSON.stringify(rewind.summary.results))
+  assert.equal(rewind.summary.results[0].repairMode, "rewind")
+  assert.equal(rewind.summary.results[0].nodeAlias, currentAlias)
+  assert.equal(rewind.summary.results[0].rewindTaskCompleteAt, record.recorded_at)
+
+  await writeNodeState(join(fixture.dir, "plugin-state"), {
+    accountKey,
+    sessionId: fixture.sid,
+    nodeAlias: currentAlias,
+    ownerKey: "node",
+    createdAt: Date.parse("2026-12-31T17:00:00.000Z"),
+    count: 1,
+    previousNode: {
+      alias: historicalAlias,
+      createdAt: 0,
+      count: 16,
+    },
+  })
+  const fork = await run(args, { stdout() {} }, makeDeps())
+  assert.equal(fork.summary.wouldApply, 1, JSON.stringify(fork.summary.results))
+  assert.equal(fork.summary.results[0].repairMode, "fork")
+  assert.equal(fork.summary.results[0].nodeAlias, historicalAlias)
+  assert.equal(fork.summary.results[0].rewindTaskCompleteAt, record.recorded_at)
 })

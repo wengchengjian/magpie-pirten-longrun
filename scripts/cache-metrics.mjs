@@ -1,14 +1,60 @@
 #!/usr/bin/env node
+import { existsSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
 import {
   analyzeLocalCacheMetrics,
   formatTokensCompact,
   loadCacheStatsFile,
+  summarizeCacheRecords,
 } from "../src/cache-metrics.mjs"
 import { defaultStateDir } from "../src/continuity.mjs"
+
+const SKIP_DIRS = new Set([".git", "node_modules", ".tmp", "tmp"])
+
+export function discoverCacheStatsDirs(campaignDir) {
+  const dirs = []
+  const stack = [resolve(campaignDir)]
+  while (stack.length) {
+    const dir = stack.pop()
+    if (basename(dir).toLowerCase() === "runtime-state" && existsSync(join(dir, "cache-stats.json"))) {
+      dirs.push(dir)
+      continue
+    }
+    let entries = []
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) stack.push(join(dir, entry.name))
+    }
+  }
+  return dirs.sort()
+}
+
+export function mergeCacheStatsFiles(files) {
+  const valid = files.filter(Boolean)
+  if (!valid.length) return null
+  if (valid.length === 1) return valid[0]
+  const records = valid
+    .flatMap((item) => Array.isArray(item.records) ? item.records : [])
+    .sort((a, b) => String(a?.at || "").localeCompare(String(b?.at || "")))
+  const updatedAt = valid
+    .map((item) => String(item.updatedAt || ""))
+    .sort()
+    .at(-1) || new Date(0).toISOString()
+  return {
+    version: 1,
+    updatedAt,
+    summary: summarizeCacheRecords(records),
+    records,
+    sources: valid.length,
+  }
+}
 
 export function parseCacheMetricsCli(argv = []) {
   const options = {
@@ -16,6 +62,8 @@ export function parseCacheMetricsCli(argv = []) {
     codexHome: process.env.CODEX_HOME || join(homedir(), ".codex"),
     claudeHome: join(homedir(), ".claude"),
     stateDir: defaultStateDir(),
+    stateDirs: [],
+    campaign: "",
     maxFiles: 1000,
     liveOnly: false,
     json: false,
@@ -35,7 +83,11 @@ export function parseCacheMetricsCli(argv = []) {
       options.sinceHours = n
     } else if (arg === "--codex-home") options.codexHome = resolve(next())
     else if (arg === "--claude-home") options.claudeHome = resolve(next())
-    else if (arg === "--state-dir") options.stateDir = resolve(next())
+    else if (arg === "--state-dir") {
+      const dir = resolve(next())
+      options.stateDir = dir
+      options.stateDirs.push(dir)
+    } else if (arg === "--campaign") options.campaign = resolve(next())
     else if (arg === "--max-files") {
       const n = Number(next())
       if (!Number.isSafeInteger(n) || n < 1) throw new Error("--max-files must be a positive integer")
@@ -96,11 +148,17 @@ export function runCacheMetricsCli(argv = [], { stdout = (s) => process.stdout.w
   const options = parseCacheMetricsCli(argv)
   if (options.help) {
     stdout(`Usage:
-  node scripts/cache-metrics.mjs [--since-hours 168] [--live] [--codex-home <dir>] [--claude-home <dir>] [--state-dir <dir>] [--json] [--compact]
+  node scripts/cache-metrics.mjs [--since-hours 168] [--live] [--codex-home <dir>] [--claude-home <dir>] [--state-dir <dir>]... [--campaign <dir>] [--json] [--compact]
 `)
     return { exitCode: 0 }
   }
-  const live = loadCacheStatsFile(options.stateDir)
+  const stateDirs = [...new Set([
+    ...options.stateDirs,
+    ...(options.campaign ? discoverCacheStatsDirs(options.campaign) : []),
+    ...(!options.stateDirs.length && !options.campaign ? [options.stateDir] : []),
+  ])]
+  const live = mergeCacheStatsFiles(stateDirs.map((dir) => loadCacheStatsFile(dir)))
+  if (live) live.stateDirs = stateDirs
   const local = options.liveOnly
     ? null
     : analyzeLocalCacheMetrics({

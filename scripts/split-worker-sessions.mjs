@@ -903,10 +903,55 @@ export function discoverRolloutFiles(campaignDir) {
   return files.sort()
 }
 
+export function discoverRuntimeStateFiles(campaignDir) {
+  const files = []
+  const stack = [resolve(campaignDir)]
+  while (stack.length) {
+    const dir = stack.pop()
+    if (basename(dir).toLowerCase() === "runtime-state") {
+      const file = join(dir, "sessions.json")
+      if (existsSync(file)) files.push(file)
+      continue
+    }
+    let entries = []
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) stack.push(join(dir, entry.name))
+    }
+  }
+  return files.sort()
+}
+
+export function mergeAliasStates(states) {
+  const merged = { version: 1, sessions: {}, accounts: {}, owners: {} }
+  const mergeRows = (target, source) => {
+    for (const [key, value] of Object.entries(source || {})) {
+      const existing = target[key]
+      if (!existing || Number(value?.lastSeen || 0) > Number(existing?.lastSeen || 0)) {
+        target[key] = value
+      }
+    }
+  }
+  for (const state of states || []) {
+    if (!state || typeof state !== "object") continue
+    mergeRows(merged.sessions, state.sessions)
+    mergeRows(merged.accounts, state.accounts)
+    mergeRows(merged.owners, state.owners)
+  }
+  if (!Object.keys(merged.accounts).length) delete merged.accounts
+  if (!Object.keys(merged.owners).length) delete merged.owners
+  return merged
+}
+
 function buildReport({
   rolloutFiles,
   state,
   stateFile,
+  stateFiles = null,
   qualityRecords = null,
   toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
   campaignDir = "",
@@ -960,6 +1005,7 @@ function buildReport({
     version: VERSION,
     generatedAt: new Date(now()).toISOString(),
     stateFile,
+    ...(Array.isArray(stateFiles) ? { stateFiles } : {}),
     campaignDir: campaignDir ? resolve(campaignDir) : null,
     qualityRecords: qualityRecords ? qualityRecords.length : null,
     sessions,
@@ -1046,7 +1092,8 @@ function parseArgs(argv) {
   const opts = {
     campaign: "",
     rollouts: [],
-    state: join(defaultStateDir(), "sessions.json"),
+    state: "",
+    states: [],
     qualityFile: "",
     outDir: "",
     toleranceMs: DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
@@ -1067,7 +1114,9 @@ function parseArgs(argv) {
       opts.rollouts.push(resolve(next(index, arg)))
       index++
     } else if (arg === "--state") {
-      opts.state = resolve(next(index, arg))
+      const file = resolve(next(index, arg))
+      opts.states.push(file)
+      opts.state = opts.states[0]
       index++
     } else if (arg === "--quality-file") {
       opts.qualityFile = resolve(next(index, arg))
@@ -1101,6 +1150,7 @@ Options:
   --campaign <dir>        Find rollout-*.jsonl under a track/mission campaign.
   --rollout <file>        Explicit rollout JSONL (repeatable).
   --state <file>          Magpie alias state (default: ${join(defaultStateDir(), "sessions.json")}).
+                          Repeatable; with --campaign, runtime-state/sessions.json files are auto-discovered.
   --quality-file <file>   Saved output of \`pirten-quality.mjs --json\` for remote matching.
   --out-dir <dir>         Write sft/, preference/, rejected/ segment JSONL buckets + report.json.
   --tolerance-ms <ms>     Remote recorded_at match tolerance (default: ${DEFAULT_REMOTE_MATCH_TOLERANCE_MS}).
@@ -1119,6 +1169,7 @@ export async function runCli(argv = process.argv.slice(2), {
   stdout = (value) => process.stdout.write(value),
   stderr = (value) => process.stderr.write(value),
   now = Date.now,
+  env = process.env,
 } = {}) {
   const opts = parseArgs(argv)
   if (opts.help) {
@@ -1128,8 +1179,24 @@ export async function runCli(argv = process.argv.slice(2), {
   if (!opts.campaign && !opts.rollouts.length) {
     throw new Error("Specify --campaign <dir> or at least one --rollout <file>")
   }
-  if (!existsSync(opts.state)) throw new Error(`alias state file not found: ${opts.state}`)
-  const state = readJson(opts.state, "alias state")
+  const stateFiles = opts.states.length
+    ? [...new Set(opts.states)]
+    : [
+        ...(opts.campaign ? discoverRuntimeStateFiles(opts.campaign) : []),
+        join(defaultStateDir(env), "sessions.json"),
+      ]
+  const existingStateFiles = [...new Set(stateFiles)].filter((file) => existsSync(file))
+  if (!existingStateFiles.length) {
+    throw new Error(
+      `alias state file not found: ${join(defaultStateDir(env), "sessions.json")}`
+      + (opts.campaign ? ` (no runtime-state/sessions.json found under ${opts.campaign})` : ""),
+    )
+  }
+  if (opts.states.length) {
+    const missing = opts.states.filter((file) => !existsSync(file))
+    if (missing.length) throw new Error(`alias state file not found: ${missing[0]}`)
+  }
+  const state = mergeAliasStates(existingStateFiles.map((file) => readJson(file, "alias state")))
   const rolloutFiles = [
     ...(opts.campaign ? discoverRolloutFiles(opts.campaign) : []),
     ...opts.rollouts,
@@ -1144,7 +1211,8 @@ export async function runCli(argv = process.argv.slice(2), {
   const report = buildReport({
     rolloutFiles,
     state,
-    stateFile: opts.state,
+    stateFile: existingStateFiles.length === 1 ? existingStateFiles[0] : existingStateFiles.join("; "),
+    stateFiles: existingStateFiles,
     qualityRecords,
     toleranceMs: opts.toleranceMs,
     campaignDir: opts.campaign,

@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.1.59 — 2027-01-01
+
+- 独立运行时成为全工具链一等运行方式：`task-runner` 新增 `--api-key-file` 与 `--runtime-state-dir`，自动启动本地运行时、生成 `pirten-longrun` 隔离 `CODEX_HOME`、以裸模型 ID 调用 Codex，并把无密钥 `runtimeBinding` 写入任务状态，`off` / `host` / `container` 隔离均可用；动态生成的任务也使用去前缀模型并在启动前拒绝非 Pirten 模型。
+- `quality-orchestrator` 的 `track` 批量执行与 `run`/`daemon` campaign 支持按账号 `apiKeyFile`（含仅 `--api-key-file` 或 `--account <id> --api-key-file` 快速启动），向子 `task-runner` 透传 `--api-key-file`、`--runtime-state-dir` 与账号后缀；单账号/多账号与严格/宽松模式都校验独立 key 后缀与重复 key，不再把上游 key 当作 Magpie 网关 key；历史补轮也透传独立运行时参数。
+- `quality-repair` 针对独立运行时的隔离 `CODEX_HOME` 自动发现上级 `runtime-state/` 与 `leader-session.json` / `worker.json` / `state.json` / `.task-runner-state.json` 中的 `runtimeBinding`，也可显式传 `--api-key-file` / `--runtime-state-dir`；续跑在临时快照内重写 provider、运行时 URL 与本地 token，并使用裸模型 ID，原隔离目录和 rollout 不变；并发修复复用同一个本地运行时。
+- `split-worker-sessions --campaign` 自动发现并合并 campaign 下所有 `runtime-state/sessions.json`（`--state` 支持重复）；`cache-metrics --campaign` 汇总多个 `runtime-state/cache-stats.json`（`--state-dir` 支持重复）。
+- `pirten-quality --key` 在显式 `--auth-token-file` / `PIRTEN_AUTH_TOKEN` 或离线 `--quality-file` 下不再强制 `accountProfiles` 映射（仍拒绝无效 key 格式）；`strict` 质量门在独立运行时下仍可使用质量接口登录态而不需要浏览器 Profile；补充全工具链独立运行时回归测试、技能文档与修复上下文发现测试。
+- 开启 `allowLegacyHandoffRecovery` 时，工具交接的精确 hash 与归一化 `replay` 指纹均失配（如客户端从 rollout 重建历史丢掉空工具输出块）也退回结构校验：交接下标须指向完整配对的工具回传且历史含真实用户轮或摘要，默认仍返回 `handoff_mismatch`；修复 pinned 节点长会话恢复被 400 挡住的问题。
+- `quality-repair` 自动匹配唯一 `task_complete` / `token_usage_record` 事件，支持压缩后的轮次口径失配，分页 lineage 不再混入同 meta 会话的子代理页；自动选择 `fork`（复制当前/历史节点并固定原 alias）或 `rewind`（仅当前节点已有后续完成活动或显式指定时截到 `task_complete`），状态与审计记录 `repair_mode`，单条命令即可批量匹配并修复。
+
 ## 0.1.58 — 2027-01-01
 
 - 多账号路由不再依赖浏览器 Profile：删除请求主路径上的 Profile 映射与登录态校验，Docker / 无浏览器环境配置多把 key 即可直接路由；`strictAccountBinding` 继续按 `sessions.json` 锁定同一会话及其子代理/Fork 的 key，跨 key 轮换与重试仍返回 400。旧的手工 `accountProfiles` 保持兼容并继续优先。

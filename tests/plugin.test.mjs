@@ -1732,6 +1732,52 @@ test("旧工具交接缺少 replay 时默认拒绝，显式允许后按完整结
   }, {}, key)
 })
 
+test("重建历史丢掉空工具输出块导致 replay 失配时，显式允许兼容恢复后按结构续接原节点", async () => {
+  const key = "rebuilt-replay-account"
+  await withPlugin(async ({ loader, dir }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    const [task, call, result] = heavyHistory(1, 8)
+    const initial = [task, call, { ...result, output: [{ type: "input_text", text: "ok" }, { type: "input_text", text: "" }] }]
+    assert.equal((await send(loader, initial)).status, 200)
+    assert.equal(sent.length, 2)
+    const stateFile = join(dir, "sessions.json")
+    const state = JSON.parse(await readFile(stateFile, "utf8"))
+    const [session] = Object.values(state.sessions)
+    assert.ok(session.handoff.replay)
+    const nodeAlias = session.alias
+    // 客户端从 rollout 重建历史时丢掉空文本块，replay 归一化指纹随输入内容变化
+    const rebuilt = [
+      { content: task.content, role: "user", id: "new-message-id" },
+      { ...call },
+      { ...result, output: [{ type: "input_text", text: "ok" }] },
+      { role: "user", content: "继续检查重建后的交接" },
+    ]
+    const strict = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    loader = await strict.auth.loader(async () => ({ type: "api", key }))
+    const rejected = await send(loader, rebuilt, { "x-pirten-longrun-node": nodeAlias })
+    assert.equal(rejected.status, 400)
+    assert.match((await rejected.json()).error.message, /交接/)
+    assert.equal(sent.length, 2)
+    const legacy = await MagpiePirtenLongRunPlugin({}, { stateDir: dir, allowLegacyHandoffRecovery: true })
+    loader = await legacy.auth.loader(async () => ({ type: "api", key }))
+    const accepted = await send(loader, rebuilt, { "x-pirten-longrun-node": nodeAlias })
+    assert.equal(accepted.status, 200, await accepted.clone().text())
+    assert.equal(sent.length, 3)
+    assert.equal(sent[2].prompt_cache_key, nodeAlias)
+    assert.equal(sent[2].input.at(-1).role, "user")
+    assert.equal(sent[2].input.at(-1).content, "继续检查重建后的交接")
+    assert.match(sent[2].input[0].content[0].text, /^\[Compacted context\]/)
+    const broken = [...rebuilt]
+    broken[2] = { ...rebuilt[2], call_id: "missing" }
+    assert.equal((await send(loader, broken, { "x-pirten-longrun-node": nodeAlias })).status, 400)
+    assert.equal(sent.length, 3)
+  }, {}, key)
+})
+
 test("工具交接位置失配后只在真实续问处重新摘要，重试和重启复用新段", async () => {
   const key = "replay-test-account"
   await withPlugin(async ({ loader, dir }) => {

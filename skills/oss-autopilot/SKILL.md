@@ -57,6 +57,8 @@ node scripts/quality-orchestrator.mjs track brief "<owner/repo>" [--issues 42,58
 
 **派前环境与账号前置硬门禁（零消耗前置）**：`brief` 会在 `<campaign>/run-verify.cjs` 自动生成验证入口，并在每个 brief 中给出 `verifyScript`（`node ../../run-verify.cjs`）。按仓库 CI 先完成 submodule、依赖安装、构建并统一 Node/npm/ABI/`PATH`/兼容 preload；随后 `track send` 会在启动任何 Worker 前**自动**运行基线 `node ../../run-verify.cjs`，校验 `baseCommit`、`verifyCmd` 与 `run-verify.cjs` 指纹并写入 `runs/issue-N/environment.json` 和 `<campaign>/ENVIRONMENT.md`。基线失败会以 `worker_environment_not_ready` 拒绝启动任何 Worker 并给出 setup 提示，修好环境后再 `send`。配置 `--api-key-file`、`--worker-api-key-file`、批量项 `apiKeyFile` 或 Worker 已保存 `runtimeBinding` 时，每个 `send` / `reply` 轮次前置都会重新读取该 Worker 的 key 文件、校验 key 末 4 位与账号绑定、启动独立运行时并记录无密钥 `runtimeBinding`；key 缺失、`worker_account_binding_mismatch` 或运行时启动失败时零 Worker 启动，下一轮改 key 文件立即生效，不再依赖 Magpie。每次 `send` / `reply` 还会自动追加不可绕过的 Worker 执行契约：禁止装依赖/升级包、改 lockfile/包清单/构建测试配置/测试 runner 脚本、跳过或弱化测试、用环境报错充当红灯；要求真实失败→源码修复→验证转绿后立即停止。
 
+独立运行时全工具链：`task-runner --api-key-file`（及 `quality-orchestrator run --api-key-file` / `--account <id> --api-key-file`、campaign `accounts.<id>.apiKeyFile`）直接走本地运行时；`quality-repair --codex-home <隔离 CODEX_HOME>` 自动发现上级 `runtime-state/` 与 `runtimeBinding`（含 `.task-runner-state.json`）中的 key 文件，在临时快照续跑；`split-worker-sessions --campaign` 与 `cache-metrics --campaign` 自动合并各 Worker 的 `runtime-state/`；`pirten-quality --key` 配合显式令牌或 `--quality-file` 不再要求 `accountProfiles` 映射。`strict` 质量门仍需质量接口登录态，不需要浏览器 Profile；只用本地验收时选 `lenient`。
+
 ### Step 2 · 首轮派发：为每个 Worker 现写独一无二的 Turn 1（支持 `--batch` 多 Worker 并发）
 
 ```powershell

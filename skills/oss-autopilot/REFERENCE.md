@@ -27,6 +27,7 @@
   - `track leader-prompt [repo] [--account <key>] [--concurrency N]`：输出可直接粘贴到主会话的 S 档首席工程负责人专家提示词（完整版亦收录于 [`LEADER-PROMPT.md`](./LEADER-PROMPT.md)）
   - `track brief <repo> [issue#,...] [--limit N] [--json --compact]`：准备独立 `worktree`、复杂度评级、文件树与最近提交，检测已有会话（`resume_existing`）防止重复开窗；自动生成 `<campaign>/run-verify.cjs`，并在 brief 中写入 `verifyScript`（`node ../../run-verify.cjs`，无验证命令时为 `null`）
 - 独立运行时与每个 Worker 独立 key：`node scripts/pirten-runtime.mjs --api-key-file <file>`（固定 key + 本地 token）或 `--client-keys`（每个客户端 `Authorization: Bearer <Pirten key>`）可脱离 Magpie 提供 `/v1/responses`；`track send/reply` 使用 `--api-key-file` 或批量项 `apiKeyFile`，`mission init/assign/reply` 使用 `--api-key-file` 作默认值并用可重复的 `--worker-api-key-file worker-1=<file>` 按 Worker 覆盖。每轮派发前重新读取 key 文件、校验账号后缀、启动独立运行时并记录 `runtimeBinding`（路径、末 4 位、指纹、本地地址；不含密钥）；`worker_account_binding_not_ready` / `worker_account_binding_mismatch` 在启动 Worker 前阻断。
+- 独立运行时全工具链：`task-runner --api-key-file`（可配 `--runtime-state-dir`）与 `quality-orchestrator` 的 `track` 批量执行、`run`/`daemon` campaign 账号 `apiKeyFile`、仅 `--api-key-file` 或 `--account <id> --api-key-file` 快速启动都会走本地运行时；状态默认写在隔离 `CODEX_HOME` 同级的 `runtime-state/`。`quality-repair --codex-home <隔离目录>` 自动发现上级 `runtime-state` 与 `leader-session.json` / `worker.json` / `state.json` / `.task-runner-state.json` 中的 `runtimeBinding`（找不到时用 `--api-key-file` / `--runtime-state-dir`），在临时快照重写 provider 配置并传裸模型 ID；`split-worker-sessions --campaign` 合并多个 `runtime-state/sessions.json`，`cache-metrics --campaign` 汇总多个 `runtime-state/cache-stats.json`；`pirten-quality --key` 配合显式令牌或 `--quality-file` 不再强制 `accountProfiles`；`quality-slices --codex-home` / `quality-trim --template-home` 直接处理隔离目录。`strict` 质量门仍需质量接口登录态（`--auth-token-file` / `PIRTEN_AUTH_TOKEN`），不需要浏览器 Profile；本地验收用 `--quality-mode lenient`。
   - **派前环境硬门禁**：协调者先按仓库 CI 完成 submodule、依赖安装、构建并统一 Node/npm/ABI、`PATH` 与必要兼容 preload；`track send` 在任何 Worker 启动前**自动**运行基线 `node ../../run-verify.cjs`，校验 `baseCommit`/`verifyCmd`/`run-verify.cjs` 指纹，写入 `runs/issue-N/environment.json` 与 `<campaign>/ENVIRONMENT.md`。基线失败以 `worker_environment_not_ready` 拒绝启动全部 Worker 并给出 setup 提示；修复环境后重试 `send`。派发前还校验提示词，命中 `forbidden_worker_instruction`（要求 Worker 装依赖/改 lockfile、包清单、测试配置或测试 runner/跳过或弱化测试）直接拒绝。不得把环境搭建转嫁给 Worker。
   - `track send <repo> <issue#> --prompt "..."` 或 `--batch <file> [--concurrency N]`：并发派发 Turn 1，提示词中的验证要求统一写 `brief.verifyScript`（`node ../../run-verify.cjs`），不要粘贴原始 `verifyCmd`；每次 `send`/`reply` 自动追加 Worker 执行契约（禁止装依赖/升级包、改 lockfile/包清单/构建测试配置/测试 runner、跳过或弱化测试、用环境报错凑红灯；要求真实断言失败→源码修复→验证转绿→立即停止）。执行前即时写入 `running` 实时心跳；内置反同质化、反模板、反短句与**派前复杂度准入门禁**——拦截纯只读、typo/浅任务、`low` 复杂度、剧透 diff/大段代码、无验证闭环、空泛无锚点首问与开放式任务；非开放式浅任务可用 `--allow-low-complexity` 显式放行，`open_ended_task` 不可绕过；若该 Issue 已有活跃会话自动原地续接
   - `track inspect <repo> [issue#,...] [--no-diff] [--stall-warn-ms <ms>] [--json --compact]`：即时查看各 Worker 的实时运行态（`status`、`livePhase`、`elapsedSec`、`idleSec`、`stalled`）、真实 `git diff`、`verifyCmd` 输出、Codex 轮次指标与 S 档缺口（`sTier.gaps` / `next`）
@@ -124,18 +125,20 @@ try {
 - 核实原线程空闲、任务已结束、随后没有新一轮，排除当前运行线程、子代理、暂停账号、归属不明、重复处理及工具未收尾的会话。`would_apply` 仅表示预检通过。多个候选、只有时间窗推测或活动状态冲突时，等已有任务自然结束再复查。同账号其他 pending 单独处理。
 - 仅查本地风险时可用 `node scripts/quality-repair.mjs --scan-local --client codex --since-hours 24 --min-assistants 15 --max-assistants 99 --limit 1`。本地扫描无法确定远端卡片归属。
 
-### 3. 一次续接一个，按账号核对变化
+### 3. 直接自动匹配并修复，再按账号核对变化
 
-仅当用户要求修复、已唯一定位空闲原会话、原任务有实质待核问题，且原因是 `few_user_turns` 或 `short_trajectory` 时，使用已核实的账号尾号、会话 ID 和具体反馈 `$question` 再干跑。`incomplete` 等其他原因只报告。沿用原账号、原会话，保留工具的全部预检。
+仅当用户要求修复、目标卡片原因是 `few_user_turns` 或 `short_trajectory` 时，直接用账号和卡片 `recorded_at` 自动匹配并干跑；不再逐条手工 `--locate` 或传 `--session`。`incomplete` 等其他原因只报告。保留工具的全部预检。
 
 ```powershell
-$repair = @('--key', $key, '--session', $sessionId, '--recorded-at', $at, '--include-pending', '--limit', '1', '--prompt', $question, '--effort', 'low')
+$repair = @('--key', $key, '--recorded-at', $at, '--include-pending', '--limit', '1', '--effort', 'low')
 node scripts/quality-repair.mjs @repair --json
 ```
 
-Codex 长会话发生自动交接后，`quality-repair` 会从 `sessions.json` 节点链选择 `recorded_at` 所属的 alias，把 rollout 复制到临时 `CODEX_HOME`，并通过当前 provider 的 `http_headers` 注入 `x-pirten-longrun-node`。插件只在该节点原 alias 上续接，不再轮换，也不移动当前头或改写原 rollout。修复历史节点时传 `--rewind-at <ISO>`，其最近 `task_complete` 必须落在该节点的生命周期内；未传时仅当前节点可用完整 rollout fork。
+自动匹配不要求远端轮次等于聚合后的本地轮次：`task_complete` 或 `token_usage_record` 在容差内只命中一个主会话即可匹配；同秒多个会话仍保持 `ambiguous`。分页 lineage 只聚合 `user` 主会话，子代理页单独保留，不进入主会话匹配或快照。
 
-再次确认目标和 `would_apply` 后，单独执行 `node scripts/quality-repair.mjs @repair --apply --json` 一次。`partial` 先查原线程是否已写入，禁止盲重试。完成后记录原会话新一轮结束时间，再查同一账号一次。
+`quality-repair` 自动从 `sessions.json` 节点链选择 `recorded_at` 所属的 alias，并选择策略：默认 `fork` 复制当前/历史节点的完整 lineage 到临时 `CODEX_HOME`，通过 `x-pirten-longrun-node` 固定原节点 alias 续接，不移动当前头、不改写原 rollout；仅当当前节点在记录点之后已有后续完成的助手轮次，或显式传 `--rewind-at <ISO>` 时选择 `rewind`，截到指定 `task_complete` 后续接。干跑结果含 `repairMode`，状态与审计含 `repair_mode`。
+
+确认唯一目标和 `would_apply` 后，对同一组参数加 `--apply` 一次即可执行。`partial` 先查原线程是否已写入，禁止盲重试。完成后记录原会话新一轮结束时间，再查同一账号一次。
 
 ```powershell
 $after = node scripts/pirten-quality.mjs --key $key --json | ConvertFrom-Json -DateKind String

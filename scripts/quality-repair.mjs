@@ -21,6 +21,7 @@ import { isDeepStrictEqual } from "node:util"
 import { isMainThread, MessageChannel, receiveMessageOnPort, Worker, workerData } from "node:worker_threads"
 
 import { NEON_ID, RESPONSES_MODELS } from "../src/context.mjs"
+import { buildMinimalCodexConfigToml } from "../src/container-sandbox.mjs"
 import {
   createAliasStore,
   defaultStateDir,
@@ -35,11 +36,17 @@ import {
   formatQualityRepairPrompt,
   isAccountKeyPaused,
   matchAccountProfile,
+  normalizeAccountKeyId,
   normalizeOptions,
   normalizePirtenEffort,
   normalizePromptPrefix,
   parsePirtenModel,
 } from "../src/options.mjs"
+import {
+  resolvePirtenApiKeyBinding,
+  standaloneCodexModel,
+  startPirtenRuntimeServer,
+} from "../src/runtime.mjs"
 import {
   claudeProjectsFiles,
   defaultAgentLocations,
@@ -76,6 +83,8 @@ const DEFAULT_MAX_INPUT_TOKENS = 900_000
 const DEFAULT_MATCH_TOLERANCE_MS = 3 * 60 * 1000
 const DEFAULT_COMPLETION_TOLERANCE_MS = 1_000
 const DEFAULT_NEAR_COMPLETION_TOLERANCE_MS = 5_000
+const DEFAULT_USAGE_TOLERANCE_MS = 2_000
+const AUTO_REWIND_LOOKAHEAD_MS = 15_000
 const STALE_ACTIVE_TASK_MS = 30 * 60 * 1000
 const DEFAULT_SCAN_MIN_ASSISTANTS = 1
 const SHORT_TRAJECTORY_THRESHOLD = 15
@@ -479,6 +488,9 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     browserProfile: env.PIRTEN_BROWSER_PROFILE || "",
     browserCreds: true,
     scanCache: true,
+    codexHomeExplicit: false,
+    apiKeyFile: "",
+    runtimeStateDir: "",
     accountKey: "",
     allAccounts: false,
     pausedKeys: [...config.pausedKeys],
@@ -555,8 +567,11 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
       case "--codex-home":
         opts.sessionsDir = resolve(next())
         opts.agentLocations.codex = opts.sessionsDir
+        opts.codexHomeExplicit = true
         explicitLocationClients.add("codex")
         break
+      case "--api-key-file": opts.apiKeyFile = resolve(next()); break
+      case "--runtime-state-dir": opts.runtimeStateDir = resolve(next()); break
       case "--claude-home":
         opts.claudeHome = resolve(next())
         opts.agentLocations.claude = opts.claudeHome
@@ -680,7 +695,7 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --quality-api <url>     质量接口地址
   --recorded-at <ISO>     只处理指定 recorded_at
   --session <id>          限定候选会话，远程模式仍须匹配历史记录
-  --rewind-at <ISO>       仅 Codex 且需配合 --session：在截止点前最近 task_complete 处 fork，并沿该节点原 alias 续跑
+  --rewind-at <ISO>       仅 Codex 且需配合 --session：显式截到截止点前最近 task_complete 并在原节点 alias 续跑
   --state <path>          幂等状态文件
   --codex <path>          codex 可执行文件
   --claude <path>         claude 可执行文件
@@ -702,12 +717,15 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --auth-token-file <path> 从文件读取 Pirten 登录令牌
   --plugin-options-file <path> 读取插件选项 JSON 或 Magpie plugins.json
   --codex-home <dir>      本地 Codex 数据目录（默认 ~/.codex；续跑时透传为 CODEX_HOME）
+  --api-key-file <path>   独立运行时上游 Pirten key 文件；配合隔离 CODEX_HOME 续跑时使用
+  --runtime-state-dir <dir> 独立运行时状态目录（默认取隔离 CODEX_HOME 的同级 runtime-state）
   --claude-home <dir>     本地 Claude 数据目录（默认 ~/.claude）
   --json                  输出机器可读结果
   -h, --help              显示帮助
 
 Pirten 登录态：优先 PIRTEN_AUTH_TOKEN 或 --auth-token-file；未提供时读取本机浏览器里 free.pirten.com 的 auth_token。
 模型优先级：CLI > QUALITY_REPAIR_* 环境变量 > Magpie 插件 Options > 内置默认值；只接受 Pirten 自有模型。
+自动匹配：唯一 task_complete 或 token_usage_record 时间点可直接命中；默认 fork 复制节点快照并固定原 alias，仅当前节点已有后续完成助手或显式 --rewind-at 时选 rewind。
 Codex 节点链：按 recorded_at 或 --rewind-at 从 sessions.json 选择 alias 节点，在临时 CODEX_HOME 续跑，不改原 rollout 与当前头。`)
 }
 
@@ -772,6 +790,98 @@ export function repairHomeForAccount(scannedHome, accountKey) {
   return basename(parent).toLowerCase() === "repair-homes"
     ? join(parent, accountKey)
     : resolved
+}
+
+function readJsonObject(file) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"))
+    return object(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function discoverStandaloneRepairContext(opts, env = process.env) {
+  const explicitKeyFile = String(opts?.apiKeyFile || "").trim() ? resolve(opts.apiKeyFile) : ""
+  const sessionsDir = String(opts?.sessionsDir || "").trim()
+  if (!sessionsDir || (!opts?.codexHomeExplicit && !explicitKeyFile)) return null
+  const home = resolve(sessionsDir)
+  const homeDir = dirname(home)
+  const candidateKeyFiles = []
+  const addKeyFile = (value) => {
+    const file = String(value || "").trim()
+    if (!file) return
+    const abs = resolve(file)
+    if (!candidateKeyFiles.includes(abs)) candidateKeyFiles.push(abs)
+  }
+  let recordedStateDir = ""
+  const readBinding = (binding) => {
+    if (!object(binding)) return
+    addKeyFile(binding.apiKeyFile)
+    if (!recordedStateDir && String(binding.runtimeStateDir || "").trim()) {
+      recordedStateDir = resolve(String(binding.runtimeStateDir))
+    }
+  }
+  const bindingDocs = ["leader-session.json", "worker.json", "state.json", ".task-runner-state.json"]
+    .map((name) => readJsonObject(join(homeDir, name)))
+  for (const doc of bindingDocs) {
+    readBinding(doc?.runtimeBinding)
+    for (const entry of Object.values(doc?.tasks || {})) readBinding(entry?.runtimeBinding)
+  }
+  const workerDoc = readJsonObject(join(homeDir, "worker.json"))
+  const workersDir = dirname(homeDir)
+  if (basename(workersDir).toLowerCase() === "workers") {
+    const mission = readJsonObject(join(dirname(workersDir), "mission.json"))
+    const workerId = workerDoc?.workerId || basename(homeDir)
+    addKeyFile(mission?.workerApiKeyFiles?.[workerId])
+    addKeyFile(mission?.apiKeyFile)
+  }
+  let stateDir = String(opts?.runtimeStateDir || "").trim() ? resolve(opts.runtimeStateDir) : ""
+  const hasAliasState = (dir) => Boolean(dir) && existsSync(join(dir, "sessions.json"))
+  if (!stateDir && hasAliasState(join(home, "runtime-state"))) {
+    stateDir = join(home, "runtime-state")
+  }
+  if (!stateDir) {
+    let ancestor = homeDir
+    for (let depth = 0; depth < 4; depth++) {
+      const candidate = join(ancestor, "runtime-state")
+      if (hasAliasState(candidate)) {
+        stateDir = candidate
+        break
+      }
+      const parent = dirname(ancestor)
+      if (parent === ancestor) break
+      ancestor = parent
+    }
+  }
+  if (!stateDir) stateDir = recordedStateDir
+  if (!stateDir && explicitKeyFile) {
+    stateDir = opts.codexHomeExplicit ? join(homeDir, "runtime-state") : defaultStateDir(env)
+  }
+  if (!stateDir) return null
+  return {
+    codexHome: home,
+    stateDir,
+    apiKeyFile: explicitKeyFile,
+    candidateKeyFiles,
+  }
+}
+
+function standaloneKeyFileFor(context, opts, env = process.env) {
+  if (context?.apiKeyFile) return context.apiKeyFile
+  const candidates = context?.candidateKeyFiles || []
+  if (opts.accountKey) {
+    const matched = candidates.filter((file) => {
+      try {
+        resolvePirtenApiKeyBinding({ apiKeyFile: file, accountId: opts.accountKey, env })
+        return true
+      } catch {
+        return false
+      }
+    })
+    if (matched.length === 1) return matched[0]
+  }
+  return candidates.length === 1 ? candidates[0] : ""
 }
 
 function findAliasSession(store, sessionId, { accountProfiles = {}, accountKey = "" } = {}) {
@@ -861,6 +971,66 @@ function nodeRepairGuard(plan) {
   if (!Number.isFinite(taskAt)) return ""
   if (taskAt < plan.node.createdAt) return "rewind boundary is before the selected node"
   if (plan.node.endedAt && taskAt >= plan.node.endedAt) return "rewind boundary is after the selected node"
+  return ""
+}
+
+function autoBoundaryForRecord(summary, recordedMs) {
+  const tasks = (summary?.taskCompletes || [])
+    .map((item) => Number(item?.time))
+    .filter(Number.isFinite)
+    .sort((left, right) => left - right)
+  const userTimes = (summary?.events || [])
+    .filter((event) => event?.role === "user")
+    .map((event) => Number(event.time))
+    .filter(Number.isFinite)
+    .sort((left, right) => left - right)
+  for (const time of tasks) {
+    if (time < recordedMs - DEFAULT_COMPLETION_TOLERANCE_MS) continue
+    if (time > recordedMs + AUTO_REWIND_LOOKAHEAD_MS) break
+    const nextUser = userTimes.find((value) => value > recordedMs)
+    if (!Number.isFinite(nextUser) || nextUser >= time) return time
+  }
+  return recordedMs
+}
+
+function applyPlanRewind(plan, cutoffMs, mode) {
+  const rewound = rewindRolloutLineage(plan.summary, cutoffMs)
+  if (!rewound) return "no completed boundary at or before the selected repair point"
+  plan.summary = rewound.summary
+  plan.rewind = {
+    at: new Date(cutoffMs).toISOString(),
+    taskCompleteAt: rewound.taskCompleteAt,
+    sourceFile: rewound.sourceFile,
+    bytes: rewound.bytes,
+  }
+  plan.repairMode = mode
+  return ""
+}
+
+function prepareRepairStrategy(plan, opts) {
+  if ((plan.summary?.client || "codex") !== "codex") {
+    plan.repairMode = "fork"
+    return ""
+  }
+  if (opts.rewindAt) {
+    plan.repairMode = "rewind"
+    return ""
+  }
+  const recordedMs = Date.parse(plan.record?.recorded_at || "")
+  if (!plan.node || !Number.isFinite(recordedMs)) {
+    plan.repairMode = "fork"
+    return ""
+  }
+  const cutoffMs = autoBoundaryForRecord(plan.summary, recordedMs)
+  if (!plan.node.current) {
+    return applyPlanRewind(plan, cutoffMs, "fork")
+  }
+  const events = Array.isArray(plan.summary?.events) ? plan.summary.events : []
+  const completedLater = (plan.summary?.taskCompletes || []).some((item) => Number(item.time) > recordedMs)
+    && events.some((event) =>
+      event?.role === "assistant" && Number(event.time) > recordedMs + DEFAULT_COMPLETION_TOLERANCE_MS)
+  if (completedLater) return applyPlanRewind(plan, cutoffMs, "rewind")
+  plan.repairMode = "fork"
   return ""
 }
 
@@ -1370,13 +1540,18 @@ function mergeRolloutLineage(pages) {
 
 function groupCodexRollouts(summaries) {
   const groups = new Map()
+  const standalone = []
   for (const summary of summaries) {
     if (!summary?.sessionId) continue
+    if (summary.threadSource && summary.threadSource !== "user") {
+      standalone.push(summary)
+      continue
+    }
     const key = summary.sessionId
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key).push(summary)
   }
-  const results = []
+  const results = [...standalone]
   for (const pages of groups.values()) {
     const paginated = pages.length > 1
       && pages.some((page) => page.historyMode === "paginated" || page.historyBase)
@@ -1819,6 +1994,7 @@ function snapshotFromTimeline(timeline, cutoffMs) {
 function createMatchIndex(rollouts) {
   const eligible = []
   const completionEntries = []
+  const usageEntries = []
   for (const summary of rollouts || []) {
     const views = Array.isArray(summary?.matchPages) && summary.matchPages.length
       ? summary.matchPages
@@ -1840,12 +2016,24 @@ function createMatchIndex(rollouts) {
           order: completionEntries.length,
         })
       }
+      for (const value of view.usageTimes || []) {
+        const time = Number(value)
+        if (!Number.isFinite(time)) continue
+        usageEntries.push({
+          time,
+          summary,
+          view,
+          order: usageEntries.length,
+        })
+      }
     }
   }
   completionEntries.sort((left, right) => left.time - right.time || left.order - right.order)
+  usageEntries.sort((left, right) => left.time - right.time || left.order - right.order)
   return {
     eligible,
     completionEntries,
+    usageEntries,
     timelines: new Map(),
     completedTimelines: new Map(),
     fallbackBuckets: null,
@@ -1933,6 +2121,66 @@ function completionMatchesFor(index, recordedMs, toleranceMs = DEFAULT_COMPLETIO
   }
   found.sort((left, right) => left.order - right.order)
   return found.map((entry) => entry.match)
+}
+
+function usageMatchesFor(index, recordedMs, toleranceMs = DEFAULT_USAGE_TOLERANCE_MS) {
+  const entries = index.usageEntries || []
+  const start = lowerBound(entries, recordedMs - toleranceMs, (entry) => entry.time)
+  const end = recordedMs + toleranceMs
+  const found = []
+  for (let i = start; i < entries.length && entries[i].time <= end; i++) {
+    found.push({
+      order: entries[i].order,
+      match: {
+        summary: entries[i].summary,
+        view: entries[i].view,
+        deltaMs: Math.abs(entries[i].time - recordedMs),
+      },
+    })
+  }
+  found.sort((left, right) => left.order - right.order)
+  return found.map((entry) => entry.match)
+}
+
+function uniqueTimestampMatch(index, matches, recordedMs, matchType, targetUsers, targetAssistants) {
+  if (!matches.length) return { status: "missing", candidates: [] }
+  const bySummary = new Map()
+  for (const match of matches) {
+    const previous = bySummary.get(match.summary)
+    if (!previous || match.deltaMs < previous.deltaMs
+        || (match.deltaMs === previous.deltaMs && match.view === match.summary)) {
+      bySummary.set(match.summary, match)
+    }
+  }
+  if (bySummary.size !== 1) return { status: "ambiguous", candidates: matches }
+  const match = bySummary.values().next().value
+  const events = Array.isArray(match.summary?.events) ? match.summary.events : []
+  const totalUsers = Math.max(
+    Number(match.summary?.realUserTurns) || 0,
+    Number(match.summary?.meaningfulUserTurns) || 0,
+    events.filter((event) => event?.role === "user").length,
+    (match.summary?.rawUserEvents || []).length,
+  )
+  const totalAssistants = Math.max(
+    Number(match.summary?.assistantTurns) || 0,
+    events.filter((event) => event?.role === "assistant").length,
+  )
+  if ((Number.isInteger(targetUsers) && targetUsers > totalUsers)
+      || (Number.isInteger(targetAssistants) && targetAssistants > totalAssistants)) {
+    return { status: "unmatched", candidates: matches }
+  }
+  const timeline = getRolloutTimeline(index, match.view)
+  const snapshot = snapshotFromTimeline(timeline, recordedMs)
+  const status = hasLaterCompletedUser(match.summary, recordedMs, timeline) ? "already_remediated" : "matched"
+  return {
+    status,
+    summary: match.summary,
+    view: match.view,
+    snapshot,
+    matchType,
+    deltaMs: match.deltaMs,
+    candidates: matches,
+  }
 }
 
 function qualityTurns(summary, anyModel = false) {
@@ -2085,6 +2333,7 @@ function matchRecordWithIndex(record, index, {
     return {
       status,
       summary: match.summary,
+      view: match.view,
       snapshot,
       matchType: "task_complete",
       deltaMs: match.deltaMs,
@@ -2092,9 +2341,10 @@ function matchRecordWithIndex(record, index, {
     }
   }
   if (exactChosen.length > 1) return { status: "ambiguous", candidates: exactMatches }
-  if (exactOnly) return { status: "unmatched", candidates: exactMatches }
-  const nearMatches = restrict(completionMatchesFor(index, recordedMs, DEFAULT_NEAR_COMPLETION_TOLERANCE_MS)
-    .filter((match) => match.deltaMs > DEFAULT_COMPLETION_TOLERANCE_MS))
+  const nearMatches = exactOnly
+    ? []
+    : restrict(completionMatchesFor(index, recordedMs, DEFAULT_NEAR_COMPLETION_TOLERANCE_MS)
+        .filter((match) => match.deltaMs > DEFAULT_COMPLETION_TOLERANCE_MS))
   if (nearMatches.length) {
     const chosen = resolveCompletionCandidates(index, nearMatches, recordedMs, targetUsers, targetAssistants)
     if (chosen.length === 1) {
@@ -2103,6 +2353,7 @@ function matchRecordWithIndex(record, index, {
       return {
         status,
         summary: match.summary,
+        view: match.view,
         snapshot,
         matchType: "task_complete",
         deltaMs: match.deltaMs,
@@ -2111,9 +2362,22 @@ function matchRecordWithIndex(record, index, {
     }
     if (chosen.length > 1) return { status: "ambiguous", candidates: nearMatches }
   }
-  if (exactMatches.length) {
-    if (exactMatches.length > 1) return { status: "ambiguous", candidates: exactMatches }
-    return { status: "unmatched", candidates: exactMatches }
+  const completionMatches = [...exactMatches, ...nearMatches]
+  if (completionMatches.length) {
+    const unique = uniqueTimestampMatch(
+      index, completionMatches, recordedMs, "task_complete", targetUsers, targetAssistants,
+    )
+    if (unique.status !== "missing") return unique
+  }
+  if (exactOnly) return { status: "unmatched", candidates: exactMatches }
+  if (record.verdict !== "pending" && targetAssistants > 0) {
+    const usageMatches = restrict(usageMatchesFor(index, recordedMs))
+    if (usageMatches.length) {
+      const unique = uniqueTimestampMatch(
+        index, usageMatches, recordedMs, "usage_event", targetUsers, targetAssistants,
+      )
+      if (unique.status !== "missing") return unique
+    }
   }
   if (!Number.isInteger(targetUsers) || !Number.isInteger(targetAssistants)) {
     return { status: "unmatched", candidates: [] }
@@ -2129,7 +2393,7 @@ function matchRecordWithIndex(record, index, {
   const { summary, snapshot, deltaMs } = matches[0]
   const timeline = getRolloutTimeline(index, summary)
   const status = hasLaterCompletedUser(summary, recordedMs, timeline) ? "already_remediated" : "matched"
-  return { status, summary, snapshot, matchType, deltaMs, candidates: matches }
+  return { status, summary, view: matches[0].view, snapshot, matchType, deltaMs, candidates: matches }
 }
 
 export function matchRecordToRollouts(record, rollouts, opts = {}) {
@@ -2228,10 +2492,11 @@ export function resolveModel({ provider = "", model = "" }) {
   return resolvePirtenModelParts({ provider, model, field: "--model" }).ref
 }
 
-export function buildResumeArgs({ provider, model, effort, prompt, sessionId }) {
+export function buildResumeArgs({ provider, model, effort, prompt, sessionId, standalone = false }) {
+  const resolved = resolveModel({ provider, model })
   return [
     "exec", "resume",
-    "-m", resolveModel({ provider, model }),
+    "-m", standalone ? standaloneCodexModel(resolved) : resolved,
     "--effort", effort,
     "-c", 'approval_policy="never"',
     "--skip-git-repo-check",
@@ -2273,6 +2538,7 @@ function repairEvent(plan, outcome, detail = "") {
     account_source: record.account_source || plan.accountSource || undefined,
     node_alias: plan.node?.alias || undefined,
     node_index: Number.isSafeInteger(plan.node?.index) ? plan.node.index : undefined,
+    repair_mode: plan.repairMode || undefined,
     rewind_at: plan.rewind?.at || undefined,
     rewind_task_complete_at: plan.rewind?.taskCompleteAt || undefined,
     outcome,
@@ -2708,7 +2974,23 @@ function createRepairSnapshot(plan, opts, raw, sourceFile, lineageFiles = null) 
       const source = templateHomes.map((dir) => join(dir, name)).find((file) => existsSync(file))
       if (source) copyFileSync(source, join(home, name))
     }
-    if (plan.node?.alias) {
+    if (plan.standaloneRuntime) {
+      let configText = buildMinimalCodexConfigToml({
+        gatewayBaseOrigin: plan.standaloneRuntime.url,
+        sandboxMode: "workspace-write",
+        model: standaloneCodexModel(opts.model),
+        providerId: "pirten-longrun",
+        includeModelCatalog: false,
+        hostWindows: process.platform === "win32",
+      })
+      if (plan.node?.alias) configText = withCodexNodeHeader(configText, plan.node.alias)
+      writeFileSync(join(home, "config.toml"), configText, { encoding: "utf8", mode: 0o600 })
+      writeFileSync(
+        join(home, "auth.json"),
+        JSON.stringify({ OPENAI_API_KEY: plan.standaloneRuntime.clientToken }, null, 2) + "\n",
+        { encoding: "utf8", mode: 0o600 },
+      )
+    } else if (plan.node?.alias) {
       const configFile = join(home, "config.toml")
       if (!existsSync(configFile)) throw new Error("cannot prepare node snapshot without config.toml")
       writeFileSync(configFile, withCodexNodeHeader(readFileSync(configFile, "utf8"), plan.node.alias), "utf8")
@@ -2772,6 +3054,7 @@ async function executeResume(match, opts, onStderr) {
       effort: opts.effort,
       prompt,
       sessionId: match.summary.sessionId,
+      standalone: Boolean(match.standaloneRuntime),
     })
   } else {
     throw new Error(`client "${client}" is unsupported`)
@@ -2835,18 +3118,25 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const defaults = loadPluginOptionsForRun(argv, deps, env)
   const opts = parseArgs(argv, defaults, env)
   opts.env = env
+  const standaloneContext = discoverStandaloneRepairContext(opts, env)
+  const standaloneRuntimeState = { handle: null, binding: null }
+  const startRuntime = deps.startRuntime || startPirtenRuntimeServer
   const accountProfiles = deps.accountProfiles || loadAccountProfilesOption({ pluginOptionsFile: opts.pluginOptionsFile, env })
   let sessionBoundKey = ""
   let sessionBindingError = ""
   if (opts.accountKey) {
-    const resolved = resolveProfileForKey(opts.accountKey, {
-      accountProfiles,
-      pluginOptionsFile: opts.pluginOptionsFile || "",
-      env,
-    })
-    opts.accountKey = resolved.key
-    opts.browserProfile = resolved.profile
-  } else if (opts.session && !opts.browserProfile && !opts.allAccounts && !opts.authTokenFile
+    if (standaloneContext) {
+      opts.accountKey = normalizeAccountKeyId(opts.accountKey, "--key")
+    } else {
+      const resolved = resolveProfileForKey(opts.accountKey, {
+        accountProfiles,
+        pluginOptionsFile: opts.pluginOptionsFile || "",
+        env,
+      })
+      opts.accountKey = resolved.key
+      opts.browserProfile = resolved.profile
+    }
+  } else if (!standaloneContext && opts.session && !opts.browserProfile && !opts.allAccounts && !opts.authTokenFile
     && !(opts.authTokenFiles && opts.authTokenFiles.length) && !opts.authToken) {
     const sessionBound = resolveSessionProfileBinding(opts.session, {
       accountProfiles,
@@ -2860,6 +3150,18 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       sessionBindingError = `session account owner has no unique fresh browser profile binding (${sessionBound.status}: ${sessionBound.reason || "unknown"})`
     }
   }
+  if (opts.apply && standaloneContext && opts.clients.includes("codex")) {
+    const keyFile = standaloneKeyFileFor(standaloneContext, opts, env)
+    if (keyFile) {
+      resolvePirtenApiKeyBinding({ apiKeyFile: keyFile, accountId: opts.accountKey || "", env })
+    } else if (!String(env.PIRTEN_API_KEY || "").trim()) {
+      throw new Error(
+        (standaloneContext.candidateKeyFiles?.length > 1
+          ? "multiple standalone runtime key files were recorded; pass --api-key-file"
+          : "standalone Codex repair requires --api-key-file, runtimeBinding apiKeyFile, or PIRTEN_API_KEY"),
+      )
+    }
+  }
   if (opts.browserProfile || opts.authTokenFiles.length) {
     opts.env = { ...env }
     delete opts.env.PIRTEN_AUTH_TOKEN
@@ -2871,7 +3173,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const scan = deps.scanRollouts || scanRollouts
   const unarchive = deps.ensureUnarchived || ensureUnarchived
   const resume = deps.executeResume || executeResume
-  const pluginStateDir = deps.pluginStateDir || defaultStateDir(env)
+  const pluginStateDir = deps.pluginStateDir || standaloneContext?.stateDir || defaultStateDir(env)
   let aliasStoreCache = null
   const aliasStore = () => {
     if (!aliasStoreCache) aliasStoreCache = createAliasStore({ stateDir: pluginStateDir, persist: true })
@@ -2893,6 +3195,35 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const ownerKey = (sessionId) => {
     if (!owners.has(sessionId)) owners.set(sessionId, resolveOwner(sessionId))
     return owners.get(sessionId)?.key?.toLowerCase() || ""
+  }
+  let standaloneRuntimePromise = null
+  const ensureStandaloneRuntime = async () => {
+    if (!standaloneContext) return null
+    if (!standaloneRuntimePromise) {
+      standaloneRuntimePromise = (async () => {
+        const keyFile = standaloneKeyFileFor(standaloneContext, opts, env)
+        const directKey = String(env.PIRTEN_API_KEY || "").trim()
+        const resolved = keyFile
+          ? resolvePirtenApiKeyBinding({ apiKeyFile: keyFile, accountId: opts.accountKey || "", env })
+          : resolvePirtenApiKeyBinding({ apiKey: directKey, accountId: opts.accountKey || "", env })
+        const handle = await startRuntime({
+          port: 0,
+          apiKey: resolved.apiKey,
+          stateDir: standaloneContext.stateDir,
+          env,
+        })
+        standaloneRuntimeState.handle = handle
+        standaloneRuntimeState.binding = {
+          ...resolved.binding,
+          runtimeVersion: handle.version || null,
+          runtimeUrl: handle.url || "",
+          runtimePort: handle.port || null,
+          runtimeStateDir: standaloneContext.stateDir,
+        }
+        return standaloneRuntimeState
+      })()
+    }
+    return await standaloneRuntimePromise
   }
   const lock = deps.acquireLock || acquireLock
   let releaseRunLock = () => {}
@@ -3021,6 +3352,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         accountKey: plan.accountKey || undefined,
         nodeAlias: plan.node?.alias || undefined,
         nodeIndex: Number.isSafeInteger(plan.node?.index) ? plan.node.index : undefined,
+        repairMode: plan.repairMode || undefined,
         rewindAt: plan.rewind?.at,
         rewindTaskCompleteAt: plan.rewind?.taskCompleteAt,
       }
@@ -3105,6 +3437,11 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       plan.accountSource = accountProfiles?.[owner] || owners.get(plan.summary.sessionId)?.profile || accountSource
       if (owner && opts.sessionsDir) plan.codexHome = repairHomeForAccount(opts.sessionsDir, owner)
       attachPlanNode(plan, opts, aliasStore(), accountProfiles)
+      const strategyBlock = prepareRepairStrategy(plan, opts)
+      if (strategyBlock) {
+        results[resultIndex] = { key, status: "skipped", reason: strategyBlock, sessionId: plan.summary.sessionId, ...auditFields(plan) }
+        continue
+      }
       const nodeBlock = nodeRepairGuard(plan)
       if (nodeBlock) {
         results[resultIndex] = { key, status: "skipped", reason: nodeBlock, sessionId: plan.summary.sessionId, ...auditFields(plan) }
@@ -3162,6 +3499,14 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       let after
       let snapshotHome = ""
       try {
+        if (standaloneContext && (plan.summary?.client || "codex") === "codex") {
+          const runtime = await ensureStandaloneRuntime()
+          plan.standaloneRuntime = {
+            url: runtime.handle.url,
+            clientToken: runtime.handle.clientToken,
+            keyHint: runtime.binding?.keyHint || "",
+          }
+        }
         if (plan.rewind) {
           const fresh = rewindRolloutLineage(plan.summary, Date.parse(plan.rewind.at))
           if (!fresh || fresh.summary.sessionId !== plan.summary.sessionId
@@ -3196,7 +3541,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           report("skipped", block)
           return
         }
-        if (!plan.rewind && plan.node?.alias) {
+        if (!plan.rewind && (plan.node?.alias || plan.standaloneRuntime)) {
           const snapshot = createRepairSnapshot(plan, opts, readFileSync(before.file), before.file)
           snapshotHome = snapshot.home
           plan.codexHome = snapshot.home
@@ -3331,6 +3676,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           meta.push(`u=${item.meaningfulUserTurns}${pu} a=${item.assistantTurns}${pa}`)
         }
         if (item.switchedModels) meta.push("switched=yes")
+        if (item.repairMode) meta.push(`repair=${item.repairMode}`)
         if (item.rewindTaskCompleteAt) meta.push(`rewind=${item.rewindTaskCompleteAt}`)
         if (item.models?.length) meta.push(`model=${item.models.join(",")}`)
         if (item.cwd) meta.push(`cwd=${item.cwd}`)
@@ -3342,6 +3688,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     }
     return { exitCode: summary.failed > 0 || summary.partial > 0 ? 1 : 0, summary }
   } finally {
+    await standaloneRuntimeState.handle?.close?.()
     releaseRunLock()
   }
 }
