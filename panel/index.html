@@ -181,20 +181,15 @@
       </div>
     </details>
     <details id="bindingSettings">
-      <summary>多账号绑定<span id="bindingSummary"></span></summary>
+      <summary>多账号会话<span id="bindingSummary"></span></summary>
       <div class="fields">
-        <label>严格绑定
+        <label>同一会话固定 API Key
           <select name="strictAccountBinding">
             <option value="true">开启（推荐）</option>
             <option value="false">关闭</option>
           </select>
         </label>
-        <p>开启后禁止跨 key 传播。使用多个 key 时，每个 key 都要绑定一个已登录 <code>free.pirten.com</code> 的独立浏览器 Profile，否则无法路由。</p>
-        <label class="profiles">
-          <span>账号映射 <small>每行一条，格式为 <code>末4位=Chrome/Profile N</code></small></span>
-          <textarea name="accountProfiles" rows="4" spellcheck="false" placeholder="d124=Chrome/Default&#10;dfee=Chrome/Profile 2&#10;182b=Chrome/Profile 3&#10;3552=Chrome/Profile 4"></textarea>
-        </label>
-        <p>只填 key 末 4 位，切勿填写完整密钥。可运行 <code>npm run pirten-quality -- --map-accounts</code> 自动生成映射。</p>
+        <p>开启后，同一会话及其子代理始终使用首次选中的 API key，故障转移不会切到其他账号。</p>
       </div>
     </details>
     <details id="pauseSettings">

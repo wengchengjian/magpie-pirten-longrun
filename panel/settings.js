@@ -9,7 +9,6 @@ const routingCatalogStatus = document.querySelector("#routingCatalogStatus")
 const routingRefresh = document.querySelector("#routingRefresh")
 const repairSummary = document.querySelector("#repairSummary")
 const bindingSummary = document.querySelector("#bindingSummary")
-const bindingSettings = document.querySelector("#bindingSettings")
 const pauseSummary = document.querySelector("#pauseSummary")
 const pauseSettings = document.querySelector("#pauseSettings")
 const pausedKeyChoices = document.querySelector("#pausedKeyChoices")
@@ -32,54 +31,7 @@ let saving = false
 let confirmedRoutingModel = ""
 let pastedRoutingChoices = new Map()
 let routingCatalogReloadScheduled = false
-
-function parseProfilesText(raw) {
-  const text = String(raw || "").trim()
-  if (!text) return {}
-  let entries
-  if (text.startsWith("{")) {
-    let parsed
-    try { parsed = JSON.parse(text) } catch { throw new Error("accountProfiles JSON 格式无效。") }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("accountProfiles 必须是 JSON 对象或每行 key=Profile 格式。")
-    }
-    entries = Object.entries(parsed)
-  } else {
-    entries = []
-    for (const line of text.split(/\r?\n/)) {
-      const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith("#")) continue
-      const sep = trimmed.includes("=") ? "=" : trimmed.indexOf(":")
-      const idx = typeof sep === "string" ? trimmed.indexOf(sep) : sep
-      if (idx <= 0) throw new Error(`映射行格式无效：「${trimmed}」，应为 末4位=Chrome/Profile N`)
-      entries.push([trimmed.slice(0, idx), trimmed.slice(idx + 1)])
-    }
-  }
-  const out = {}
-  const used = new Map()
-  for (const [rawKey, rawProfile] of entries) {
-    const key = String(rawKey ?? "").trim().replace(/^api\s*key\s*/i, "").replace(/^(?:\u2026|\.{2,})/, "").trim().toLowerCase()
-    const profile = String(rawProfile ?? "").trim().replace(/^browser:/i, "").trim()
-    if (!key || /^sk-/i.test(key) || !/^[a-z0-9_-]{4,64}$/.test(key)) {
-      throw new Error(`无效的 key 标识「${rawKey}」：请只填末 4 位字符，切勿填写完整 sk- 密钥。`)
-    }
-    if (!profile || /[\r\n]/.test(profile)) {
-      throw new Error(`账号 ${key} 的浏览器 Profile 不能为空。`)
-    }
-    const normProfile = profile.toLowerCase()
-    if (used.has(normProfile) && used.get(normProfile) !== key) {
-      throw new Error(`账号 ${used.get(normProfile)} 与 ${key} 重复绑定到了同一个 Profile「${profile}」。`)
-    }
-    used.set(normProfile, key)
-    out[key] = profile
-  }
-  return out
-}
-
-function formatProfilesText(map) {
-  if (!map || typeof map !== "object" || Array.isArray(map)) return ""
-  return Object.entries(map).map(([k, v]) => `${k}=${v}`).join("\n")
-}
+let knownAccountIds = []
 
 function parsePausedKeysText(raw) {
   const text = String(raw || "").trim()
@@ -111,25 +63,18 @@ function formatPausedKeysText(list) {
 
 function renderPausedKeyChoices() {
   if (!pausedKeyChoices || !fields.pausedKeys || typeof document.createElement !== "function") return
-  let profileMap = {}
-  if (fields.accountProfiles) {
-    try { profileMap = parseProfilesText(fields.accountProfiles.value) } catch { profileMap = {} }
-  }
   let paused = []
   try { paused = parsePausedKeysText(fields.pausedKeys.value) } catch { paused = [] }
   const pausedSet = new Set(paused)
-  const keys = new Map()
-  for (const [key, profile] of Object.entries(profileMap)) keys.set(key, profile)
-  for (const key of paused) {
-    if (!keys.has(key)) keys.set(key, "")
-  }
+  const keys = new Set(knownAccountIds)
+  for (const key of paused) keys.add(key)
   if (!keys.size) {
     pausedKeyChoices.replaceChildren?.()
     pausedKeyChoices.hidden = true
     return
   }
   const nodes = []
-  for (const [key, profile] of keys) {
+  for (const key of keys) {
     const label = document.createElement("label")
     const box = document.createElement("input")
     const code = document.createElement("code")
@@ -140,13 +85,6 @@ function renderPausedKeyChoices() {
     box.dataset.pausedKey = key
     code.textContent = key
     label.append(box, code)
-    if (profile) {
-      const hint = document.createElement("small")
-      if (hint) {
-        hint.textContent = profile
-        label.append(hint)
-      }
-    }
     nodes.push(label)
   }
   if (typeof pausedKeyChoices.replaceChildren !== "function") return
@@ -192,13 +130,6 @@ function values() {
   if (fields.allowSubagents) {
     out.allowSubagents = fields.allowSubagents.value === "true"
   }
-  if (fields.accountProfiles) {
-    try {
-      out.accountProfiles = parseProfilesText(fields.accountProfiles.value)
-    } catch {
-      out.accountProfiles = fields.accountProfiles.value
-    }
-  }
   if (fields.pausedKeys) {
     try {
       out.pausedKeys = parsePausedKeysText(fields.pausedKeys.value)
@@ -228,9 +159,8 @@ function update() {
   if (sol && fields.qualityRepairEffort.value === "persistent") fields.qualityRepairEffort.value = "low"
   const model = fields.qualityRepairModel.selectedOptions[0]
   repairSummary.textContent = model ? model.text + " · " + fields.qualityRepairEffort.value : "请选择模型"
-  if (fields.accountProfiles && fields.strictAccountBinding) {
-    fields.accountProfiles.disabled = false
-    bindingSummary.textContent = fields.strictAccountBinding.value === "true" ? "严格绑定已开启" : "严格绑定已关闭"
+  if (fields.strictAccountBinding) {
+    bindingSummary.textContent = fields.strictAccountBinding.value === "true" ? "固定账号" : "允许切换"
   }
   if (fields.pausedKeys && pauseSummary) {
     try {
@@ -253,14 +183,15 @@ function display(options) {
   fields.customModel.value = ""
   fields.routingModel.value = ""
   resetRoutingChoices()
+  knownAccountIds = Object.keys(options.accountProfiles && typeof options.accountProfiles === "object"
+    ? options.accountProfiles
+    : {})
+    .map((key) => String(key).trim().toLowerCase())
+    .filter(Boolean)
   for (const key of Object.keys(defaults)) {
     const field = fields[key]
     if (!field) continue
     const rawValue = options[key] ?? defaults[key]
-    if (key === "accountProfiles") {
-      field.value = formatProfilesText(rawValue)
-      continue
-    }
     if (key === "pausedKeys") {
       field.value = formatPausedKeysText(rawValue)
       continue
@@ -608,16 +539,6 @@ async function persist(compressionOnly) {
     status.textContent = "请填写非 Pirten 的交接模型，格式为 供应商 ID/模型 ID。"
     fields.customModel.focus()
     return
-  }
-  if (!compressionOnly && fields.accountProfiles) {
-    try {
-      parseProfilesText(fields.accountProfiles.value)
-    } catch (error) {
-      status.textContent = error.message
-      bindingSettings.open = true
-      fields.accountProfiles.focus?.()
-      return
-    }
   }
   if (!compressionOnly && fields.pausedKeys) {
     try {

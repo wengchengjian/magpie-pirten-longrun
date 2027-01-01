@@ -4239,36 +4239,147 @@ test("本地压缩摘要保留带图片消息中的文本", async () => {
   }, { compactionMode: "local" })
 })
 
-test("多 key 未配置 accountProfiles 时绝不路由并返回 400 配置提示", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-strict-unmapped-"))
+test("无浏览器 Profile 时多 key 直接路由且不等待自动对齐，同会话仍锁定原 key", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-docker-multi-"))
   const originalFetch = globalThis.fetch
+  let discoveryCalls = 0
+  let releaseDiscovery
+  const pendingDiscovery = new Promise((resolve) => { releaseDiscovery = resolve })
   try {
     let upstreamCalls = 0
     globalThis.fetch = async () => {
       upstreamCalls++
       return Response.json({ status: "completed", output: [] })
     }
-    const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
-    const loaderA = await plugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
-    const loaderB = await plugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+    const plugin = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      autoDiscoverAccountProfiles: () => {
+        discoveryCalls++
+        return pendingDiscovery
+      },
+    })
+    const loaderA = await plugin.auth.loader(async () => ({ type: "api", key: "sk-test-1111" }))
+    const loaderB = await plugin.auth.loader(async () => ({ type: "api", key: "sk-test-2222" }))
+    const route = (loader, input, headers) => {
+      let timer
+      return Promise.race([
+        send(loader, input, headers).finally(() => clearTimeout(timer)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("路由被后台账号对齐阻塞")), 500)
+        }),
+      ])
+    }
 
-    const resA = await send(loaderA, [{ role: "user", content: "hi" }], { "session-id": "s-unmapped-a" })
-    const resB = await send(loaderB, [{ role: "user", content: "hi" }], { "session-id": "s-unmapped-b" })
-    assert.equal(resA.status, 400)
-    assert.equal(resB.status, 400)
-    assert.equal(upstreamCalls, 0)
-    const bodyA = await resA.json()
-    assert.equal(bodyA.error.code, "invalid_request")
-    assert.match(bodyA.error.message, /尚未映射浏览器 Profile/)
-    assert.match(bodyA.error.message, /accountProfiles/)
+    const resA = await route(loaderA, [{ role: "user", content: "hi" }], {
+      "x-magpie-session": "docker-a",
+      "session-id": "s-docker-a",
+    })
+    const resB = await route(loaderB, [{ role: "user", content: "hi" }], {
+      "x-magpie-session": "docker-b",
+      "session-id": "s-docker-b",
+    })
+    assert.equal(resA.status, 200)
+    assert.equal(resB.status, 200)
+    assert.equal(upstreamCalls, 2)
+    assert.equal(discoveryCalls, 1)
+
+    const cross = await send(loaderB, [{ role: "user", content: "continue" }], {
+      "x-magpie-session": "docker-a",
+      "session-id": "s-docker-a",
+    })
+    assert.equal(cross.status, 400)
+    assert.match((await cross.json()).error.message, /已绑定到账号/)
+    assert.equal(upstreamCalls, 2)
+  } finally {
+    releaseDiscovery?.({ profiles: {}, metaByKey: {}, reason: "no_browser_profiles" })
+    await new Promise((resolve) => setImmediate(resolve))
+    globalThis.fetch = originalFetch
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("自动绑定会在到期前后台刷新，冲突信号会撤销旧绑定且不阻塞路由", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-binding-refresh-"))
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async () => Response.json({ status: "completed", output: [] })
+    const keyA = "sk-test-1111"
+    const keyB = "sk-test-2222"
+    const accountA = sessionHash(keyA)
+    const accountB = sessionHash(keyB)
+    const oldUpdatedAt = Date.now() - 2 * 60 * 60 * 1000
+    const bindingsPath = join(dir, "account-bindings.json")
+    const seedOldBindings = () => writeFile(bindingsPath, JSON.stringify({
+      version: 1,
+      bindings: {
+        [accountA]: { profile: "Chrome/Default", userId: "10001", method: "usage_correlation", hits: 4, updatedAt: oldUpdatedAt },
+        [accountB]: { profile: "Chrome/Profile 2", userId: "10002", method: "usage_correlation", hits: 4, updatedAt: oldUpdatedAt },
+      },
+    }), "utf8")
+    await seedOldBindings()
+
+    let discoveryCalls = 0
+    const plugin = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      autoDiscoverAccountProfiles: async () => {
+        discoveryCalls++
+        return {
+          profiles: { [accountA]: "Chrome/Default", [accountB]: "Chrome/Profile 2" },
+          metaByKey: {
+            [accountA]: { userId: "10001", hits: 8 },
+            [accountB]: { userId: "10002", hits: 8 },
+          },
+          invalidatedKeys: [],
+          availableProfiles: ["Chrome/Default", "Chrome/Profile 2"],
+          reason: "ok",
+        }
+      },
+    })
+    const loaderA = await plugin.auth.loader(async () => ({ type: "api", key: keyA }))
+    const loaderB = await plugin.auth.loader(async () => ({ type: "api", key: keyB }))
+    assert.equal((await send(loaderA, [{ role: "user", content: "refresh a" }], { "x-magpie-session": "refresh-a", "session-id": "refresh-a" })).status, 200)
+    assert.equal((await send(loaderB, [{ role: "user", content: "refresh b" }], { "x-magpie-session": "refresh-b", "session-id": "refresh-b" })).status, 200)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(discoveryCalls, 1)
+    const persisted = JSON.parse(await readFile(bindingsPath, "utf8"))
+    assert.ok(persisted.bindings[accountA].updatedAt > oldUpdatedAt)
+    assert.ok(persisted.bindings[accountB].updatedAt > oldUpdatedAt)
+
+    assert.equal((await send(loaderB, [{ role: "user", content: "refresh b2" }], { "x-magpie-session": "refresh-b", "session-id": "refresh-b" })).status, 200)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(discoveryCalls, 1, "freshly refreshed bindings must not trigger another discovery on every request")
+
+    await seedOldBindings()
+    let conflictDiscoveryCalls = 0
+    const conflictPlugin = await MagpiePirtenLongRunPlugin({}, {
+      stateDir: dir,
+      autoDiscoverAccountProfiles: async () => {
+        conflictDiscoveryCalls++
+        return {
+          profiles: {},
+          metaByKey: {},
+          invalidatedKeys: [accountA, accountB],
+          availableProfiles: ["Chrome/Default", "Chrome/Profile 2"],
+          reason: "unmatched",
+        }
+      },
+    })
+    const conflictA = await conflictPlugin.auth.loader(async () => ({ type: "api", key: keyA }))
+    const conflictB = await conflictPlugin.auth.loader(async () => ({ type: "api", key: keyB }))
+    assert.equal((await send(conflictA, [{ role: "user", content: "conflict a" }], { "x-magpie-session": "conflict-a", "session-id": "conflict-a" })).status, 200)
+    assert.equal((await send(conflictB, [{ role: "user", content: "conflict b" }], { "x-magpie-session": "conflict-b", "session-id": "conflict-b" })).status, 200)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(conflictDiscoveryCalls, 1)
+    const cleared = JSON.parse(await readFile(bindingsPath, "utf8"))
+    assert.deepEqual(cleared.bindings, {})
   } finally {
     globalThis.fetch = originalFetch
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test("多 key 映射的 Profile 缺失、过期或撞同一网页账号时绝不路由；完整 1 对 1 映射放行且会话严格绑定原 key", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-strict-binding-"))
+test("显式 Profile 映射异常不阻塞路由，会话仍严格锁定原 key", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-profile-invisible-"))
   const originalFetch = globalThis.fetch
   try {
     let upstreamCalls = 0
@@ -4276,83 +4387,41 @@ test("多 key 映射的 Profile 缺失、过期或撞同一网页账号时绝不
       upstreamCalls++
       return Response.json({ status: "completed", output: [] })
     }
-    const nowSec = Math.floor(Date.now() / 1000)
-
-    // 1. Missing or expired profile login blocks routing
-    const pluginMissing = await MagpiePirtenLongRunPlugin({}, {
+    let profileReads = 0
+    const options = {
       stateDir: dir,
+      autoDiscoverAccountProfiles: false,
       accountProfiles: {
-        "1111": "Chrome/Profile 1",
-        "2222": "Chrome/Profile 2",
+        "1111": "Chrome/Profile 98",
+        "2222": "Chrome/Profile 99",
       },
-      verifyBrowserProfileAuth: (profile) => (
-        profile === "Chrome/Profile 1"
-          ? null
-          : { token: "jwt-expired", expired: true, exp: nowSec - 60, expiresAt: "2026-12-29T00:00:00.000Z" }
-      ),
-    })
-    const mA = await pluginMissing.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
-    const mB = await pluginMissing.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
-    const rMissing = await send(mA, [{ role: "user", content: "hi" }], { "x-magpie-session": "s-missing", "session-id": "s-missing" })
-    const rExpired = await send(mB, [{ role: "user", content: "hi" }], { "x-magpie-session": "s-expired", "session-id": "s-expired" })
-    assert.equal(rMissing.status, 400)
-    assert.match((await rMissing.json()).error.message, /未找到/)
-    assert.equal(rExpired.status, 400)
-    assert.match((await rExpired.json()).error.message, /已过期/)
-    assert.equal(upstreamCalls, 0)
-
-    // 2. Two keys resolving to the same web account token are blocked
-    const pluginDupWeb = await MagpiePirtenLongRunPlugin({}, {
-      stateDir: dir,
-      accountProfiles: {
-        "1111": "Chrome/Profile 1",
-        "2222": "Chrome/Profile 2",
+      verifyBrowserProfileAuth: () => {
+        profileReads++
+        return null
       },
-      verifyBrowserProfileAuth: () => ({ token: "same-web-jwt", expired: false, exp: nowSec + 3600 }),
-    })
-    const dA = await pluginDupWeb.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
-    const dB = await pluginDupWeb.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
-    assert.equal((await send(dA, [{ role: "user", content: "hi" }], { "x-magpie-session": "s-dup-1", "session-id": "s-dup-1" })).status, 200)
-    const rDup = await send(dB, [{ role: "user", content: "hi" }], { "x-magpie-session": "s-dup-2", "session-id": "s-dup-2" })
-    assert.equal(rDup.status, 400)
-    assert.match((await rDup.json()).error.message, /同一个 Pirten 网页登录态/)
-    assert.equal(upstreamCalls, 1)
-
-    // 3. Valid distinct 1-to-1 profiles route cleanly, and sessions CANNOT cross from Key A to Key B (even after restart)
-    const validOpts = {
-      stateDir: dir,
-      accountProfiles: {
-        "1111": "Chrome/Profile 1",
-        "2222": "Chrome/Profile 2",
-      },
-      verifyBrowserProfileAuth: (profile) => ({
-        token: `distinct-jwt-${profile}`,
-        expired: false,
-        exp: nowSec + 3600,
-      }),
     }
-    const pluginOk = await MagpiePirtenLongRunPlugin({}, validOpts)
-    const okA = await pluginOk.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
-    const okB = await pluginOk.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
-    assert.equal((await send(okA, [{ role: "user", content: "start task" }], { "x-magpie-session": "bound-sess-1", "session-id": "bound-sess-1" })).status, 200)
-    assert.equal((await send(okB, [{ role: "user", content: "other task" }], { "x-magpie-session": "bound-sess-2", "session-id": "bound-sess-2" })).status, 200)
-    assert.equal(upstreamCalls, 3)
+    const plugin = await MagpiePirtenLongRunPlugin({}, options)
+    const loaderA = await plugin.auth.loader(async () => ({ type: "api", key: "sk-test-1111" }))
+    const loaderB = await plugin.auth.loader(async () => ({ type: "api", key: "sk-test-2222" }))
+    assert.equal((await send(loaderA, [{ role: "user", content: "start task" }], { "x-magpie-session": "bound-sess-1", "session-id": "bound-sess-1" })).status, 200)
+    assert.equal((await send(loaderB, [{ role: "user", content: "other task" }], { "x-magpie-session": "bound-sess-2", "session-id": "bound-sess-2" })).status, 200)
+    assert.equal(upstreamCalls, 2)
+    assert.equal(profileReads, 0)
 
-    // Attempt to fail over bound-sess-1 to Key B -> strictly blocked with 400!
-    const cross = await send(okB, [{ role: "user", content: "continue task" }], { "x-magpie-session": "bound-sess-1", "session-id": "bound-sess-1" })
+    const cross = await send(loaderB, [{ role: "user", content: "continue task" }], { "x-magpie-session": "bound-sess-1", "session-id": "bound-sess-1" })
     assert.equal(cross.status, 400)
     const crossBody = await cross.json()
     assert.equal(crossBody.error.code, "invalid_request")
     assert.match(crossBody.error.message, /已绑定到账号/)
     assert.match(crossBody.error.message, /拒绝跨 key 路由/)
-    assert.equal(upstreamCalls, 3)
+    assert.equal(upstreamCalls, 2)
 
-    // Binding persists across plugin restart via sessions.json
-    const restarted = await MagpiePirtenLongRunPlugin({}, validOpts)
-    const restartedB = await restarted.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))
+    const restarted = await MagpiePirtenLongRunPlugin({}, options)
+    const restartedB = await restarted.auth.loader(async () => ({ type: "api", key: "sk-test-2222" }))
     const crossAfterRestart = await send(restartedB, [{ role: "user", content: "after restart" }], { "x-magpie-session": "bound-sess-1", "session-id": "bound-sess-1" })
     assert.equal(crossAfterRestart.status, 400)
-    assert.equal(upstreamCalls, 3)
+    assert.equal(upstreamCalls, 2)
+    assert.equal(profileReads, 0)
   } finally {
     globalThis.fetch = originalFetch
     await rm(dir, { recursive: true, force: true })
@@ -4375,18 +4444,10 @@ test("pausedKeys 暂停指定 key：返回 429 冷却供故障转移且零出站
         output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
       })
     }
-    const nowSec = Math.floor(Date.now() / 1000)
-    const verifyBrowserProfileAuth = (profile) => ({
-      token: `distinct-jwt-${profile}`,
-      expired: false,
-      exp: nowSec + 3600,
-    })
-
     // Step 1: bind a session to Key A while Key A is active
     const activePlugin = await MagpiePirtenLongRunPlugin({}, {
       stateDir: dir,
-      accountProfiles: { "1111": "Chrome/Profile 1", "2222": "Chrome/Profile 2" },
-      verifyBrowserProfileAuth,
+      autoDiscoverAccountProfiles: false,
     })
     const activeA = await activePlugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
     const boundInit = await send(activeA, [{ role: "user", content: "bind to A" }], {
@@ -4400,8 +4461,7 @@ test("pausedKeys 暂停指定 key：返回 429 冷却供故障转移且零出站
     const pausedPlugin = await MagpiePirtenLongRunPlugin({}, {
       stateDir: dir,
       pausedKeys: ["1111"],
-      accountProfiles: { "2222": "Chrome/Profile 2" },
-      verifyBrowserProfileAuth,
+      autoDiscoverAccountProfiles: false,
     })
     const pausedA = await pausedPlugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-1111" }))
     const activeB = await pausedPlugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-key-2222" }))

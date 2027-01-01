@@ -57,6 +57,7 @@ import {
   parseSuspensionRetryAt,
   resolveProfileForKey,
   resolveProfileForSession,
+  resolveSessionProfileBinding,
 } from "./pirten-quality.mjs"
 import { assistantTurnRows, contentText, isMeaningfulUser, rolloutEventType, toolPairing } from "./quality-slices.mjs"
 
@@ -2836,6 +2837,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   opts.env = env
   const accountProfiles = deps.accountProfiles || loadAccountProfilesOption({ pluginOptionsFile: opts.pluginOptionsFile, env })
   let sessionBoundKey = ""
+  let sessionBindingError = ""
   if (opts.accountKey) {
     const resolved = resolveProfileForKey(opts.accountKey, {
       accountProfiles,
@@ -2846,12 +2848,17 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     opts.browserProfile = resolved.profile
   } else if (opts.session && !opts.browserProfile && !opts.allAccounts && !opts.authTokenFile
     && !(opts.authTokenFiles && opts.authTokenFiles.length) && !opts.authToken) {
-    const sessionBound = resolveProfileForSession(opts.session, {
+    const sessionBound = resolveSessionProfileBinding(opts.session, {
+      accountProfiles,
       pluginOptionsFile: opts.pluginOptionsFile || "",
       env,
     })
-    if (sessionBound?.profile) opts.browserProfile = sessionBound.profile
-    if (sessionBound?.key) sessionBoundKey = sessionBound.key
+    if (sessionBound.status === "mapped") {
+      opts.browserProfile = sessionBound.profile
+      sessionBoundKey = sessionBound.key
+    } else if (sessionBound.status === "unmapped" || sessionBound.status === "ambiguous") {
+      sessionBindingError = `session account owner has no unique fresh browser profile binding (${sessionBound.status}: ${sessionBound.reason || "unknown"})`
+    }
   }
   if (opts.browserProfile || opts.authTokenFiles.length) {
     opts.env = { ...env }
@@ -2941,10 +2948,13 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         scanCache?.flush()
       }
     }
-    let plans
+    const sessionBindingBlocked = Boolean(opts.session && sessionBindingError)
+    let plans = []
     const accountSource = opts.browserProfile
     let confirmed = []
-    if (opts.direct) {
+    if (sessionBindingBlocked && !opts.direct && !opts.scanLocal) {
+      plans = []
+    } else if (opts.direct) {
       plans = planDirectRepair(rollouts(), opts)
     } else if (opts.scanLocal) {
       const minMtimeMs = opts.sinceHours > 0
@@ -2978,6 +2988,9 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       }
     }
     const results = []
+    if (sessionBindingBlocked && !plans.length) {
+      results.push({ key: "", status: "skipped", reason: sessionBindingError, sessionId: opts.session })
+    }
     const jobs = []
     const queuedSessions = new Set()
     const priorBySession = new Map()
@@ -3076,7 +3089,8 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         ? ownerKey(plan.summary.sessionId) : "")
       const paused = isAccountKeyPaused(expected || owner, opts.pausedKeys)
       let reason = ""
-      if (paused) reason = `account ${expected || owner} is paused in pausedKeys (${paused})`
+      if (opts.session && sessionBindingError) reason = sessionBindingError
+      else if (paused) reason = `account ${expected || owner} is paused in pausedKeys (${paused})`
       else if (opts.browserProfile && source && normalizeProfileName(source) !== normalizeProfileName(opts.browserProfile)) {
         reason = "quality record account does not match requested profile"
       } else if (opts.browserProfile && !expected) reason = "cannot map browser profile to an account key"
@@ -3280,7 +3294,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       concurrency: opts.concurrency,
       scanMs,
       scanStats,
-      selected: plans.length,
+      selected: sessionBindingBlocked && !plans.length ? 1 : plans.length,
       confirmed: confirmed.length,
       applied: results.filter((item) => item.status === "applied").length,
       wouldApply: results.filter((item) => item.status === "would_apply").length,
