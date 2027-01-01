@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
+import { pathToFileURL } from "node:url"
 
 import {
   detectRepoPolicySignals,
@@ -238,6 +239,15 @@ test("真实 git worktree 支持单仓多 Issue 真并发（不互卡锁），�
   assert.equal(mirror.defaultBranch, "main")
   assert.ok(mirror.headSha.length >= 7)
 
+  git(mirror.mirrorDir, ["config", "user.name", "Test Author"])
+  git(mirror.mirrorDir, ["config", "user.email", "test@example.com"])
+  git(mirror.mirrorDir, ["checkout", "-q", "-b", "fix/issue-999-other-worker"])
+  await writeFile(join(mirror.mirrorDir, "other-worker.txt"), "other issue secret\n", "utf8")
+  git(mirror.mirrorDir, ["add", "other-worker.txt"])
+  git(mirror.mirrorDir, ["commit", "-m", "other worker commit"])
+  const otherIssueSha = git(mirror.mirrorDir, ["rev-parse", "HEAD"])
+  git(mirror.mirrorDir, ["checkout", "-q", "main"])
+
   const wt1 = ensureIssueWorktree({
     mirrorDir: mirror.mirrorDir,
     worktreesDir: join(root, "worktrees"),
@@ -262,6 +272,16 @@ test("真实 git worktree 支持单仓多 Issue 真并发（不互卡锁），�
     baseRef: mirror.baseRef,
   })
   assert.equal(wt1Reuse.reused, true)
+  assert.equal(statSync(join(wt1.worktreePath, ".git")).isDirectory(), true, "worker worktree must be a standalone clone")
+  assert.equal(existsSync(join(mirror.mirrorDir, ".git", "worktrees")), false, "mirror must not keep linked worktree metadata")
+  assert.equal(existsSync(join(wt1.worktreePath, ".git", "logs")), false, "clone reflog must not expose the mirror path")
+  assert.doesNotMatch(git(wt1.worktreePath, ["branch", "-a"]), /issue-999-other-worker/i)
+  assert.throws(() => git(wt1.worktreePath, ["cat-file", "-e", otherIssueSha]), "other issue commits must not be copied into worker clones")
+  const wt1Config = await readFile(join(wt1.worktreePath, ".git", "config"), "utf8")
+  assert.ok(!wt1Config.includes(mirror.mirrorDir), "worker clone config must not expose the campaign mirror path")
+  assert.match(wt1Config, /autocrlf\s*=\s*false/)
+  assert.match(wt1Config, /eol\s*=\s*lf/)
+  assert.equal((await readFile(join(wt1.worktreePath, "index.js"), "utf8")).includes("\r\n"), false)
 
   // Verify runTasks executes two worktreeIsolated tasks from the SAME repo concurrently (overlap > 1)
   let inFlight = 0
@@ -310,6 +330,82 @@ test("真实 git worktree 支持单仓多 Issue 真并发（不互卡锁），�
   const cleaned = cleanupIssueWorktree({ mirrorDir: mirror.mirrorDir, worktreePath: wt1.worktreePath })
   assert.equal(cleaned.removed, true)
   assert.equal(existsSync(wt1.worktreePath), false)
+})
+
+test("旧 linked worktree 迁移为独立克隆：干净目录自动迁移、脏目录拒绝并保留现场", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "issue-tracker-worktree-migrate-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const { bareDir } = await createUpstreamBareRepo(root)
+  const mirror = ensureRepoMirror({
+    repoUrl: bareDir,
+    mirrorDir: join(root, "mirror"),
+  })
+  const worktreesDir = join(root, "worktrees")
+  await mkdir(worktreesDir, { recursive: true })
+
+  const legacyPath = join(worktreesDir, "issue-301")
+  git(mirror.mirrorDir, ["worktree", "add", "-B", "fix/issue-301-legacy", legacyPath, mirror.baseRef])
+  assert.equal(statSync(join(legacyPath, ".git")).isFile(), true)
+  assert.match(git(mirror.mirrorDir, ["worktree", "list", "--porcelain"]), /issue-301/i)
+
+  const migrated = ensureIssueWorktree({
+    mirrorDir: mirror.mirrorDir,
+    worktreesDir,
+    issue: { number: 301, title: "Legacy migration" },
+    baseRef: mirror.baseRef,
+  })
+  assert.equal(migrated.reused, true)
+  assert.equal(migrated.branch, "fix/issue-301-legacy-migration")
+  assert.equal(statSync(join(migrated.worktreePath, ".git")).isDirectory(), true)
+  assert.equal(git(migrated.worktreePath, ["branch", "--show-current"]), migrated.branch)
+  assert.doesNotMatch(git(mirror.mirrorDir, ["worktree", "list", "--porcelain"]), /issue-301/i)
+  const migratedConfig = await readFile(join(migrated.worktreePath, ".git", "config"), "utf8")
+  assert.ok(!migratedConfig.includes(mirror.mirrorDir))
+
+  const dirtyPath = join(worktreesDir, "issue-302")
+  git(mirror.mirrorDir, ["worktree", "add", "-B", "fix/issue-302-dirty", dirtyPath, mirror.baseRef])
+  await writeFile(join(dirtyPath, "dirty.txt"), "uncommitted work\n", "utf8")
+  assert.throws(
+    () => ensureIssueWorktree({
+      mirrorDir: mirror.mirrorDir,
+      worktreesDir,
+      issue: { number: 302, title: "Dirty legacy worktree" },
+      baseRef: mirror.baseRef,
+    }),
+    /uncommitted changes/,
+  )
+  assert.equal(statSync(join(dirtyPath, ".git")).isFile(), true, "dirty linked worktree must be left untouched")
+  assert.equal(await readFile(join(dirtyPath, "dirty.txt"), "utf8"), "uncommitted work\n")
+
+  const cleaned = cleanupIssueWorktree({ mirrorDir: mirror.mirrorDir, worktreePath: migrated.worktreePath })
+  assert.equal(cleaned.removed, true)
+  assert.equal(existsSync(migrated.worktreePath), false)
+})
+
+test("浅镜像 fetch 新提交后，独立克隆仍能检出最新基线", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "issue-tracker-shallow-sync-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const { bareDir, seedDir } = await createUpstreamBareRepo(root)
+  const repoUrl = pathToFileURL(bareDir).href
+  const mirror = ensureRepoMirror({ repoUrl, mirrorDir: join(root, "mirror") })
+  assert.equal(mirror.defaultBranch, "main")
+
+  await writeFile(join(seedDir, "index.js"), "export function add(a, b) { return a + b + 1 }\n", "utf8")
+  git(seedDir, ["add", "."])
+  git(seedDir, ["commit", "-m", "upstream update"])
+  git(seedDir, ["push", "origin", "main"])
+  const latestSha = git(seedDir, ["rev-parse", "HEAD"])
+
+  const refreshed = ensureRepoMirror({ repoUrl, mirrorDir: join(root, "mirror") })
+  assert.equal(refreshed.headSha, latestSha)
+  const wt = ensureIssueWorktree({
+    mirrorDir: refreshed.mirrorDir,
+    worktreesDir: join(root, "worktrees"),
+    issue: { number: 401, title: "Updated base" },
+    baseRef: refreshed.baseRef,
+  })
+  assert.equal(wt.commit, latestSha)
+  assert.match(await readFile(join(wt.worktreePath, "index.js"), "utf8"), /a \+ b \+ 1/)
 })
 
 test("AGPL-3.0 仓库默认被安全闸门拦截，传 --allow-copyleft 放行且拒收外部 PR 仓库自动降级为本地 Patch 包", async (context) => {

@@ -9,6 +9,7 @@ import test from "node:test"
 
 import {
   acquireInstanceLock,
+  assertContainerWorkerIsolation,
   buildQuickStartConfig,
   cleanupIdleRepos,
   compactProgressSnapshot,
@@ -23,6 +24,8 @@ import {
   resumeCampaign,
   resolveOrchestratorAccounts,
   runCampaign,
+  runContainerCodexWorker,
+  runContainerShellCommand,
   runDenylistCommand,
   runTrackCommand,
   superviseCampaign,
@@ -30,6 +33,7 @@ import {
   watchCampaign,
 } from "../scripts/quality-orchestrator.mjs"
 import { loadRepoDenylist, recordDeniedRepo } from "../src/repo-policy.mjs"
+import { CONTAINER_INTERNAL_NETWORK } from "../src/container-sandbox.mjs"
 import { isAccountSuspensionMessage, parseSuspensionRetryAt } from "../scripts/pirten-quality.mjs"
 import {
   createRemoteQualityInspector,
@@ -4004,7 +4008,7 @@ test("1 条命令极速直启、--compact 精简状态、静默卡死检测与 w
   assert.equal(resolveDefaultRepoCatalogPath(root), join(root, "pirten-quality-campaigns", "repo-catalog.json"))
   const cfg = buildQuickStartConfig(oneCmd, { env: testGatewayEnv, loadProfiles: fakeProfiles })
   assert.equal(cfg.tier, "s-tier")
-  assert.equal(cfg.isolation, "host")
+  assert.equal(cfg.isolation, "container")
   assert.equal(cfg.concurrency, 32)
   assert.equal(cfg.commitChanges, true)
   assert.equal(cfg.source.allowVerifyCmd, true)
@@ -4319,4 +4323,149 @@ test("编排器支持固定/指定仓库池、denylist 子命令与运行期授�
   assert.equal(runResult.state.accounts["182b"].gate, null, "repo authorization failure must NOT lock the account")
   const persistedDeny = loadRepoDenylist(denylistFile)
   assert.equal(persistedDeny.repos["github:org/bad-repo"]?.category, "authorization")
+})
+
+test("Worker 默认执行器只允许容器沙箱，并仅把工作目录与隔离 CODEX_HOME 挂进 /workspace", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-worker-container-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "worktree")
+  const codexHome = join(root, "codex-home")
+  await mkdir(cwd, { recursive: true })
+  await mkdir(codexHome, { recursive: true })
+
+  assert.equal(assertContainerWorkerIsolation("container"), "container")
+  assert.throws(() => assertContainerWorkerIsolation("host", "container"), /refusing to run on the host/)
+  assert.throws(() => assertContainerWorkerIsolation("off", "container"), /refusing to run on the host/)
+  assert.throws(() => assertContainerWorkerIsolation("", "host"), /refusing to run on the host/)
+
+  const calls = []
+  const prompt = "修复 src/parser.mjs 的端口校验并运行 npm test 验证。"
+  const res = await runContainerCodexWorker({
+    mode: "exec",
+    prompt,
+    cwd,
+    codexHome,
+    model: "gpt-6.3-astra",
+    effort: "high",
+    timeoutMs: 5_000,
+    env: {},
+    standaloneRuntime: { port: 18888, clientToken: "local-runtime-token" },
+    detectRuntime: () => ({ ready: true, fullyReady: true, engine: "podman" }),
+    baseRunner: async (bin, args, opts) => {
+      calls.push({ bin, args, opts })
+      return { status: 0, stdout: "all done", stderr: "" }
+    },
+  })
+
+  assert.equal(res.status, 0)
+  const workerCall = calls.find(({ args }) => args[0] === "run" && args.includes("--network"))
+  const proxyCall = calls.find(({ args }) => args.includes("/opt/model-proxy.mjs"))
+  assert.ok(workerCall)
+  assert.ok(proxyCall)
+  const { bin, args } = workerCall
+  assert.equal(bin, "podman")
+  assert.equal(args[0], "run")
+  assert.ok(args.includes("--rm"))
+  assert.ok(args.includes("--cap-drop=ALL"))
+  assert.equal(args[args.indexOf("--network") + 1], CONTAINER_INTERNAL_NETWORK)
+  assert.equal(args.some((arg) => /^https?_proxy=/i.test(arg)), false)
+  assert.equal(args[args.indexOf("-w") + 1], "/workspace")
+  const mounts = args.filter((arg) => typeof arg === "string" && /:\/(?:workspace|home\/sandbox\/\.codex-host):rw$/.test(arg))
+  assert.equal(mounts.length, 2, "container must only mount the worker workspace and its own CODEX_HOME")
+  assert.ok(args.some((arg) => arg.endsWith(":/workspace:rw")))
+  assert.ok(args.some((arg) => arg.endsWith(":/home/sandbox/.codex-host:rw")))
+  assert.equal(args[args.indexOf("--sandbox") + 1], "danger-full-access")
+  assert.ok(args.includes(prompt), "worker prompt must reach codex unchanged")
+  assert.doesNotMatch(args.join(" "), /Worker execution contract|run-verify\.cjs|\[quality-repair\]/)
+
+  const proxyName = proxyCall.args[proxyCall.args.indexOf("--name") + 1]
+  assert.match(proxyName, /^pirten-model-proxy-/)
+  assert.ok(proxyCall.args.includes("MODEL_PROXY_TARGET_HOST=host.containers.internal"))
+  assert.ok(proxyCall.args.includes("MODEL_PROXY_TARGET_PORT=18888"))
+  assert.ok(calls.some(({ args: callArgs }) => callArgs[0] === "network" && callArgs[1] === "create" && callArgs.includes("--internal")))
+  assert.ok(calls.some(({ args: callArgs }) => callArgs[0] === "network" && callArgs[1] === "connect" && callArgs.includes(CONTAINER_INTERNAL_NETWORK)))
+  assert.ok(calls.some(({ args: callArgs }) => callArgs[0] === "rm" && callArgs.includes(proxyName)), "model proxy must be removed after the turn")
+
+  const config = await readFile(join(codexHome, "config.toml"), "utf8")
+  assert.match(config, /base_url = "http:\/\/pirten-model-proxy-[^"]+:18765\/v1"/)
+  assert.doesNotMatch(config, /host\.containers\.internal|18888/)
+  assert.doesNotMatch(config, /pirten-quality-campaigns|worktree|campaign/i)
+  const auth = JSON.parse(await readFile(join(codexHome, "auth.json"), "utf8"))
+  assert.equal(auth.OPENAI_API_KEY, "local-runtime-token")
+})
+
+test("容器依赖卷可挂载给 Worker，验证命令在断网容器内执行", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-deps-volume-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "worktree")
+  const codexHome = join(root, "codex-home")
+  await mkdir(cwd, { recursive: true })
+  await mkdir(codexHome, { recursive: true })
+  const workspaceMounts = [{ name: "deps-vol", target: "/workspace/node_modules" }]
+
+  const workerCalls = []
+  await runContainerCodexWorker({
+    mode: "exec",
+    prompt: "修复解析器边界并运行 npm test 验证。",
+    cwd,
+    codexHome,
+    model: "gpt-6.3-astra",
+    effort: "high",
+    timeoutMs: 5_000,
+    env: {},
+    containerMemory: "2g",
+    containerCpus: "2",
+    workspaceMounts,
+    standaloneRuntime: { port: 18888, clientToken: "local-runtime-token" },
+    detectRuntime: () => ({ ready: true, fullyReady: true, engine: "podman" }),
+    baseRunner: async (bin, args, opts) => {
+      workerCalls.push({ bin, args, opts })
+      return { status: 0, stdout: "done", stderr: "" }
+    },
+  })
+  const workerCall = workerCalls.find(({ args }) => args[0] === "run" && args.includes("--network"))
+  assert.ok(workerCall.args.includes("deps-vol:/workspace/node_modules:rw"))
+  assert.ok(workerCall.args.includes("--memory=2g"))
+  assert.ok(workerCall.args.includes("--cpus=2"))
+
+  const shellCalls = []
+  const verify = runContainerShellCommand({
+    command: "npm test",
+    cwd,
+    env: {},
+    timeoutMs: 60_000,
+    containerMemory: "2g",
+    containerCpus: "2",
+    workspaceMounts,
+    detect: () => ({ ready: true, fullyReady: true, engine: "podman" }),
+    spawnSyncImpl: (bin, args, opts) => {
+      shellCalls.push({ bin, args, opts })
+      return { status: 0, stdout: "tests pass\n", stderr: "", error: null }
+    },
+  })
+  assert.deepEqual(verify, { status: 0, stdout: "tests pass\n", stderr: "", timedOut: false })
+  assert.equal(shellCalls.length, 1)
+  assert.equal(shellCalls[0].bin, "podman")
+  assert.ok(shellCalls[0].args.includes("--cap-drop=ALL"))
+  assert.equal(shellCalls[0].args[shellCalls[0].args.indexOf("--network") + 1], "none")
+  assert.ok(shellCalls[0].args.includes("deps-vol:/workspace/node_modules:rw"))
+  assert.deepEqual(shellCalls[0].args.slice(-3), ["pirten-longrun-sandbox:latest", "-c", "npm test"])
+  assert.equal(shellCalls[0].opts.timeout, 60_000)
+
+  assert.throws(() => runContainerShellCommand({
+    command: "npm test",
+    cwd,
+    detect: () => ({ ready: false, fullyReady: false, engine: "podman" }),
+    spawnSyncImpl: () => assert.fail("must not spawn when runtime is not ready"),
+  }), /container runtime is not ready/)
+
+  const cli = parseOrchestratorCli([
+    "track", "send", "markedjs/marked", "4155",
+    "--node-modules-volume", "deps-vol",
+    "--container-memory", "2g",
+    "--container-cpus", "2",
+  ])
+  assert.equal(cli.nodeModulesVolume, "deps-vol")
+  assert.equal(cli.containerMemory, "2g")
+  assert.equal(cli.containerCpus, "2")
 })

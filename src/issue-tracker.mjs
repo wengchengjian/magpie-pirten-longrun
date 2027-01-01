@@ -661,6 +661,11 @@ export function ensureRepoMirror({
   } catch {
     headSha = String(gitExec(absMirror, ["rev-parse", "HEAD"], { gitBin, env }) || "").trim()
   }
+  if (headSha && resolvedBranch && baseRef === `origin/${resolvedBranch}`) {
+    try {
+      gitExec(absMirror, ["update-ref", `refs/heads/${resolvedBranch}`, headSha], { gitBin, env, timeoutMs: 30_000 })
+    } catch {}
+  }
   return {
     mirrorDir: absMirror,
     defaultBranch: resolvedBranch,
@@ -686,18 +691,103 @@ export function ensureIssueWorktree({
   mkdirSync(absWorktrees, { recursive: true })
   const worktreePath = join(absWorktrees, `issue-${num}`)
   const branch = buildIssueBranchName(num, issue?.title || `issue-${num}`)
+  return ensureStandaloneWorktree({
+    sourceRepoDir: mirrorDir,
+    worktreePath,
+    branch,
+    baseRef,
+    gitBin,
+    gitExec,
+    env,
+  })
+}
 
-  if (existsSync(join(worktreePath, ".git"))) {
-    const headSha = String(gitExec(worktreePath, ["rev-parse", "HEAD"], { gitBin, env }) || "").trim()
-    return { worktreePath, branch, commit: headSha, reused: true }
-  }
-  if (existsSync(worktreePath)) {
-    try { rmSync(worktreePath, { recursive: true, force: true }) } catch {}
+export function ensureStandaloneWorktree({
+  sourceRepoDir,
+  worktreePath,
+  branch,
+  baseRef = "HEAD",
+  gitBin = "git",
+  gitExec = defaultGitExec,
+  env = process.env,
+} = {}) {
+  const absSource = resolve(sourceRepoDir)
+  const absTarget = resolve(worktreePath)
+  const dotGit = join(absTarget, ".git")
+
+  const cloneAt = (commitSha, { linkedWorktree = false, legacyBranch = "" } = {}) => {
+    let originUrl = ""
+    try {
+      originUrl = String(gitExec(absSource, ["config", "--get", "remote.origin.url"], {
+        gitBin, env, timeoutMs: 10_000,
+      }) || "").trim()
+    } catch {}
+    let sourceBranch = legacyBranch || (baseRef.startsWith("origin/") ? baseRef.slice("origin/".length) : baseRef)
+    if (sourceBranch === "HEAD" || !sourceBranch) sourceBranch = ""
+    let sourceBranchExists = false
+    if (sourceBranch) {
+      try {
+        gitExec(absSource, ["show-ref", "--verify", "--quiet", `refs/heads/${sourceBranch}`], { gitBin, env, timeoutMs: 10_000 })
+        sourceBranchExists = true
+      } catch {}
+    }
+    mkdirSync(dirname(absTarget), { recursive: true })
+    const tempTarget = `${absTarget}.clone-${process.pid}-${Date.now()}`
+    rmSync(tempTarget, { recursive: true, force: true })
+    const cloneArgs = ["clone", "--no-local", "--no-checkout", "--single-branch", "--no-tags"]
+    if (sourceBranchExists) cloneArgs.push("--branch", sourceBranch)
+    cloneArgs.push(absSource, tempTarget)
+    try {
+      gitExec(dirname(absTarget), cloneArgs, {
+        gitBin, env, timeoutMs: 120_000,
+      })
+      gitExec(tempTarget, ["config", "core.autocrlf", "false"], { gitBin, env, timeoutMs: 10_000 })
+      gitExec(tempTarget, ["config", "core.eol", "lf"], { gitBin, env, timeoutMs: 10_000 })
+      gitExec(tempTarget, ["checkout", "-B", branch, commitSha], { gitBin, env, timeoutMs: 120_000 })
+      if (originUrl) {
+        gitExec(tempTarget, ["remote", "set-url", "origin", originUrl], { gitBin, env, timeoutMs: 15_000 })
+      } else {
+        gitExec(tempTarget, ["remote", "remove", "origin"], { gitBin, env, timeoutMs: 15_000 })
+      }
+      rmSync(join(tempTarget, ".git", "logs"), { recursive: true, force: true })
+      if (linkedWorktree) {
+        gitExec(absSource, ["worktree", "remove", "--force", absTarget], { gitBin, env, timeoutMs: 60_000 })
+      } else {
+        rmSync(absTarget, { recursive: true, force: true })
+      }
+      renameSync(tempTarget, absTarget)
+    } finally {
+      rmSync(tempTarget, { recursive: true, force: true })
+    }
   }
 
-  gitExec(mirrorDir, ["worktree", "add", "-B", branch, worktreePath, baseRef], { gitBin, env, timeoutMs: 120_000 })
-  const headSha = String(gitExec(worktreePath, ["rev-parse", "HEAD"], { gitBin, env }) || "").trim()
-  return { worktreePath, branch, commit: headSha, reused: false }
+  if (existsSync(dotGit)) {
+    if (statSync(dotGit).isDirectory()) {
+      const headSha = String(gitExec(absTarget, ["rev-parse", "HEAD"], { gitBin, env }) || "").trim()
+      return { worktreePath: absTarget, branch, commit: headSha, reused: true }
+    }
+    const dirty = String(gitExec(absTarget, ["status", "--porcelain"], { gitBin, env }) || "").trim()
+    if (dirty) {
+      throw new Error(
+        `Cannot move linked worktree "${absTarget}" into a standalone sandbox while it has uncommitted changes; commit or clean it first`,
+      )
+    }
+  }
+
+  const isLegacyWorktree = existsSync(dotGit) && statSync(dotGit).isFile()
+  const legacyHead = isLegacyWorktree
+    ? String(gitExec(absTarget, ["rev-parse", "HEAD"], { gitBin, env }) || "").trim()
+    : ""
+  let legacyBranch = ""
+  if (isLegacyWorktree) {
+    try {
+      legacyBranch = String(gitExec(absTarget, ["symbolic-ref", "--short", "HEAD"], { gitBin, env }) || "").trim()
+    } catch {}
+  }
+  const commitSha = legacyHead || String(gitExec(absSource, ["rev-parse", baseRef], { gitBin, env }) || "").trim()
+  cloneAt(commitSha, { linkedWorktree: isLegacyWorktree, legacyBranch })
+  const headSha = String(gitExec(absTarget, ["rev-parse", "HEAD"], { gitBin, env }) || "").trim()
+  return { worktreePath: absTarget, branch, commit: headSha, reused: isLegacyWorktree }
 }
 
 export function cleanupIssueWorktree({
@@ -709,7 +799,9 @@ export function cleanupIssueWorktree({
 } = {}) {
   if (!worktreePath || !existsSync(worktreePath)) return { removed: false }
   try {
-    if (mirrorDir && existsSync(join(mirrorDir, ".git"))) {
+    const dotGit = join(worktreePath, ".git")
+    const linkedWorktree = existsSync(dotGit) && statSync(dotGit).isFile()
+    if (linkedWorktree && mirrorDir && existsSync(join(mirrorDir, ".git"))) {
       gitExec(mirrorDir, ["worktree", "remove", "--force", worktreePath], { gitBin, env, timeoutMs: 60_000 })
       gitExec(mirrorDir, ["worktree", "prune"], { gitBin, env, timeoutMs: 30_000 })
     } else {

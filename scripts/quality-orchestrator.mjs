@@ -25,13 +25,16 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 import {
+  buildContainerCommandRunArgs,
   buildInstallPlan,
   clearContainerRuntimeCache,
+  CONTAINER_WORKDIR,
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
   normalizeContainerEngine,
-  normalizeHostSandboxMode,
   normalizeIsolationMode,
+  normalizeWorkspaceMounts,
+  readGatewayApiKeyFile,
 } from "../src/container-sandbox.mjs"
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
 import { resolvePirtenApiKeyBinding } from "../src/runtime.mjs"
@@ -74,6 +77,7 @@ import {
   buildPresetTasks,
   canRemoveManagedRepo,
   cloneGithubRepos,
+  createIsolatedExecRunner,
   detectRepoLicenseRisk,
   discoverCuratedOrPinnedRepos,
   discoverOrReuseGithubRepos,
@@ -92,7 +96,6 @@ import {
   parseOptionNumber,
   renderMarkdownReport,
   repoClaimKeyFor,
-  runProcessAsync,
   sharedQualityCooldownRetryAt,
 } from "./task-runner.mjs"
 import {
@@ -125,12 +128,14 @@ import {
 } from "../src/issue-tracker.mjs"
 import {
   buildExpertLeaderPrompt,
+  ensureIssueEnvironmentPreflight,
   finalizeLeaderWorkers,
   inspectLeaderWorkers,
   prepareIssueBriefs,
   runLeaderTurnBatch,
   triageLeaderIssues,
 } from "../src/issue-leader.mjs"
+import { detectNodeDependencyPlan, ensureSandboxDeps } from "./prepare-sandbox-deps.mjs"
 import {
   addMissionMemory,
   buildUnattendedMissionPrompt,
@@ -164,9 +169,8 @@ import {
   findCodexSessionFiles,
   findLatestAgentSessionForCwd,
   findLatestCodexSessionForCwd,
-  inspectCodexSessionByContext,
 } from "./quality-slices.mjs"
-import { confirmPriorRepairs, run as runQualityRepairCli } from "./quality-repair.mjs"
+import { confirmPriorRepairs, inspectCodexSessionStatus, run as runQualityRepairCli } from "./quality-repair.mjs"
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const TASK_RUNNER_PATH = resolve(SCRIPT_DIR, "task-runner.mjs")
@@ -178,6 +182,124 @@ const LOCK_FILE = "orchestrator.lock"
 const SUPERVISOR_LOCK_FILE = "supervisor.lock"
 const DEFAULT_RETRY_BASE_MS = 30_000
 const DEFAULT_RETRY_MAX_MS = 15 * 60 * 1000
+
+export function assertContainerWorkerIsolation(isolation, fallback = "container") {
+  const effectiveIsolation = isolation || fallback
+  if (effectiveIsolation !== "container") {
+    throw new Error("Worker execution requires the container sandbox; refusing to run on the host")
+  }
+  return effectiveIsolation
+}
+
+export async function runContainerCodexWorker({
+  mode,
+  sessionId,
+  prompt,
+  cwd,
+  codexHome,
+  model,
+  effort,
+  timeoutMs,
+  env,
+  gatewayKeyFile = "",
+  standaloneRuntime = null,
+  containerEngine = "auto",
+  containerImage = DEFAULT_SANDBOX_IMAGE,
+  containerMemory = "4g",
+  containerCpus = "2",
+  workspaceMounts = [],
+  detectRuntime,
+  baseRunner,
+}) {
+  const sandbox = createIsolatedExecRunner({
+    isolation: "container",
+    containerEngine,
+    containerImage,
+    containerMemory,
+    containerCpus,
+    workspaceMounts,
+    isolatedCodexHome: codexHome,
+    gatewayApiKey: standaloneRuntime ? "" : readGatewayApiKeyFile(gatewayKeyFile),
+    standaloneRuntime,
+    reuseContainer: false,
+    platform: process.platform,
+    env,
+    ...(detectRuntime ? { detectRuntime } : {}),
+    ...(baseRunner ? { baseRunner } : {}),
+  })
+  const args = mode === "resume"
+    ? buildCodexResumeArgs({ sessionId, prompt, model, effort })
+    : buildCodexExecArgs({ prompt, model, effort, sandbox: "workspace-write" })
+  let res
+  try {
+    res = await sandbox.execRunner("codex", args, { cwd, env, timeoutMs })
+  } finally {
+    if (typeof sandbox.cleanupAll === "function") {
+      await sandbox.cleanupAll().catch(() => {})
+    }
+  }
+  let parsedId = parseSessionId(`${res.stdout || ""}\n${res.stderr || ""}`) || sessionId || null
+  if (!parsedId && codexHome) {
+    const latest = findLatestCodexSessionForCwd(codexHome, CONTAINER_WORKDIR)
+      || findLatestCodexSessionForCwd(codexHome, cwd)
+    const match = latest?.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+    if (match) parsedId = match[1]
+  }
+  return { ...res, sessionId: parsedId }
+}
+
+export function runContainerShellCommand({
+  command,
+  cwd,
+  containerEngine = "auto",
+  containerImage = DEFAULT_SANDBOX_IMAGE,
+  containerMemory = "4g",
+  containerCpus = "2",
+  workspaceMounts = [],
+  timeoutMs = 180_000,
+  env = process.env,
+  platform = process.platform,
+  detect = detectContainerRuntime,
+  spawnSyncImpl = spawnSync,
+} = {}) {
+  const runtime = detect({
+    preferred: containerEngine,
+    provider: "auto",
+    image: containerImage,
+    env,
+    platform,
+  })
+  if (!runtime.fullyReady) {
+    throw new Error(
+      `[isolation=container] container runtime is not ready (engine=${runtime.engine || containerEngine}, image=${containerImage})`,
+    )
+  }
+  const args = buildContainerCommandRunArgs({
+    engine: runtime.engine,
+    image: containerImage,
+    cwd,
+    command,
+    workspaceMounts,
+    memory: containerMemory,
+    cpus: containerCpus,
+    platform,
+  })
+  const res = spawnSyncImpl(runtime.engine, args, {
+    cwd,
+    env,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
+  })
+  const errorCode = res?.error?.code || ""
+  return {
+    status: typeof res?.status === "number" ? res.status : 1,
+    stdout: String(res?.stdout || ""),
+    stderr: String(res?.stderr || res?.error?.message || ""),
+    timedOut: errorCode === "ETIMEDOUT",
+  }
+}
 const DEFAULT_PROBE_TTL_MS = 5 * 60 * 1000
 const DEFAULT_POLL_MS = 5_000
 const DEFAULT_WATCH_INTERVAL_MS = 3_000
@@ -553,6 +675,11 @@ export function parseOrchestratorCli(argv = []) {
     repairPriorSessions: null,
     repairClients: "",
     isolation: "",
+    containerEngine: "auto",
+    containerImage: DEFAULT_SANDBOX_IMAGE,
+    containerMemory: "2g",
+    containerCpus: "2",
+    nodeModulesVolume: "",
     autoInstallSandbox: false,
     browserCreds: null,
     pollMs: DEFAULT_POLL_MS,
@@ -805,7 +932,17 @@ export function parseOrchestratorCli(argv = []) {
     } else if (arg === "--repair-clients") {
       options.repairClients = next().trim()
     } else if (arg === "--isolation") {
-      options.isolation = normalizeIsolationMode(next(), "host")
+      options.isolation = normalizeIsolationMode(next(), "container")
+    } else if (arg === "--container-engine") {
+      options.containerEngine = normalizeContainerEngine(next(), "auto")
+    } else if (arg === "--container-image") {
+      options.containerImage = next().trim()
+    } else if (arg === "--container-memory") {
+      options.containerMemory = next().trim()
+    } else if (arg === "--container-cpus") {
+      options.containerCpus = next().trim()
+    } else if (arg === "--node-modules-volume") {
+      options.nodeModulesVolume = next().trim()
     } else if (arg === "--auto-install-sandbox") options.autoInstallSandbox = true
     else if (arg === "--browser-creds") options.browserCreds = true
     else if (arg === "--no-browser-creds") options.browserCreds = false
@@ -957,7 +1094,7 @@ export function normalizeCampaignConfig(raw, {
         : (envDenylist ? resolve(envDenylist) : resolveDefaultRepoDenylistPath()))
   const reposDir = raw.reposDir ? resolve(configBase, String(raw.reposDir)) : join(campaign, "repos")
   const cleanupRaw = isObject(raw.cleanup) ? raw.cleanup : {}
-  const defaultIsolation = process.platform === "win32" ? "container" : "host"
+  const defaultIsolation = "container"
   const qualityMode = qualityModeOption(raw.qualityMode)
   const resolvedPreset = String(raw.preset || raw.source?.preset || (isSTier ? "engineering" : "audit")).trim()
   const isIssuePreset = resolvedPreset === "issue"
@@ -5409,7 +5546,7 @@ export function buildQuickStartConfig(options, {
     delete raw.accountProfiles
   }
   if (options.isolation) raw = { ...raw, isolation: options.isolation }
-  else if (zeroConfigQuickStart && !raw.isolation) raw = { ...raw, isolation: "host" }
+  else if (zeroConfigQuickStart && !raw.isolation) raw = { ...raw, isolation: "container" }
   if (booleanOption(options, "autoInstallSandbox")) raw = { ...raw, autoInstallSandbox: true }
   if (options.browserCreds !== null) raw = { ...raw, browserCreds: options.browserCreds }
   if (options.rounds !== null) raw = { ...raw, maxRounds: options.rounds }
@@ -5639,7 +5776,7 @@ Options:
   --quality-mode <mode>       strict | lenient (default: strict)
   --tier <tier>               standard | s-tier (s-tier defaults to engineering, medium effort, self-correction loop, 48 peak concurrency)
   --no-prefetch               Disable background GitHub repo prefetching between rounds
-  --isolation <mode>          host | container | off (default: container on Windows, host elsewhere)
+  --isolation <mode>          host | container | off (default: container; track/mission workers require container)
   --auto-install-sandbox      Explicitly pre-authorize container setup when missing
   --browser-creds / --no-browser-creds  Allow or forbid local browser token discovery (default: off)
   --poll-ms <ms>              Gate poll interval for daemon (default: ${DEFAULT_POLL_MS})
@@ -6154,7 +6291,19 @@ export async function runTrackCommand(options, {
   const effort = options.effort || "high"
   const timeoutMs = integerOption(options.timeoutMs, "timeoutMs", 1_800_000, { min: 1_000 })
   const maxSelfCorrections = integerOption(options.maxSelfCorrections, "maxSelfCorrections", 5)
-  const isolation = options.isolation || "host"
+  const isolation = options.isolation || "container"
+  const containerEngine = options.containerEngine || "auto"
+  const containerImage = options.containerImage || DEFAULT_SANDBOX_IMAGE
+  const containerMemory = options.containerMemory || "2g"
+  const containerCpus = options.containerCpus || "2"
+  const explicitWorkspaceMounts = options.nodeModulesVolume
+    ? normalizeWorkspaceMounts([{
+        name: options.nodeModulesVolume,
+        target: `${CONTAINER_WORKDIR}/node_modules`,
+        readOnly: false,
+      }])
+    : []
+  const workspaceMountCache = new Map()
   const shouldVerifySession = booleanOption(options, "verifySession", isPirtenModelRef(model))
   const trackOnce = booleanOption(options, "trackOnce")
   const trackPlan = booleanOption(options, "trackPlan")
@@ -6223,9 +6372,58 @@ export async function runTrackCommand(options, {
   const pauseFile = suspensionFile(campaignDir, selectedAccount?.id || "default")
   const trackEnv = { ...env, PIRTEN_ACCOUNT_SUSPENSION_FILE: pauseFile }
   const now = deps.now || Date.now
+  const resolveWorkspaceMounts = (cwd) => {
+    if (explicitWorkspaceMounts.length) return explicitWorkspaceMounts
+    const absCwd = String(cwd || "").trim() ? resolve(cwd) : ""
+    if (!absCwd) return []
+    if (workspaceMountCache.has(absCwd)) return workspaceMountCache.get(absCwd)
+    let mounts = []
+    try {
+      const plan = detectNodeDependencyPlan(absCwd)
+      const prepared = ensureSandboxDeps({
+        repoDir: absCwd,
+        engine: containerEngine,
+        image: containerImage,
+        env: trackEnv,
+        detect: deps.detectRuntime || detectContainerRuntime,
+        runner: deps.containerRunner,
+      })
+      mounts = normalizeWorkspaceMounts([{
+        name: prepared.result.volume,
+        target: `${CONTAINER_WORKDIR}/node_modules`,
+        readOnly: false,
+      }])
+      if (!options.json) {
+        process.stderr.write(
+          `[quality-orchestrator] deps ${prepared.result.reused ? "reused" : "ready"} volume=${prepared.result.volume} manager=${plan.packageManager}\n`,
+        )
+      }
+    } catch (error) {
+      const message = String(error?.message || error)
+      if (!/supported lockfile not found/.test(message)) throw error
+    }
+    workspaceMountCache.set(absCwd, mounts)
+    return mounts
+  }
+  const defaultTrackRunShell = (command, opts = {}) => {
+    if (deps.runShell) return deps.runShell(command, opts)
+    assertContainerWorkerIsolation(isolation, "container")
+    const workspaceMounts = resolveWorkspaceMounts(opts.cwd)
+    return runContainerShellCommand({
+      command,
+      cwd: opts.cwd,
+      timeoutMs: opts.timeoutMs,
+      env: opts.env || trackEnv,
+      containerEngine,
+      containerImage,
+      containerMemory,
+      containerCpus,
+      workspaceMounts,
+    })
+  }
 
   const defaultInspectCodexSession = async ({ sessionId, codexHome, cwd }) => {
-    return inspectCodexSessionByContext({ codexHome, sessionId, cwd })
+    return inspectCodexSessionStatus({ codexHome, sessionId, cwd })
   }
 
   const defaultExecCodexWorker = async ({
@@ -6240,45 +6438,34 @@ export async function runTrackCommand(options, {
     sandbox,
     timeoutMs: workerTimeoutMs,
     env: workerEnv,
+    isolation: workerIsolation,
+    gatewayKeyFile: workerGatewayKeyFile,
+    standaloneRuntime,
   }) => {
-    const effectiveSandbox = normalizeHostSandboxMode(sandbox, { isolation })
-    const args = workerMode === "resume"
-      ? buildCodexResumeArgs({
-          sessionId,
-          prompt,
-          model: codexModel || workerModel,
-          effort: workerEffort,
-          extraArgs: process.platform === "win32" && isolation !== "off" && effectiveSandbox === "danger-full-access"
-            ? ["--dangerously-bypass-approvals-and-sandbox"]
-            : [],
-        })
-      : buildCodexExecArgs({
-          prompt,
-          model: codexModel || workerModel,
-          effort: workerEffort,
-          sandbox: effectiveSandbox,
-        })
-    const res = await runProcessAsync("codex", args, {
+    assertContainerWorkerIsolation(workerIsolation, isolation)
+    const workspaceMounts = resolveWorkspaceMounts(cwd)
+    return runContainerCodexWorker({
+      mode: workerMode,
+      sessionId,
+      prompt,
+      model: codexModel || workerModel,
+      effort: workerEffort,
       cwd,
+      codexHome,
       env: workerEnv,
       timeoutMs: workerTimeoutMs,
+      gatewayKeyFile: workerGatewayKeyFile || selectedAccount?.gatewayKeyFile || options.gatewayKeyFile || "",
+      standaloneRuntime,
+      containerEngine,
+      containerImage,
+      containerMemory,
+      containerCpus,
+      workspaceMounts,
     })
-    let parsedId = parseSessionId(`${res.stdout || ""}\n${res.stderr || ""}`) || sessionId || null
-    if (!parsedId && codexHome) {
-      const latest = findLatestCodexSessionForCwd(codexHome, cwd)
-      if (latest) {
-        const m = latest.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
-        if (m) parsedId = m[1]
-      }
-    }
-    return {
-      ...res,
-      sessionId: parsedId,
-    }
   }
 
   if (action === "brief") {
-    const res = await prepareIssueBriefs({
+    let res = await prepareIssueBriefs({
       repo: parsed.fullName,
       campaignDir,
       explicitIssues: options.trackIssues,
@@ -6300,6 +6487,46 @@ export async function runTrackCommand(options, {
       env: trackEnv,
       onLog: (line) => { if (!options.json) process.stderr.write(`${line}\n`) },
     })
+    if (res.ok && Array.isArray(res.briefs) && res.briefs.length) {
+      const readyBriefs = []
+      const blockedBriefs = []
+      for (const brief of res.briefs) {
+        try {
+          await ensureIssueEnvironmentPreflight({
+            campaignDir,
+            brief,
+            runShell: defaultTrackRunShell,
+            gitExec: deps.gitExec,
+            env: trackEnv,
+            now,
+          })
+          readyBriefs.push(brief)
+        } catch (error) {
+          blockedBriefs.push({
+            issue: brief.issue?.number ?? null,
+            title: brief.issue?.title || "",
+            url: brief.issue?.url || "",
+            reason: String(error?.message || error).replace(/\s+/g, " ").slice(0, 1200),
+          })
+        }
+      }
+      res = {
+        ...res,
+        briefs: readyBriefs,
+        blockedBriefs,
+        skippedSummary: {
+          ...(res.skippedSummary || {}),
+          ...(blockedBriefs.length ? { baseline_blocked: blockedBriefs.length } : {}),
+        },
+        ...(readyBriefs.length
+          ? {}
+          : {
+              ok: false,
+              status: "baseline_blocked",
+              reason: "all candidate baselines failed in the offline sandbox; see blockedBriefs for setup hints",
+            }),
+      }
+    }
     if (options.json) {
       const payload = options.compact && res.ok
         ? {
@@ -6323,16 +6550,25 @@ export async function runTrackCommand(options, {
               body: b.issue.bodyExcerpt,
               comments: b.issue.commentsExcerpt || undefined,
             })),
+            blockedBriefs: res.blockedBriefs?.length
+              ? res.blockedBriefs.map((b) => ({ issue: b.issue, title: b.title, reason: b.reason }))
+              : undefined,
             skippedSummary: res.skippedSummary,
           }
         : res
       stdout(JSON.stringify(payload, null, options.compact ? 0 : 2) + "\n")
     } else if (!res.ok) {
       stdout(`[quality-orchestrator] track brief blocked (${res.status}): ${res.reason}\n`)
+      for (const b of res.blockedBriefs || []) {
+        stdout(`  #${b.issue} baseline blocked: ${b.reason}\n`)
+      }
     } else {
       stdout(`[quality-orchestrator] track brief ${res.fullName} delivery=${res.deliveryMode} briefs=${res.briefs.length}\n`)
       for (const b of res.briefs) {
         stdout(`  #${b.issue.number} [${b.sessionMode}] (${b.complexity.level}) ws=${b.workspace.relPath} verify=${b.verifyCmd || "-"} | ${b.issue.title}\n`)
+      }
+      for (const b of res.blockedBriefs || []) {
+        stdout(`  #${b.issue} baseline blocked: ${b.reason}\n`)
       }
     }
     return { exitCode: res.ok ? 0 : 1, result: res }
@@ -6376,7 +6612,7 @@ export async function runTrackCommand(options, {
       issueLedgerFile,
       execWorker: deps.execWorker || defaultExecCodexWorker,
       inspectSession: deps.inspectSession || defaultInspectCodexSession,
-      runShell: deps.runShell,
+      runShell: defaultTrackRunShell,
       gitExec: deps.gitExec,
       now,
       env: trackEnv,
@@ -6510,7 +6746,7 @@ export async function runTrackCommand(options, {
       client: deps.client || null,
       inspectSession: deps.inspectSession || defaultInspectCodexSession,
       checkRemoteQuality: deps.checkRemoteQuality || defaultRemoteCheck,
-      runShell: deps.runShell,
+      runShell: defaultTrackRunShell,
       submitPrImpl: deps.submitPrImpl,
       gitExec: deps.gitExec,
       now,
@@ -6808,7 +7044,7 @@ export async function runMissionCommand(options, {
   const now = deps.now || Date.now
   const model = options.model || DEFAULT_OPTIONS.qualityRepairModel
   const effort = options.effort || "high"
-  const isolation = options.isolation || "host"
+  const isolation = options.isolation || "container"
   const qualityMode = options.qualityModeExplicit ? options.qualityMode : "strict"
   const shouldVerifySession = options.verifySession !== null && options.verifySession !== undefined
     ? Boolean(options.verifySession)
@@ -7091,38 +7327,39 @@ export async function runMissionCommand(options, {
   }
 
   const defaultInspectSession = async ({ sessionId, codexHome, cwd }) => {
-    return inspectCodexSessionByContext({ codexHome, sessionId, cwd })
+    return inspectCodexSessionStatus({ codexHome, sessionId, cwd })
   }
 
   const defaultExecWorker = async ({
-    mode: workerMode, sessionId, prompt, cwd, codexHome, model: m, codexModel, effort: eff, sandbox, timeoutMs: tMs, env: wEnv,
+    mode: workerMode,
+    sessionId,
+    prompt,
+    cwd,
+    codexHome,
+    model: m,
+    codexModel,
+    effort: eff,
+    sandbox,
+    timeoutMs: tMs,
+    env: wEnv,
+    isolation: workerIsolation,
+    gatewayKeyFile: workerGatewayKeyFile,
+    standaloneRuntime,
   }) => {
-    const effectiveModel = codexModel || m
-    const effectiveSandbox = normalizeHostSandboxMode(sandbox, { isolation })
-    const args = workerMode === "resume"
-      ? buildCodexResumeArgs({
-          sessionId,
-          prompt,
-          model: effectiveModel,
-          effort: eff,
-          extraArgs: process.platform === "win32" && isolation !== "off" && effectiveSandbox === "danger-full-access"
-            ? ["--dangerously-bypass-approvals-and-sandbox"]
-            : [],
-        })
-      : buildCodexExecArgs({
-          prompt,
-          model: effectiveModel,
-          effort: eff,
-          sandbox: effectiveSandbox,
-        })
-    const res = await runProcessAsync("codex", args, { cwd, env: wEnv, timeoutMs: tMs })
-    let parsedId = parseSessionId(`${res.stdout || ""}\n${res.stderr || ""}`) || sessionId || null
-    if (!parsedId && codexHome) {
-      const latest = findLatestCodexSessionForCwd(codexHome, cwd)
-      const match = latest?.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
-      if (match) parsedId = match[1]
-    }
-    return { ...res, sessionId: parsedId }
+    assertContainerWorkerIsolation(workerIsolation, isolation)
+    return runContainerCodexWorker({
+      mode: workerMode,
+      sessionId,
+      prompt,
+      model: codexModel || m,
+      effort: eff,
+      cwd,
+      codexHome,
+      env: wEnv,
+      timeoutMs: tMs,
+      gatewayKeyFile: workerGatewayKeyFile || selectedAccount?.gatewayKeyFile || options.gatewayKeyFile || "",
+      standaloneRuntime,
+    })
   }
 
   const defaultSpawnDetachedWorker = async ({ campaignDir: cDir, workerId, jobFile, logFile }) => {

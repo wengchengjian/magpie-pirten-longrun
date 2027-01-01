@@ -8,6 +8,8 @@ import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { sessionHash } from "../src/continuity.mjs"
+
 import {
   ENGINEERING_FOCUS_ANGLES,
   ENGINEERING_TASK_ARCHETYPES,
@@ -2678,6 +2680,86 @@ test("inspectTaskSession 校验单任务会话轮次、工具配对与完整收�
     assert.ok(missing.reasons.some((reason) => /not found/.test(reason)))
   } finally {
     await rm(home, { recursive: true, force: true })
+  }
+})
+
+test("inspectTaskSession 按交接节点校验长会话，不把累计轮次套单节点上限", async () => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-paginated-quality-"))
+  const home = join(root, "isolated-codex-home")
+  const runtimeStateDir = join(root, "runtime-state")
+  const sessionId = "01a2c0d0-8888-7b50-bc49-7a5d9227f823"
+  const page2Id = "01a2c0d0-9999-7b50-bc49-7a5d9227f823"
+  const subId = "01a2c0d0-aaaa-7b50-bc49-7a5d9227f823"
+  const dir = join(home, "sessions", "2026", "12", "29")
+  try {
+    await mkdir(dir, { recursive: true })
+    await mkdir(runtimeStateDir, { recursive: true })
+    const page1 = join(dir, `rollout-2026-12-29T10-00-00-${sessionId}.jsonl`)
+    const page2 = join(dir, `rollout-2026-12-29T11-00-00-${sessionId}_${page2Id}.jsonl`)
+    const subagent = join(dir, `{{SECRET_fpgh3k2w}}-${sessionId}_${subId}.jsonl`)
+    const rows1 = [
+      { timestamp: "2026-12-29T10:00:00.000Z", type: "session_meta", payload: { id: sessionId, session_id: sessionId, thread_source: "user", history_mode: "paginated", cwd: "fixture" } },
+      { timestamp: "2026-12-29T10:00:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "定位解析器边界缺陷并修复。" }] } },
+      { timestamp: "2026-12-29T10:00:02.000Z", type: "event_msg", payload: { type: "task_started" } },
+      { timestamp: "2026-12-29T10:00:03.000Z", type: "response_item", payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: "{}" } },
+      { timestamp: "2026-12-29T10:00:04.000Z", type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: "ok" } },
+      ...Array.from({ length: 55 }, (_, index) => ({
+        timestamp: `2026-12-29T10:00:${String(5 + index).padStart(2, "0")}.000Z`,
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `第一轮结论 ${index + 1}` }] },
+      })),
+      { timestamp: "2026-12-29T10:01:00.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "第一轮结论 55" } },
+    ]
+    const rows2 = [
+      { timestamp: "2026-12-29T11:00:00.000Z", type: "session_meta", payload: { id: sessionId, session_id: sessionId, thread_source: "user", history_mode: "paginated", history_base: { thread_id: sessionId }, cwd: "fixture" } },
+      { timestamp: "2026-12-29T11:00:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "复核回退路径并补齐回归断言。" }] } },
+      { timestamp: "2026-12-29T11:00:02.000Z", type: "event_msg", payload: { type: "task_started" } },
+      ...Array.from({ length: 55 }, (_, index) => ({
+        timestamp: `2026-12-29T11:00:${String(3 + index).padStart(2, "0")}.000Z`,
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `复核结论 ${index + 1}` }] },
+      })),
+      { timestamp: "2026-12-29T11:00:58.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "复核结论 55" } },
+    ]
+    await writeFile(page1, rows1.map((row) => JSON.stringify(row)).join("\n") + "\n")
+    await writeFile(page2, rows2.map((row) => JSON.stringify(row)).join("\n") + "\n")
+    await writeFile(subagent, [
+      { timestamp: "2026-12-29T11:05:00.000Z", type: "session_meta", payload: { id: subId, session_id: sessionId, thread_source: "subagent", history_mode: "paginated", cwd: "fixture" } },
+      { timestamp: "2026-12-29T11:05:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "子代理任务" }] } },
+      { timestamp: "2026-12-29T11:05:02.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "子代理回复" }] } },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n")
+    await writeFile(join(runtimeStateDir, "sessions.json"), JSON.stringify({
+      version: 1,
+      accounts: {},
+      sessions: {
+        [sessionHash(sessionId)]: {
+          alias: "alias-0",
+          lastSeen: Date.parse("2026-12-29T11:00:58.000Z"),
+          nodes: [
+            { index: 0, alias: "alias-0", createdAt: Date.parse("2026-12-29T10:00:00.000Z"), endedAt: Date.parse("2026-12-29T10:30:00.000Z"), count: 55, reason: "initial" },
+            { index: 1, alias: "alias-1", parentAlias: "alias-0", createdAt: Date.parse("2026-12-29T10:30:00.000Z"), count: 55, reason: "tool_limit" },
+          ],
+        },
+      },
+    }), "utf8")
+
+    const quality = inspectTaskSession(sessionId, { codexHome: home, expectFollowUp: true, minToolCalls: 1 })
+    assert.equal(quality.ok, true, quality.reasons.join("; "))
+    assert.equal(quality.userTurns, 2)
+    assert.equal(quality.meaningfulUserTurns, 2)
+    assert.equal(quality.assistantTurns, 110)
+    assert.equal(quality.maxAssistantTurnsPerNode, 55)
+    assert.deepEqual(quality.assistantTurnsByNode.map((node) => node.assistantTurns), [55, 55])
+    assert.equal(quality.status, "complete")
+    assert.equal(quality.finishedAt, "2026-12-29T11:00:58.000Z")
+    const lenient = inspectTaskSession(sessionId, {
+      codexHome: home,
+      minToolCalls: 0,
+      qualityMode: "lenient",
+    })
+    assert.equal(lenient.ok, true, lenient.reasons.join("; "))
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })
 
@@ -5710,7 +5792,8 @@ test("createIsolatedExecRunner 独立运行时生成 pirten-longrun 配置且不
   })
   const containerConfig = await readFile(join(container.codexHome, "config.toml"), "utf8")
   assert.match(containerConfig, /model_provider = "pirten-longrun"/)
-  assert.match(containerConfig, /base_url = "http:\/\/host\.containers\.internal:49002\/v1"/)
+  assert.match(containerConfig, /base_url = "http:\/\/pirten-model-proxy-[^"]+:18765\/v1"/)
+  assert.doesNotMatch(containerConfig, /host\.containers\.internal|49002/)
   assert.doesNotMatch(containerConfig, /model_catalog_json/)
 })
 

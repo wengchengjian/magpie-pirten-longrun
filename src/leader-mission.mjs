@@ -1,11 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -28,7 +30,6 @@ import {
   validatePrDiff,
 } from "./issue-farming.mjs"
 import {
-  applyWorkerExecutionContract,
   collectWorktreeDiff,
   collectWorktreeSnapshot,
   DEFAULT_S_TIER_COMPLEX_MIN_FILES,
@@ -37,7 +38,6 @@ import {
   DEFAULT_S_TIER_MIN_ASSISTANTS,
   DEFAULT_S_TIER_MIN_USER_TURNS,
   DEFAULT_WORKER_STALL_WARN_MS,
-  WORKER_EXECUTION_CONTRACT_VERSION,
   evaluateTaskDispatchComplexity,
   evaluateWorkerCheckpoint,
   validateLeaderPrompt,
@@ -48,6 +48,7 @@ import {
   buildRepoProfile,
   defaultCheckBinary,
   ensureRepoMirror,
+  ensureStandaloneWorktree,
   saveRepoProfile,
 } from "./issue-tracker.mjs"
 import {
@@ -422,6 +423,7 @@ export function extractVerifyDiagnostics(outputText = "", changedFiles = []) {
 }
 
 export function checkBranchMergeReadiness(worktreePath, baseRef, {
+  baseRepoDir = "",
   gitBin = "git",
   gitExec = defaultGitExec,
   env = process.env,
@@ -429,49 +431,70 @@ export function checkBranchMergeReadiness(worktreePath, baseRef, {
   if (!worktreePath || !baseRef || !existsSync(worktreePath)) {
     return { status: "unknown", ahead: 0, behind: 0, conflictFiles: [] }
   }
-  let ahead = 0
-  let behind = 0
-  try {
-    const counts = String(
-      gitExec(worktreePath, ["rev-list", "--left-right", "--count", `${baseRef}...HEAD`], { gitBin, env, timeoutMs: 10_000 }) || "",
-    ).trim()
-    const parts = counts.split(/\s+/).map(Number)
-    if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
-      behind = parts[0]
-      ahead = parts[1]
+  let baseRevision = baseRef
+  let fetchedRef = ""
+  if (baseRepoDir && existsSync(baseRepoDir)) {
+    fetchedRef = "refs/tmp-base-sync/head"
+    try {
+      gitExec(worktreePath, ["fetch", "--no-tags", "--no-write-fetch-head", baseRepoDir, `+${baseRef}:${fetchedRef}`], {
+        gitBin, env, timeoutMs: 30_000,
+      })
+      baseRevision = String(gitExec(worktreePath, ["rev-parse", fetchedRef], { gitBin, env, timeoutMs: 10_000 }) || "").trim() || baseRef
+    } catch {
+      baseRevision = baseRef
     }
-  } catch {
-    return { status: "unknown", ahead: 0, behind: 0, conflictFiles: [] }
   }
-  if (behind === 0) {
-    return { status: "clean", ahead, behind: 0, conflictFiles: [] }
-  }
-  // Zero-mutation merge-conflict check using git merge-tree --write-tree (Git >= 2.38)
   try {
-    const res = spawnSync(gitBin, ["merge-tree", "--write-tree", baseRef, "HEAD"], {
-      cwd: worktreePath,
-      encoding: "utf8",
-      env,
-      timeout: 15_000,
-      windowsHide: true,
-    })
-    if (res.status === 0) {
+    let ahead = 0
+    let behind = 0
+    try {
+      const counts = String(
+        gitExec(worktreePath, ["rev-list", "--left-right", "--count", `${baseRevision}...HEAD`], { gitBin, env, timeoutMs: 10_000 }) || "",
+      ).trim()
+      const parts = counts.split(/\s+/).map(Number)
+      if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+        behind = parts[0]
+        ahead = parts[1]
+      }
+    } catch {
+      return { status: "unknown", ahead: 0, behind: 0, conflictFiles: [] }
+    }
+    if (behind === 0) {
+      return { status: "clean", ahead, behind: 0, conflictFiles: [] }
+    }
+    // Zero-mutation merge-conflict check using git merge-tree --write-tree (Git >= 2.38)
+    try {
+      const res = spawnSync(gitBin, ["merge-tree", "--write-tree", baseRevision, "HEAD"], {
+        cwd: worktreePath,
+        encoding: "utf8",
+        env,
+        timeout: 15_000,
+        windowsHide: true,
+      })
+      if (res.status === 0) {
+        return { status: "behind", ahead, behind, conflictFiles: [] }
+      }
+      const combined = `${res.stdout || ""}\n${res.stderr || ""}`
+      if (/CONFLICT/i.test(combined)) {
+        const conflictFiles = []
+        const re = /CONFLICT \([^)]+\): .*? in ([^\r\n]+)/g
+        let m
+        while ((m = re.exec(combined)) !== null) {
+          const file = m[1].trim()
+          if (file && !conflictFiles.includes(file)) conflictFiles.push(file)
+        }
+        return { status: "conflict", ahead, behind, conflictFiles }
+      }
+      return { status: "behind", ahead, behind, conflictFiles: [] }
+    } catch {
       return { status: "behind", ahead, behind, conflictFiles: [] }
     }
-    const combined = `${res.stdout || ""}\n${res.stderr || ""}`
-    if (/CONFLICT/i.test(combined)) {
-      const conflictFiles = []
-      const re = /CONFLICT \([^)]+\): .*? in ([^\r\n]+)/g
-      let m
-      while ((m = re.exec(combined)) !== null) {
-        const file = m[1].trim()
-        if (file && !conflictFiles.includes(file)) conflictFiles.push(file)
-      }
-      return { status: "conflict", ahead, behind, conflictFiles }
+  } finally {
+    if (fetchedRef) {
+      try {
+        gitExec(worktreePath, ["update-ref", "-d", fetchedRef], { gitBin, env, timeoutMs: 10_000 })
+      } catch {}
     }
-    return { status: "behind", ahead, behind, conflictFiles: [] }
-  } catch {
-    return { status: "behind", ahead, behind, conflictFiles: [] }
   }
 }
 
@@ -708,6 +731,7 @@ export function bootstrapWorktreeEnvironment({
   workspaceRelPath = ".",
   verifyCmd = null,
   repoType = "github",
+  allowHostLinks = true,
   setupDeps = false,
   skipBaselineVerify = false,
   runShell = defaultRunShell,
@@ -733,6 +757,15 @@ export function bootstrapWorktreeEnvironment({
       }
       try {
         mkdirSync(dirname(dstPath), { recursive: true })
+        if (!allowHostLinks) {
+          try {
+            cpSync(srcPath, dstPath, { recursive: true, verbatimSymlinks: true })
+            if (existsSync(dstPath)) linkedDeps.push(rel)
+          } catch {
+            rmSync(dstPath, { recursive: true, force: true })
+          }
+          continue
+        }
         // A symlink is not a directory to Git, so directory-only ignore rules do not match it.
         addGitExcludeEntry(worktreePath, rel, { gitExec, gitBin, env })
         symlinkSync(srcPath, dstPath, process.platform === "win32" ? "junction" : "dir")
@@ -789,19 +822,16 @@ function ensureWarmWorkerWorktree({
   gitExec = defaultGitExec,
   env = process.env,
 }) {
-  mkdirSync(dirname(worktreePath), { recursive: true })
-  if (!existsSync(join(worktreePath, ".git"))) {
-    try {
-      gitExec(sourceRepoDir, ["worktree", "prune"], { gitBin, env, timeoutMs: 30_000 })
-    } catch {}
-    gitExec(sourceRepoDir, ["worktree", "add", "--force", "-B", branch, worktreePath, baseRef], {
-      gitBin,
-      env,
-      timeoutMs: 120_000,
-    })
-  }
-  const commit = String(gitExec(worktreePath, ["rev-parse", "HEAD"], { gitBin, env, timeoutMs: 15_000 }) || "").trim()
-  return { worktreePath, branch, commit }
+  const result = ensureStandaloneWorktree({
+    sourceRepoDir,
+    worktreePath,
+    branch,
+    baseRef,
+    gitBin,
+    gitExec,
+    env,
+  })
+  return { worktreePath: result.worktreePath, branch: result.branch, commit: result.commit }
 }
 
 // ---------------------------------------------------------------------------
@@ -815,7 +845,7 @@ export async function initMission({
   workerCount = DEFAULT_MISSION_WORKERS,
   model = DEFAULT_OPTIONS.qualityRepairModel,
   effort = "high",
-  isolation = "host",
+  isolation = "container",
   allowCopyleft = false,
   fixedWorkers = true,
   setupDeps = false,
@@ -998,6 +1028,7 @@ export async function initMission({
       workspaceRelPath: defaultWs.relPath,
       verifyCmd: i === 1 ? defaultWs.verifyCmd : null,
       repoType,
+      allowHostLinks: isolation !== "container",
       setupDeps: Boolean(setupDeps && i === 1),
       skipBaselineVerify: skipBaselineVerify || i > 1,
       runShell,
@@ -1013,7 +1044,7 @@ export async function initMission({
         dir: codexHome,
         gatewayBaseOrigin: `http://127.0.0.1:${resolveGatewayPort(env)}`,
         gatewayApiKey: readGatewayApiKeyFile(gatewayKeyFile),
-        hostWindows: process.platform === "win32",
+        hostWindows: process.platform === "win32" && isolation === "host",
       })
     }
     const existing = loadWorkerState(absCampaign, workerId)
@@ -1451,6 +1482,7 @@ export async function executeSingleMissionWorkerTurn({
     if (runtimeResolved) {
       runtimeHandle = await startRuntime({
         port: 0,
+        host: mission.isolation === "container" ? "0.0.0.0" : "127.0.0.1",
         apiKey: runtimeResolved.apiKey,
         stateDir: join(workerDirPath(absCampaign, workerId), "runtime-state"),
         options: runtimeOptions || {},
@@ -1470,7 +1502,7 @@ export async function executeSingleMissionWorkerTurn({
         dir: worker.codexHome,
         gatewayBaseOrigin: runtimeHandle?.url || `http://127.0.0.1:${resolveGatewayPort(env)}`,
         gatewayApiKey: runtimeHandle?.clientToken || readGatewayApiKeyFile(mission.gatewayKeyFile),
-        hostWindows: process.platform === "win32" && mission.isolation !== "off",
+        hostWindows: process.platform === "win32" && mission.isolation === "host",
         model: codexModel,
         providerId: runtimeHandle ? "pirten-longrun" : "magpie",
         includeHostModelCatalog: !runtimeHandle,
@@ -1490,14 +1522,10 @@ export async function executeSingleMissionWorkerTurn({
     saveWorkerState(absCampaign, workerId, worker)
 
     onLog(`[leader-mission] ${workerId} task=${worker.currentTaskId} ${workerMode} turn=${nextTurnIndex} reuseSession=${reuseDecision.reuseSession}`)
-    const workerPrompt = applyWorkerExecutionContract(prompt, {
-      verifyCommand: worker.verifyCmd || mission.defaultWorkspace?.verifyCmd || "",
-      turnIndex: nextTurnIndex,
-    })
     execRes = await execWorker({
       mode: workerMode,
       sessionId: worker.sessionId || null,
-      prompt: workerPrompt,
+      prompt,
       cwd: worker.worktreePath,
       codexHome: worker.codexHome,
       model: effectiveModel,
@@ -1509,6 +1537,11 @@ export async function executeSingleMissionWorkerTurn({
       workerId,
       taskId: worker.currentTaskId,
       turnIndex: nextTurnIndex,
+      isolation: mission.isolation,
+      gatewayKeyFile: mission.gatewayKeyFile || "",
+      standaloneRuntime: runtimeHandle
+        ? { port: runtimeHandle.port, clientToken: runtimeHandle.clientToken }
+        : null,
     })
   } finally {
     await runtimeHandle?.close?.()
@@ -1566,7 +1599,6 @@ export async function executeSingleMissionWorkerTurn({
     durationMs: Math.max(0, finishedMs - startedMs),
     exitCode,
     timedOut,
-    workerContractVersion: WORKER_EXECUTION_CONTRACT_VERSION,
     runtimeBinding,
     workerOutputTail: workerOutput.slice(-2400),
     verifyPassed: verifyResult ? verifyResult.passed : null,
@@ -2119,7 +2151,12 @@ export async function inspectMission({
       worker.lastVerify && !worker.lastVerify.passed ? worker.lastVerify.outputExcerpt : "",
       checkpoint.files?.all || [],
     )
-    const mergeReadiness = checkBranchMergeReadiness(worker.worktreePath, mission.baseRef, { gitBin, gitExec, env })
+    const mergeReadiness = checkBranchMergeReadiness(worker.worktreePath, mission.baseRef, {
+      baseRepoDir: mission.sourceRepoDir || "",
+      gitBin,
+      gitExec,
+      env,
+    })
 
     workers.push({
       ...checkpoint,
@@ -2463,7 +2500,12 @@ export async function completeMissionTask({
     }
   }
 
-  const mergeReadiness = checkBranchMergeReadiness(worker.worktreePath, mission.baseRef, { gitBin, gitExec, env })
+  const mergeReadiness = checkBranchMergeReadiness(worker.worktreePath, mission.baseRef, {
+    baseRepoDir: mission.sourceRepoDir || "",
+    gitBin,
+    gitExec,
+    env,
+  })
   if (lesson && String(lesson).trim().length >= 6) {
     try {
       const taskRec = (mission.tasks || []).find((t) => t.id === worker.currentTaskId)
@@ -2701,13 +2743,13 @@ export function buildUnattendedMissionPrompt({
     "",
     "## 无人值守多轮指挥协议（全程自主，禁止中途问「要不要继续」）",
     `1. **初始化、环境基线预检与有限任务拆解**：执行 \`node scripts/quality-orchestrator.mjs mission init "<repo>" --goal "<goal>" --workers ${workerCount} [--setup-deps] ${campArg}${acctArg} --json --compact\`；必须先确认基线 \`verifyCmd\` 通过（\`environment.workerCanSelfVerify=true\`），基线失败时 \`mission assign\` 会硬拒绝启动 Worker，先修复依赖/环境并重新 init，禁止让 Worker 现场装依赖排障；缺具体任务时先跑 \`mission discover --source github|hotspots|swe-dataset\` 自动生成带 \`dependsOn\` 与 \`scope\`（互不重叠文件范围）的任务队列，通过 \`mission enqueue\` 入队；每个任务只允许 1 个明确缺陷/交付物、具体文件/符号、可执行验收与「完成即停止」条件，禁止「全面审查/审计/重构」「核对所有调用方/所有路径」「定位边界隐患」「修复发现的问题」「尽可能/继续审查」等开放式请求（\`open_ended_task\` 硬拒绝且不可用 \`--allow-low-complexity\` 绕过）；随时用 \`mission memory list|add\` 读写跨 Worker 共享的仓库避坑记忆。`,
-    `2. **DAG 防撞 + 异步并发派发（不阻塞慢 Worker）**：为每个空闲 Worker 现写独一无二的自然 Turn 1 提示词（零模板、零剧透行级补丁），每条提示词限定 1 个明确缺陷/交付物 + 指定文件/符号 + 可执行验收 + 完成即停止，写 \`--batch\` JSON 后执行 \`mission assign --batch <file> --async ${campArg} --json --compact\`（系统自动校验前置 \`dependsOn\` 与跨 Worker 文件范围防撞）；每次派发自动追加 Worker 执行契约：禁止安装/升级依赖、改动 lockfile/包清单/测试配置/测试 runner 脚本、弱化或跳过测试、用环境报错充当红灯，要求真实失败→源码修复→转绿后立即停止。`,
+    `2. **DAG 防撞 + 异步并发派发（不阻塞慢 Worker）**：为每个空闲 Worker 现写独一无二的自然 Turn 1 提示词（零模板、零剧透行级补丁），每条提示词限定 1 个明确缺陷/交付物 + 指定文件/符号 + 可执行验收（直接给出仓库原生 \`verifyCmd\`）+ 完成即停止，写 \`--batch\` JSON 后执行 \`mission assign --batch <file> --async ${campArg} --json --compact\`（系统自动校验前置 \`dependsOn\` 与跨 Worker 文件范围防撞）；Worker 在容器沙箱中执行，只暴露自己的工作目录（\`/workspace\`）与隔离 \`CODEX_HOME\`，\`host\`/\`off\` 会被拒绝；提示词原样发送、不追加执行契约，禁止出现 campaign 路径、包装脚本、\`brief.verifyCmd\` 或任何内部标记（\`automation_trace_leak\` 硬拒绝）。`,
     `3. **零 Token 事件驱动盯盘与结构化诊断**：立刻执行 \`mission wait ${campArg} --json --compact\`（任一 Worker 完轮或卡滞立即唤醒！），再执行 \`mission inspect ${campArg} --json --compact\` 读取 \`diffExcerpt\`、\`verify\`、结构化 \`diagnostics\`（失败用例名、报错摘要、lockfile 等越界文件）、\`mergeReadiness\`（是否落后/冲突）、\`scheduling\`、\`memory\` 与 \`sTier.gaps\`。`,
     "4. **聚焦复核与有限纠偏（禁止无限扩题）**：",
     "   - 测试失败 / 跑偏 / 单一缺口（`u<2` 或 `a<15` 或单文件）→ 只针对 `diffExcerpt` 或 `verify` 里的 1 个具体文件、函数、断言或报错栈，限定 1 个修复目标、验收命令与完成即停止，通过 `mission reply --worker <id> --prompt \"...\" --async` 原位纠偏；禁止改写成「全面审查」「核对所有调用方」「修复发现的问题」；",
     "   - 每个任务首轮后最多追加 1 轮聚焦复核；验收通过立即 `mission complete`，不得为了凑轮次继续扩题或反复审查；",
     "   - `stalled=true` 或进程异常退出 → 不强杀、不丢现场，检查 `diff` 后原位 `reply` 拆小步续接；",
-    "   - `assistantTurns >= 75` → 主动收敛当前分支并收尾提交。",
+    "   - `maxAssistantTurnsPerNode >= 75` → 主动收敛当前分支并收尾提交。",
     "5. **固定长寿命 Worker · 单主线递增深耕（根治短会话 + 真 S 档轨迹）**：",
     "   - 每个固定 Worker（`worker-1`、`worker-2`）对应**一条连贯的复杂多文件主线分支**，按 2～4 个有限递进任务在同一分支递增提交并沿用同一 `sessionId`；每个递进任务单独验收即停，绝不中途切无关分支或用开放式审阅凑阶段；",
     "   - **Worker 自身会话内 S 档轨迹硬校验**：只有当 Worker **自己会话内**同时具备真实多文件改动（累计 `≥2` 源码 + `≥1` 测试）、自己运行测试通过（`testRunPassed >= 1`）以及真实的「红灯/报错/Review 发现问题 → 自主改码纠偏 → 重跑转绿」（`hasSelfCorrection=true`，`engineeringDepth=s_tier`）时，才允许 `mission complete --retire-session` 退役该会话并开启下一条主线分支；",
@@ -2757,7 +2799,7 @@ export async function runMissionQuickstart({
   language = "",
   model = DEFAULT_OPTIONS.qualityRepairModel,
   effort = "high",
-  isolation = "host",
+  isolation = "container",
   account = "",
   allowCopyleft = false,
   setupDeps = false,

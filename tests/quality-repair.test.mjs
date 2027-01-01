@@ -13,10 +13,10 @@ import {
   buildResumeArgs,
   clearScanCaches,
   dedupeQualityRecords,
-  DEFAULT_SHORT_TRAJECTORY_PROMPTS,
   discoverStandaloneRepairContext,
   extractPluginOptions,
   fetchQuality,
+  inspectCodexSessionStatus,
   isAutoMatchCandidate,
   isPirtenModelRef,
   loadState,
@@ -675,15 +675,15 @@ test("CLI、环境变量和插件配置的模型优先级正确且只允许 Pirt
   assert.throws(() => parseArgs([], defaults, { QUALITY_REPAIR_PROVIDER: "capy" }), /Pirten/)
 })
 
-test("默认从多条只读短任务随机抽取并附带 grep 前缀，支持自定义池与关闭前缀", () => {
+test("默认从多条只读短任务随机抽取且不附加自动化前缀，支持自定义池与后缀", () => {
   const defaults = parseArgs([], undefined, {})
   assert.ok(defaults.prompts.length >= 6)
-  assert.equal(defaults.promptPrefix, "[quality-repair]")
+  assert.equal(defaults.promptPrefix, "")
   const pickedFirst = buildPrompt(defaults, () => 0)
   const pickedLast = buildPrompt(defaults, () => 0.99)
   assert.notEqual(pickedFirst, pickedLast)
-  assert.ok(pickedFirst.startsWith("[quality-repair] "))
-  assert.ok(pickedLast.startsWith("[quality-repair] "))
+  assert.ok(!pickedFirst.startsWith("["))
+  assert.ok(!pickedLast.startsWith("["))
   assert.equal(isRealUser(pickedFirst), true)
   assert.equal(isMeaningfulUser(pickedFirst), true)
 
@@ -1508,7 +1508,7 @@ test("--scan-local 非跨模型模式只按 Pirten 助手轮次判定阈值", ()
   assert.equal(qualifies[0].record.assistant_turns, 15)
 })
 
-test("--scan-local 默认门槛降至 1：自动捕获短轨迹单轮与多轮低质量对话，短轨迹选用深度追问提示", async () => {
+test("--scan-local 默认门槛降至 1：自动捕获短轨迹单轮与多轮低质量对话，短轨迹不再注入固定模板", async () => {
   const dir = await mkdtemp(join(tmpdir(), "qr-low-quality-default-"))
   const sessions = join(dir, "sessions", "2026", "12", "30")
   const statePath = join(dir, "state.json")
@@ -1539,12 +1539,12 @@ test("--scan-local 默认门槛降至 1：自动捕获短轨迹单轮与多轮�
     assert.equal(res.summary.wouldApply, 2)
     assert.deepEqual(res.summary.results.map((r) => r.sessionId).sort(), [shortSingleId, shortMultiId].sort())
 
-    // 短轨迹自动选用深度追问提示池
     const opts = parseArgs(["--scan-local"], undefined, {})
     const depthPrompt = buildPrompt(opts, () => 0, {
       record: { reason_code: "local_short_trajectory", assistant_turns: 5, user_turns: 2 },
     })
-    assert.ok(depthPrompt.includes(DEFAULT_SHORT_TRAJECTORY_PROMPTS[0]))
+    assert.equal(depthPrompt, buildPrompt(opts, () => 0))
+    assert.ok(!depthPrompt.includes("[quality-repair]"))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -2129,7 +2129,7 @@ process.stdout.write("ok")
     const users = readFileSync(file, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line))
       .filter((row) => row.payload?.role === "user")
     assert.equal(users.length, 2)
-    assert.equal(users[1].payload.content[0].text, "[quality-repair] 子进程复核")
+    assert.equal(users[1].payload.content[0].text, "子进程复核")
   } finally {
     clearScanCaches()
     await rm(dir, { recursive: true, force: true })
@@ -2708,6 +2708,59 @@ test("独立运行时隔离 CODEX_HOME 自动发现 key 与 runtime-state 并在
   assert.equal(readFileSync(rolloutFile, "utf8"), original)
   assert.equal(readFileSync(join(codexHome, "config.toml"), "utf8"), staleConfig)
   assert.equal(existsSync(captured.codexHome), false)
+})
+
+test("inspectCodexSessionStatus 按交接节点统计助手轮次，不把累计轮次当单节点上限", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "quality-repair-node-split-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const home = join(root, "isolated-codex-home")
+  const runtimeStateDir = join(root, "runtime-state")
+  const dir = join(home, "sessions", "2026", "12", "29")
+  await mkdir(dir, { recursive: true })
+  await mkdir(runtimeStateDir, { recursive: true })
+
+  const sessionId = "01a2d1f7-c640-78c2-87a9-8e34657eefb0"
+  const page2Id = "01a2d1f7-c640-78c2-87a9-8e34657eefb1"
+  const page1 = join(dir, `rollout-2026-12-29T10-00-00-${sessionId}.jsonl`)
+  const page2 = join(dir, `rollout-2026-12-29T11-00-00-${sessionId}_${page2Id}.jsonl`)
+  const rows1 = [
+    { timestamp: "2026-12-29T10:00:00.000Z", type: "session_meta", payload: { id: sessionId, session_id: sessionId, thread_source: "user", history_mode: "paginated", cwd: "fixture" } },
+    { timestamp: "2026-12-29T10:00:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "定位解析器边界缺陷并修复。" }] } },
+    { timestamp: "2026-12-29T10:00:02.000Z", type: "event_msg", payload: { type: "task_started" } },
+    { timestamp: "2026-12-29T10:00:03.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "结论 1" }] } },
+    { timestamp: "2026-12-29T10:00:04.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "结论 2" }] } },
+    { timestamp: "2026-12-29T10:00:05.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "结论 2" } },
+  ]
+  const rows2 = [
+    { timestamp: "2026-12-29T11:00:00.000Z", type: "session_meta", payload: { id: sessionId, session_id: sessionId, thread_source: "user", history_mode: "paginated", history_base: { thread_id: sessionId }, cwd: "fixture" } },
+    { timestamp: "2026-12-29T11:00:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "复核回退路径并补齐回归断言。" }] } },
+    { timestamp: "2026-12-29T11:00:02.000Z", type: "event_msg", payload: { type: "task_started" } },
+    { timestamp: "2026-12-29T11:00:03.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "复核结论 1" }] } },
+    { timestamp: "2026-12-29T11:00:04.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "复核结论 2" }] } },
+    { timestamp: "2026-12-29T11:00:05.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "复核结论 3" }] } },
+    { timestamp: "2026-12-29T11:00:06.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "复核结论 3" } },
+  ]
+  await writeFile(page1, rows1.map((row) => JSON.stringify(row)).join("\n") + "\n")
+  await writeFile(page2, rows2.map((row) => JSON.stringify(row)).join("\n") + "\n")
+  await writeFile(join(runtimeStateDir, "sessions.json"), JSON.stringify({
+    version: 1,
+    accounts: {},
+    sessions: {
+      [sessionHash(sessionId)]: {
+        alias: "alias-0",
+        lastSeen: Date.parse("2026-12-29T11:00:06.000Z"),
+        nodes: [
+          { index: 0, alias: "alias-0", createdAt: Date.parse("2026-12-29T10:00:00.000Z"), endedAt: Date.parse("2026-12-29T10:30:00.000Z"), count: 2, reason: "initial" },
+          { index: 1, alias: "alias-1", parentAlias: "alias-0", createdAt: Date.parse("2026-12-29T10:30:00.000Z"), count: 3, reason: "tool_limit" },
+        ],
+      },
+    },
+  }), "utf8")
+
+  const status = inspectCodexSessionStatus({ codexHome: home, sessionId })
+  assert.equal(status.assistantTurns, 5)
+  assert.equal(status.maxAssistantTurnsPerNode, 3)
+  assert.deepEqual(status.assistantTurnsByNode.map((node) => node.assistantTurns), [2, 3])
 })
 
 test("独立运行时修复上下文识别 task-runner 状态，并为无隔离 home 的显式 key 回落默认状态目录", async (context) => {

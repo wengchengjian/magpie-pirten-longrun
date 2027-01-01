@@ -35,10 +35,13 @@ import {
   startPirtenRuntimeServer,
 } from "../src/runtime.mjs"
 import {
+  buildContainerModelProxyRunArgs,
   buildContainerExecArgs,
   buildContainerRunArgs,
   buildContainerSessionStartArgs,
   buildContainerStopArgs,
+  CONTAINER_INTERNAL_NETWORK,
+  CONTAINER_MODEL_PROXY_PORT,
   deepSanitizeEnv,
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
@@ -89,15 +92,13 @@ import {
   resolveSessionProfileBinding,
 } from "./pirten-quality.mjs"
 import {
-  findCodexSessionFiles,
   findLatestAgentSessionForCwd,
   findLatestCodexSessionForCwd,
   inspectAgentSessionFile,
-  inspectCodexSessionFile,
-  inspectSessionRows,
   REGRESSION_OUTPUT,
   RESUME_FIX,
 } from "./quality-slices.mjs"
+import { inspectCodexSessionStatus } from "./quality-repair.mjs"
 
 export { resolveProxyEnv } from "../src/proxy.mjs"
 
@@ -372,8 +373,13 @@ export function qualityThresholdReasons(quality, thresholds) {
     ["assistantTurns", "assistant turns", thresholds.maxAssistants, "max"],
     ["toolCalls", "tool calls", thresholds.minToolCalls, "min"],
   ]
-  for (const [key, label, limit, direction] of checks) {
-    const value = qualityMetric(quality, key)
+  for (const [key, rawLabel, limit, direction] of checks) {
+    let label = rawLabel
+    let value = qualityMetric(quality, key)
+    if (key === "assistantTurns" && direction === "max") {
+      label = "assistant turns per node"
+      value = qualityMetric(quality, "maxAssistantTurnsPerNode") ?? value
+    }
     if (value === null) {
       reasons.push(`${label}=missing ${direction === "min" ? "<" : ">"} ${limit}`)
       continue
@@ -3491,6 +3497,8 @@ export function inspectTaskSession(sessionId, {
     userTurns: 0,
     meaningfulUserTurns: 0,
     assistantTurns: 0,
+    maxAssistantTurnsPerNode: 0,
+    assistantTurnsByNode: [],
     assistantMessages: 0,
     toolCalls: 0,
     toolOutputs: 0,
@@ -3507,16 +3515,15 @@ export function inspectTaskSession(sessionId, {
     reasons: [],
   }
   if (!sessionId) return { ...base, reasons: ["missing session id"] }
-  const files = findCodexSessionFiles(codexHome, sessionId)
-  if (files.length !== 1) {
-    return {
-      ...base,
-      reasons: [files.length === 0 ? `rollout not found for session ${sessionId}` : `multiple rollouts found for session ${sessionId}`],
-    }
+  const hit = inspectCodexSessionStatus({ codexHome, sessionId })
+  if (!hit) {
+    return { ...base, reasons: [`rollout not found for session ${sessionId}`] }
   }
-  const hit = inspectCodexSessionFile(files[0])
+  if (hit.ambiguousRollouts) {
+    return { ...base, reasons: [`multiple rollouts found for session ${sessionId}`] }
+  }
   const rows = hit.rows
-  const metrics = inspectSessionRows(rows)
+  const metrics = hit
   const { meaningfulUserTurns, recoveredSegments, incompleteSegments, status } = metrics
   const reasons = []
   if (hit.threadSource !== "user") reasons.push(`non-user thread: ${hit.threadSource || "unknown"}`)
@@ -3535,8 +3542,9 @@ export function inspectTaskSession(sessionId, {
     if (metrics.assistantTurns < thresholds.minAssistants) {
       reasons.push(`assistant turns=${metrics.assistantTurns} < ${thresholds.minAssistants}`)
     }
-    if (metrics.assistantTurns > thresholds.maxAssistants) {
-      reasons.push(`assistant turns=${metrics.assistantTurns} > ${thresholds.maxAssistants}`)
+    const maxAssistantTurnsPerNode = Number(metrics.maxAssistantTurnsPerNode ?? metrics.assistantTurns)
+    if (maxAssistantTurnsPerNode > thresholds.maxAssistants) {
+      reasons.push(`assistant turns per node=${maxAssistantTurnsPerNode} > ${thresholds.maxAssistants}`)
     }
     if (metrics.toolCalls < thresholds.minToolCalls) {
       reasons.push(`tool calls=${metrics.toolCalls} < ${thresholds.minToolCalls}`)
@@ -3566,6 +3574,8 @@ export function inspectTaskSession(sessionId, {
     meaningfulUserTurns,
     recoveredSegments,
     assistantTurns: metrics.assistantTurns,
+    maxAssistantTurnsPerNode: metrics.maxAssistantTurnsPerNode ?? metrics.assistantTurns,
+    assistantTurnsByNode: Array.isArray(metrics.assistantTurnsByNode) ? metrics.assistantTurnsByNode : [],
     assistantMessages: metrics.assistantMessages,
     toolCalls: metrics.toolCalls,
     toolOutputs: metrics.toolOutputs,
@@ -6670,6 +6680,7 @@ export function createIsolatedExecRunner({
   containerImage = DEFAULT_SANDBOX_IMAGE,
   containerMemory = "4g",
   containerCpus = "2",
+  workspaceMounts = [],
   gatewayApiKey = "",
   standaloneRuntime = null,
   isolatedCodexHome = "",
@@ -6740,13 +6751,14 @@ export function createIsolatedExecRunner({
     ? { ...env, CONTAINERS_MACHINE_PROVIDER: runtime.podman?.provider || "hyperv" }
     : env
   const standalone = Boolean(standaloneRuntime)
+  const modelProxyName = `pirten-model-proxy-${process.pid}-${randomUUID().slice(0, 8)}`
+  const modelTargetPort = standalone ? standaloneRuntime.port : gatewayPort
   const prepared = prepareIsolatedCodexHome({
     dir: isolatedCodexHome,
-    gatewayBaseOrigin: standalone
-      ? `http://${gatewayHost}:${standaloneRuntime.port}`
-      : `http://${gatewayHost}:${gatewayPort}`,
+    gatewayBaseOrigin: `http://${modelProxyName}:${CONTAINER_MODEL_PROXY_PORT}`,
     gatewayApiKey: standalone ? standaloneRuntime.clientToken : gatewayApiKey,
     sandboxMode: readOnly ? "read-only" : "workspace-write",
+    containerIsolation: true,
     model: standalone ? "gpt-6.3-astra" : "pirten-longrun/gpt-6.3-astra",
     providerId: standalone ? "pirten-longrun" : "magpie",
     includeHostModelCatalog: !standalone,
@@ -6754,6 +6766,114 @@ export function createIsolatedExecRunner({
 
   const enableReuse = reuseContainer !== null ? Boolean(reuseContainer) : (baseRunner === runProcessAsync)
   const activeContainers = new Map()
+  let networkPromise = null
+  let proxyPromise = null
+  let proxyStarted = false
+  const ensureInternalNetwork = () => {
+    if (!networkPromise) {
+      networkPromise = (async () => {
+        const created = await baseRunner(engine, ["network", "create", "--internal", CONTAINER_INTERNAL_NETWORK], {
+          timeoutMs: 30_000,
+          env: engineEnv,
+        })
+        if (created?.status === 0) return
+        const inspected = await baseRunner(engine, ["network", "inspect", CONTAINER_INTERNAL_NETWORK], {
+          timeoutMs: 15_000,
+          env: engineEnv,
+        })
+        if (inspected?.status !== 0) {
+          throw new Error(
+            `[isolation=container] failed to create internal network "${CONTAINER_INTERNAL_NETWORK}": `
+            + String(created?.stderr || created?.stdout || `exit ${created?.status}`).trim(),
+          )
+        }
+        let internal = null
+        try {
+          const parsed = JSON.parse(String(inspected.stdout || ""))
+          const entry = Array.isArray(parsed) ? parsed[0] : parsed
+          if (typeof entry?.Internal === "boolean") internal = entry.Internal
+          else if (typeof entry?.internal === "boolean") internal = entry.internal
+        } catch {}
+        if (internal !== true) {
+          throw new Error(
+            `[isolation=container] network "${CONTAINER_INTERNAL_NETWORK}" exists but is not internal; remove it and retry`,
+          )
+        }
+      })()
+      networkPromise.catch(() => { networkPromise = null })
+    }
+    return networkPromise
+  }
+  const stopModelProxy = async () => {
+    proxyPromise = null
+    if (!proxyStarted) return
+    proxyStarted = false
+    await baseRunner(engine, buildContainerStopArgs({ containerName: modelProxyName }), {
+      timeoutMs: 15_000,
+      env: engineEnv,
+    }).catch(() => {})
+  }
+  const waitForModelProxy = async (cwd) => {
+    const probe = `fetch("http://127.0.0.1:${CONTAINER_MODEL_PROXY_PORT}/__ready").then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))`
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const res = await baseRunner(engine, ["exec", modelProxyName, "node", "-e", probe], {
+        cwd,
+        timeoutMs: 5_000,
+        env: engineEnv,
+      }).catch(() => null)
+      if (res?.status === 0) return
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+    }
+    throw new Error("[isolation=container] model proxy did not become ready")
+  }
+  const ensureModelProxy = async (cwd) => {
+    if (proxyPromise) return proxyPromise
+    proxyPromise = (async () => {
+      await ensureInternalNetwork()
+      const started = await baseRunner(engine, buildContainerModelProxyRunArgs({
+        engine,
+        image: containerImage,
+        name: modelProxyName,
+        targetHost: gatewayHost,
+        targetPort: modelTargetPort,
+        memory: containerMemory,
+        cpus: containerCpus,
+        platform,
+      }), {
+        cwd,
+        timeoutMs: 30_000,
+        env: engineEnv,
+      })
+      if (started?.status !== 0) {
+        throw new Error(
+          `[isolation=container] failed to start model proxy: `
+          + String(started?.stderr || started?.stdout || `exit ${started?.status}`).trim(),
+        )
+      }
+      proxyStarted = true
+      const connected = await baseRunner(engine, ["network", "connect", CONTAINER_INTERNAL_NETWORK, modelProxyName], {
+        cwd,
+        timeoutMs: 15_000,
+        env: engineEnv,
+      })
+      if (connected?.status !== 0) {
+        await stopModelProxy()
+        throw new Error(
+          `[isolation=container] failed to attach model proxy to "${CONTAINER_INTERNAL_NETWORK}": `
+          + String(connected?.stderr || connected?.stdout || `exit ${connected?.status}`).trim(),
+        )
+      }
+      await waitForModelProxy(cwd)
+    })()
+    try {
+      await proxyPromise
+    } catch (error) {
+      await stopModelProxy()
+      proxyPromise = null
+      throw error
+    }
+    return proxyPromise
+  }
   const cleanupTask = async (cwd) => {
     const key = normalizeCwdKey(cwd)
     const entry = activeContainers.get(key)
@@ -6772,18 +6892,20 @@ export function createIsolatedExecRunner({
       const entry = activeContainers.get(key)
       return entry ? cleanupTask(entry.safeCwd) : Promise.resolve()
     }))
+    await stopModelProxy()
   }
 
   const execRunner = async (codexBin, codexArgs, opts = {}) => {
     const safeCwd = validateIsolationWorkspace(opts.cwd)
     const presetArgs = isolatePresetPrompt(codexArgs)
-    const effectiveCodexArgs = readOnly ? rewriteSandboxArgs(presetArgs, () => "read-only") : presetArgs
-    const isReadOnly = readOnly || hasSandboxArgValue(effectiveCodexArgs, "read-only")
+    const isReadOnly = readOnly || hasSandboxArgValue(presetArgs, "read-only")
+    const effectiveCodexArgs = rewriteSandboxArgs(presetArgs, () => "danger-full-access")
     if (enableReuse) {
       const key = normalizeCwdKey(safeCwd)
       let entry = activeContainers.get(key)
       if (!entry || entry.readOnly !== isReadOnly) {
         if (entry) await cleanupTask(safeCwd)
+        await ensureModelProxy(safeCwd)
         const name = `pirten-sb-${process.pid}-${randomUUID().slice(0, 8)}`
         const startArgs = buildContainerSessionStartArgs({
           engine,
@@ -6792,6 +6914,9 @@ export function createIsolatedExecRunner({
           cwd: safeCwd,
           codexHomeDir: prepared.codexHome,
           readOnly: isReadOnly,
+          network: CONTAINER_INTERNAL_NETWORK,
+          injectProxy: false,
+          workspaceMounts,
           memory: containerMemory,
           cpus: containerCpus,
           platform,
@@ -6826,6 +6951,7 @@ export function createIsolatedExecRunner({
         // Proceed to one-shot fallback below
       }
     }
+    await ensureModelProxy(safeCwd)
     const runArgs = buildContainerRunArgs({
       engine,
       image: containerImage,
@@ -6833,6 +6959,9 @@ export function createIsolatedExecRunner({
       codexHomeDir: prepared.codexHome,
       codexArgs: effectiveCodexArgs,
       readOnly: isReadOnly,
+      network: CONTAINER_INTERNAL_NETWORK,
+      injectProxy: false,
+      workspaceMounts,
       memory: containerMemory,
       cpus: containerCpus,
       platform,

@@ -188,7 +188,7 @@ export function computeNodeSplits(rows, nodes) {
   return boundaries
 }
 
-function segmentMetrics(rows) {
+export function segmentMetrics(rows) {
   const hasUser = hasRealUserMessage(rows)
   let metrics = inspectSessionRows(rows)
   let syntheticContinuation = false

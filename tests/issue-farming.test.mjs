@@ -508,7 +508,10 @@ test("端到端集成：task-runner --preset issue 完成双阶段 TDD 复现→
     const plan = planCampaign({
       config: orchConfig,
       env: {},
-      deps: { loadProfiles: () => ({ "182b": "Chrome/Profile 3" }) },
+      deps: {
+        loadProfiles: () => ({ "182b": "Chrome/Profile 3" }),
+        checkSandbox: () => ({ fullyReady: true, ready: true, engine: "podman", blocked: null }),
+      },
     })
     assert.equal(plan.ok, true)
     assert.equal(plan.preset, "issue")

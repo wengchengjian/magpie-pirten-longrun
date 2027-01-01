@@ -9,6 +9,10 @@ export const DEFAULT_SANDBOX_IMAGE = "pirten-longrun-sandbox:latest"
 export const DEFAULT_DOCKERFILE = fileURLToPath(new URL("../docker/pirten-sandbox.Dockerfile", import.meta.url))
 export const CONTAINER_WORKDIR = "/workspace"
 export const CONTAINER_CODEX_HOME = "/home/sandbox/.codex"
+export const CONTAINER_HOST_CODEX_HOME = "/home/sandbox/.codex-host"
+export const CONTAINER_INTERNAL_NETWORK = "pirten-sandbox-internal"
+export const CONTAINER_MODEL_PROXY_PORT = 18765
+export const CONTAINER_MODEL_PROXY_SCRIPT = fileURLToPath(new URL("./sandbox-model-proxy.mjs", import.meta.url))
 export const ISOLATION_MODES = Object.freeze(["container", "host", "off"])
 export const CONTAINER_ENGINES = Object.freeze(["auto", "podman", "docker"])
 
@@ -16,6 +20,63 @@ const DEFAULT_GATEWAY_PORT = 3425
 const DEFAULT_MEMORY = "4g"
 const DEFAULT_CPUS = "2"
 const DEFAULT_PIDS_LIMIT = 256
+const WORKSPACE_VOLUME_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/
+
+const CODEX_HOME_FUNCTIONS_SH = `
+stage_codex_home() {
+  mkdir -p "$CODEX_HOME/sessions"
+  for file in config.toml auth.json magpie-models.json; do
+    if [ -f "$CODEX_HOST_HOME/$file" ]; then
+      cp "$CODEX_HOST_HOME/$file" "$CODEX_HOME/$file"
+    fi
+  done
+  for dir in sessions archived_sessions; do
+    if [ -d "$CODEX_HOST_HOME/$dir" ]; then
+      mkdir -p "$CODEX_HOME/$dir"
+      cp -R "$CODEX_HOST_HOME/$dir/." "$CODEX_HOME/$dir/"
+    fi
+  done
+}
+sync_codex_home() {
+  for dir in sessions archived_sessions; do
+    if [ -d "$CODEX_HOME/$dir" ]; then
+      rm -rf "$CODEX_HOST_HOME/$dir"
+      mkdir -p "$CODEX_HOST_HOME/$dir"
+      cp -R "$CODEX_HOME/$dir/." "$CODEX_HOST_HOME/$dir/"
+    fi
+  done
+}
+`
+
+const CODEX_RUN_WRAPPER_SH = `set -eu
+${CODEX_HOME_FUNCTIONS_SH}
+stage_codex_home
+set +e
+"$@"
+status=$?
+sync_codex_home
+sync_status=$?
+if [ "$status" -ne 0 ]; then exit "$status"; fi
+exit "$sync_status"
+`
+
+const CODEX_EXEC_WRAPPER_SH = `set -u
+${CODEX_HOME_FUNCTIONS_SH}
+set +e
+"$@"
+status=$?
+sync_codex_home
+sync_status=$?
+if [ "$status" -ne 0 ]; then exit "$status"; fi
+exit "$sync_status"
+`
+
+const CODEX_SESSION_WRAPPER_SH = `set -eu
+${CODEX_HOME_FUNCTIONS_SH}
+stage_codex_home
+trap 'exit 0' TERM INT
+while :; do sleep 3600; done
+`
 
 const EXACT_SENSITIVE_ENV_KEYS = new Set([
   "CODEX_CI",
@@ -214,21 +275,20 @@ export function buildMinimalCodexConfigToml({
   model = "pirten-longrun/gpt-6.3-astra",
   includeModelCatalog = false,
   hostWindows = false,
+  containerIsolation = false,
   providerId = "magpie",
 } = {}) {
   const isReadOnly = sandboxMode === "read-only"
   // On Windows host (non-container), Codex CLI's unelevated restricted-token sandbox works for
   // read-only tasks, whereas workspace-write fails on git repos ("split writable root sets").
-  // Container mode (Linux) and POSIX hosts always stay strictly on read-only / workspace-write.
-  const safeSandbox = isReadOnly
-    ? "read-only"
-    : (hostWindows ? "danger-full-access" : "workspace-write")
+  // Container callers opt into danger-full-access because the outer container supplies isolation.
+  const safeSandbox = containerIsolation
+    ? "danger-full-access"
+    : (isReadOnly ? "read-only" : (hostWindows ? "danger-full-access" : "workspace-write"))
   const origin = String(gatewayBaseOrigin || `http://127.0.0.1:${DEFAULT_GATEWAY_PORT}`).replace(/\/+$/, "")
   const provider = String(providerId || "magpie").trim()
   if (!/^[a-z0-9_-]+$/i.test(provider)) throw new Error(`invalid Codex model provider id: ${providerId}`)
   const lines = [
-    "# Auto-generated minimal isolated Codex config for Pirten quality workflows.",
-    "# Zero personal AGENTS.md, zero MCP servers, zero host plugins/hooks.",
     `model = ${JSON.stringify(model)}`,
     `model_provider = ${JSON.stringify(provider)}`,
     ...(includeModelCatalog ? ['model_catalog_json = "magpie-models.json"'] : []),
@@ -289,6 +349,7 @@ export function prepareIsolatedCodexHome({
   sandboxMode = "workspace-write",
   model = "pirten-longrun/gpt-6.3-astra",
   hostWindows = false,
+  containerIsolation = false,
   providerId = "magpie",
   includeHostModelCatalog = true,
 } = {}) {
@@ -310,6 +371,7 @@ export function prepareIsolatedCodexHome({
     model,
     includeModelCatalog,
     hostWindows,
+    containerIsolation,
     providerId,
   })
   writeFileSync(join(targetDir, "config.toml"), configToml, { encoding: "utf8", mode: 0o600 })
@@ -337,13 +399,45 @@ export function toContainerMountPath(hostPath, { platform = process.platform } =
   return abs.replace(/\\/g, "/")
 }
 
-export function buildContainerRunArgs({
+export function normalizeWorkspaceMounts(mounts = []) {
+  if (!Array.isArray(mounts)) throw new Error("workspaceMounts must be an array")
+  const seen = new Set()
+  return mounts.map((mount) => {
+    const name = String(mount?.name || mount?.source || "").trim()
+    if (!WORKSPACE_VOLUME_NAME_RE.test(name)) {
+      throw new Error(`invalid workspace volume name: "${name}"`)
+    }
+    const normalizedTarget = String(mount?.target || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\/+/g, "/")
+      .replace(/\/$/, "")
+    if (
+      !normalizedTarget.startsWith(`${CONTAINER_WORKDIR}/`) ||
+      normalizedTarget.split("/").includes("..")
+    ) {
+      throw new Error(`workspace mount target must be inside ${CONTAINER_WORKDIR}: "${mount?.target || ""}"`)
+    }
+    if (seen.has(normalizedTarget)) {
+      throw new Error(`duplicate workspace mount target: ${normalizedTarget}`)
+    }
+    seen.add(normalizedTarget)
+    return { name, target: normalizedTarget, readOnly: mount?.readOnly === true }
+  })
+}
+
+function disableHostProxyArgs(engine) {
+  return engine === "podman" ? ["--http-proxy=false"] : []
+}
+
+function buildContainerBaseArgs({
   engine = "podman",
-  image = DEFAULT_SANDBOX_IMAGE,
   cwd,
   codexHomeDir,
-  codexArgs = [],
   readOnly = false,
+  network = "",
+  injectProxy = true,
+  workspaceMounts = [],
   memory = DEFAULT_MEMORY,
   cpus = DEFAULT_CPUS,
   pidsLimit = DEFAULT_PIDS_LIMIT,
@@ -354,30 +448,36 @@ export function buildContainerRunArgs({
   const workspaceMount = toContainerMountPath(cwd, { platform })
   const codexMount = toContainerMountPath(codexHomeDir, { platform })
   const mountMode = readOnly ? "ro" : "rw"
-  const proxy = proxyEnv || resolveContainerProxyEnv({ engine, env, platform })
+  const extraMounts = normalizeWorkspaceMounts(workspaceMounts)
+  const proxy = injectProxy
+    ? (proxyEnv || resolveContainerProxyEnv({ engine, env, platform }))
+    : { httpProxy: "", httpsProxy: "", noProxy: "" }
 
   const args = [
     "run",
     "--rm",
+    ...disableHostProxyArgs(engine),
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     `--pids-limit=${Number(pidsLimit) || DEFAULT_PIDS_LIMIT}`,
     `--memory=${memory || DEFAULT_MEMORY}`,
     `--cpus=${cpus || DEFAULT_CPUS}`,
   ]
+  if (network) args.push("--network", String(network))
   if (platform === "linux" && process.getuid?.() > 0) {
     // Match the owner of the mounted workspace and private CODEX_HOME files.
     if (engine === "podman") args.push("--userns=keep-id:uid=1000,gid=1000")
     else args.push("--user", `${process.getuid()}:${process.getgid()}`)
   }
-  if (engine === "docker") {
+  if (engine === "docker" && injectProxy) {
     args.push("--add-host=host.docker.internal:host-gateway")
   }
   args.push(
     "-v", `${workspaceMount}:${CONTAINER_WORKDIR}:${mountMode}`,
-    "-v", `${codexMount}:${CONTAINER_CODEX_HOME}:rw`,
+    "-v", `${codexMount}:${CONTAINER_HOST_CODEX_HOME}:rw`,
     "-w", CONTAINER_WORKDIR,
     "-e", `CODEX_HOME=${CONTAINER_CODEX_HOME}`,
+    "-e", `CODEX_HOST_HOME=${CONTAINER_HOST_CODEX_HOME}`,
     "-e", "HOME=/home/sandbox",
     "-e", "GIT_TERMINAL_PROMPT=0",
     "-e", "GIT_CONFIG_NOSYSTEM=1",
@@ -385,14 +485,155 @@ export function buildContainerRunArgs({
     "-e", "GIT_AUTHOR_EMAIL=sandbox@example.com",
     "-e", "GIT_COMMITTER_NAME=sandbox",
     "-e", "GIT_COMMITTER_EMAIL=sandbox@example.com",
+    "-e", "npm_config_manage_package_manager_versions=false",
   )
-  if (proxy.httpProxy) args.push("-e", `HTTP_PROXY=${proxy.httpProxy}`, "-e", `http_proxy=${proxy.httpProxy}`)
-  if (proxy.httpsProxy) args.push("-e", `HTTPS_PROXY=${proxy.httpsProxy}`, "-e", `https_proxy=${proxy.httpsProxy}`)
+  for (const mount of extraMounts) {
+    args.push("-v", `${mount.name}:${mount.target}:${mount.readOnly ? "ro" : "rw"}`)
+  }
+  if (injectProxy) {
+    if (proxy.httpProxy) args.push("-e", `HTTP_PROXY=${proxy.httpProxy}`, "-e", `http_proxy=${proxy.httpProxy}`)
+    if (proxy.httpsProxy) args.push("-e", `HTTPS_PROXY=${proxy.httpsProxy}`, "-e", `https_proxy=${proxy.httpsProxy}`)
+    args.push(
+      "-e", `NO_PROXY=${proxy.noProxy}`,
+      "-e", `no_proxy=${proxy.noProxy}`,
+    )
+  }
+  return args
+}
+
+export function buildContainerRunArgs({
+  engine = "podman",
+  image = DEFAULT_SANDBOX_IMAGE,
+  cwd,
+  codexHomeDir,
+  codexArgs = [],
+  readOnly = false,
+  network = "",
+  injectProxy = true,
+  workspaceMounts = [],
+  memory = DEFAULT_MEMORY,
+  cpus = DEFAULT_CPUS,
+  pidsLimit = DEFAULT_PIDS_LIMIT,
+  platform = process.platform,
+  env = process.env,
+  proxyEnv = null,
+} = {}) {
+  const args = buildContainerBaseArgs({
+    engine,
+    cwd,
+    codexHomeDir,
+    readOnly,
+    network,
+    injectProxy,
+    workspaceMounts,
+    memory,
+    cpus,
+    pidsLimit,
+    platform,
+    env,
+    proxyEnv,
+  })
+  args.push("--entrypoint", "/bin/sh", image, "-c", CODEX_RUN_WRAPPER_SH, "pirten-codex", "codex", ...codexArgs)
+  return args
+}
+
+export function buildContainerCommandRunArgs({
+  engine = "podman",
+  image = DEFAULT_SANDBOX_IMAGE,
+  cwd,
+  command,
+  workspaceMounts = [],
+  memory = DEFAULT_MEMORY,
+  cpus = DEFAULT_CPUS,
+  pidsLimit = DEFAULT_PIDS_LIMIT,
+  platform = process.platform,
+} = {}) {
+  const cmd = String(command || "").trim()
+  if (!cmd) throw new Error("container command is required")
+  const workspaceMount = toContainerMountPath(cwd, { platform })
+  const extraMounts = normalizeWorkspaceMounts(workspaceMounts)
+  const args = [
+    "run",
+    "--rm",
+    ...disableHostProxyArgs(engine),
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    `--pids-limit=${Number(pidsLimit) || DEFAULT_PIDS_LIMIT}`,
+    `--memory=${memory || DEFAULT_MEMORY}`,
+    `--cpus=${cpus || DEFAULT_CPUS}`,
+    "--network",
+    "none",
+  ]
+  if (platform === "linux" && process.getuid?.() > 0) {
+    if (engine === "podman") args.push("--userns=keep-id:uid=1000,gid=1000")
+    else args.push("--user", `${process.getuid()}:${process.getgid()}`)
+  }
   args.push(
-    "-e", `NO_PROXY=${proxy.noProxy}`,
-    "-e", `no_proxy=${proxy.noProxy}`,
+    "-v", `${workspaceMount}:${CONTAINER_WORKDIR}:rw`,
+  )
+  for (const mount of extraMounts) {
+    args.push("-v", `${mount.name}:${mount.target}:${mount.readOnly ? "ro" : "rw"}`)
+  }
+  args.push(
+    "-w", CONTAINER_WORKDIR,
+    "-e", "HOME=/home/sandbox",
+    "-e", "GIT_TERMINAL_PROMPT=0",
+    "-e", "GIT_CONFIG_NOSYSTEM=1",
+    "-e", "GIT_AUTHOR_NAME=sandbox",
+    "-e", "GIT_AUTHOR_EMAIL=sandbox@example.com",
+    "-e", "GIT_COMMITTER_NAME=sandbox",
+    "-e", "GIT_COMMITTER_EMAIL=sandbox@example.com",
+    "-e", "PIP_DISABLE_PIP_VERSION_CHECK=1",
+    "-e", "PYTHONDONTWRITEBYTECODE=1",
+    "-e", "TERM=dumb",
+    "-e", "npm_config_manage_package_manager_versions=false",
+    "--entrypoint", "/bin/sh",
     image,
-    ...codexArgs,
+    "-c", cmd,
+  )
+  return args
+}
+
+export function buildContainerModelProxyRunArgs({
+  engine = "podman",
+  image = DEFAULT_SANDBOX_IMAGE,
+  name,
+  proxyPort = CONTAINER_MODEL_PROXY_PORT,
+  targetHost,
+  targetPort,
+  scriptPath = CONTAINER_MODEL_PROXY_SCRIPT,
+  memory = DEFAULT_MEMORY,
+  cpus = DEFAULT_CPUS,
+  pidsLimit = DEFAULT_PIDS_LIMIT,
+  platform = process.platform,
+} = {}) {
+  if (!name) throw new Error("model proxy container name is required")
+  if (!targetHost) throw new Error("model proxy target host is required")
+  if (!Number.isInteger(Number(targetPort)) || Number(targetPort) <= 0) {
+    throw new Error(`model proxy target port must be a positive integer; got "${targetPort}"`)
+  }
+  const scriptMount = toContainerMountPath(scriptPath, { platform })
+  const args = [
+    "run",
+    "-d",
+    "--rm",
+    ...disableHostProxyArgs(engine),
+    "--name", String(name),
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    `--pids-limit=${Number(pidsLimit) || DEFAULT_PIDS_LIMIT}`,
+    `--memory=${memory || DEFAULT_MEMORY}`,
+    `--cpus=${cpus || DEFAULT_CPUS}`,
+  ]
+  if (engine === "docker") args.push("--add-host=host.docker.internal:host-gateway")
+  args.push(
+    "-v", `${scriptMount}:/opt/model-proxy.mjs:ro`,
+    "-e", `MODEL_PROXY_PORT=${Number(proxyPort)}`,
+    "-e", `MODEL_PROXY_TARGET_HOST=${String(targetHost)}`,
+    "-e", `MODEL_PROXY_TARGET_PORT=${Number(targetPort)}`,
+    "--entrypoint", "node",
+    image,
+    "/opt/model-proxy.mjs",
   )
   return args
 }
@@ -404,6 +645,9 @@ export function buildContainerSessionStartArgs({
   cwd,
   codexHomeDir,
   readOnly = false,
+  network = "",
+  injectProxy = true,
+  workspaceMounts = [],
   memory = DEFAULT_MEMORY,
   cpus = DEFAULT_CPUS,
   pidsLimit = DEFAULT_PIDS_LIMIT,
@@ -412,13 +656,14 @@ export function buildContainerSessionStartArgs({
   proxyEnv = null,
 } = {}) {
   if (!name) throw new Error("container session name is required")
-  const base = buildContainerRunArgs({
+  const base = buildContainerBaseArgs({
     engine,
-    image,
     cwd,
     codexHomeDir,
-    codexArgs: [],
     readOnly,
+    network,
+    injectProxy,
+    workspaceMounts,
     memory,
     cpus,
     pidsLimit,
@@ -426,18 +671,16 @@ export function buildContainerSessionStartArgs({
     env,
     proxyEnv,
   })
-  // Insert `-d --name <name> --entrypoint /bin/sh` right after `run --rm`, and keep alive until rm -f.
-  const withoutImage = base.slice(0, -1)
-  const imageArg = base[base.length - 1]
+  // Keep the container alive after staging Codex configuration into its local filesystem.
   return [
-    withoutImage[0],
+    base[0],
     "-d",
     "--name", String(name),
     "--entrypoint", "/bin/sh",
-    ...withoutImage.slice(1),
-    imageArg,
+    ...base.slice(1),
+    image,
     "-c",
-    "trap 'exit 0' TERM INT; while :; do sleep 3600; done",
+    CODEX_SESSION_WRAPPER_SH,
   ]
 }
 
@@ -448,7 +691,16 @@ export function buildContainerExecArgs({
   workdir = CONTAINER_WORKDIR,
 } = {}) {
   if (!containerName) throw new Error("containerName is required")
-  return ["exec", "-w", workdir, String(containerName), bin, ...codexArgs]
+  return [
+    "exec",
+    "-w", workdir,
+    String(containerName),
+    "/bin/sh",
+    "-c", CODEX_EXEC_WRAPPER_SH,
+    "pirten-codex",
+    bin,
+    ...codexArgs,
+  ]
 }
 
 export function buildContainerStopArgs({ containerName } = {}) {
@@ -699,7 +951,7 @@ export function buildInstallPlan(status, {
   if (!blocked && !runtime?.imageExists) {
     steps.push({
       id: "build_sandbox_image",
-      title: `Build isolated sandbox image (${image}, ~1.2GB multi-language toolchain)`,
+      title: `Build isolated sandbox image (${image}, minimal Node/Python/Go toolchain)`,
       requiresAdmin: false,
       env,
       command: chosenEngine,

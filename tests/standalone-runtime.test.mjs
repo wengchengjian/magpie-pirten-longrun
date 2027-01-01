@@ -100,6 +100,12 @@ test("独立运行时固定 key 模式：本地 token 鉴权、模型目录、Re
 
   assert.equal(server.mode, "fixed-key")
   assert.equal(server.apiKeyHint, "d699")
+  const health = await requestLocal(`${server.url}/health`)
+  assert.equal(health.status, 200)
+  const healthJson = JSON.parse(health.body)
+  assert.equal(healthJson.ok, true)
+  assert.equal("keyHint" in healthJson, false)
+  assert.equal("mode" in healthJson, false)
   const denied = await requestLocal(`${server.url}/v1/responses`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer wrong-token" },

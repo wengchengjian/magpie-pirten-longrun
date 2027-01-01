@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, lstatSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -566,11 +566,15 @@ test("无人值守多轮 Mission 闭环：多工作流并发 + 同工作流热�
   assert.equal(r1.ok, true)
   const authSessionId = r1.results.find((r) => r.workerId === "worker-1").sessionId
   assert.ok(authSessionId)
-  assert.match(invocations[0].prompt, /Worker execution contract v1/)
-  assert.match(invocations[0].prompt, /禁止运行依赖安装\/升级命令/)
+  const authInvocation = invocations.find((item) => item.workerId === "worker-1" && item.turnIndex === 1)
+  assert.equal(
+    authInvocation.prompt,
+    "先分析 src/auth.mjs 的令牌校验漏洞，针对空白字符串和过短凭据设计严格校验并同步更新 tests/smoke.test.mjs 与新增 auth-phase1 回归测试。",
+  )
+  assert.doesNotMatch(authInvocation.prompt, /Worker execution contract|run-verify\.cjs|\[quality-repair\]/)
   const savedWorker = loadWorkerState(campaignDir, "worker-1")
   assert.ok(!savedWorker.turns[0].prompt.includes("Worker execution contract v1"))
-  assert.equal(savedWorker.turns[0].workerContractVersion, 1)
+  assert.equal(savedWorker.turns[0].workerContractVersion, undefined)
 
   // 4. Complete auth-1 with DEFAULT fixed-worker policy (keepSessionOpen omitted/null) -> auto keeps live sessionId!
   const comp1 = await completeMissionTask({
@@ -603,7 +607,10 @@ test("无人值守多轮 Mission 闭环：多工作流并发 + 同工作流热�
   assert.equal(r2.results[0].reuseDecision.reuseSession, true)
   assert.equal(r2.results[0].sessionId, authSessionId)
   assert.equal(invocations.at(-1).mode, "resume")
-  assert.match(invocations.at(-1).prompt, /本轮只处理上一条反馈指出的 1 个具体缺口/)
+  assert.equal(
+    invocations.at(-1).prompt,
+    "承接刚才 mission/auth 分支上的令牌校验改动，继续在 src/auth.mjs 增加过期时间戳判定，并在 tests/auth-phase2.test.mjs 覆写已过期与未过期边界用例。",
+  )
   assert.equal(r2.results[0].sTier.readyToFinalize, true)
 
   // 6. Trying to teleport an active coherent session on mission/auth to unrelated branch mission/metrics is REJECTED!
@@ -1048,6 +1055,34 @@ test("DAG dependsOn 门禁、跨 Worker 文件范围防撞与 SWE baseCommit 精
   assert.equal(git(w2State.worktreePath, ["rev-parse", "HEAD"]), firstCommit)
 })
 
+test("容器模式把忽略的依赖目录复制到各自工作目录，不创建指向宿主的外部链接", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "leader-mission-deps-copy-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const sourceRepoDir = join(root, "source")
+  const worktreePath = join(root, "worktree")
+  await mkdir(join(sourceRepoDir, "node_modules", "demo-dep"), { recursive: true })
+  await writeFile(join(sourceRepoDir, "node_modules", "demo-dep", "index.js"), "export const ok = true\n", "utf8")
+  await mkdir(worktreePath, { recursive: true })
+  git(worktreePath, ["init", "-b", "main"])
+  await writeFile(join(worktreePath, ".gitignore"), "node_modules/\n", "utf8")
+
+  const boot = bootstrapWorktreeEnvironment({
+    sourceRepoDir,
+    worktreePath,
+    repoType: "local",
+    allowHostLinks: false,
+    skipBaselineVerify: true,
+    gitExec: git,
+  })
+  assert.deepEqual(boot.linkedDeps, ["node_modules"])
+  assert.equal(lstatSync(join(worktreePath, "node_modules")).isSymbolicLink(), false)
+  assert.equal(lstatSync(join(worktreePath, "node_modules")).isDirectory(), true)
+  assert.equal(
+    await readFile(join(worktreePath, "node_modules", "demo-dep", "index.js"), "utf8"),
+    "export const ok = true\n",
+  )
+})
+
 test("持久化项目记忆、RepoLaunch 工具链探测/预装、失败诊断与零修改合入冲突预检", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "leader-mission-oss-"))
   context.after(() => rm(root, { recursive: true, force: true }))
@@ -1125,7 +1160,7 @@ test("持久化项目记忆、RepoLaunch 工具链探测/预装、失败诊断�
 
   // 4. Merge readiness: clean -> behind -> conflict (zero worktree mutation)
   const w1 = loadWorkerState(campaignDir, "worker-1")
-  const cleanMr = checkBranchMergeReadiness(w1.worktreePath, "main", { gitExec: git })
+  const cleanMr = checkBranchMergeReadiness(w1.worktreePath, "main", { baseRepoDir: repoDir, gitExec: git })
   assert.equal(cleanMr.status, "clean")
 
   // Worker modifies src/math.mjs on its branch, while main modifies the same line -> real merge conflict!
@@ -1137,7 +1172,7 @@ test("持久化项目记忆、RepoLaunch 工具链探测/预装、失败诊断�
   git(repoDir, ["add", "-A"])
   git(repoDir, ["commit", "-m", "main edit math"])
 
-  const conflictMr = checkBranchMergeReadiness(w1.worktreePath, "main", { gitExec: git })
+  const conflictMr = checkBranchMergeReadiness(w1.worktreePath, "main", { baseRepoDir: repoDir, gitExec: git })
   assert.equal(conflictMr.ahead, 1)
   assert.equal(conflictMr.behind, 1)
   assert.ok(["conflict", "behind"].includes(conflictMr.status))
