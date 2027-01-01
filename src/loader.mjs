@@ -1286,13 +1286,16 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     if (!session || !Array.isArray(original.input)) return
     const history = compactionHistoryInput(stripMediaBlocks(stripCompactionContext(original).input), compaction.prompt)
     const current = handoffInput(history, session.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
-    if (!current) return
-    const clean = redactResponsesBody({ input: current }, redactOptions).body
+    const clean = redactResponsesBody({ input: current ?? history }, redactOptions).body
     const { input, turns } = restoreHistory(clean.input, session)
+    compacted.delete(session.alias)
+    if (!current) {
+      store.markPendingHandoff(scope, session.alias, summaryHash, { ...turns, tailHashes: [] })
+      return
+    }
     const items = retainedHistory(input)
     const tailHashes = items.map(item => tailHash(session.alias, item))
     store.markPendingHandoff(scope, session.alias, summaryHash, { ...turns, tailHashes })
-    compacted.delete(session.alias)
     if (!items.length) return
     compacted.set(session.alias, { summaryHash, items, until: Date.now() + BUDGET_TTL_MS })
     if (compacted.size > MAX_ARCHIVED_PREFIXES) compacted.delete(compacted.keys().next().value)

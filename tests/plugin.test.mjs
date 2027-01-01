@@ -1212,6 +1212,60 @@ test("交接后的压缩只接受当前会话生成的摘要，旧摘要不能�
   }, {}, key)
 })
 
+test("压缩请求历史形态变化后仍登记本次摘要并允许原会话继续", async () => {
+  const key = "compaction-history-change-test"
+  await withPlugin(async ({ dir, loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+    }
+    const headers = { "x-magpie-session": "compaction-history-change" }
+    const task = { role: "user", content: "ORIGINAL_TASK repair the session" }
+    const call = { type: "function_call", call_id: "old-call", name: "read_file", arguments: "{}" }
+    const result = { type: "function_call_output", call_id: "old-call", output: "OLD_RESULT" }
+    assert.equal((await send(loader, [task, call, result], headers)).status, 200)
+    const firstAlias = sent[1].prompt_cache_key
+
+    const recent = [
+      { role: "user", content: "CURRENT_TASK finish verification" },
+      { type: "function_call", call_id: "recent-call", name: "read_file", arguments: "{}" },
+      { type: "function_call_output", call_id: "recent-call", output: "RECENT_RESULT" },
+    ]
+    const compact = await send(loader, [...recent, { type: "compaction_trigger" }], headers, {
+      tools: [],
+      stream: false,
+    })
+    assert.equal(compact.status, 200)
+    const summary = (await compact.json()).output[0].content[0].text
+    assert.match(summary, /CURRENT_TASK finish verification/)
+
+    const next = [
+      task,
+      { type: "compaction_summary", summary },
+      { role: "user", content: "continue after compact" },
+    ]
+    const response = await send(loader, next, headers)
+    assert.equal(response.status, 200, await response.clone().text())
+    const last = sent.at(-1)
+    assert.equal(last.prompt_cache_key, firstAlias)
+    assert.match(JSON.stringify(last.input), /CURRENT_TASK finish verification/)
+    assert.match(JSON.stringify(last.input), /continue after compact/)
+    assert.doesNotMatch(JSON.stringify(last.input), /ORIGINAL_TASK/)
+
+    const restarted = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+    const resumed = await restarted.auth.loader(async () => ({ type: "api", key }))
+    const follow = [
+      ...next,
+      { role: "assistant", content: "compaction reply" },
+      { role: "user", content: "follow up after restart" },
+    ]
+    const resumedResponse = await send(resumed, follow, headers)
+    assert.equal(resumedResponse.status, 200, await resumedResponse.clone().text())
+    assert.match(JSON.stringify(sent.at(-1).input), /follow up after restart/)
+  }, {}, key)
+})
+
 test("多轮会话达到 75 次请求后仅剩短尾工具调用时不提前交接，下一条用户提问再干净交接", async () => {
   const events = []
   const options = { handoffLog: event => events.push(event) }
