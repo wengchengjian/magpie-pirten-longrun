@@ -367,9 +367,15 @@ test("task-runner --isolation container 未就绪时拒绝裸跑，就绪时以�
         return { status: 0, stdout: "ok", stderr: "" }
       },
     })
-    await iso.execRunner("codex", ["exec", "--sandbox", "read-only", "audit"], { cwd: repoDir, timeoutMs: 5000 })
+    const controller = new AbortController()
+    await iso.execRunner("codex", ["exec", "--sandbox", "read-only", "audit"], {
+      cwd: repoDir,
+      timeoutMs: 5000,
+      signal: controller.signal,
+    })
     assert.equal(calls.length, 1)
     assert.equal(calls[0].bin, "podman")
+    assert.equal(calls[0].opts.signal, controller.signal)
     assert.ok(calls[0].args.includes("--cap-drop=ALL"))
     assert.ok(calls[0].args.some((a) => a.endsWith(":/workspace:ro")))
   } finally {

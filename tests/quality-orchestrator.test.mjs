@@ -24,6 +24,7 @@ import {
   resolveOrchestratorAccounts,
   runCampaign,
   runDenylistCommand,
+  runTrackCommand,
   superviseCampaign,
   watchCampaign,
 } from "../scripts/quality-orchestrator.mjs"
@@ -33,6 +34,7 @@ import {
   createRemoteQualityInspector,
   normalizeRepoIdentity,
   parseCliArgs as parseTaskRunnerCli,
+  parseManifest,
   runTasks,
 } from "../scripts/task-runner.mjs"
 
@@ -1784,6 +1786,136 @@ test("orchestrator CLI 校验与状态报告参数", () => {
   )
 })
 
+test("编排器与清单拒绝隐式转换的提交开关、超时和自修复次数", () => {
+  const campaignDir = join(tmpdir(), "orchestrator-option-validation")
+  const source = { type: "manifest", manifest: join(campaignDir, "tasks.json") }
+  const config = (fields) => normalizeCampaignConfig({ source, ...fields }, { campaignDir })
+  for (const [field, value] of [["commitChanges", "false"], ["maxSelfCorrections", true], ["timeoutMs", [1000]]]) {
+    const fields = { [field]: value }
+    assert.throws(() => config(fields), new RegExp(field))
+    assert.throws(() => parseManifest({
+      defaults: fields,
+      tasks: [{ id: "invalid", cwd: ".", prompt: "x" }],
+    }), new RegExp(field))
+  }
+  assert.throws(() => config({ submitPr: "false" }), /submitPr/)
+  assert.equal(config({ submitPr: true }).commitChanges, true)
+  const valid = config({ submitPr: true, commitChanges: false, timeoutMs: "1000", maxSelfCorrections: "0" })
+  assert.equal(valid.commitChanges, false)
+  assert.equal(valid.timeoutMs, 1000)
+  assert.equal(valid.maxSelfCorrections, 0)
+})
+
+test("快速启动和动态来源在分发前拒绝字符串布尔值", () => {
+  const campaignDir = join(tmpdir(), "orchestrator-quick-options")
+  const options = parseOrchestratorCli(["run", "--campaign", campaignDir, "--tasks", "tasks.json"])
+  for (const field of ["commitChanges", "submitPr", "issueSearch", "refreshCatalog", "autoInstallSandbox"]) {
+    assert.throws(() => buildQuickStartConfig({ ...options, [field]: "false" }), new RegExp(field))
+  }
+  const pool = parseOrchestratorCli(["run", "--campaign", campaignDir, "--repos", "demo/open-lib"])
+  for (const field of ["githubSearch", "curatedRepos", "allAccounts", "qualityModeExplicit", "tierExplicit"]) {
+    assert.throws(() => buildQuickStartConfig({ ...pool, [field]: "false" }, {
+      loadProfiles: () => ({}),
+      loadPausedKeys: () => [],
+    }), new RegExp(field))
+  }
+  for (const type of ["github-search", "curated-pool"]) {
+    const source = { type, allowVerifyCmd: "false" }
+    assert.throws(() => normalizeCampaignConfig({ source }, { campaignDir }), /allowVerifyCmd/)
+  }
+  const noVerify = parseOrchestratorCli(["run", "--campaign", campaignDir, "--tasks", "tasks.json", "--no-verify-session"])
+  assert.equal(buildQuickStartConfig(noVerify).verifySession, false)
+})
+
+test("track 分发路径同样拒绝非法提交开关和数值参数", async (context) => {
+  const { campaignDir } = await makeFixture(context)
+  const options = parseOrchestratorCli(["track", "demo/open-lib", "--campaign", campaignDir, "--once", "--interval-ms", "1000", "--json"])
+  for (const [field, value] of [
+    ["submitPr", "false"], ["trackAllowCopyleft", "false"], ["timeoutMs", [1000]], ["maxSelfCorrections", true],
+    ["concurrency", [2]], ["trackMaxActivePrs", true], ["trackMaxPages", [2]], ["trackPlan", "false"],
+    ["trackOnce", "false"], ["trackIncludeEnhancements", "false"], ["trackAllowHardwareIssues", "false"],
+    ["intervalMs", [1000]], ["intervalExplicit", "false"], ["qualityModeExplicit", "false"], ["allAccounts", "false"],
+  ]) {
+    await assert.rejects(runTrackCommand({ ...options, [field]: value }, {
+      deps: { shouldStop: () => true, loadProfiles: () => ({}), loadPausedKeys: () => [] },
+      stdout: () => {},
+    }), new RegExp(field))
+  }
+})
+
+test("外部生成器写出的非法清单默认值不能被编排器配置掩盖", async (context) => {
+  const fixture = await makeFixture(context, { config: { source: { type: "github-search" } } })
+  const generate = (defaults) => defaultGenerateTasks({
+    config: fixture.config,
+    state: {},
+    env: testGatewayEnv,
+    limit: 1,
+    deps: {
+      spawnGenerator: async (bin, args) => {
+        await writeJson(args[args.indexOf("--out") + 1], {
+          defaults,
+          tasks: [{ id: "external", cwd: fixture.repos[0], prompt: "review" }],
+        })
+        return { exitCode: 0 }
+      },
+    },
+  })
+  for (const [field, value] of [["commitChanges", "false"], ["timeoutMs", [1000]], ["maxSelfCorrections", true]]) {
+    await assert.rejects(generate({ [field]: value }), new RegExp(field))
+  }
+  const { tasks } = await generate({ worktreeIsolated: true, maxSelfCorrections: "0" })
+  assert.equal(tasks[0].worktreeIsolated, true)
+  assert.equal(tasks[0].maxSelfCorrections, 0)
+})
+
+test("已规范化配置再次进入编排器时保留 Worker 的 --pr-ready 和 --no-verify-session", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["ready"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { submitPr: true, prReady: true, verifySession: false },
+  })
+  const workers = []
+  await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: testGatewayEnv,
+    deps: {
+      probeAccount: readyProbe,
+      spawnTaskRunner: (invocation) => {
+        const { prReady, verifySession } = parseTaskRunnerCli(invocation.args.slice(1))
+        workers.push({ prReady, verifySession })
+        return writeRunnerState(invocation, { ready: doneRecord })
+      },
+    },
+  })
+  assert.deepEqual(workers, [{ prReady: true, verifySession: false }])
+})
+
+test("动态生成的非法任务在写入 Worker 清单前被拒绝", async (context) => {
+  for (const [field, value] of [["commitChanges", "false"], ["worktreeIsolated", "false"], ["stars", [1]]]) {
+    const fixture = await makeFixture(context, {
+      taskIds: ["invalid"],
+      accounts: { a001: "Chrome/Profile 1" },
+      config: { source: { type: "github-search" } },
+    })
+    let dispatched = false
+    await assert.rejects(runCampaign({
+      campaignDir: fixture.campaignDir,
+      config: fixture.config,
+      env: testGatewayEnv,
+      deps: {
+        probeAccount: readyProbe,
+        generateTasks: () => [{ ...fixture.tasks[0], [field]: value }],
+        spawnTaskRunner: (invocation) => {
+          dispatched = true
+          return writeRunnerState(invocation, { invalid: doneRecord })
+        },
+      },
+    }), new RegExp(field))
+    assert.equal(dispatched, false)
+  }
+})
+
 test("宽松模式不调用远程账号探针，允许无浏览器 Profile，并透传 mode 到 task-runner", async (context) => {
   const fixture = await makeFixture(context, {
     taskIds: ["task-a"],
@@ -1890,6 +2022,92 @@ test("严格模式不会把远程 skipped 当通过，而是进入待核暂停",
   assert.equal(result.state.status, "paused")
   assert.equal(result.state.gates.failure.kind, "remote_quality_unresolved")
   assert.equal(result.state.summary.tasksDone, 0)
+})
+
+for (const [status, innerVerdict] of [["pass", "fail"], ["fail", "pass"]]) {
+  test(`严格模式下冲突的远端判定（${status}）在轮次统计和两份报告中均为未知`, async (context) => {
+    const fixture = await makeFixture(context, {
+      taskIds: ["conflict"],
+      accounts: { a001: "Chrome/Profile 1" },
+      config: { maxUnresolvedRetries: 0 },
+    })
+    const { state } = await runCampaign({
+      campaignDir: fixture.campaignDir,
+      config: fixture.config,
+      env: testGatewayEnv,
+      deps: {
+        now: () => NOW,
+        probeAccount: readyProbe,
+        spawnTaskRunner: (invocation) => writeRunnerState(invocation, {
+          conflict: (task, inv) => {
+            const record = doneRecord(task, inv)
+            record.remoteQuality.status = status
+            record.remoteQuality.ok = status === "pass"
+            record.remoteQuality.verdict = status
+            record.remoteQuality.record.verdict = innerVerdict
+            return record
+          },
+        }),
+      },
+    })
+    assert.equal(state.gates.failure?.kind, "remote_quality_unresolved")
+    const round = JSON.parse(await readFile(join(state.activeRound.dir, "round.json"), "utf8"))
+    assert.equal(round.summary.qualityPassed, 0)
+    assert.equal(round.summary.within5m.passed, 0)
+    assert.deepEqual(round.summary.remoteCounts, { unknown: 1 })
+    assert.equal(round.summary.pirtenPassed, 0)
+    assert.equal(round.summary.pirtenTotal, 0)
+    assert.match(await readFile(round.reportPath, "utf8"), /\| PASS \| unknown \|/)
+    const accountReport = await readFile(round.accountsMeta.a001.reportPath, "utf8")
+    assert.ok(accountReport.includes(`Remote quality: UNKNOWN (status=${status}, verdict=${innerVerdict}`))
+  })
+}
+
+test("编排器分发和归档的清单保留布尔默认值、显式覆盖和质量门槛", async (context) => {
+  const fixture = await makeFixture(context, {
+    taskIds: ["inherit", "override"],
+    accounts: { a001: "Chrome/Profile 1" },
+    config: { maxSelfCorrections: 4 },
+  })
+  const flags = { worktreeIsolated: true, allowCopyleft: true, unboundedBudget: true }
+  const overrides = { worktreeIsolated: false, allowCopyleft: false, unboundedBudget: false }
+  await writeJson(fixture.manifestPath, {
+    defaults: { ...flags, minToolCalls: 3 },
+    tasks: [fixture.tasks[0], { ...fixture.tasks[1], ...overrides, stars: 0, maxSelfCorrections: 0 }],
+  })
+  const workerPaths = []
+  const workerLimits = {}
+  const { state } = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: testGatewayEnv,
+    deps: {
+      now: () => NOW,
+      probeAccount: readyProbe,
+      spawnTaskRunner: (invocation) => {
+        workerPaths.push(invocation.manifestPath)
+        workerLimits[invocation.taskIds[0]] = parseTaskRunnerCli(invocation.args.slice(1)).maxSelfCorrections
+        return writeRunnerState(invocation, { inherit: doneRecord, override: doneRecord })
+      },
+    },
+  })
+  assert.equal(state.status, "completed")
+  assert.equal(workerPaths.length, 2)
+  assert.deepEqual(workerLimits, { inherit: 4, override: 0 })
+  const round = JSON.parse(await readFile(join(fixture.campaignDir, state.rounds[0].roundId, "round.json"), "utf8"))
+  for (const path of [...workerPaths, round.manifestPath, round.accountsMeta.a001.manifestPath]) {
+    const { tasks } = parseManifest(JSON.parse(await readFile(path, "utf8")))
+    for (const task of tasks) {
+      const { worktreeIsolated, allowCopyleft, unboundedBudget, stars } = task
+      assert.deepEqual(
+        { worktreeIsolated, allowCopyleft, unboundedBudget, stars },
+        task.id === "inherit" ? { ...flags, stars: null } : { ...overrides, stars: 0 },
+        path,
+      )
+      assert.equal(task.qualityThresholds.baseMinToolCalls, 3, path)
+      assert.equal(task.maxSelfCorrections, task.id === "inherit" ? 4 : 0, path)
+    }
+  }
 })
 
 test("编排器重写清单时保留任务自定义质量门槛", async (context) => {
@@ -2871,6 +3089,26 @@ test("默认 GitHub 生成器向选型器传入 campaign 已占用仓库，避�
   assert.equal(result.tasks[0].repoUrl, "https://github.com/org/new-repo.git")
 })
 
+test("默认生成器保留 audit 的禁提交设置和缺失星数", async (context) => {
+  const fixture = await makeFixture(context, {
+    config: { source: { type: "github-search" }, preset: "audit", commitChanges: true },
+  })
+  const { tasks } = await defaultGenerateTasks({
+    limit: 1,
+    config: fixture.config,
+    state: {},
+    env: testGatewayEnv,
+    deps: {
+      discoverOrReuseGithubRepos: () => ({
+        repos: [{ name: "sample", cwd: fixture.repos[0], stack: "js", stars: null }],
+        skipped: [],
+      }),
+    },
+  })
+  assert.equal(tasks[0].commitChanges, false)
+  assert.equal(tasks[0].stars, null)
+})
+
 test("S 档配置支持 48 并发上限、并行账号探测、近 50 次通过率追踪与后台仓库预取流水线", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "orchestrator-stier-"))
   context.after(() => rm(root, { recursive: true, force: true }))
@@ -3448,7 +3686,7 @@ test("中断与低质量会话优先续跑：轮内原位恢复、历史轮优�
       startedAt: FINISHED_AT,
       finishedAt: FINISHED_AT,
       status: "completed",
-      tasks: [fixture2.tasks[0]],
+      tasks: [{ ...fixture2.tasks[0], worktreeIsolated: true, maxSelfCorrections: 0, issue: { number: 12 } }],
       accounts: {
         a001: {
           accountId: "a001",
@@ -3471,6 +3709,8 @@ test("中断与低质量会话优先续跑：轮内原位恢复、历史轮优�
   })
 
   const executionOrder = []
+  let recoveredTask
+  let recoveryCli
   const resCross = await runCampaign({
     campaignDir: fixture2.campaignDir,
     config: fixture2.config,
@@ -3493,6 +3733,11 @@ test("中断与低质量会话优先续跑：轮内原位恢复、历史轮优�
       },
       spawnTaskRunner: async (invocation) => {
         executionOrder.push({ phase: "task_runner", roundId: invocation.roundId, taskIds: invocation.taskIds, retryFailed: invocation.retryFailed })
+        if (invocation.retryFailed) {
+          recoveryCli = parseTaskRunnerCli(invocation.args.slice(1))
+          const raw = JSON.parse(await readFile(invocation.manifestPath, "utf8"))
+          recoveredTask = parseManifest(raw, { cliDefaults: recoveryCli }).tasks[0]
+        }
         return writeRunnerState(invocation, Object.fromEntries(invocation.taskIds.map((id) => [id, doneRecord])))
       },
     },
@@ -3504,6 +3749,11 @@ test("中断与低质量会话优先续跑：轮内原位恢复、历史轮优�
   assert.equal(executionOrder[0].phase, "task_runner")
   assert.deepEqual(executionOrder[0].taskIds, ["task-prior-lowq"])
   assert.equal(executionOrder[0].retryFailed, true)
+  assert.equal(recoveryCli.maxSelfCorrections, 0)
+  assert.equal(recoveredTask.maxSelfCorrections, 0)
+  assert.equal(recoveredTask.worktreeIsolated, true)
+  assert.equal(recoveredTask.issue.number, 12)
+  assert.equal(recoveredTask.unboundedBudget, true)
   assert.equal(executionOrder[1].phase, "prior_client_repair")
   assert.equal(executionOrder[1].clients, "codex,claude")
   assert.equal(executionOrder[2].phase, "task_runner")

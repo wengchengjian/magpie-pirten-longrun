@@ -34,6 +34,9 @@ test("Pirten 只采信同会话同一收尾的有效结算，跳过检查不能�
   const quality = { sessionId: "review", finishedAt: "2026-12-29T10:10:00Z" }
   const passed = { ...quality, applicable: true, ok: true, status: "pass", verdict: "pass" }
   assert.equal(savedVerdict(passed, quality), "pass")
+  assert.equal(savedVerdict({ ...passed, record: { verdict: "fail" } }, quality), "unknown")
+  assert.equal(savedVerdict({ ...passed, ok: false, status: "fail", verdict: "fail", record: { verdict: "pass" } }, quality), "unknown")
+  assert.equal(savedVerdict({ ...passed, verdict: undefined, record: { verdict: "pass" } }, quality), "pass")
   assert.equal(savedVerdict({ ...passed, ok: false, status: "fail", verdict: "fail" }, quality), "fail")
   assert.equal(savedVerdict({ ...passed, finishedAt: "2026-12-29T10:06:00Z" }, quality), "stale")
   assert.equal(savedVerdict({ ...passed, sessionId: "other" }, quality), "stale")

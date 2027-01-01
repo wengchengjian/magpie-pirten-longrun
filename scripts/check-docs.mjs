@@ -45,8 +45,14 @@ if (!existsSync(pkgPath)) {
   console.error(C.red("✗ 没有 package.json —— 请在仓库根目录跑"))
   process.exit(2)
 }
-const PKG = JSON.parse(readFileSync(pkgPath, "utf8"))
-const VERSION = String(PKG.version || "")
+let pkg
+try {
+  pkg = JSON.parse(readFileSync(pkgPath, "utf8"))
+} catch (error) {
+  console.error(C.red(`✗ package.json ${error instanceof SyntaxError ? "解析" : "读取"}失败：${error.message}`))
+  process.exit(2)
+}
+const VERSION = String(pkg?.version || "")
 if (!VERSION) {
   console.error(C.red("✗ package.json 没有 version"))
   process.exit(2)
@@ -55,8 +61,9 @@ if (!VERSION) {
 // 被跟踪的文本文件（走 git，避免扫到 node_modules / 临时文件）
 function trackedFiles() {
   try {
-    return execFileSync("git", ["ls-files"], { encoding: "utf8", cwd: ROOT, windowsHide: true })
-      .split("\n").map((s) => s.trim()).filter(Boolean)
+    // -z 保留原始文件名，避免 Git 转义中文路径或 trim 丢掉文件名中的空格。
+    return execFileSync("git", ["ls-files", "-z"], { encoding: "utf8", cwd: ROOT, windowsHide: true })
+      .split("\0").filter(Boolean)
   } catch {
     console.error(C.red("✗ 不是 git 仓库（或 git 不可用）—— 本脚本靠 git ls-files 定位文件"))
     process.exit(2)

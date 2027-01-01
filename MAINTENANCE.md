@@ -9,15 +9,17 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.54` |
+| 当前版本 | `0.1.55` |
 | 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
-## 二、当前状态（2026-12-31）
+## 二、当前状态（2027-01-01）
 
 ```text
-分支        feat/cross-platform
-版本        0.1.54
+分支        fix/local-audit-hardening
+版本        0.1.55
+脚本门禁    合规/文档/评分卡拒绝非对象与损坏清单，保留 Git 原始文件名以检出中文路径断链。
+运行器      取消/超时互斥并在 close 后收尾，拒绝隐式布尔/数值转换；生成、分发与恢复清单保留布尔覆盖、零值和阈值，冲突远端判定统一 unknown。
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
 本批改动    新增不依赖 Magpie 的独立 Responses 运行时与每 Worker 独立 key 绑定；track/mission 每轮派发前重读 key、校验账号后缀并记录 runtimeBinding。
 节点链修复  sessions.json 保存历史 alias 节点；quality-repair 在临时 CODEX_HOME fork 并以原 alias 续接旧会话。
@@ -28,9 +30,9 @@
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 22 个 |
-| `tests/` | 29 个文件 |
+| `tests/` | 30 个文件 |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 66 条 |
+| AGENTS-REFERENCE.md 坑表 | 67 条 |
 
 本批（`0.1.30`）合入 Issue Farming（`--preset issue`）与 PR 生命周期、跨轮 S 档质量编排、48 并发与并行账号探测、后台仓库预取、跨客户端中断会话恢复、稳定 AGENTS 指令共享前缀对齐，并保留主线 `0.1.29` 的连续工具交接与 Shell/补丁/工具搜索配对修复。
 
@@ -61,6 +63,7 @@
 
 ## 三、下一步
 
+- 改动门禁脚本时运行 `node --test tests/script-gates.test.mjs`，核对异常清单、中文路径断链和评分诊断。
 - 调整缓存策略后，运行 `node --test --test-name-pattern="可复用前缀占输入|阶段检查恰逢|重建检查点后按出站|250K" tests/plugin.test.mjs` 验证本地回放。用 `node scripts/cache-metrics.mjs --live` 查看正常使用产生的实际命中率。
 - 改动沙箱时在 Windows 和 Linux 运行 `node --test tests/container-sandbox.test.mjs`，macOS 仅模拟验证 Podman 虚拟机选择。
 - 用 `session_handoff` 的 `stage_check` 和 `handoff` 核对每段交接，收尾时按 README 预览 `quality-repair` 候选。

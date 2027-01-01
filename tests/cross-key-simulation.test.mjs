@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -848,7 +848,10 @@ test("离线冒烟 10: 质量接口闭环（pirten-quality / task-runner / quali
     assert.equal((await gw.sendToKey(keyA, [{ role: "user", content: "task A" }], { "x-magpie-session": "sess-qual-a", "session-id": "sess-qual-a" })).status, 200)
     assert.equal((await gw.sendToKey(keyC, [{ role: "user", content: "task C" }], { "x-magpie-session": "sess-qual-c", "session-id": "sess-qual-c" })).status, 200)
 
-    const env = { ...process.env, MAGPIE_PIRTEN_LONGRUN_DIR: stateDir }
+    // Keep the host's manual profile assignments out of this auto-binding simulation.
+    const pluginsFile = join(stateDir, "plugins.json")
+    await writeFile(pluginsFile, "{}", "utf8")
+    const env = { ...process.env, MAGPIE_PIRTEN_LONGRUN_DIR: stateDir, MAGPIE_PLUGINS_FILE: pluginsFile }
 
     // 1. pirten-quality reads auto-bound account-bindings.json without manual plugins.json
     const loaded = loadAccountProfilesOption({ stateDir, env })
