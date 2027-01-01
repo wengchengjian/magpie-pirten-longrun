@@ -9,15 +9,16 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.55` |
+| 当前版本 | `0.1.56` |
 | 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2027-01-01）
 
 ```text
-分支        fix/local-audit-hardening
-版本        0.1.55
+分支        main
+版本        0.1.56
+发布流程    合并 main 后 release.yml 自动校验、打 tag、建 Release 并发布 npm；本地无需打包或推 tag。
 脚本门禁    合规/文档/评分卡拒绝非对象与损坏清单，保留 Git 原始文件名以检出中文路径断链。
 运行器      取消/超时互斥并在 close 后收尾，拒绝隐式布尔/数值转换；生成、分发与恢复清单保留布尔覆盖、零值和阈值，冲突远端判定统一 unknown。
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
@@ -71,7 +72,7 @@
 - 改动消息识别或轮数统计时，回归合并消息的 90 次工具交接、调用触限兜底、跨块标签、CRLF 检查点和重复用量记录。
 - 变更分组登录或模型路由时，运行 `node --test tests/mount.test.mjs tests/plugin.test.mjs` 核对目录、鉴权与跨分组拦截。
 - 在 Magpie 的交接模型下拉框中核对路由组刷新、选中后自动保存和重新打开后的回显。按 `UPDATING.md` 经 PR 合并到 `main`。
-- 合并到 `main` 后，从合并提交推送版本标签，由 `release.yml` 创建 GitHub Release，并执行五项发布验证。
+- 合并到 `main` 后，`release.yml` 自动校验、创建版本 tag、发布 GitHub Release 与 npm；workflow 全绿后执行五项发布验证。
 - 历史补轮复查以同一账号唯一匹配的远端 pass 为准，核对 confirmed 计数，partial 先人工检查会话。
 - 本机临时版切换到正式版时，核对 Magpie 加载目录和插件进程启动时间，复跑 `tests/plugin.test.mjs` 中的压缩重启、75 次工具交接、单次提问连续执行 205 次请求和并行工具触限用例。
 - `scripts/pirten-quality.mjs` 现在只读使用 `free.pirten.com` 的浏览器 `auth_token`；站点换域或登录态失效时只需重新登录浏览器，脚本不写回也不刷新令牌。

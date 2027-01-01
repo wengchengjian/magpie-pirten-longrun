@@ -16,7 +16,7 @@
 | 改钩子 / 填 TODO | [HOOKS.md](./HOOKS.md) 对应章节 | 返回值形状符合第 21 章 |
 | 写代码 / 修 bug | 本文件的硬约束 + 对应源码和测试；按需查 [详细坑表](./AGENTS-REFERENCE.md#二会静默出错的坑) | `node scripts/check.mjs`、`node --test` 通过 |
 | 准备交付 | [CHECKLIST.md](./CHECKLIST.md) 的 A 表 | A 表全勾 + `node scripts/check.mjs` 退出 0 |
-| 发版 / 用户说没更新 | [UPDATING.md](./UPDATING.md) + CHECKLIST B 表 | 走功能分支 → CHANGELOG + bump → 检查 / 测试 / pack → PR 全绿合并 → npm / tag / Release；完成五条验证 |
+| 发版 / 用户说没更新 | [UPDATING.md](./UPDATING.md) + CHECKLIST B 表 | 走功能分支 → CHANGELOG + bump → PR 全绿合并 → `release.yml` 自动 npm / tag / Release；完成五条验证 |
 
 ## 二、必须记住的硬约束
 

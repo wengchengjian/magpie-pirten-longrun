@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -47,4 +47,14 @@ test("release.mjs 接受带点仓库名并离线完成发布预演", async () =>
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("release.yml 在合并 main 后自动打 tag 发布，并保留 tag / 手动补发入口", async () => {
+  const file = new URL("../.github/workflows/release.yml", import.meta.url)
+  const src = (await readFile(file, "utf8")).replace(/\r\n/g, "\n")
+  assert.match(src, /^on:\n  push:\n    branches:\n      - main\n    tags:\n      - "v\*"/m)
+  assert.match(src, /^  workflow_dispatch:/m)
+  assert.match(src, /git tag "\$TAG" "\$GITHUB_SHA"/)
+  assert.match(src, /git push origin "refs\/tags\/\$TAG"/)
+  assert.match(src, /NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/)
 })

@@ -1,11 +1,15 @@
 name: release
 
-# 只允许发布「已经合进默认分支」的提交。
-# 推 v* tag 后先核对版本、祖先关系、合规、测试与打包清单，再建 GitHub Release。
+# 合并到默认分支后自动发布：先从 package.json 推导 v<version>，重跑检查 / 测试 / pack；
+# 全部通过后才创建并推送 tag，再建 GitHub Release 并发布 npm。
+# GITHUB_TOKEN 推送的 tag 不会再次触发本 workflow，所以 Release 与 npm 必须在同一次 run 完成。
+# 推 v* tag 与手动 workflow_dispatch 仍保留，用于补发或刷新已有版本的 Release 正文。
 # CHANGELOG 是 Release 正文的唯一来源。
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -23,13 +27,86 @@ permissions:
   contents: write
   id-token: write
 
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+      create_tag: ${{ steps.meta.outputs.create_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 0
+
+      - name: 确定本次发布的 tag 与发布条件
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v$VERSION"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "create_tag=false" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "branch" ]; then
+            # 合并 main 触发：已有 tag 指向旧提交说明本次没 bump，直接跳过自动发布。
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              TAG_COMMIT=$(git rev-parse "$TAG^{commit}")
+              if [ "$TAG_COMMIT" != "$GITHUB_SHA" ]; then
+                echo "当前版本 $VERSION 已由 $TAG ($TAG_COMMIT) 发布；本次 main 未 bump version，跳过自动发布"
+                echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+                echo "should_release=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              echo "create_tag=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            # 推 tag / 手动补发：tag 必须与 package.json 一致，且提交已合进默认分支。
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              TAG="$INPUT_TAG"
+            else
+              TAG="$REF_NAME"
+            fi
+            if [ "$TAG" != "v$VERSION" ]; then
+              echo "tag $TAG 与 package.json 的版本 v$VERSION 不一致" >&2
+              exit 1
+            fi
+            git fetch origin "$DEFAULT_BRANCH" --quiet
+            if ! git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"; then
+              echo "这个 tag 的提交尚未合进 $DEFAULT_BRANCH，拒绝发布" >&2
+              exit 1
+            fi
+          fi
+
+          if [ ! -f CHANGELOG.md ] || ! awk -v ver="$VERSION" '
+            /^## / { if (substr($0, 4, length(ver)) == ver) found = 1 }
+            END { exit found ? 0 : 1 }
+          ' CHANGELOG.md; then
+            echo "CHANGELOG.md 里没有 $VERSION 这一节，拒绝发布" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag || github.sha }}
           fetch-depth: 0
 
       - uses: actions/setup-node@v7
@@ -37,23 +114,6 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-
-      - name: tag 必须对应 package.json，且提交已合进默认分支
-        env:
-          REF_NAME: ${{ inputs.tag || github.ref_name }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          expected="v$(node -p "require('./package.json').version")"
-          if [ "$REF_NAME" != "$expected" ]; then
-            echo "tag $REF_NAME 与 package.json 的版本 $expected 不一致" >&2
-            exit 1
-          fi
-          git fetch origin "$DEFAULT_BRANCH" --quiet
-          if ! git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"; then
-            echo "这个 tag 的提交尚未合进 $DEFAULT_BRANCH，拒绝发布" >&2
-            exit 1
-          fi
 
       - name: 发布前检查与测试
         run: |
@@ -77,17 +137,33 @@ jobs:
           fi
           npm pack --dry-run
 
+      - name: 合并到 main 后自动创建并推送版本 tag
+        if: needs.prepare.outputs.create_tag == 'true'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "tag $TAG 已存在，跳过创建"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+
   release:
     runs-on: ubuntu-latest
-    needs: verify
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.should_release == 'true' && needs.verify.result == 'success'
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag || github.sha }}
 
       - name: 从 CHANGELOG.md 抽出这个版本的条目
         env:
-          REF_NAME: ${{ inputs.tag || github.ref_name }}
+          REF_NAME: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           ver="${REF_NAME#v}"
@@ -112,7 +188,7 @@ jobs:
       - name: 建 Release（已存在则刷新正文）
         env:
           GH_TOKEN: ${{ github.token }}
-          REF_NAME: ${{ inputs.tag || github.ref_name }}
+          REF_NAME: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           if gh release view "$REF_NAME" >/dev/null 2>&1; then
@@ -127,14 +203,17 @@ jobs:
           fi
 
   npm:
-    # 推 v* tag 自动发布 npm；手动重跑已有 tag 时用 publish_npm 控制是否补发
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_npm)
+    # 合并 main / 推 v* tag 自动发布 npm；手动重跑已有 tag 时用 publish_npm 控制是否补发
+    if: >-
+      needs.prepare.outputs.should_release == 'true' &&
+      needs.release.result == 'success' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_npm))
     runs-on: ubuntu-latest
-    needs: release
+    needs: [prepare, release]
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag || github.sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
