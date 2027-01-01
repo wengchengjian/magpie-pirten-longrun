@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -78,3 +78,35 @@ for (const [reason, contents] of [["缺失", null], ["解析失败", "{"]]) {
     assert.ok(docs.detail.includes(`D3 0/3：package.json ${reason}`), docs.detail.join("\n"))
   })
 }
+
+test("check-maintenance.mjs 用远端 tag 识别 CI 自动打出的当前版本", (t) => {
+  const dir = fixture(t)
+  const remote = join(dir, "remote.git")
+  const work = join(dir, "work")
+  const other = join(dir, "other")
+  mkdirSync(work)
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, stdio: "pipe" })
+  git(dir, "init", "--bare", "-q", remote)
+  git(work, "init", "-q", "-b", "main")
+  git(work, "config", "user.name", "gate-test")
+  git(work, "config", "user.email", "gate-test@example.com")
+  writeFileSync(join(work, "package.json"), JSON.stringify({ name: "demo", version: "1.0.1" }) + "\n")
+  writeFileSync(join(work, "CHANGELOG.md"), "# 更新记录\n\n## 1.0.1 — 2027-01-01\n\n- new\n\n## 1.0.0 — 2026-12-31\n\n- old\n")
+  git(work, "add", "-A")
+  git(work, "commit", "-q", "-m", "release 1.0.1")
+  git(work, "tag", "v1.0.0")
+  git(work, "remote", "add", "origin", remote)
+  git(work, "push", "-q", "-u", "origin", "main", "v1.0.0")
+
+  git(dir, "clone", "-q", "-b", "main", remote, other)
+  git(other, "config", "user.name", "ci")
+  git(other, "config", "user.email", "ci@example.com")
+  git(other, "tag", "v1.0.1")
+  git(other, "push", "-q", "origin", "v1.0.1")
+  git(work, "fetch", "-q", "origin", "main")
+  assert.equal(execFileSync("git", ["tag", "--list", "v1.0.1"], { cwd: work, env, encoding: "utf8" }).trim(), "")
+
+  const result = run(work, "check-maintenance.mjs")
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /当前版本 1\.0\.1 有 tag（v1\.0\.1）/)
+})

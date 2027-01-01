@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.57 — 2027-01-01
+
+- 修复 `check-maintenance.mjs` 在 CI 自动打 tag 后因本地未 fetch 新 tag 而误报「当前版本没有 tag」：当前版本 tag 校验改为优先查询远端 tag，远端不可达时回退本地；补充回归测试覆盖远端打 tag、本地无该 tag 的场景。
+
 ## 0.1.56 — 2027-01-01
 
 - 发版改为合并 `main` 后由 `release.yml` 自动完成：从 `package.json` 版本推导 `v<version>`，重跑合规检查、语义测试与 `npm pack --dry-run`，通过后创建并推送 tag、建 GitHub Release 并发布 npm；未 bump version 的 `main` 合并会跳过，手推 `v*` tag 与 `workflow_dispatch` 仍可用于补发。
