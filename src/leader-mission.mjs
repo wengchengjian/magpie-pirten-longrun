@@ -28,6 +28,7 @@ import {
   validatePrDiff,
 } from "./issue-farming.mjs"
 import {
+  applyWorkerExecutionContract,
   collectWorktreeDiff,
   collectWorktreeSnapshot,
   DEFAULT_S_TIER_COMPLEX_MIN_FILES,
@@ -36,6 +37,7 @@ import {
   DEFAULT_S_TIER_MIN_ASSISTANTS,
   DEFAULT_S_TIER_MIN_USER_TURNS,
   DEFAULT_WORKER_STALL_WARN_MS,
+  WORKER_EXECUTION_CONTRACT_VERSION,
   evaluateTaskDispatchComplexity,
   evaluateWorkerCheckpoint,
   validateLeaderPrompt,
@@ -55,6 +57,7 @@ import {
 } from "./mission-discover.mjs"
 import { DEFAULT_OPTIONS } from "./options.mjs"
 import { classifyRepoDenyReason, getDeniedRepoEntry, loadRepoDenylist, recordDeniedRepo } from "./repo-policy.mjs"
+import { resolvePirtenApiKeyBinding, standaloneCodexModel, startPirtenRuntimeServer } from "./runtime.mjs"
 
 export const MISSION_STATE_VERSION = 1
 export const DEFAULT_MISSION_WORKERS = 2
@@ -71,6 +74,20 @@ const STOP_FILE = "stop.request"
 
 function isObject(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+function normalizeWorkerApiKeyFiles(raw, workerCount) {
+  const out = {}
+  if (!isObject(raw)) return out
+  for (const [workerId, file] of Object.entries(raw)) {
+    if (!/^worker-\d+$/.test(workerId)) throw new Error(`invalid worker id in workerApiKeyFiles: ${workerId}`)
+    if (Number(workerId.slice("worker-".length)) > workerCount) {
+      throw new Error(`workerApiKeyFiles references unknown worker "${workerId}"`)
+    }
+    const rawFile = String(file || "").trim()
+    if (rawFile) out[workerId] = resolve(rawFile)
+  }
+  return out
 }
 
 function writeJsonAtomic(filePath, data) {
@@ -540,6 +557,27 @@ function isWorkerAtRiskShortSession(workerState) {
   return u < DEFAULT_S_TIER_MIN_USER_TURNS || a < DEFAULT_S_TIER_MIN_ASSISTANTS
 }
 
+function assertMissionEnvironmentReady(mission) {
+  const environment = mission?.environment
+  const baseline = environment?.baselineVerify
+  const baselineFailed = Boolean(
+    baseline
+    && (baseline.ok === false || baseline.timedOut || Number(baseline.exitCode || 0) !== 0),
+  )
+  if (!baselineFailed && environment?.workerCanSelfVerify !== false) return
+  const command = baseline?.command || mission?.defaultWorkspace?.verifyCmd || "verifyCmd"
+  const exit = baseline?.exitCode !== undefined ? ` exit=${baseline.exitCode}` : ""
+  const setup = environment?.toolchain?.suggestedSetupCmd
+    ? ` Setup hint: ${environment.toolchain.suggestedSetupCmd}.`
+    : ""
+  const excerpt = String(baseline?.outputExcerpt || "").replace(/\s+/g, " ").trim().slice(-500)
+  throw new Error(
+    `Worker environment preflight blocked mission dispatch (worker_environment_not_ready):`
+    + ` baseline \`${command}\`${exit} failed.${setup}${excerpt ? ` ${excerpt}` : ""}`
+    + " Fix the environment and re-run mission init/preflight before assigning Workers.",
+  )
+}
+
 export function evaluateWorkerReuse(workerState, nextTask = {}, {
   fixedWorkers = true,
   sessionReuseMaxAssistants = DEFAULT_SESSION_REUSE_MAX_ASSISTANTS,
@@ -787,6 +825,10 @@ export async function initMission({
   sessionReuseMaxUsers = DEFAULT_SESSION_REUSE_MAX_USERS,
   initialTasks = [],
   gatewayKeyFile = "",
+  apiKeyFile = "",
+  workerApiKeyFiles = {},
+  accountId = "",
+  accountProfile = "",
   repoDenylistFile = "",
   client = null,
   licenseChecker = null,
@@ -809,6 +851,33 @@ export async function initMission({
   mkdirSync(absCampaign, { recursive: true })
   const count = Math.max(1, Math.min(MAX_MISSION_WORKERS, Math.floor(Number(workerCount)) || DEFAULT_MISSION_WORKERS))
   const nowIso = new Date(now()).toISOString()
+  const defaultApiKeyFile = String(apiKeyFile || "").trim() ? resolve(String(apiKeyFile)) : ""
+  const perWorkerApiKeyFiles = normalizeWorkerApiKeyFiles(workerApiKeyFiles, count)
+  const initialRuntimeBindings = {}
+  for (let i = 1; i <= count; i++) {
+    const workerId = `worker-${i}`
+    const keyFile = perWorkerApiKeyFiles[workerId] || defaultApiKeyFile
+    if (!keyFile) continue
+    initialRuntimeBindings[workerId] = resolvePirtenApiKeyBinding({
+      apiKeyFile: keyFile,
+      accountId,
+      profile: accountProfile,
+      env,
+      now,
+    }).binding
+  }
+  if (defaultApiKeyFile || Object.keys(perWorkerApiKeyFiles).length) {
+    const missing = []
+    for (let i = 1; i <= count; i++) {
+      const workerId = `worker-${i}`
+      if (!initialRuntimeBindings[workerId]) missing.push(workerId)
+    }
+    if (missing.length) {
+      throw new Error(
+        `worker_account_binding_not_ready: missing per-Worker API key file for ${missing.join(", ")}; pass --api-key-file for all workers or map each one with --worker-api-key-file`,
+      )
+    }
+  }
 
   const isLocalPath = existsSync(rawRepo)
   let repoType = "github"
@@ -937,7 +1006,8 @@ export async function initMission({
       env,
     })
     if (i === 1) poolEnvironment = envBoot
-    if (isolation !== "off") {
+    const runtimeBinding = initialRuntimeBindings[workerId] || null
+    if (isolation !== "off" && !runtimeBinding) {
       validateIsolationWorkspace(wt.worktreePath)
       prepareIsolatedCodexHome({
         dir: codexHome,
@@ -979,10 +1049,12 @@ export async function initMission({
       lastVerify: null,
       lastWorkerOutput: "",
       lastWorkerError: null,
+      runtimeBinding,
       turns: [],
       createdAt: nowIso,
       updatedAt: nowIso,
     }
+    if (runtimeBinding) workerState.runtimeBinding = runtimeBinding
     saveWorkerState(absCampaign, workerId, workerState)
     workers.push({
       workerId,
@@ -1020,6 +1092,10 @@ export async function initMission({
     effort,
     isolation,
     gatewayKeyFile: gatewayKeyFile || "",
+    apiKeyFile: defaultApiKeyFile || "",
+    workerApiKeyFiles: perWorkerApiKeyFiles,
+    accountId: String(accountId || "").trim(),
+    profile: String(accountProfile || "").trim(),
     maxRounds: Math.max(0, Math.floor(Number(maxRounds)) || 0),
     roundCount: Number(existingMission?.roundCount || 0),
     fixedWorkers: existingMission?.fixedWorkers !== undefined ? Boolean(existingMission.fixedWorkers) : Boolean(fixedWorkers),
@@ -1221,6 +1297,9 @@ export async function executeSingleMissionWorkerTurn({
   resetDirty = false,
   runVerify = "auto",
   timeoutMs = 30 * 60 * 1000,
+  apiKeyFile = "",
+  runtimeOptions = null,
+  startRuntime = startPirtenRuntimeServer,
   execWorker,
   inspectSession = null,
   runShell = defaultRunShell,
@@ -1236,6 +1315,32 @@ export async function executeSingleMissionWorkerTurn({
   const worker = loadWorkerState(absCampaign, workerId)
   if (!worker) throw new Error(`Unknown worker "${workerId}" in mission ${absCampaign}`)
   if (typeof execWorker !== "function") throw new Error("executeSingleMissionWorkerTurn requires execWorker")
+  assertMissionEnvironmentReady(mission)
+  const promptValidation = validateLeaderPrompt(prompt, {
+    turnIndex: Number(worker.turnCount || 0) + 1,
+    issueNumber: task?.id || worker.currentTaskId || workerId,
+    sameSessionPrompts: Array.isArray(worker.turns) ? worker.turns.map((t) => t.prompt) : [],
+  })
+  if (!promptValidation.ok) {
+    throw new Error(`Prompt rejected for ${workerId} (${promptValidation.violation}): ${promptValidation.reason}`)
+  }
+  const keyFile = String(
+    apiKeyFile
+    || worker.runtimeBinding?.apiKeyFile
+    || mission.workerApiKeyFiles?.[workerId]
+    || mission.apiKeyFile
+    || "",
+  ).trim()
+  let runtimeResolved = null
+  if (keyFile) {
+    runtimeResolved = resolvePirtenApiKeyBinding({
+      apiKeyFile: keyFile,
+      accountId: mission.accountId || "",
+      profile: worker.runtimeBinding?.profile || mission.profile || "",
+      env,
+      now,
+    })
+  }
 
   const startedMs = now()
   const startedAt = new Date(startedMs).toISOString()
@@ -1338,43 +1443,76 @@ export async function executeSingleMissionWorkerTurn({
   const effectiveModel = worker.model || mission.model || DEFAULT_OPTIONS.qualityRepairModel
   const effectiveEffort = worker.effort || mission.effort || "high"
 
-  if (mission.isolation !== "off") {
-    validateIsolationWorkspace(worker.worktreePath)
-    prepareIsolatedCodexHome({
-      dir: worker.codexHome,
-      gatewayBaseOrigin: `http://127.0.0.1:${resolveGatewayPort(env)}`,
-      gatewayApiKey: readGatewayApiKeyFile(mission.gatewayKeyFile),
-      hostWindows: process.platform === "win32",
+  let runtimeHandle = null
+  let runtimeBinding = runtimeResolved?.binding || worker.runtimeBinding || null
+  let workerEnv
+  let execRes
+  try {
+    if (runtimeResolved) {
+      runtimeHandle = await startRuntime({
+        port: 0,
+        apiKey: runtimeResolved.apiKey,
+        stateDir: join(workerDirPath(absCampaign, workerId), "runtime-state"),
+        options: runtimeOptions || {},
+        env,
+      })
+      runtimeBinding = {
+        ...runtimeResolved.binding,
+        runtimeVersion: runtimeHandle?.version || null,
+        runtimeUrl: runtimeHandle?.url || "",
+        runtimePort: runtimeHandle?.port || null,
+      }
+    }
+    const codexModel = runtimeHandle ? standaloneCodexModel(effectiveModel) : effectiveModel
+    if (mission.isolation !== "off" || runtimeHandle) {
+      if (mission.isolation !== "off") validateIsolationWorkspace(worker.worktreePath)
+      prepareIsolatedCodexHome({
+        dir: worker.codexHome,
+        gatewayBaseOrigin: runtimeHandle?.url || `http://127.0.0.1:${resolveGatewayPort(env)}`,
+        gatewayApiKey: runtimeHandle?.clientToken || readGatewayApiKeyFile(mission.gatewayKeyFile),
+        hostWindows: process.platform === "win32" && mission.isolation !== "off",
+        model: codexModel,
+        providerId: runtimeHandle ? "pirten-longrun" : "magpie",
+        includeHostModelCatalog: !runtimeHandle,
+      })
+    }
+    workerEnv = mission.isolation !== "off"
+      ? deepSanitizeEnv(env, { isolatedCodexHome: worker.codexHome, isolatedTmpDir: worker.tmpDir })
+      : { ...env, CODEX_HOME: worker.codexHome }
+    if (runtimeBinding) worker.runtimeBinding = runtimeBinding
+
+    // Persist live running state before spawning Worker
+    worker.state = "running"
+    worker.livePhase = `worker_running_turn_${nextTurnIndex}`
+    worker.pid = process.pid
+    worker.turnStartedAt = startedAt
+    worker.updatedAt = startedAt
+    saveWorkerState(absCampaign, workerId, worker)
+
+    onLog(`[leader-mission] ${workerId} task=${worker.currentTaskId} ${workerMode} turn=${nextTurnIndex} reuseSession=${reuseDecision.reuseSession}`)
+    const workerPrompt = applyWorkerExecutionContract(prompt, {
+      verifyCommand: worker.verifyCmd || mission.defaultWorkspace?.verifyCmd || "",
+      turnIndex: nextTurnIndex,
     })
+    execRes = await execWorker({
+      mode: workerMode,
+      sessionId: worker.sessionId || null,
+      prompt: workerPrompt,
+      cwd: worker.worktreePath,
+      codexHome: worker.codexHome,
+      model: effectiveModel,
+      codexModel,
+      effort: effectiveEffort,
+      sandbox: "workspace-write",
+      timeoutMs,
+      env: workerEnv,
+      workerId,
+      taskId: worker.currentTaskId,
+      turnIndex: nextTurnIndex,
+    })
+  } finally {
+    await runtimeHandle?.close?.()
   }
-  const workerEnv = mission.isolation !== "off"
-    ? deepSanitizeEnv(env, { isolatedCodexHome: worker.codexHome, isolatedTmpDir: worker.tmpDir })
-    : { ...env, CODEX_HOME: worker.codexHome }
-
-  // Persist live running state before spawning Worker
-  worker.state = "running"
-  worker.livePhase = `worker_running_turn_${nextTurnIndex}`
-  worker.pid = process.pid
-  worker.turnStartedAt = startedAt
-  worker.updatedAt = startedAt
-  saveWorkerState(absCampaign, workerId, worker)
-
-  onLog(`[leader-mission] ${workerId} task=${worker.currentTaskId} ${workerMode} turn=${nextTurnIndex} reuseSession=${reuseDecision.reuseSession}`)
-  const execRes = await execWorker({
-    mode: workerMode,
-    sessionId: worker.sessionId || null,
-    prompt,
-    cwd: worker.worktreePath,
-    codexHome: worker.codexHome,
-    model: effectiveModel,
-    effort: effectiveEffort,
-    sandbox: "workspace-write",
-    timeoutMs,
-    env: workerEnv,
-    workerId,
-    taskId: worker.currentTaskId,
-    turnIndex: nextTurnIndex,
-  })
 
   const finishedMs = now()
   const finishedAt = new Date(finishedMs).toISOString()
@@ -1428,6 +1566,8 @@ export async function executeSingleMissionWorkerTurn({
     durationMs: Math.max(0, finishedMs - startedMs),
     exitCode,
     timedOut,
+    workerContractVersion: WORKER_EXECUTION_CONTRACT_VERSION,
+    runtimeBinding,
     workerOutputTail: workerOutput.slice(-2400),
     verifyPassed: verifyResult ? verifyResult.passed : null,
   }
@@ -1502,6 +1642,7 @@ export async function executeSingleMissionWorkerTurn({
     turnExitCode: exitCode,
     turnTimedOut: timedOut,
     turnDurationMs: turnEntry.durationMs,
+    runtimeBinding,
   }
 }
 
@@ -1518,6 +1659,10 @@ export async function dispatchMissionWorkers({
   resetDirty = false,
   runVerify = "auto",
   timeoutMs = 30 * 60 * 1000,
+  apiKeyFile = "",
+  workerApiKeyFiles = {},
+  runtimeOptions = null,
+  startRuntime = startPirtenRuntimeServer,
   spawnDetachedWorker = null,
   execWorker = null,
   inspectSession = null,
@@ -1531,6 +1676,7 @@ export async function dispatchMissionWorkers({
   const absCampaign = resolve(campaignDir)
   const mission = loadMissionState(absCampaign)
   if (!mission) throw new Error(`No mission found at ${absCampaign}`)
+  assertMissionEnvironmentReady(mission)
   const stopActive = existsSync(join(absCampaign, STOP_FILE))
   if (!["assign", "reply"].includes(mode)) throw new Error(`Invalid dispatch mode: ${mode}`)
   if (!Array.isArray(assignments) || !assignments.length) {
@@ -1538,6 +1684,11 @@ export async function dispatchMissionWorkers({
   }
 
   const allWorkers = listWorkerIds(absCampaign, mission).map((id) => loadWorkerState(absCampaign, id)).filter(Boolean)
+  const perWorkerKeyOverrides = normalizeWorkerApiKeyFiles(
+    workerApiKeyFiles,
+    Math.max(Number(mission.workerCount) || 0, allWorkers.length),
+  )
+  const defaultApiKeyFile = String(apiKeyFile || "").trim() ? resolve(String(apiKeyFile)) : ""
   const scheduling = evaluateTaskScheduling(mission, allWorkers)
   const completedIdSet = new Set([
     ...(mission.completedTasks || []).map((t) => t.id),
@@ -1724,6 +1875,25 @@ export async function dispatchMissionWorkers({
         `Complexity gate rejected assignment for ${worker.workerId} (${complexityGate.violations.join(",")}): ${complexityGate.reason} ${openEndedBlocked ? "(open-ended tasks cannot be overridden)" : "(pass --allow-low-complexity to override)"}`,
       )
     }
+    const planKeyFile = String(
+      item?.apiKeyFile
+      || perWorkerKeyOverrides[worker.workerId]
+      || defaultApiKeyFile
+      || worker.runtimeBinding?.apiKeyFile
+      || mission.workerApiKeyFiles?.[worker.workerId]
+      || mission.apiKeyFile
+      || "",
+    ).trim()
+    let runtimeBinding = worker.runtimeBinding || null
+    if (planKeyFile) {
+      runtimeBinding = resolvePirtenApiKeyBinding({
+        apiKeyFile: planKeyFile,
+        accountId: mission.accountId || "",
+        profile: worker.runtimeBinding?.profile || mission.profile || "",
+        env,
+        now,
+      }).binding
+    }
 
     reservedWorkers.add(worker.workerId)
     if (mode === "assign" && targetTask) {
@@ -1743,6 +1913,8 @@ export async function dispatchMissionWorkers({
       task: targetTask,
       prompt,
       validation,
+      apiKeyFile: planKeyFile,
+      runtimeBinding,
       reuseSessionOverride: item?.reuseSession === undefined ? null : Boolean(item.reuseSession),
     })
   }
@@ -1780,6 +1952,7 @@ export async function dispatchMissionWorkers({
         resetDirty,
         runVerify,
         timeoutMs,
+        apiKeyFile: entry.apiKeyFile || "",
       })
       const worker = loadWorkerState(absCampaign, entry.workerId)
       const spawned = await spawnDetachedWorker({
@@ -1793,6 +1966,7 @@ export async function dispatchMissionWorkers({
       worker.pid = spawned?.pid || null
       worker.turnStartedAt = nowIso
       worker.updatedAt = nowIso
+      if (entry.runtimeBinding) worker.runtimeBinding = entry.runtimeBinding
       if (entry.task) {
         worker.currentTaskId = entry.task.id
         worker.currentTaskTitle = entry.task.title
@@ -1828,6 +2002,9 @@ export async function dispatchMissionWorkers({
         resetDirty,
         runVerify,
         timeoutMs,
+        apiKeyFile: entry.apiKeyFile || "",
+        runtimeOptions,
+        startRuntime,
         execWorker,
         inspectSession,
         runShell,
@@ -2523,8 +2700,8 @@ export function buildUnattendedMissionPrompt({
     goalLine,
     "",
     "## 无人值守多轮指挥协议（全程自主，禁止中途问「要不要继续」）",
-    `1. **初始化、依赖预检与有限任务拆解**：执行 \`node scripts/quality-orchestrator.mjs mission init "<repo>" --goal "<goal>" --workers ${workerCount} [--setup-deps] ${campArg}${acctArg} --json --compact\`；缺具体任务时先跑 \`mission discover --source github|hotspots|swe-dataset\` 自动生成带 \`dependsOn\` 与 \`scope\`（互不重叠文件范围）的任务队列，通过 \`mission enqueue\` 入队；每个任务只允许 1 个明确缺陷/交付物、具体文件/符号、可执行验收与「完成即停止」条件，禁止「全面审查/审计/重构」「核对所有调用方/所有路径」「定位边界隐患」「修复发现的问题」「尽可能/继续审查」等开放式请求（\`open_ended_task\` 硬拒绝且不可用 \`--allow-low-complexity\` 绕过）；随时用 \`mission memory list|add\` 读写跨 Worker 共享的仓库避坑记忆。`,
-    `2. **DAG 防撞 + 异步并发派发（不阻塞慢 Worker）**：为每个空闲 Worker 现写独一无二的自然 Turn 1 提示词（零模板、零剧透行级补丁），每条提示词限定 1 个明确缺陷/交付物 + 指定文件/符号 + 可执行验收 + 完成即停止，写 \`--batch\` JSON 后执行 \`mission assign --batch <file> --async ${campArg} --json --compact\`（系统自动校验前置 \`dependsOn\` 与跨 Worker 文件范围防撞）。`,
+    `1. **初始化、环境基线预检与有限任务拆解**：执行 \`node scripts/quality-orchestrator.mjs mission init "<repo>" --goal "<goal>" --workers ${workerCount} [--setup-deps] ${campArg}${acctArg} --json --compact\`；必须先确认基线 \`verifyCmd\` 通过（\`environment.workerCanSelfVerify=true\`），基线失败时 \`mission assign\` 会硬拒绝启动 Worker，先修复依赖/环境并重新 init，禁止让 Worker 现场装依赖排障；缺具体任务时先跑 \`mission discover --source github|hotspots|swe-dataset\` 自动生成带 \`dependsOn\` 与 \`scope\`（互不重叠文件范围）的任务队列，通过 \`mission enqueue\` 入队；每个任务只允许 1 个明确缺陷/交付物、具体文件/符号、可执行验收与「完成即停止」条件，禁止「全面审查/审计/重构」「核对所有调用方/所有路径」「定位边界隐患」「修复发现的问题」「尽可能/继续审查」等开放式请求（\`open_ended_task\` 硬拒绝且不可用 \`--allow-low-complexity\` 绕过）；随时用 \`mission memory list|add\` 读写跨 Worker 共享的仓库避坑记忆。`,
+    `2. **DAG 防撞 + 异步并发派发（不阻塞慢 Worker）**：为每个空闲 Worker 现写独一无二的自然 Turn 1 提示词（零模板、零剧透行级补丁），每条提示词限定 1 个明确缺陷/交付物 + 指定文件/符号 + 可执行验收 + 完成即停止，写 \`--batch\` JSON 后执行 \`mission assign --batch <file> --async ${campArg} --json --compact\`（系统自动校验前置 \`dependsOn\` 与跨 Worker 文件范围防撞）；每次派发自动追加 Worker 执行契约：禁止安装/升级依赖、改动 lockfile/包清单/测试配置/测试 runner 脚本、弱化或跳过测试、用环境报错充当红灯，要求真实失败→源码修复→转绿后立即停止。`,
     `3. **零 Token 事件驱动盯盘与结构化诊断**：立刻执行 \`mission wait ${campArg} --json --compact\`（任一 Worker 完轮或卡滞立即唤醒！），再执行 \`mission inspect ${campArg} --json --compact\` 读取 \`diffExcerpt\`、\`verify\`、结构化 \`diagnostics\`（失败用例名、报错摘要、lockfile 等越界文件）、\`mergeReadiness\`（是否落后/冲突）、\`scheduling\`、\`memory\` 与 \`sTier.gaps\`。`,
     "4. **聚焦复核与有限纠偏（禁止无限扩题）**：",
     "   - 测试失败 / 跑偏 / 单一缺口（`u<2` 或 `a<15` 或单文件）→ 只针对 `diffExcerpt` 或 `verify` 里的 1 个具体文件、函数、断言或报错栈，限定 1 个修复目标、验收命令与完成即停止，通过 `mission reply --worker <id> --prompt \"...\" --async` 原位纠偏；禁止改写成「全面审查」「核对所有调用方」「修复发现的问题」；",
@@ -2587,6 +2764,10 @@ export async function runMissionQuickstart({
   skipBaselineVerify = false,
   simulate = false,
   gatewayKeyFile = "",
+  apiKeyFile = "",
+  workerApiKeyFiles = {},
+  accountId = "",
+  accountProfile = "",
   repoDenylistFile = "",
   client = null,
   licenseChecker = null,
@@ -2668,6 +2849,10 @@ export async function runMissionQuickstart({
     setupDeps,
     skipBaselineVerify,
     gatewayKeyFile,
+    apiKeyFile,
+    workerApiKeyFiles,
+    accountId,
+    accountProfile,
     repoDenylistFile,
     client,
     licenseChecker,

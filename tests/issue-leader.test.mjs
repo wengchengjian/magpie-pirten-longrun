@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -8,6 +8,8 @@ import test from "node:test"
 
 import { ISSUE_INSTRUCTIONS, issueKey, loadIssueLedger } from "../src/issue-farming.mjs"
 import {
+  applyWorkerExecutionContract,
+  buildWorkerExecutionContract,
   buildExpertLeaderPrompt,
   classifyChangedFiles,
   estimateIssueComplexity,
@@ -20,6 +22,7 @@ import {
   runLeaderTurnBatch,
   triageLeaderIssues,
   validateLeaderPrompt,
+  validateReplyEvidence,
 } from "../src/issue-leader.mjs"
 import { parseOrchestratorCli, runTrackCommand } from "../scripts/quality-orchestrator.mjs"
 
@@ -148,6 +151,91 @@ test("validateLeaderPrompt 拦截空/短句/机械凑轮/静态模板以及跨 I
   })
   assert.equal(sameSessionDup.ok, false)
   assert.equal(sameSessionDup.violation, "duplicate_in_session")
+
+  // Worker contract is enforced before dispatch: installation/config tampering/test weakening are rejected,
+  // while explicit negative reminders such as "不要修改锁文件" remain allowed.
+  assert.equal(
+    validateLeaderPrompt("请先运行 npm install 安装依赖，再修复 src/parser.mjs 的空字符串端口校验并补齐回归测试。").violation,
+    "forbidden_worker_instruction",
+  )
+  assert.equal(
+    validateLeaderPrompt("请修改 jest.config.js 与 package.json 后修复 src/parser.mjs 的端口校验并运行测试。").violation,
+    "forbidden_worker_instruction",
+  )
+  assert.equal(
+    validateLeaderPrompt("请先安装缺少的依赖，再修复 src/parser.mjs 的空字符串端口校验并补齐回归测试。").violation,
+    "forbidden_worker_instruction",
+  )
+  assert.equal(
+    validateLeaderPrompt("请修复 src/parser.mjs 的空字符串端口校验并补齐回归测试；不要修改锁文件、不要跳过失败测试，完成后跑通验证。").ok,
+    true,
+  )
+})
+
+test("Worker 执行契约前置禁止装依赖、篡改测试与环境凑红，并保证幂等", () => {
+  const contract = buildWorkerExecutionContract({ verifyCommand: "node ../../run-verify.cjs", turnIndex: 1 })
+  assert.match(contract, /Worker execution contract v1/)
+  assert.match(contract, /禁止运行依赖安装\/升级命令/)
+  assert.match(contract, /禁止改动 lockfile/)
+  assert.match(contract, /禁止 \.skip\/\.only/)
+  assert.match(contract, /不得用缺依赖、命令不存在、配置\/解析错误等环境失败充当红灯/)
+  assert.match(contract, /node \.\.\/\.\.\/run-verify\.cjs/)
+  assert.match(contract, /立即停止/)
+  const first = applyWorkerExecutionContract("修复 src/parser.mjs 的解析缺陷并运行验证。", {
+    verifyCommand: "node ../../run-verify.cjs",
+  })
+  assert.equal(applyWorkerExecutionContract(first), first)
+  const followUp = applyWorkerExecutionContract("修复 src/parser.mjs 的边界回归。", {
+    verifyCommand: "node ../../run-verify.cjs",
+    turnIndex: 2,
+  })
+  assert.match(followUp, /本轮只处理上一条反馈指出的 1 个具体缺口/)
+})
+
+test("validateReplyEvidence 要求引用当前 diff 文件/符号或 verify 具体报错", () => {
+  const diffExcerpt = [
+    "--- a/src/parser.mjs",
+    "+++ b/src/parser.mjs",
+    "+export function parsePort(v) {",
+    "+  return Number(v) + 1",
+    "+}",
+  ].join("\n")
+  const verifyResult = {
+    passed: false,
+    outputExcerpt: "FAIL test/parser.test.mjs\nAssertionError: expected 81 to equal 80",
+  }
+
+  const generic = validateReplyEvidence("当前实现整体接近完成，请继续打磨细节并确保收尾检查全部通过。", {
+    changedFiles: ["src/parser.mjs"],
+    diffExcerpt,
+    verifyResult,
+  })
+  assert.equal(generic.ok, false)
+  assert.equal(generic.violation, "reply_evidence_required")
+
+  const pathMatched = validateReplyEvidence("请修正 src/parser.mjs 中 parsePort 把 80 加一变成 81 的回归。", {
+    changedFiles: ["src/parser.mjs"],
+    diffExcerpt,
+    verifyResult,
+  })
+  assert.equal(pathMatched.ok, true)
+  assert.deepEqual(pathMatched.matched.files, ["src/parser.mjs"])
+
+  const symbolMatched = validateReplyEvidence("parsePort 的边界校验仍把合法端口多加了 1，请修正后重跑验证。", {
+    changedFiles: [],
+    diffExcerpt,
+    verifyResult: null,
+  })
+  assert.equal(symbolMatched.ok, true)
+  assert.ok(symbolMatched.matched.diffSymbols.includes("parsePort"))
+
+  const verifyMatched = validateReplyEvidence("verify.out 显示 expected 81 to equal 80，请按该具体失败点修正。", {
+    changedFiles: [],
+    diffExcerpt: "",
+    verifyResult,
+  })
+  assert.equal(verifyMatched.ok, true)
+  assert.ok(verifyMatched.matched.verifyTokens.includes("expected 81 to equal 80"))
 })
 
 test("Leader host 隔离按账号 Key 初始化独立 CODEX_HOME", async (context) => {
@@ -285,6 +373,30 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   assert.equal(briefed.briefs[0].sessionMode, "new_session")
   assert.ok(briefed.briefs[0].worktreeSnapshot.workspaceFiles.includes("src/parser.mjs"))
   assert.equal(briefed.briefs[0].verifyCmd, "npm test")
+  assert.equal(briefed.briefs[0].verifyScript, "node ../../run-verify.cjs")
+  assert.match(briefed.sTierGuidance, /run-verify\.cjs/)
+  assert.equal(existsSync(join(campaignDir, "run-verify.cjs")), true)
+  const runnerBriefPath = join(campaignDir, "runs", `issue-${briefed.briefs[0].issue.number}`, "brief.json")
+  const runnerBriefRaw = await readFile(runnerBriefPath, "utf8")
+  try {
+    const runnerBrief = JSON.parse(runnerBriefRaw)
+    runnerBrief.verifyCmd = `node -e "console.log('VERIFY_SCRIPT_OK')"`
+    await writeFile(runnerBriefPath, JSON.stringify(runnerBrief, null, 2), "utf8")
+    const runnerOut = execFileSync(process.execPath, [join(campaignDir, "run-verify.cjs")], {
+      cwd: briefed.briefs[0].worktreePath,
+      encoding: "utf8",
+    })
+    assert.match(runnerOut, /VERIFY_SCRIPT_OK/)
+    runnerBrief.verifyCmd = `node -e "process.exit(7)"`
+    await writeFile(runnerBriefPath, JSON.stringify(runnerBrief, null, 2), "utf8")
+    const failedRun = spawnSync(process.execPath, [join(campaignDir, "run-verify.cjs")], {
+      cwd: briefed.briefs[0].worktreePath,
+      encoding: "utf8",
+    })
+    assert.equal(failedRun.status, 7)
+  } finally {
+    await writeFile(runnerBriefPath, runnerBriefRaw, "utf8")
+  }
 
   // 2. Reject homogenized batch BEFORE spawning any Worker
   let workerCalls = 0
@@ -413,6 +525,11 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   assert.equal(sendRes.results.length, 2)
   const r42Turn1 = sendRes.results.find((r) => r.issueNumber === 42)
   const r58Turn1 = sendRes.results.find((r) => r.issueNumber === 58)
+  assert.match(workerInvocations[0].prompt, /Worker execution contract v1/)
+  assert.match(workerInvocations[0].prompt, /禁止运行依赖安装\/升级命令/)
+  assert.equal(r42Turn1.environment?.ok, true)
+  assert.equal(existsSync(join(campaignDir, "ENVIRONMENT.md")), true)
+  assert.match(await readFile(join(campaignDir, "ENVIRONMENT.md"), "utf8"), /#42/)
   assert.equal(r42Turn1.recommendedNextAction, "reply_fix_verify")
   assert.equal(r42Turn1.verify.passed, false)
   assert.equal(r42Turn1.sTier.readyToFinalize, false)
@@ -420,6 +537,8 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   assert.equal(r58Turn1.recommendedNextAction, "reply_worker_self_verify")
   assert.equal(r58Turn1.sTier.readyToFinalize, false)
   assert.equal(r58Turn1.sessionHealth.atRiskShortSession, true)
+  assert.ok(r58Turn1.sTier.gaps.includes("user turns 1/2 — below S-tier threshold"))
+  assert.ok(r58Turn1.sTier.gaps.includes("assistant turns 8/15 — below S-tier depth threshold"))
 
   // Drain-First Guard: while #42 and #58 are below S-tier floor (u=1, a=8), opening a fresh Pirten session on #71 is blocked!
   await assert.rejects(
@@ -472,6 +591,43 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   assert.equal(blockedFinalize.ok, false)
   assert.equal(blockedFinalize.results[0].status, "s_tier_not_ready")
 
+  // 5.5 Ready sessions reject further replies; evidence gate must not be bypassed by a new turn
+  const readyMetrics = async ({ sessionId }) => {
+    const base = await mockInspectSession({ sessionId })
+    return {
+      ...base,
+      realUserTurns: 2,
+      meaningfulUserTurns: 2,
+      assistantTurns: 20,
+      codeEditCalls: 3,
+      testRunCalls: 2,
+      testRunFailed: 1,
+      testRunPassed: 1,
+      selfCorrectionCycles: 1,
+      hasClosedLoop: true,
+      hasSelfCorrection: true,
+      engineeringDepth: "s_tier",
+    }
+  }
+  const callsBeforeReadyGate = workerInvocations.length
+  await assert.rejects(
+    () => runLeaderTurnBatch({
+      repo: "acme/demo-router",
+      campaignDir,
+      mode: "reply",
+      isolation: "off",
+      items: [{
+        issue: 58,
+        prompt: "结合 src/retry.mjs 与 tests/retry-cap.test.mjs 的当前 diff，确认 nextDelay 对 NaN 和超大重试次数的上限处理并给出验收结论。",
+      }],
+      execWorker: mockExecWorker,
+      inspectSession: readyMetrics,
+      gitExec: localGitExec,
+    }),
+    /reply_not_needed_ready_to_finalize/,
+  )
+  assert.equal(workerInvocations.length, callsBeforeReadyGate)
+
   // 6. Leader inspects active workers and sends concrete diff-grounded reply to #42 (resumes same sessionId!)
   const inspected = await inspectLeaderWorkers({
     repo: "acme/demo-router",
@@ -482,6 +638,25 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   })
   assert.equal(inspected.count, 2)
   assert.match(inspected.workers[0].diffExcerpt, /parsePort/)
+
+  const callsBeforeGenericReply = workerInvocations.length
+  await assert.rejects(
+    () => runLeaderTurnBatch({
+      repo: "acme/demo-router",
+      campaignDir,
+      mode: "reply",
+      isolation: "off",
+      items: [{
+        issue: 42,
+        prompt: "当前改动整体已经接近完成，请继续打磨实现细节并确认收尾检查全部通过。",
+      }],
+      execWorker: mockExecWorker,
+      inspectSession: mockInspectSession,
+      gitExec: localGitExec,
+    }),
+    /reply_evidence_required/,
+  )
+  assert.equal(workerInvocations.length, callsBeforeGenericReply)
 
   const replyRes = await runLeaderTurnBatch({
     repo: "acme/demo-router",
@@ -500,6 +675,7 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   })
   assert.equal(replyRes.ok, true)
   const r42Turn2 = replyRes.results[0]
+  assert.match(workerInvocations.at(-1).prompt, /本轮只处理上一条反馈指出的 1 个具体缺口/)
   assert.equal(r42Turn2.sessionId, r42Turn1.sessionId)
   assert.equal(workerInvocations.at(-1).mode, "resume")
   assert.equal(r42Turn2.verify.passed, true)
@@ -508,6 +684,25 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   assert.equal(r42Turn2.sTier.depthMet, true)
   assert.equal(r42Turn2.sTier.readyToFinalize, true)
   assert.equal(r42Turn2.recommendedNextAction, "ready_to_finalize")
+
+  const callsBeforeTurn3 = workerInvocations.length
+  await assert.rejects(
+    () => runLeaderTurnBatch({
+      repo: "acme/demo-router",
+      campaignDir,
+      mode: "reply",
+      isolation: "off",
+      items: [{
+        issue: 42,
+        prompt: "复核 src/parser.mjs 的 parsePort 实现和 tests/parser-edge.test.mjs 断言，确认空字符串与负数端口都已覆盖。",
+      }],
+      execWorker: mockExecWorker,
+      inspectSession: mockInspectSession,
+      gitExec: localGitExec,
+    }),
+    /reply_turn_limit_reached/,
+  )
+  assert.equal(workerInvocations.length, callsBeforeTurn3)
 
   // 7. Finalize #42 in local_patch mode with remote quality gate passing
   let remoteCheckCalled = false
@@ -547,6 +742,327 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   assert.equal(triaged.triaged[0].status, "already_fixed")
   const ledger = loadIssueLedger(join(campaignDir, "issue-ledger.json"))
   assert.equal(ledger.issues[issueKey("acme/demo-router", 71)].status, "already_fixed")
+})
+
+test("track send 在新会话派发前强制执行环境预检，失败时零 Worker 启动", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "issue-leader-preflight-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const { bareDir } = await createUpstreamBareRepo(root)
+  const campaignDir = join(root, "camp")
+  const localGitExec = (cwd, args, opts = {}) => {
+    const rewritten = args.map((arg) => (arg === "https://github.com/acme/demo-router.git" ? bareDir : arg))
+    return git(cwd, rewritten, opts.env)
+  }
+  const gh = makeMockGithubClient([
+    {
+      number: 42,
+      title: "parsePort accepts empty string and negative values instead of throwing",
+      body: "Calling parsePort('') returns 0 and parsePort(-1) returns -1 in src/parser.mjs.",
+      labels: [{ name: "bug" }],
+      comments: 0,
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-25T00:00:00Z",
+      html_url: "https://github.com/acme/demo-router/issues/42",
+    },
+  ])
+  const briefed = await prepareIssueBriefs({
+    repo: "acme/demo-router",
+    campaignDir,
+    explicitIssues: [42],
+    client: gh,
+    gitExec: localGitExec,
+  })
+  assert.equal(briefed.ok, true)
+  const runnerPath = join(campaignDir, "run-verify.cjs")
+  await writeFile(runnerPath, "process.exit(0)\n", "utf8")
+
+  let workerCalls = 0
+  let seenCommand = ""
+  await assert.rejects(
+    () => runLeaderTurnBatch({
+      repo: "acme/demo-router",
+      campaignDir,
+      mode: "send",
+      isolation: "off",
+      items: [{
+        issue: 42,
+        prompt: "请定位 src/parser.mjs 的端口解析契约缺口，核对调用链与回归测试，最终运行 npm test 验证空串和负数端口行为。",
+      }],
+      runShell: (command) => {
+        seenCommand = command
+        return { status: 1, stdout: "", stderr: "Cannot find module 'missing-dep'", timedOut: false }
+      },
+      execWorker: async () => {
+        workerCalls++
+        return { status: 0, stdout: "should not run", sessionId: "unexpected" }
+      },
+      gitExec: localGitExec,
+    }),
+    /worker_environment_not_ready/,
+  )
+  assert.equal(seenCommand, "node ../../run-verify.cjs")
+  assert.equal(workerCalls, 0)
+  assert.match(await readFile(runnerPath, "utf8"), /brief not found/)
+  const environmentFile = join(campaignDir, "runs", "issue-42", "environment.json")
+  const failedEnvironment = JSON.parse(await readFile(environmentFile, "utf8"))
+  assert.equal(failedEnvironment.ok, false)
+  assert.equal(failedEnvironment.verifyCmd, "npm test")
+  assert.equal(failedEnvironment.exitCode, 1)
+  assert.match(failedEnvironment.setupSuggestion, /npm install/)
+  assert.equal(failedEnvironment.runtime.abi, process.versions.modules)
+  const environmentDoc = await readFile(join(campaignDir, "ENVIRONMENT.md"), "utf8")
+  assert.match(environmentDoc, /#42/)
+  assert.match(environmentDoc, /❌/)
+
+  let capturedPrompt = ""
+  const sent = await runLeaderTurnBatch({
+    repo: "acme/demo-router",
+    campaignDir,
+    mode: "send",
+    isolation: "off",
+    items: [{
+      issue: 42,
+      prompt: "请定位 src/parser.mjs 的端口解析契约缺口，核对调用链与回归测试，最终运行 npm test 验证空串和负数端口行为。",
+    }],
+    runShell: () => ({ status: 0, stdout: "baseline ok", stderr: "", timedOut: false }),
+    execWorker: async ({ prompt }) => {
+      capturedPrompt = prompt
+      return { status: 0, stdout: "done", sessionId: "33333333-4444-4555-8666-777777777777" }
+    },
+    gitExec: localGitExec,
+  })
+  assert.equal(sent.ok, true)
+  assert.match(capturedPrompt, /Worker execution contract v1/)
+  const passedEnvironment = JSON.parse(await readFile(environmentFile, "utf8"))
+  assert.equal(passedEnvironment.ok, true)
+  assert.match(await readFile(join(campaignDir, "ENVIRONMENT.md"), "utf8"), /✅/)
+})
+
+test("track 每轮前置重读 Worker 独立 key 绑定，send/reply 都走独立运行时", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "issue-leader-runtime-binding-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const { bareDir } = await createUpstreamBareRepo(root)
+  const campaignDir = join(root, "camp")
+  const localGitExec = (cwd, args, opts = {}) => {
+    const rewritten = args.map((arg) => (arg === "https://github.com/acme/demo-router.git" ? bareDir : arg))
+    return git(cwd, rewritten, opts.env)
+  }
+  const gh = makeMockGithubClient([
+    {
+      number: 42,
+      title: "parsePort accepts empty string and negative values instead of throwing",
+      body: "Calling parsePort('') returns 0 and parsePort(-1) returns -1 in src/parser.mjs.",
+      labels: [{ name: "bug" }],
+      comments: 0,
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-25T00:00:00Z",
+      html_url: "https://github.com/acme/demo-router/issues/42",
+    },
+  ])
+  const briefed = await prepareIssueBriefs({
+    repo: "acme/demo-router",
+    campaignDir,
+    explicitIssues: [42],
+    client: gh,
+    gitExec: localGitExec,
+  })
+  assert.equal(briefed.ok, true)
+
+  const keyFile = join(root, "worker-42.key")
+  await writeFile(keyFile, "sk-round-one-d699\n", "utf8")
+  const runtimeStarts = []
+  const runtimeClosed = []
+  const invocations = []
+  const startRuntime = async ({ apiKey }) => {
+    const index = runtimeStarts.length + 1
+    runtimeStarts.push(apiKey.slice(-4))
+    return {
+      version: 1,
+      url: `http://127.0.0.1:${46000 + index}`,
+      port: 46000 + index,
+      clientToken: `local-token-${index}`,
+      close: async () => { runtimeClosed.push(index) },
+    }
+  }
+  const execWorker = async ({ mode, cwd, codexHome, codexModel }) => {
+    const toml = await readFile(join(codexHome, "config.toml"), "utf8")
+    const auth = JSON.parse(await readFile(join(codexHome, "auth.json"), "utf8"))
+    invocations.push({ mode, codexModel, toml, token: auth.OPENAI_API_KEY })
+    if (invocations.length === 1) {
+      await writeFile(join(cwd, "src", "parser.mjs"), "export function parsePort(v) { const n = Number(v); return Number.isInteger(n) && n > 0 && n <= 65535 ? n : NaN }\n", "utf8")
+      await writeFile(join(cwd, "tests", "runtime-binding.test.mjs"), 'import test from "node:test"\ntest("binding", () => {})\n', "utf8")
+    }
+    return { status: 0, stdout: "worker done", sessionId: "33333333-4444-4555-8666-777777777777" }
+  }
+
+  const sent = await runLeaderTurnBatch({
+    repo: "acme/demo-router",
+    campaignDir,
+    mode: "send",
+    isolation: "off",
+    apiKeyFile: keyFile,
+    accountId: "d699",
+    runVerify: false,
+    items: [{
+      issue: 42,
+      prompt: "请定位 src/parser.mjs 的端口解析契约缺口，核对调用链与回归测试，最终运行 npm test 验证空串和负数端口行为。",
+    }],
+    runShell: () => ({ status: 0, stdout: "baseline ok", stderr: "", timedOut: false }),
+    execWorker,
+    startRuntime,
+    gitExec: localGitExec,
+  })
+  assert.equal(sent.ok, true)
+  assert.deepEqual(runtimeStarts, ["d699"])
+  assert.deepEqual(runtimeClosed, [1])
+  assert.equal(invocations[0].codexModel, "gpt-6.3-astra")
+  assert.match(invocations[0].toml, /model_provider = "pirten-longrun"/)
+  assert.match(invocations[0].toml, /base_url = "http:\/\/127\.0\.0\.1:46001\/v1"/)
+  assert.doesNotMatch(invocations[0].toml, /model_catalog_json/)
+  assert.equal(invocations[0].token, "local-token-1")
+
+  const sessionFile = join(campaignDir, "runs", "issue-42", "leader-session.json")
+  const firstSession = JSON.parse(await readFile(sessionFile, "utf8"))
+  assert.equal(firstSession.runtimeBinding.keyHint, "d699")
+  assert.equal(firstSession.runtimeBinding.accountId, "d699")
+  assert.equal(firstSession.runtimeBinding.apiKeyFile, keyFile)
+  const firstFingerprint = firstSession.runtimeBinding.keyFingerprint
+
+  await writeFile(keyFile, "sk-round-two-182b\n", "utf8")
+  const callsBeforeMismatch = invocations.length
+  await assert.rejects(
+    () => runLeaderTurnBatch({
+      repo: "acme/demo-router",
+      campaignDir,
+      mode: "reply",
+      isolation: "off",
+      apiKeyFile: keyFile,
+      accountId: "d699",
+      runVerify: false,
+      items: [{
+        issue: 42,
+        prompt: "刚看 diff 和 npm test 报错，src/parser.mjs 里的当前改动需要补齐 1..65535 的边界校验，并在 tests 下补一份空串、负数和普通端口 80 的独立回归测试后重跑验证。",
+      }],
+      execWorker,
+      startRuntime,
+      gitExec: localGitExec,
+    }),
+    /worker_account_binding_mismatch/,
+  )
+  assert.equal(invocations.length, callsBeforeMismatch)
+  assert.equal(runtimeStarts.length, 1)
+  assert.equal(runtimeClosed.length, 1)
+
+  const replied = await runLeaderTurnBatch({
+    repo: "acme/demo-router",
+    campaignDir,
+    mode: "reply",
+    isolation: "off",
+    apiKeyFile: keyFile,
+    accountId: "182b",
+    runVerify: false,
+    items: [{
+      issue: 42,
+      prompt: "刚看 diff 和 npm test 报错，src/parser.mjs 里的当前改动需要补齐 1..65535 的边界校验，并在 tests 下补一份空串、负数和普通端口 80 的独立回归测试后重跑验证。",
+    }],
+    execWorker,
+    startRuntime,
+    gitExec: localGitExec,
+  })
+  assert.equal(replied.ok, true)
+  assert.deepEqual(runtimeStarts, ["d699", "182b"])
+  assert.deepEqual(runtimeClosed, [1, 2])
+  assert.equal(invocations.length, 2)
+  assert.equal(invocations[1].mode, "resume")
+  assert.match(invocations[1].toml, /base_url = "http:\/\/127\.0\.0\.1:46002\/v1"/)
+  assert.equal(invocations[1].token, "local-token-2")
+  const secondSession = JSON.parse(await readFile(sessionFile, "utf8"))
+  assert.equal(secondSession.runtimeBinding.keyHint, "182b")
+  assert.equal(secondSession.runtimeBinding.accountId, "182b")
+  assert.notEqual(secondSession.runtimeBinding.keyFingerprint, firstFingerprint)
+})
+
+test("track 独立运行时批次缺少任一 Worker key 时零启动阻断", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "issue-leader-runtime-batch-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const { bareDir } = await createUpstreamBareRepo(root)
+  const campaignDir = join(root, "camp")
+  const keyFile = join(root, "worker-42.key")
+  await writeFile(keyFile, "sk-batch-worker-d699\n", "utf8")
+  const localGitExec = (cwd, args, opts = {}) => {
+    const rewritten = args.map((arg) => (arg === "https://github.com/acme/demo-router.git" ? bareDir : arg))
+    return git(cwd, rewritten, opts.env)
+  }
+  const gh = makeMockGithubClient([
+    {
+      number: 42,
+      title: "parsePort accepts empty string and negative values instead of throwing",
+      body: "Calling parsePort('') returns 0 and parsePort(-1) returns -1 in src/parser.mjs; callers expect strict validation.",
+      labels: [{ name: "bug" }],
+      comments: 0,
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-25T00:00:00Z",
+      html_url: "https://github.com/acme/demo-router/issues/42",
+    },
+    {
+      number: 58,
+      title: "nextDelay overflows without cap on high retry counts",
+      body: "When retry attempt is huge or NaN in src/retry.mjs, backoff returns NaN or unbounded timeout.",
+      labels: [{ name: "bug" }],
+      comments: 0,
+      created_at: "2026-12-21T00:00:00Z",
+      updated_at: "2026-12-26T00:00:00Z",
+      html_url: "https://github.com/acme/demo-router/issues/58",
+    },
+  ])
+  const briefed = await prepareIssueBriefs({
+    repo: "acme/demo-router",
+    campaignDir,
+    explicitIssues: [42, 58],
+    client: gh,
+    gitExec: localGitExec,
+  })
+  assert.equal(briefed.ok, true)
+
+  let runtimeStarts = 0
+  let workerCalls = 0
+  let baselineCalls = 0
+  await assert.rejects(
+    () => runLeaderTurnBatch({
+      repo: "acme/demo-router",
+      campaignDir,
+      mode: "send",
+      isolation: "off",
+      items: [
+        {
+          issue: 42,
+          apiKeyFile: keyFile,
+          prompt: "端口解析模块 src/parser.mjs 对空字符串和负数输入会悄悄返回 0 或负数，请先梳理它的调用契约、定位根因并设计严格校验方案，顺手验证现有测试。",
+        },
+        {
+          issue: 58,
+          prompt: "当重试次数过大或传入 NaN 时，src/retry.mjs 的退避延迟会失控或变成 NaN。请评估合理的上限策略与非法入参回退，在源码与测试里落地验证。",
+        },
+      ],
+      runShell: () => {
+        baselineCalls++
+        return { status: 0, stdout: "baseline ok", stderr: "", timedOut: false }
+      },
+      execWorker: async () => {
+        workerCalls++
+        return { status: 0, stdout: "should not run", sessionId: "unexpected" }
+      },
+      startRuntime: async () => {
+        runtimeStarts++
+        return { version: 1, url: "http://127.0.0.1:47000", port: 47000, clientToken: "local", close: async () => {} }
+      },
+      gitExec: localGitExec,
+    }),
+    /worker_account_binding_not_ready/,
+  )
+  assert.equal(runtimeStarts, 0)
+  assert.equal(workerCalls, 0)
+  assert.equal(baselineCalls, 0)
 })
 
 test("quality-orchestrator CLI 解析并执行 track brief / inspect / triage 子命令", async (context) => {
@@ -668,6 +1184,10 @@ test("quality-orchestrator CLI 解析并执行 track brief / inspect / triage �
   assert.match(promptOut, /acme\/demo-router/)
   assert.match(promptOut, /--account d699/)
   assert.match(promptOut, /S 档/)
+  assert.match(promptOut, /run-verify\.cjs/)
+  assert.ok(buildExpertLeaderPrompt().includes("brief.verifyScript"))
+  assert.match(promptOut, /最多 1 次自动 reply/)
+  assert.match(promptOut, /verify\.out 的具体报错/)
   assert.ok(buildExpertLeaderPrompt().includes("track inspect"))
   assert.equal(existsSync(join(process.cwd(), "skills", "oss-autopilot", "LEADER-PROMPT.md")), true)
 
@@ -688,6 +1208,8 @@ test("quality-orchestrator CLI 解析并执行 track brief / inspect / triage �
   assert.equal(noSelfTest.sTier.workerSelfVerified, false)
   assert.equal(noSelfTest.sTier.readyToFinalize, false)
   assert.equal(noSelfTest.recommendedNextAction, "reply_worker_self_verify")
+  assert.ok(noSelfTest.sTier.gaps.some((gap) => /0 passing test runs/.test(gap)))
+  assert.ok(noSelfTest.sTier.gaps.every((gap) => !/send one focused|add one concrete|drive one focused|instruct Worker/i.test(gap)))
 
   const noSelfCorrect = evaluateWorkerCheckpoint({
     brief: { issue: { number: 99, title: "ws" }, workspace: { relPath: "." }, verifyCmd: "npm test" },
@@ -702,6 +1224,8 @@ test("quality-orchestrator CLI 解析并执行 track brief / inspect / triage �
   assert.equal(noSelfCorrect.sTier.engineeringDepth, "a_tier")
   assert.equal(noSelfCorrect.sTier.readyToFinalize, false)
   assert.equal(noSelfCorrect.recommendedNextAction, "reply_tdd_edge_and_correct")
+  assert.ok(noSelfCorrect.sTier.gaps.some((gap) => /below s_tier/.test(gap)))
+  assert.ok(noSelfCorrect.sTier.gaps.every((gap) => !/send one focused|add one concrete|drive one focused|instruct Worker/i.test(gap)))
 
   const fullSTier = evaluateWorkerCheckpoint({
     brief: { issue: { number: 99, title: "ws" }, workspace: { relPath: "." }, verifyCmd: "npm test" },

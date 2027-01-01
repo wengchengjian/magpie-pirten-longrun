@@ -181,6 +181,168 @@ test("mission host 隔离创建并重建独立 CODEX_HOME，同时读取账号�
   assert.equal(result.turnExitCode, 0)
 })
 
+test("mission 每个 Worker 独立 key 文件并接入独立运行时，每轮前置刷新绑定", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "mission-worker-runtime-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const repoDir = await createLocalGitRepo(root)
+  const campaignDir = join(root, "mission-runtime")
+  const keyOne = join(root, "worker-1.key")
+  const keyTwo = join(root, "worker-2.key")
+  await writeFile(keyOne, "sk-mission-worker-one-d699\n", "utf8")
+  await writeFile(keyTwo, "sk-mission-worker-two-a001\n", "utf8")
+
+  const initRes = await initMission({
+    repo: repoDir,
+    goal: "隔离每个固定 Worker 的密钥并验证独立运行时前置绑定",
+    campaignDir,
+    workerCount: 2,
+    isolation: "host",
+    workerApiKeyFiles: {
+      "worker-1": keyOne,
+      "worker-2": keyTwo,
+    },
+    gitExec: git,
+  })
+  assert.equal(initRes.ok, true)
+  assert.equal(loadWorkerState(campaignDir, "worker-1").runtimeBinding.keyHint, "d699")
+  assert.equal(loadWorkerState(campaignDir, "worker-2").runtimeBinding.keyHint, "a001")
+  assert.equal(existsSync(join(loadWorkerState(campaignDir, "worker-1").codexHome, "config.toml")), false)
+
+  enqueueMissionTasks({
+    campaignDir,
+    tasks: [
+      { id: "auth-1", title: "加固鉴权令牌空值与格式校验", workstream: "auth", branch: "mission/auth" },
+      { id: "cache-1", title: "规范化缓存键转义并防冲突", workstream: "cache", branch: "mission/cache" },
+    ],
+  })
+
+  const runtimeStarts = []
+  const runtimeClosed = []
+  const invocations = []
+  const startRuntime = async ({ apiKey, stateDir }) => {
+    const hint = apiKey.slice(-4)
+    const port = hint === "d699" ? 47001 : hint === "a001" ? 47002 : 47003
+    runtimeStarts.push({ hint, stateDir })
+    return {
+      version: 1,
+      url: `http://127.0.0.1:${port}`,
+      port,
+      clientToken: `local-${hint}`,
+      close: async () => { runtimeClosed.push(hint) },
+    }
+  }
+  const execWorker = async ({ workerId, taskId, codexHome, codexModel }) => {
+    const toml = await readFile(join(codexHome, "config.toml"), "utf8")
+    const auth = JSON.parse(await readFile(join(codexHome, "auth.json"), "utf8"))
+    invocations.push({ workerId, taskId, codexModel, toml, token: auth.OPENAI_API_KEY })
+    return {
+      status: 0,
+      stdout: `done ${workerId}`,
+      sessionId: workerId === "worker-1"
+        ? "44444444-5555-4666-8777-888888888888"
+        : "55555555-6666-4777-8888-999999999999",
+    }
+  }
+
+  const dispatched = await dispatchMissionWorkers({
+    campaignDir,
+    mode: "assign",
+    assignments: [
+      {
+        workerId: "worker-1",
+        taskId: "auth-1",
+        prompt: "先分析 src/auth.mjs 的令牌校验漏洞，针对空白字符串和过短凭据设计严格校验并同步更新 tests/smoke.test.mjs 与新增 auth-phase1 回归测试。",
+      },
+      {
+        workerId: "worker-2",
+        taskId: "cache-1",
+        prompt: "请排查 src/cache.mjs 在特殊分隔符和首尾空白下的缓存键碰撞隐患，实现安全规范化编码并补齐 tests/cache.test.mjs 验证。",
+      },
+    ],
+    runVerify: false,
+    timeoutMs: 5000,
+    execWorker,
+    startRuntime,
+    gitExec: git,
+  })
+  assert.equal(dispatched.ok, true)
+  assert.deepEqual(runtimeStarts.map((item) => item.hint).sort(), ["a001", "d699"])
+  assert.equal(runtimeClosed.length, 2)
+  assert.equal(invocations.length, 2)
+  for (const invocation of invocations) {
+    const expected = invocation.workerId === "worker-1" ? ["d699", 47001] : ["a001", 47002]
+    assert.equal(invocation.codexModel, "gpt-6.3-astra")
+    assert.equal(invocation.token, `local-${expected[0]}`)
+    assert.match(invocation.toml, new RegExp(`base_url = "http://127\\.0\\.0\\.1:${expected[1]}/v1"`))
+    assert.doesNotMatch(invocation.toml, /model_catalog_json/)
+    assert.equal(invocation.toml.includes("magpie"), false)
+  }
+  assert.equal(loadWorkerState(campaignDir, "worker-1").runtimeBinding.keyHint, "d699")
+  assert.equal(loadWorkerState(campaignDir, "worker-2").runtimeBinding.keyHint, "a001")
+
+  // 换 key 后下一轮前置换新绑定，不沿用上一轮的 key/运行时。
+  await writeFile(keyOne, "sk-mission-worker-one-b002\n", "utf8")
+  const replied = await executeSingleMissionWorkerTurn({
+    campaignDir,
+    workerId: "worker-1",
+    mode: "reply",
+    prompt: "继续在 src/auth.mjs 补齐过短凭据和空白令牌的断言，并在 tests/auth-phase2.test.mjs 覆写对应边界验证。",
+    runVerify: false,
+    timeoutMs: 5000,
+    execWorker,
+    startRuntime,
+    gitExec: git,
+  })
+  assert.equal(replied.turnExitCode, 0)
+  assert.equal(runtimeStarts.at(-1).hint, "b002")
+  assert.equal(invocations.at(-1).token, "local-b002")
+  assert.equal(loadWorkerState(campaignDir, "worker-1").runtimeBinding.keyHint, "b002")
+  assert.equal(loadWorkerState(campaignDir, "worker-1").runtimeBinding.apiKeyFile, keyOne)
+
+  // 缺失 key 文件时在启动任何 Worker 前阻断。
+  await rm(keyTwo)
+  const callsBeforeBlocked = invocations.length
+  await assert.rejects(
+    () => dispatchMissionWorkers({
+      campaignDir,
+      mode: "reply",
+      assignments: [{
+        workerId: "worker-2",
+        prompt: "根据 tests/cache.test.mjs 当前失败输出，修正 src/cache.mjs 的编码边界并在原会话复核。",
+      }],
+      execWorker: async () => {
+        invocations.push({ unexpected: true })
+        return { status: 0, stdout: "should not run" }
+      },
+      startRuntime,
+      gitExec: git,
+    }),
+    /worker_account_binding_not_ready/,
+  )
+  assert.equal(invocations.length, callsBeforeBlocked)
+
+  // Worker 状态丢了 runtimeBinding 时，仍从 mission 的 per-worker 映射恢复绑定。
+  await writeFile(keyTwo, "sk-mission-worker-two-c003\n", "utf8")
+  const workerTwo = loadWorkerState(campaignDir, "worker-2")
+  workerTwo.runtimeBinding = null
+  saveWorkerState(campaignDir, "worker-2", workerTwo)
+  const recovered = await executeSingleMissionWorkerTurn({
+    campaignDir,
+    workerId: "worker-2",
+    mode: "reply",
+    prompt: "根据 tests/cache.test.mjs 当前失败输出，修正 src/cache.mjs 的编码边界并在原会话复核。",
+    runVerify: false,
+    timeoutMs: 5000,
+    execWorker,
+    startRuntime,
+    gitExec: git,
+  })
+  assert.equal(recovered.turnExitCode, 0)
+  assert.equal(runtimeStarts.at(-1).hint, "c003")
+  assert.equal(invocations.at(-1).token, "local-c003")
+  assert.equal(loadWorkerState(campaignDir, "worker-2").runtimeBinding.keyHint, "c003")
+})
+
 test("同一分支轮换新会话保留未提交改动，跨分支仍拒绝脏 worktree", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "mission-session-handoff-"))
   context.after(() => rm(root, { recursive: true, force: true }))
@@ -303,8 +465,8 @@ test("无人值守多轮 Mission 闭环：多工作流并发 + 同工作流热�
   const sessionStats = new Map()
   let sessionSeq = 0
 
-  const mockExecWorker = async ({ mode, sessionId, cwd, workerId, taskId, turnIndex }) => {
-    invocations.push({ mode, sessionId, workerId, taskId, turnIndex })
+  const mockExecWorker = async ({ mode, sessionId, cwd, workerId, taskId, turnIndex, prompt }) => {
+    invocations.push({ mode, sessionId, workerId, taskId, turnIndex, prompt })
     const sid = sessionId || `aaaaaaaa-bbbb-4ccc-8ddd-00000000000${++sessionSeq}`
     const st = sessionStats.get(sid) || { userTurns: 0, assistantTurns: 0, toolCalls: 0 }
     st.userTurns += 1
@@ -404,6 +566,11 @@ test("无人值守多轮 Mission 闭环：多工作流并发 + 同工作流热�
   assert.equal(r1.ok, true)
   const authSessionId = r1.results.find((r) => r.workerId === "worker-1").sessionId
   assert.ok(authSessionId)
+  assert.match(invocations[0].prompt, /Worker execution contract v1/)
+  assert.match(invocations[0].prompt, /禁止运行依赖安装\/升级命令/)
+  const savedWorker = loadWorkerState(campaignDir, "worker-1")
+  assert.ok(!savedWorker.turns[0].prompt.includes("Worker execution contract v1"))
+  assert.equal(savedWorker.turns[0].workerContractVersion, 1)
 
   // 4. Complete auth-1 with DEFAULT fixed-worker policy (keepSessionOpen omitted/null) -> auto keeps live sessionId!
   const comp1 = await completeMissionTask({
@@ -436,6 +603,7 @@ test("无人值守多轮 Mission 闭环：多工作流并发 + 同工作流热�
   assert.equal(r2.results[0].reuseDecision.reuseSession, true)
   assert.equal(r2.results[0].sessionId, authSessionId)
   assert.equal(invocations.at(-1).mode, "resume")
+  assert.match(invocations.at(-1).prompt, /本轮只处理上一条反馈指出的 1 个具体缺口/)
   assert.equal(r2.results[0].sTier.readyToFinalize, true)
 
   // 6. Trying to teleport an active coherent session on mission/auth to unrelated branch mission/metrics is REJECTED!
@@ -747,6 +915,29 @@ test("quality-orchestrator CLI 解析并执行 mission init / enqueue / inspect 
   assert.match(out, /固定长寿命 Worker/)
   assert.match(out, /--retire-session/)
   assert.ok(buildUnattendedMissionPrompt().includes("mission wait"))
+
+  const runtimeCli = parseOrchestratorCli([
+    "mission", "init", repoDir,
+    "--goal", "验证独立运行时参数解析",
+    "--workers", "2",
+    "--api-key-file", "C:/keys/default.key",
+    "--worker-api-key-file", "worker-1=C:/keys/one.key",
+    "--worker-api-key-file", "worker-2=C:/keys/two.key",
+    "--campaign", join(root, "runtime-cli-camp"),
+    "--json", "--compact",
+  ])
+  assert.equal(runtimeCli.apiKeyFile, "C:/keys/default.key")
+  assert.deepEqual(runtimeCli.workerApiKeyFiles, {
+    "worker-1": "C:/keys/one.key",
+    "worker-2": "C:/keys/two.key",
+  })
+  const trackRuntimeCli = parseOrchestratorCli([
+    "track", "send", "acme/demo-router", "42",
+    "--api-key-file", "C:/keys/worker-42.key",
+    "--prompt", "定位 src/parser.mjs 的端口解析契约缺口并补充回归测试验证。",
+    "--campaign", join(root, "track-runtime-cli"),
+  ])
+  assert.equal(trackRuntimeCli.apiKeyFile, "C:/keys/worker-42.key")
 })
 
 test("DAG dependsOn 门禁、跨 Worker 文件范围防撞与 SWE baseCommit 精准检出", async (context) => {
@@ -1075,6 +1266,100 @@ test("mission enqueue 与 assign 派前复杂度门禁自动拦截浅任务与�
   assert.equal(hardOpen.addedCount, 0)
   assert.equal(hardOpen.rejectedCount, 1)
   assert.ok(hardOpen.rejected[0].violations.includes("open_ended_task"))
+})
+
+test("mission dispatch 拒绝基线预检失败的环境，零 Worker 启动", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "leader-mission-preflight-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const repoDir = await createLocalGitRepo(root)
+  const campaignDir = join(root, "preflight-camp")
+  await writeFile(
+    join(repoDir, "tests", "smoke.test.mjs"),
+    'import assert from "node:assert/strict"\nimport test from "node:test"\ntest("broken baseline", () => assert.equal(1, 2))\n',
+    "utf8",
+  )
+  git(repoDir, ["add", "."])
+  git(repoDir, ["commit", "-m", "break baseline"])
+
+  const initRes = await initMission({
+    repo: repoDir,
+    goal: "验证基线失败的环境会阻止 Worker 派发",
+    campaignDir,
+    workerCount: 1,
+    model: "gpt-5.4",
+    isolation: "off",
+    gitExec: git,
+  })
+  assert.equal(initRes.ok, true)
+  assert.equal(initRes.environment.baselineVerify.ok, false)
+  assert.equal(initRes.environment.workerCanSelfVerify, false)
+
+  let execCalls = 0
+  await assert.rejects(
+    () => dispatchMissionWorkers({
+      campaignDir,
+      mode: "assign",
+      assignments: [{
+        workerId: "worker-1",
+        taskId: "preflight-task",
+        title: "修复基线失败环境中的鉴权边界",
+        prompt: "修复 src/auth.mjs 的令牌校验边界并补充 tests/smoke.test.mjs 回归验证。",
+        verifyCmd: "npm test",
+      }],
+      execWorker: async () => {
+        execCalls++
+        return { status: 0, stdout: "should not run", sessionId: "unexpected" }
+      },
+      runVerify: false,
+      gitExec: git,
+    }),
+    /worker_environment_not_ready/,
+  )
+  assert.equal(execCalls, 0)
+})
+
+test("mission 单步执行入口在启动前拦截禁止指令，零 Worker 启动", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "leader-mission-prompt-gate-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const repoDir = await createLocalGitRepo(root)
+  const campaignDir = join(root, "prompt-gate-camp")
+  const initRes = await initMission({
+    repo: repoDir,
+    goal: "验证单步执行入口也执行 Worker 派发前置约束",
+    campaignDir,
+    workerCount: 1,
+    model: "gpt-5.4",
+    isolation: "off",
+    gitExec: git,
+  })
+  assert.equal(initRes.ok, true)
+
+  let execCalls = 0
+  await assert.rejects(
+    () => executeSingleMissionWorkerTurn({
+      campaignDir,
+      workerId: "worker-1",
+      mode: "assign",
+      prompt: "请先安装缺少的依赖，再修复 src/auth.mjs 的令牌校验边界并补充回归测试。",
+      task: {
+        id: "prompt-gate-task",
+        title: "令牌校验边界修复",
+        workstream: "auth",
+        branch: "mission/prompt-gate",
+        workspace: ".",
+        verifyCmd: "npm test",
+        scope: ["src/auth.mjs", "tests/smoke.test.mjs"],
+      },
+      runVerify: false,
+      execWorker: async () => {
+        execCalls++
+        return { status: 0, stdout: "should not run", sessionId: "unexpected" }
+      },
+      gitExec: git,
+    }),
+    /forbidden_worker_instruction/,
+  )
+  assert.equal(execCalls, 0)
 })
 
 test("mission quickstart：支持真仓一键立项与 --simulate 零消耗全流程体验演练", async (context) => {

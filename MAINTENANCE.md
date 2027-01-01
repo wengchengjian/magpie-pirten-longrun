@@ -9,17 +9,17 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.52` |
-| 定位 | magpie 供应商插件：Pirten Responses 会话跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
+| 当前版本 | `0.1.54` |
+| 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2026-12-31）
 
 ```text
 分支        feat/cross-platform
-版本        0.1.52
+版本        0.1.54
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
-本批改动    主会话和已启用的编码子代理第 50～60 次请求间按别名检查阶段进度，工具交接时提示接续待办。
+本批改动    新增不依赖 Magpie 的独立 Responses 运行时与每 Worker 独立 key 绑定；track/mission 每轮派发前重读 key、校验账号后缀并记录 runtimeBinding。
 节点链修复  sessions.json 保存历史 alias 节点；quality-repair 在临时 CODEX_HOME fork 并以原 alias 续接旧会话。
 缓存复用    工具摘录按出站大小计算，临时阶段提示只计入当次预算，裁剪时为后续追加预留空间。
 预算恢复    250K 重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。
@@ -27,10 +27,10 @@
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 21 个 |
-| `tests/` | 27 个文件 |
+| `src/` 模块 | 22 个 |
+| `tests/` | 29 个文件 |
 | `HOOKS.md` | 21 章字段级钩子契约 |
-| AGENTS-REFERENCE.md 坑表 | 63 条 |
+| AGENTS-REFERENCE.md 坑表 | 66 条 |
 
 本批（`0.1.30`）合入 Issue Farming（`--preset issue`）与 PR 生命周期、跨轮 S 档质量编排、48 并发与并行账号探测、后台仓库预取、跨客户端中断会话恢复、稳定 AGENTS 指令共享前缀对齐，并保留主线 `0.1.29` 的连续工具交接与 Shell/补丁/工具搜索配对修复。
 

@@ -377,14 +377,14 @@ function parseToolOutput(output) {
       if (output[key] === undefined || output[key] === null) continue
       const parsed = parseToolOutput(output[key])
       parts.push(parsed.text)
-      if (key === "output") exitCode ??= parsed.exitCode
+      if (key === "output" || (key === "text" && output.type === "input_text")) exitCode ??= parsed.exitCode
     }
     return { text: parts.length ? parts.join("\n") : JSON.stringify(output), exitCode }
   }
   return { text: output == null ? "" : String(output), exitCode: null }
 }
 
-function toolOutputState(output) {
+export function toolOutputState(output) {
   const parsed = parseToolOutput(output)
   const present = output !== undefined && output !== null
   if (parsed.exitCode !== null) {
@@ -425,29 +425,81 @@ const EDIT_TOOL_NAMES = new Set([
   "Write",
   "MultiEdit",
 ])
-const TEST_CMD_RE = /\b(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|bun\s+test|node\s+--test|pytest|python(?:3)?\s+-m\s+(?:pytest|unittest)|go\s+test|vitest|jest|mocha|ava|tap|rspec|phpunit|cargo\s+test|mvn\s+test|gradle\s+test|dotnet\s+test|ctest|mix\s+test)\b/i
+export const TEST_CMD_RE = /\b(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|bun\s+test|node\s+--test|pytest|python(?:3)?\s+-m\s+(?:pytest|unittest)|go\s+test|vitest|jest|mocha|ava|tap|rspec|phpunit|cargo\s+test|mvn\s+test|gradle\s+test|dotnet\s+test|ctest|mix\s+test)\b/i
+const READ_ONLY_COMMAND_RE = /^\s*(?:rg|grep|egrep|fgrep|git\s+(?:grep|log|show|diff|status|ls-files)|Get-Content|Get-ChildItem|Select-String|findstr|cat|head|tail|awk|find|ls|dir)\b/i
 const SHELL_EDIT_RE = /(?:^|[\s;&|])(?:apply_patch|patch\s|sed\s+-i|perl\s+-[a-z]*i|tee\s+|cat\s+<<[^>]*>\s*\S)/i
 
-function nodeTestSummary(text) {
+function commandTexts(text) {
+  const raw = String(text || "")
+  const commands = []
+  for (const match of raw.matchAll(/\bcmd\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]+)`)/g)) {
+    let command = match[1] ?? match[2] ?? match[3] ?? ""
+    if (match[1] !== undefined) {
+      try { command = JSON.parse(`"${match[1]}"`) } catch {}
+    }
+    commands.push(command)
+  }
+  return commands.length ? commands : [raw]
+}
+
+export function isTestCommand(text) {
+  for (const command of commandTexts(text)) {
+    for (const line of String(command).split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed || READ_ONLY_COMMAND_RE.test(trimmed)) continue
+      if (TEST_CMD_RE.test(trimmed)) return true
+    }
+  }
+  return false
+}
+
+export function testRunSummary(text) {
   const clean = String(text || "").replace(/\x1b\[[0-9;]*m/g, "")
   const tests = /(?:ℹ|#)\s+tests\s+(\d+)/i.exec(clean)
   const fail = /(?:ℹ|#)\s+fail\s+(\d+)/i.exec(clean)
-  if (!tests || !fail) return null
-  const pass = /(?:ℹ|#)\s+pass\s+(\d+)/i.exec(clean)
-  return {
-    total: Number(tests[1]),
-    passed: Number(pass?.[1] ?? 0),
-    failed: Number(fail[1]),
+  if (tests && fail) {
+    const pass = /(?:ℹ|#)\s+pass\s+(\d+)/i.exec(clean)
+    return {
+      total: Number(tests[1]),
+      passed: Number(pass?.[1] ?? 0),
+      failed: Number(fail[1]),
+    }
   }
+  const jest = /(?:^|\n)\s*Tests:\s+([^\r\n]+)/i.exec(clean)
+  if (jest) {
+    const passed = /\b(\d+)\s+passed\b/i.exec(jest[1])
+    const failed = /\b(\d+)\s+failed\b/i.exec(jest[1])
+    if (passed || failed) {
+      const total = /\b(\d+)\s+total\b/i.exec(jest[1])
+      return {
+        total: Number(total?.[1] ?? (Number(passed?.[1] ?? 0) + Number(failed?.[1] ?? 0))),
+        passed: Number(passed?.[1] ?? 0),
+        failed: Number(failed?.[1] ?? 0),
+      }
+    }
+  }
+  const vitest = /(?:^|\n)\s*Tests\s+([^\r\n]*?)\((\d+)\)\s*(?=\r?\n|$)/i.exec(clean)
+  if (vitest) {
+    const passed = /\b(\d+)\s+passed\b/i.exec(vitest[1])
+    const failed = /\b(\d+)\s+failed\b/i.exec(vitest[1])
+    if (passed || failed) {
+      return {
+        total: Number(vitest[2]),
+        passed: Number(passed?.[1] ?? 0),
+        failed: Number(failed?.[1] ?? 0),
+      }
+    }
+  }
+  return null
 }
 
-function classifyExecutionCall(call) {
+export function classifyExecutionCall(call) {
   const name = String(call?.name || "")
   const text = extractCommandText(call)
   const isWrapper = WRAPPER_TOOL_NAMES.has(name)
   const isShell = SHELL_TOOL_NAMES.has(name)
     || (isWrapper && (
-      TEST_CMD_RE.test(text)
+      isTestCommand(text)
       || /\btools\.(?:exec_command|write_stdin)\s*\(/.test(text)
     ))
   const isEdit = EDIT_TOOL_NAMES.has(name)
@@ -533,8 +585,8 @@ export function inspectSessionRows(rows) {
     const call = toolCallsById.get(event.key)
     const { name, text: cmdText, isShell } = classifyExecutionCall(call)
     const isAlternative = name === "js" || name === "node_repl" || name === "ctx_execute"
-    const summary = nodeTestSummary(text)
-    const isTestRun = (isShell && TEST_CMD_RE.test(cmdText))
+    const summary = testRunSummary(text)
+    const isTestRun = (isShell && isTestCommand(cmdText))
       || Boolean(summary && (summary.passed > 0 || summary.failed > 0))
     const effectiveFailed = failed || Boolean(summary && summary.failed > 0)
     const effectiveSucceeded = succeeded || Boolean(summary && summary.failed === 0 && summary.passed > 0)

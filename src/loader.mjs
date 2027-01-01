@@ -791,7 +791,13 @@ function stripCompactionMetadataHeaders(headers) {
   } catch {}
 }
 
-export function createLoader({ store, options = {}, panelDir = "" } = {}) {
+export function createLoader({
+  store,
+  options = {},
+  panelDir = "",
+  summaryEndpoint,
+  summaryAuthorization = "magpie",
+} = {}) {
   if (!store || typeof store.reserve !== "function") throw new Error("Pirten loader requires an alias store")
   const pluginOptions = normalizeOptions(options)
   const cacheMetrics = createCacheMetricsTracker({
@@ -1313,6 +1319,12 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
   }
 
   async function modelSummary(original, shape) {
+    const endpoint = typeof summaryEndpoint === "function"
+      ? summaryEndpoint()
+      : summaryEndpoint === undefined
+        ? magpieGatewayUrl()
+        : String(summaryEndpoint || "").trim()
+    if (!endpoint) return ""
     let body
     try {
       body = modelCompactionBody(original, {
@@ -1326,10 +1338,9 @@ export function createLoader({ store, options = {}, panelDir = "" } = {}) {
     } catch {
       return ""
     }
-    const url = magpieGatewayUrl()
-    if (!url) return ""
+    const url = endpoint
     const headers = new Headers({
-      authorization: "Bearer magpie",
+      authorization: `Bearer ${summaryAuthorization || "magpie"}`,
       "content-type": "application/json",
       accept: "application/json",
       "user-agent": chooseUserAgent(""),

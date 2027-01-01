@@ -214,6 +214,7 @@ export function buildMinimalCodexConfigToml({
   model = "pirten-longrun/gpt-6.3-astra",
   includeModelCatalog = false,
   hostWindows = false,
+  providerId = "magpie",
 } = {}) {
   const isReadOnly = sandboxMode === "read-only"
   // On Windows host (non-container), Codex CLI's unelevated restricted-token sandbox works for
@@ -223,11 +224,13 @@ export function buildMinimalCodexConfigToml({
     ? "read-only"
     : (hostWindows ? "danger-full-access" : "workspace-write")
   const origin = String(gatewayBaseOrigin || `http://127.0.0.1:${DEFAULT_GATEWAY_PORT}`).replace(/\/+$/, "")
+  const provider = String(providerId || "magpie").trim()
+  if (!/^[a-z0-9_-]+$/i.test(provider)) throw new Error(`invalid Codex model provider id: ${providerId}`)
   const lines = [
     "# Auto-generated minimal isolated Codex config for Pirten quality workflows.",
     "# Zero personal AGENTS.md, zero MCP servers, zero host plugins/hooks.",
     `model = ${JSON.stringify(model)}`,
-    'model_provider = "magpie"',
+    `model_provider = ${JSON.stringify(provider)}`,
     ...(includeModelCatalog ? ['model_catalog_json = "magpie-models.json"'] : []),
     'approval_policy = "never"',
     `sandbox_mode = ${JSON.stringify(safeSandbox)}`,
@@ -237,8 +240,8 @@ export function buildMinimalCodexConfigToml({
     "skills.include_instructions = false",
     `openai_base_url = ${JSON.stringify(`${origin}/backend-api/codex`)}`,
     "",
-    "[model_providers.magpie]",
-    'name = "magpie"',
+    `[model_providers.${provider}]`,
+    `name = ${JSON.stringify(provider)}`,
     'wire_api = "responses"',
     "requires_openai_auth = true",
     `base_url = ${JSON.stringify(`${origin}/v1`)}`,
@@ -286,13 +289,15 @@ export function prepareIsolatedCodexHome({
   sandboxMode = "workspace-write",
   model = "pirten-longrun/gpt-6.3-astra",
   hostWindows = false,
+  providerId = "magpie",
+  includeHostModelCatalog = true,
 } = {}) {
   const targetDir = resolve(String(dir || ""))
   mkdirSync(join(targetDir, "sessions"), { recursive: true })
 
   let includeModelCatalog = false
   const hostCatalog = join(hostCodexHome, "magpie-models.json")
-  if (existsSync(hostCatalog)) {
+  if (includeHostModelCatalog && existsSync(hostCatalog)) {
     try {
       copyFileSync(hostCatalog, join(targetDir, "magpie-models.json"))
       includeModelCatalog = true
@@ -305,6 +310,7 @@ export function prepareIsolatedCodexHome({
     model,
     includeModelCatalog,
     hostWindows,
+    providerId,
   })
   writeFileSync(join(targetDir, "config.toml"), configToml, { encoding: "utf8", mode: 0o600 })
 
