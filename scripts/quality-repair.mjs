@@ -83,6 +83,8 @@ const DEFAULT_MAX_INPUT_TOKENS = 900_000
 const DEFAULT_MATCH_TOLERANCE_MS = 3 * 60 * 1000
 const DEFAULT_COMPLETION_TOLERANCE_MS = 1_000
 const DEFAULT_NEAR_COMPLETION_TOLERANCE_MS = 5_000
+const DEFAULT_USAGE_TOLERANCE_MS = 2_000
+const AUTO_REWIND_LOOKAHEAD_MS = 15_000
 const STALE_ACTIVE_TASK_MS = 30 * 60 * 1000
 const DEFAULT_SCAN_MIN_ASSISTANTS = 1
 const SHORT_TRAJECTORY_THRESHOLD = 15
@@ -693,7 +695,7 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --quality-api <url>     质量接口地址
   --recorded-at <ISO>     只处理指定 recorded_at
   --session <id>          限定候选会话，远程模式仍须匹配历史记录
-  --rewind-at <ISO>       仅 Codex 且需配合 --session：在截止点前最近 task_complete 处 fork，并沿该节点原 alias 续跑
+  --rewind-at <ISO>       仅 Codex 且需配合 --session：显式截到截止点前最近 task_complete 并在原节点 alias 续跑
   --state <path>          幂等状态文件
   --codex <path>          codex 可执行文件
   --claude <path>         claude 可执行文件
@@ -723,6 +725,7 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
 
 Pirten 登录态：优先 PIRTEN_AUTH_TOKEN 或 --auth-token-file；未提供时读取本机浏览器里 free.pirten.com 的 auth_token。
 模型优先级：CLI > QUALITY_REPAIR_* 环境变量 > Magpie 插件 Options > 内置默认值；只接受 Pirten 自有模型。
+自动匹配：唯一 task_complete 或 token_usage_record 时间点可直接命中；默认 fork 复制节点快照并固定原 alias，仅当前节点已有后续完成助手或显式 --rewind-at 时选 rewind。
 Codex 节点链：按 recorded_at 或 --rewind-at 从 sessions.json 选择 alias 节点，在临时 CODEX_HOME 续跑，不改原 rollout 与当前头。`)
 }
 
@@ -968,6 +971,66 @@ function nodeRepairGuard(plan) {
   if (!Number.isFinite(taskAt)) return ""
   if (taskAt < plan.node.createdAt) return "rewind boundary is before the selected node"
   if (plan.node.endedAt && taskAt >= plan.node.endedAt) return "rewind boundary is after the selected node"
+  return ""
+}
+
+function autoBoundaryForRecord(summary, recordedMs) {
+  const tasks = (summary?.taskCompletes || [])
+    .map((item) => Number(item?.time))
+    .filter(Number.isFinite)
+    .sort((left, right) => left - right)
+  const userTimes = (summary?.events || [])
+    .filter((event) => event?.role === "user")
+    .map((event) => Number(event.time))
+    .filter(Number.isFinite)
+    .sort((left, right) => left - right)
+  for (const time of tasks) {
+    if (time < recordedMs - DEFAULT_COMPLETION_TOLERANCE_MS) continue
+    if (time > recordedMs + AUTO_REWIND_LOOKAHEAD_MS) break
+    const nextUser = userTimes.find((value) => value > recordedMs)
+    if (!Number.isFinite(nextUser) || nextUser >= time) return time
+  }
+  return recordedMs
+}
+
+function applyPlanRewind(plan, cutoffMs, mode) {
+  const rewound = rewindRolloutLineage(plan.summary, cutoffMs)
+  if (!rewound) return "no completed boundary at or before the selected repair point"
+  plan.summary = rewound.summary
+  plan.rewind = {
+    at: new Date(cutoffMs).toISOString(),
+    taskCompleteAt: rewound.taskCompleteAt,
+    sourceFile: rewound.sourceFile,
+    bytes: rewound.bytes,
+  }
+  plan.repairMode = mode
+  return ""
+}
+
+function prepareRepairStrategy(plan, opts) {
+  if ((plan.summary?.client || "codex") !== "codex") {
+    plan.repairMode = "fork"
+    return ""
+  }
+  if (opts.rewindAt) {
+    plan.repairMode = "rewind"
+    return ""
+  }
+  const recordedMs = Date.parse(plan.record?.recorded_at || "")
+  if (!plan.node || !Number.isFinite(recordedMs)) {
+    plan.repairMode = "fork"
+    return ""
+  }
+  const cutoffMs = autoBoundaryForRecord(plan.summary, recordedMs)
+  if (!plan.node.current) {
+    return applyPlanRewind(plan, cutoffMs, "fork")
+  }
+  const events = Array.isArray(plan.summary?.events) ? plan.summary.events : []
+  const completedLater = (plan.summary?.taskCompletes || []).some((item) => Number(item.time) > recordedMs)
+    && events.some((event) =>
+      event?.role === "assistant" && Number(event.time) > recordedMs + DEFAULT_COMPLETION_TOLERANCE_MS)
+  if (completedLater) return applyPlanRewind(plan, cutoffMs, "rewind")
+  plan.repairMode = "fork"
   return ""
 }
 
@@ -1477,13 +1540,18 @@ function mergeRolloutLineage(pages) {
 
 function groupCodexRollouts(summaries) {
   const groups = new Map()
+  const standalone = []
   for (const summary of summaries) {
     if (!summary?.sessionId) continue
+    if (summary.threadSource && summary.threadSource !== "user") {
+      standalone.push(summary)
+      continue
+    }
     const key = summary.sessionId
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key).push(summary)
   }
-  const results = []
+  const results = [...standalone]
   for (const pages of groups.values()) {
     const paginated = pages.length > 1
       && pages.some((page) => page.historyMode === "paginated" || page.historyBase)
@@ -1926,6 +1994,7 @@ function snapshotFromTimeline(timeline, cutoffMs) {
 function createMatchIndex(rollouts) {
   const eligible = []
   const completionEntries = []
+  const usageEntries = []
   for (const summary of rollouts || []) {
     const views = Array.isArray(summary?.matchPages) && summary.matchPages.length
       ? summary.matchPages
@@ -1947,12 +2016,24 @@ function createMatchIndex(rollouts) {
           order: completionEntries.length,
         })
       }
+      for (const value of view.usageTimes || []) {
+        const time = Number(value)
+        if (!Number.isFinite(time)) continue
+        usageEntries.push({
+          time,
+          summary,
+          view,
+          order: usageEntries.length,
+        })
+      }
     }
   }
   completionEntries.sort((left, right) => left.time - right.time || left.order - right.order)
+  usageEntries.sort((left, right) => left.time - right.time || left.order - right.order)
   return {
     eligible,
     completionEntries,
+    usageEntries,
     timelines: new Map(),
     completedTimelines: new Map(),
     fallbackBuckets: null,
@@ -2040,6 +2121,66 @@ function completionMatchesFor(index, recordedMs, toleranceMs = DEFAULT_COMPLETIO
   }
   found.sort((left, right) => left.order - right.order)
   return found.map((entry) => entry.match)
+}
+
+function usageMatchesFor(index, recordedMs, toleranceMs = DEFAULT_USAGE_TOLERANCE_MS) {
+  const entries = index.usageEntries || []
+  const start = lowerBound(entries, recordedMs - toleranceMs, (entry) => entry.time)
+  const end = recordedMs + toleranceMs
+  const found = []
+  for (let i = start; i < entries.length && entries[i].time <= end; i++) {
+    found.push({
+      order: entries[i].order,
+      match: {
+        summary: entries[i].summary,
+        view: entries[i].view,
+        deltaMs: Math.abs(entries[i].time - recordedMs),
+      },
+    })
+  }
+  found.sort((left, right) => left.order - right.order)
+  return found.map((entry) => entry.match)
+}
+
+function uniqueTimestampMatch(index, matches, recordedMs, matchType, targetUsers, targetAssistants) {
+  if (!matches.length) return { status: "missing", candidates: [] }
+  const bySummary = new Map()
+  for (const match of matches) {
+    const previous = bySummary.get(match.summary)
+    if (!previous || match.deltaMs < previous.deltaMs
+        || (match.deltaMs === previous.deltaMs && match.view === match.summary)) {
+      bySummary.set(match.summary, match)
+    }
+  }
+  if (bySummary.size !== 1) return { status: "ambiguous", candidates: matches }
+  const match = bySummary.values().next().value
+  const events = Array.isArray(match.summary?.events) ? match.summary.events : []
+  const totalUsers = Math.max(
+    Number(match.summary?.realUserTurns) || 0,
+    Number(match.summary?.meaningfulUserTurns) || 0,
+    events.filter((event) => event?.role === "user").length,
+    (match.summary?.rawUserEvents || []).length,
+  )
+  const totalAssistants = Math.max(
+    Number(match.summary?.assistantTurns) || 0,
+    events.filter((event) => event?.role === "assistant").length,
+  )
+  if ((Number.isInteger(targetUsers) && targetUsers > totalUsers)
+      || (Number.isInteger(targetAssistants) && targetAssistants > totalAssistants)) {
+    return { status: "unmatched", candidates: matches }
+  }
+  const timeline = getRolloutTimeline(index, match.view)
+  const snapshot = snapshotFromTimeline(timeline, recordedMs)
+  const status = hasLaterCompletedUser(match.summary, recordedMs, timeline) ? "already_remediated" : "matched"
+  return {
+    status,
+    summary: match.summary,
+    view: match.view,
+    snapshot,
+    matchType,
+    deltaMs: match.deltaMs,
+    candidates: matches,
+  }
 }
 
 function qualityTurns(summary, anyModel = false) {
@@ -2192,6 +2333,7 @@ function matchRecordWithIndex(record, index, {
     return {
       status,
       summary: match.summary,
+      view: match.view,
       snapshot,
       matchType: "task_complete",
       deltaMs: match.deltaMs,
@@ -2199,9 +2341,10 @@ function matchRecordWithIndex(record, index, {
     }
   }
   if (exactChosen.length > 1) return { status: "ambiguous", candidates: exactMatches }
-  if (exactOnly) return { status: "unmatched", candidates: exactMatches }
-  const nearMatches = restrict(completionMatchesFor(index, recordedMs, DEFAULT_NEAR_COMPLETION_TOLERANCE_MS)
-    .filter((match) => match.deltaMs > DEFAULT_COMPLETION_TOLERANCE_MS))
+  const nearMatches = exactOnly
+    ? []
+    : restrict(completionMatchesFor(index, recordedMs, DEFAULT_NEAR_COMPLETION_TOLERANCE_MS)
+        .filter((match) => match.deltaMs > DEFAULT_COMPLETION_TOLERANCE_MS))
   if (nearMatches.length) {
     const chosen = resolveCompletionCandidates(index, nearMatches, recordedMs, targetUsers, targetAssistants)
     if (chosen.length === 1) {
@@ -2210,6 +2353,7 @@ function matchRecordWithIndex(record, index, {
       return {
         status,
         summary: match.summary,
+        view: match.view,
         snapshot,
         matchType: "task_complete",
         deltaMs: match.deltaMs,
@@ -2218,9 +2362,22 @@ function matchRecordWithIndex(record, index, {
     }
     if (chosen.length > 1) return { status: "ambiguous", candidates: nearMatches }
   }
-  if (exactMatches.length) {
-    if (exactMatches.length > 1) return { status: "ambiguous", candidates: exactMatches }
-    return { status: "unmatched", candidates: exactMatches }
+  const completionMatches = [...exactMatches, ...nearMatches]
+  if (completionMatches.length) {
+    const unique = uniqueTimestampMatch(
+      index, completionMatches, recordedMs, "task_complete", targetUsers, targetAssistants,
+    )
+    if (unique.status !== "missing") return unique
+  }
+  if (exactOnly) return { status: "unmatched", candidates: exactMatches }
+  if (record.verdict !== "pending" && targetAssistants > 0) {
+    const usageMatches = restrict(usageMatchesFor(index, recordedMs))
+    if (usageMatches.length) {
+      const unique = uniqueTimestampMatch(
+        index, usageMatches, recordedMs, "usage_event", targetUsers, targetAssistants,
+      )
+      if (unique.status !== "missing") return unique
+    }
   }
   if (!Number.isInteger(targetUsers) || !Number.isInteger(targetAssistants)) {
     return { status: "unmatched", candidates: [] }
@@ -2236,7 +2393,7 @@ function matchRecordWithIndex(record, index, {
   const { summary, snapshot, deltaMs } = matches[0]
   const timeline = getRolloutTimeline(index, summary)
   const status = hasLaterCompletedUser(summary, recordedMs, timeline) ? "already_remediated" : "matched"
-  return { status, summary, snapshot, matchType, deltaMs, candidates: matches }
+  return { status, summary, view: matches[0].view, snapshot, matchType, deltaMs, candidates: matches }
 }
 
 export function matchRecordToRollouts(record, rollouts, opts = {}) {
@@ -2381,6 +2538,7 @@ function repairEvent(plan, outcome, detail = "") {
     account_source: record.account_source || plan.accountSource || undefined,
     node_alias: plan.node?.alias || undefined,
     node_index: Number.isSafeInteger(plan.node?.index) ? plan.node.index : undefined,
+    repair_mode: plan.repairMode || undefined,
     rewind_at: plan.rewind?.at || undefined,
     rewind_task_complete_at: plan.rewind?.taskCompleteAt || undefined,
     outcome,
@@ -3194,6 +3352,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         accountKey: plan.accountKey || undefined,
         nodeAlias: plan.node?.alias || undefined,
         nodeIndex: Number.isSafeInteger(plan.node?.index) ? plan.node.index : undefined,
+        repairMode: plan.repairMode || undefined,
         rewindAt: plan.rewind?.at,
         rewindTaskCompleteAt: plan.rewind?.taskCompleteAt,
       }
@@ -3278,6 +3437,11 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       plan.accountSource = accountProfiles?.[owner] || owners.get(plan.summary.sessionId)?.profile || accountSource
       if (owner && opts.sessionsDir) plan.codexHome = repairHomeForAccount(opts.sessionsDir, owner)
       attachPlanNode(plan, opts, aliasStore(), accountProfiles)
+      const strategyBlock = prepareRepairStrategy(plan, opts)
+      if (strategyBlock) {
+        results[resultIndex] = { key, status: "skipped", reason: strategyBlock, sessionId: plan.summary.sessionId, ...auditFields(plan) }
+        continue
+      }
       const nodeBlock = nodeRepairGuard(plan)
       if (nodeBlock) {
         results[resultIndex] = { key, status: "skipped", reason: nodeBlock, sessionId: plan.summary.sessionId, ...auditFields(plan) }
@@ -3512,6 +3676,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           meta.push(`u=${item.meaningfulUserTurns}${pu} a=${item.assistantTurns}${pa}`)
         }
         if (item.switchedModels) meta.push("switched=yes")
+        if (item.repairMode) meta.push(`repair=${item.repairMode}`)
         if (item.rewindTaskCompleteAt) meta.push(`rewind=${item.rewindTaskCompleteAt}`)
         if (item.models?.length) meta.push(`model=${item.models.join(",")}`)
         if (item.cwd) meta.push(`cwd=${item.cwd}`)

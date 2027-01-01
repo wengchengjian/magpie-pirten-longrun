@@ -125,18 +125,20 @@ try {
 - 核实原线程空闲、任务已结束、随后没有新一轮，排除当前运行线程、子代理、暂停账号、归属不明、重复处理及工具未收尾的会话。`would_apply` 仅表示预检通过。多个候选、只有时间窗推测或活动状态冲突时，等已有任务自然结束再复查。同账号其他 pending 单独处理。
 - 仅查本地风险时可用 `node scripts/quality-repair.mjs --scan-local --client codex --since-hours 24 --min-assistants 15 --max-assistants 99 --limit 1`。本地扫描无法确定远端卡片归属。
 
-### 3. 一次续接一个，按账号核对变化
+### 3. 直接自动匹配并修复，再按账号核对变化
 
-仅当用户要求修复、已唯一定位空闲原会话、原任务有实质待核问题，且原因是 `few_user_turns` 或 `short_trajectory` 时，使用已核实的账号尾号、会话 ID 和具体反馈 `$question` 再干跑。`incomplete` 等其他原因只报告。沿用原账号、原会话，保留工具的全部预检。
+仅当用户要求修复、目标卡片原因是 `few_user_turns` 或 `short_trajectory` 时，直接用账号和卡片 `recorded_at` 自动匹配并干跑；不再逐条手工 `--locate` 或传 `--session`。`incomplete` 等其他原因只报告。保留工具的全部预检。
 
 ```powershell
-$repair = @('--key', $key, '--session', $sessionId, '--recorded-at', $at, '--include-pending', '--limit', '1', '--prompt', $question, '--effort', 'low')
+$repair = @('--key', $key, '--recorded-at', $at, '--include-pending', '--limit', '1', '--effort', 'low')
 node scripts/quality-repair.mjs @repair --json
 ```
 
-Codex 长会话发生自动交接后，`quality-repair` 会从 `sessions.json` 节点链选择 `recorded_at` 所属的 alias，把 rollout 复制到临时 `CODEX_HOME`，并通过当前 provider 的 `http_headers` 注入 `x-pirten-longrun-node`。插件只在该节点原 alias 上续接，不再轮换，也不移动当前头或改写原 rollout。修复历史节点时传 `--rewind-at <ISO>`，其最近 `task_complete` 必须落在该节点的生命周期内；未传时仅当前节点可用完整 rollout fork。
+自动匹配不要求远端轮次等于聚合后的本地轮次：`task_complete` 或 `token_usage_record` 在容差内只命中一个主会话即可匹配；同秒多个会话仍保持 `ambiguous`。分页 lineage 只聚合 `user` 主会话，子代理页单独保留，不进入主会话匹配或快照。
 
-再次确认目标和 `would_apply` 后，单独执行 `node scripts/quality-repair.mjs @repair --apply --json` 一次。`partial` 先查原线程是否已写入，禁止盲重试。完成后记录原会话新一轮结束时间，再查同一账号一次。
+`quality-repair` 自动从 `sessions.json` 节点链选择 `recorded_at` 所属的 alias，并选择策略：默认 `fork` 复制当前/历史节点的完整 lineage 到临时 `CODEX_HOME`，通过 `x-pirten-longrun-node` 固定原节点 alias 续接，不移动当前头、不改写原 rollout；仅当当前节点在记录点之后已有后续完成的助手轮次，或显式传 `--rewind-at <ISO>` 时选择 `rewind`，截到指定 `task_complete` 后续接。干跑结果含 `repairMode`，状态与审计含 `repair_mode`。
+
+确认唯一目标和 `would_apply` 后，对同一组参数加 `--apply` 一次即可执行。`partial` 先查原线程是否已写入，禁止盲重试。完成后记录原会话新一轮结束时间，再查同一账号一次。
 
 ```powershell
 $after = node scripts/pirten-quality.mjs --key $key --json | ConvertFrom-Json -DateKind String

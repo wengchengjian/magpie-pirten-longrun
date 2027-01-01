@@ -531,6 +531,10 @@ function toolHandoff(input, items, index, options, previous, allowLegacyRecovery
           .slice(0, previous.replay.index + 1)
         if (legacyPrefix.length === previous.replay.index + 1 && toolReplayHash(legacyPrefix) === previous.replay.hash) {
           prefix = legacyPrefix
+        } else if (allowLegacyRecovery && Number.isSafeInteger(index) && index >= 0 && index < items.length) {
+          // Rebuilt client histories can drop empty tool-output blocks, so neither hash reproduces.
+          // With legacy recovery enabled, verify the boundary structurally like a replay-less handoff.
+          prefix = items.slice(0, index + 1)
         } else {
           return null
         }

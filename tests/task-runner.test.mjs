@@ -5736,7 +5736,7 @@ test("task-runner CLI --api-key-file 全流程使用独立运行时隔离 CODEX_
     }],
   }), "utf8")
   const fakeScript = join(root, "fake-codex.mjs")
-  await writeFile(fakeScript, `
+  await writeFile(fakeScript, `#!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 const args = process.argv.slice(2)

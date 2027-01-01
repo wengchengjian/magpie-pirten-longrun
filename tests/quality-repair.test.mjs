@@ -491,6 +491,53 @@ test("唯一完成事件可匹配，即使质量页的助手计数口径与本�
   assert.equal(matchRecordToRollouts(record, [summary]).status, "matched")
 })
 
+test("唯一事件时间可跨轮次口径失配自动匹配，不依赖手工 --locate", () => {
+  const completedAt = Date.parse("2026-12-31T09:21:32.681Z")
+  const summary = {
+    models: ["pirten-longrun/gpt-6.3-astra"],
+    lastModel: "pirten-longrun/gpt-6.3-astra",
+    sessionId: "01a2bbd6-1b17-7372-8c7c-ed385348d033",
+    file: "fixture.jsonl",
+    events: [
+      { role: "user", text: "第一轮", time: Date.parse("2026-12-31T08:48:21Z") },
+      { role: "user", text: "第一轮补充", time: Date.parse("2026-12-31T08:48:25Z") },
+      { role: "user", text: "第一轮再次补充", time: Date.parse("2026-12-31T08:48:30Z") },
+      ...Array.from({ length: 30 }, (_, index) => ({
+        role: "assistant",
+        text: `完成 ${index}`,
+        time: Date.parse("2026-12-31T08:49:00Z") + index * 1000,
+      })),
+    ],
+    taskCompletes: [{ time: completedAt }],
+    usageTimes: [completedAt],
+  }
+  const record = {
+    recorded_at: "2026-12-31T09:21:33Z",
+    user_turns: 1,
+    assistant_turns: 7,
+    reason_code: "few_user_turns",
+    verdict: "fail",
+  }
+  const completion = matchRecordToRollouts(record, [summary])
+  assert.equal(completion.status, "matched")
+  assert.equal(completion.matchType, "task_complete")
+  assert.equal(completion.deltaMs, 319)
+
+  const usage = matchRecordToRollouts(
+    { ...record, assistant_turns: 24 },
+    [{ ...summary, taskCompletes: [{ time: completedAt - 60_000 }] }],
+  )
+  assert.equal(usage.status, "matched")
+  assert.equal(usage.matchType, "usage_event")
+  assert.equal(usage.deltaMs, 319)
+
+  const ambiguous = matchRecordToRollouts(record, [summary, {
+    ...summary,
+    sessionId: "01a2bbd6-1b17-7372-8c7c-ed385348d044",
+  }])
+  assert.equal(ambiguous.status, "ambiguous")
+})
+
 test("记录后被中止的继续不算已补，完成的后续轮次才算已补", () => {
   const base = {
     models: ["pirten/gpt-6.3-astra"],
@@ -2169,25 +2216,50 @@ async function writeNodeState(pluginStateDir, {
   createdAt = Date.parse("2026-12-31T10:00:00.000Z"),
   endedAt = null,
   count = 15,
+  previousNode = null,
 }) {
   await mkdir(pluginStateDir, { recursive: true })
   const rowKey = sessionHash(`${accountKey}\0${sessionId}`)
+  const lastSeen = endedAt || createdAt
+  const nodes = previousNode
+    ? [
+        {
+          alias: previousNode.alias,
+          index: 0,
+          parentAlias: null,
+          createdAt: previousNode.createdAt ?? 0,
+          endedAt: createdAt,
+          lastSeen: createdAt,
+          count: previousNode.count ?? 15,
+          reason: previousNode.reason || "legacy",
+        },
+        {
+          alias: nodeAlias,
+          index: 1,
+          parentAlias: previousNode.alias,
+          createdAt,
+          lastSeen,
+          count,
+          reason: "tool_limit",
+        },
+      ]
+    : [{
+        alias: nodeAlias,
+        index: 0,
+        parentAlias,
+        createdAt,
+        ...(endedAt === null ? {} : { endedAt }),
+        lastSeen,
+        count,
+      }]
   const state = {
     version: 1,
     sessions: {
       [rowKey]: {
         alias: nodeAlias,
         count,
-        lastSeen: endedAt || createdAt,
-        nodes: [{
-          alias: nodeAlias,
-          index: 0,
-          parentAlias,
-          createdAt,
-          ...(endedAt === null ? {} : { endedAt }),
-          lastSeen: endedAt || createdAt,
-          count,
-        }],
+        lastSeen,
+        nodes,
       },
     },
     owners: {
@@ -2852,6 +2924,48 @@ test("分页 rollout 按 meta 会话聚合，保留非 Pirten 首页与整条 li
   assert.equal(bySession[0].pageCount, 3)
 })
 
+test("分页聚合不会把同 meta 会话的子代理页混入主会话 lineage", async t => {
+  clearScanCaches()
+  const fixture = await paginatedLineageFixture()
+  t.after(async () => {
+    clearScanCaches()
+    await rm(fixture.dir, { recursive: true, force: true })
+  })
+  const subId = "99999999-9999-7999-8999-999999999999"
+  const subFile = join(
+    fixture.codexHome,
+    "sessions",
+    "2026",
+    "12",
+    "31",
+    `${subId}.jsonl`,
+  )
+  await writeFile(subFile, jsonl([
+    {
+      timestamp: "2026-12-31T12:07:19.000Z",
+      type: "session_meta",
+      payload: {
+        id: subId,
+        session_id: fixture.sid,
+        thread_source: "subagent",
+        history_mode: "paginated",
+        cwd: "fixture",
+        model: "pirten-longrun/gpt-6.2-sol",
+      },
+    },
+    { timestamp: "2026-12-31T12:08:00.000Z", type: "response_item", payload: { type: "message", role: "user", content: "子代理任务" } },
+    { timestamp: "2026-12-31T12:09:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: "子代理回复" } },
+    { timestamp: "2026-12-31T12:12:52.213Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "子代理完成" } },
+  ]))
+  const scanned = scanRollouts(fixture.codexHome, { client: "codex" })
+  const main = scanned.find((item) => item.sessionId === fixture.sid && item.threadSource === "user")
+  assert.ok(main)
+  assert.equal(main.pageCount, 3)
+  assert.equal(main.files.includes(subFile), false)
+  assert.equal(main.taskCompletes.some((item) => item.time === Date.parse("2026-12-31T12:12:52.213Z")), false)
+  assert.ok(scanned.some((item) => item.threadSource === "subagent" && item.pageId === subId))
+})
+
 test("分页长会话 pending 按当前页有效用户轮次匹配，不被整条聚合助手数拦截", async t => {
   clearScanCaches()
   const fixture = await paginatedLineageFixture()
@@ -2927,6 +3041,7 @@ test("分页长会话节点修复复制整条 lineage、用 meta ID 续跑并按
   assert.equal(dry.summary.wouldApply, 1, JSON.stringify(dry.summary.results))
   assert.equal(dry.summary.results[0].sessionId, fixture.sid)
   assert.equal(dry.summary.results[0].nodeAlias, nodeAlias)
+  assert.equal(dry.summary.results[0].repairMode, "fork")
   assert.equal(deps.captured, undefined)
 
   const applied = await run([...args, "--apply"], { stdout: () => {} }, deps)
@@ -2949,6 +3064,7 @@ test("分页长会话节点修复复制整条 lineage、用 meta ID 续跑并按
   assert.equal(entry.outcome, "applied")
   assert.equal(entry.session_id, fixture.sid)
   assert.equal(entry.node_alias, nodeAlias)
+  assert.equal(entry.repair_mode, "fork")
   assert.equal(entry.final_user_turns, 3)
   assert.equal(entry.final_assistant_turns, 24)
 })
@@ -3069,6 +3185,7 @@ test("分页长会话 --rewind-at --apply 只快照截断 lineage 并续跑目�
   assert.equal(res.exitCode, 0)
   assert.equal(res.summary.applied, 1)
   assert.equal(res.summary.results[0].nodeAlias, nodeAlias)
+  assert.equal(res.summary.results[0].repairMode, "rewind")
   assert.equal(res.summary.results[0].rewindTaskCompleteAt, "2026-12-31T16:00:04.000Z")
   const capturedFiles = [
     join(captured.codexHome, "sessions", "2026", "12", "31", basename(fixture.page1)),
@@ -3090,8 +3207,79 @@ test("分页长会话 --rewind-at --apply 只快照截断 lineage 并续跑目�
   const entry = loadState(statePath).records[`codex|${fixture.sid}`]
   assert.equal(entry.outcome, "applied")
   assert.equal(entry.node_alias, nodeAlias)
+  assert.equal(entry.repair_mode, "rewind")
   assert.equal(entry.rewind_at, cutoff)
   assert.equal(entry.rewind_task_complete_at, "2026-12-31T16:00:04.000Z")
   assert.equal(entry.final_user_turns, 3)
   assert.equal(entry.final_assistant_turns, 15)
+})
+
+test("自动匹配后按节点选择 fork，当前节点有后续完成点才选择 rewind", async t => {
+  clearScanCaches()
+  const fixture = await paginatedLineageFixture()
+  t.after(async () => {
+    clearScanCaches()
+    await rm(fixture.dir, { recursive: true, force: true })
+  })
+  const accountKey = "e".repeat(64)
+  const currentAlias = "66666666-6666-4666-8666-666666666666"
+  const historicalAlias = "77777777-7777-4777-8777-777777777777"
+  const record = {
+    recorded_at: "2026-12-31T16:00:04.000Z",
+    judged_at: "",
+    user_turns: 2,
+    assistant_turns: 2,
+    reason_code: "short_trajectory",
+    verdict: "fail",
+  }
+  const makeDeps = () => ({
+    loadPluginOptions: () => ({}),
+    env: { MAGPIE_PIRTEN_LONGRUN_DIR: join(fixture.dir, "plugin-state") },
+    accountProfiles: { node: "Chrome/Profile Test" },
+    resolveSessionOwner: () => ({ sessionId: fixture.sid, key: "node", keyHint: "…node" }),
+    fetchQuality: () => [record],
+    ensureUnarchived: () => "",
+    executeResume: () => {
+      throw new Error("dry-run must not resume")
+    },
+  })
+  const statePath = join(fixture.dir, "state.json")
+  const args = [
+    "--recorded-at", record.recorded_at,
+    "--codex-home", fixture.codexHome,
+    "--state", statePath,
+  ]
+
+  await writeNodeState(join(fixture.dir, "plugin-state"), {
+    accountKey,
+    sessionId: fixture.sid,
+    nodeAlias: currentAlias,
+    ownerKey: "node",
+    createdAt: Date.parse("2026-12-31T15:00:00.000Z"),
+    count: 16,
+  })
+  const rewind = await run(args, { stdout() {} }, makeDeps())
+  assert.equal(rewind.summary.wouldApply, 1, JSON.stringify(rewind.summary.results))
+  assert.equal(rewind.summary.results[0].repairMode, "rewind")
+  assert.equal(rewind.summary.results[0].nodeAlias, currentAlias)
+  assert.equal(rewind.summary.results[0].rewindTaskCompleteAt, record.recorded_at)
+
+  await writeNodeState(join(fixture.dir, "plugin-state"), {
+    accountKey,
+    sessionId: fixture.sid,
+    nodeAlias: currentAlias,
+    ownerKey: "node",
+    createdAt: Date.parse("2026-12-31T17:00:00.000Z"),
+    count: 1,
+    previousNode: {
+      alias: historicalAlias,
+      createdAt: 0,
+      count: 16,
+    },
+  })
+  const fork = await run(args, { stdout() {} }, makeDeps())
+  assert.equal(fork.summary.wouldApply, 1, JSON.stringify(fork.summary.results))
+  assert.equal(fork.summary.results[0].repairMode, "fork")
+  assert.equal(fork.summary.results[0].nodeAlias, historicalAlias)
+  assert.equal(fork.summary.results[0].rewindTaskCompleteAt, record.recorded_at)
 })
