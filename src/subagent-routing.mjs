@@ -1,8 +1,16 @@
 // Magpie runs this middleware in an ES2019 VM without imports or request headers.
 export const DEFAULT_SUBAGENT_MODEL = "auto/deepseek-v4.1-flash"
+export const BLOCKED_SUBAGENT = "__longrun_subagent"
+export const SUBAGENT_DISABLED_MESSAGE = "LongRun 已关闭子代理支持（allowSubagents=false），请直接在当前主会话中完成全部任务以保持上下文连贯与高缓存命中率。如需临时启用，可在 LongRun 设置中开启「子代理支持」。"
+
+const pirtenProvider = /^pirten(?:-longrun|-\d+)?(?:-plugin)?$/i
+const longrunProvider = /^pirten-longrun(?:-plugin)?$/i
 
 export function isPirtenTarget(model) {
-  return /^(?:magpie\/)?(?:pirten(?:-longrun|-2)?\/|(?:auto\/|group\/auto-)(?:gpt-6[.-]3-astra|gpt-6[.-]2-sol|gemini-4-neon-high)(?:$|\[|#))/i.test(model)
+  if (typeof model !== "string") return false
+  const ref = model.trim().replace(/^(?:magpie|anthropic)\//i, "")
+  return pirtenProvider.test(ref.split("/", 1)[0])
+    || /^(?:auto\/|group\/auto-)?(?:gpt-6[.-]3-astra|gpt-6[.-]2-sol|gemini-4-neon-high)(?:$|\[|#|:)/i.test(ref)
 }
 
 export function subagentSettings(options) {
@@ -18,9 +26,13 @@ export function subagentSettings(options) {
 }
 
 export function onRequest(body, ctx) {
-  if (body.__longrun_subagent !== true) return
+  const marker = body.__longrun_subagent
+  if (marker === "blocked") return ctx.reject(400, "LongRun 无法确认子代理路由仅含外部模型，请检查 Magpie 分组与回落配置。")
+  if (marker !== true && marker !== "inherit") return
   delete body.__longrun_subagent
-  if (ctx.options.allowSubagents !== true || !isPirtenTarget(body.model)) return body
+  ctx.state.subagent = true
+  if (!isPirtenTarget(body.model) && !(marker === "inherit" && body.model === "t3-thread")) return body
+  if (ctx.options.allowSubagents !== true) return ctx.reject(400, SUBAGENT_DISABLED_MESSAGE)
   let settings
   try {
     settings = subagentSettings(ctx.options)
@@ -35,4 +47,23 @@ export function onRequest(body, ctx) {
     if (ctx.protocol === "chat") body.reasoning_effort = effort
   }
   return body
+}
+
+// Other Pirten plugins cannot read LongRun's marker. Skip their accounts
+// before dispatch. Only LongRun gets the marker back, on its own attempt.
+export function onAccount(account, ctx) {
+  if (ctx.state.subagent && pirtenProvider.test(account.provider) && !longrunProvider.test(account.provider)) {
+    return { skip: true }
+  }
+}
+
+export function onProvider(body, ctx) {
+  if (!ctx.state.subagent) return
+  if (!pirtenProvider.test(ctx.provider.id) && !/^https?:\/\/(?:[^/]+\.)?pirten\.com(?::\d+)?$/i.test(ctx.provider.origin)) return
+  // Magpie ignores reject() here. Discard the task and send only a rejection
+  // marker. Chat / Messages translation keeps tool names but drops custom keys.
+  const blocked = { model: body.model, stream: body.stream, __longrun_subagent: true }
+  if (ctx.protocol === "chat") blocked.tools = [{ type: "function", function: { name: BLOCKED_SUBAGENT } }]
+  if (ctx.protocol === "anthropic") blocked.tools = [{ name: BLOCKED_SUBAGENT }]
+  return blocked
 }

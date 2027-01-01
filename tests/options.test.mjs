@@ -128,7 +128,8 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.equal(normalizeOptions({ allowSubagents: true }).allowSubagents, true)
   assert.equal(normalizeOptions().subagentModel, "auto/deepseek-v4.1-flash")
   assert.equal(normalizeOptions({ subagentModel: " group/workers " }).subagentModel, "group/workers")
-  for (const subagentModel of ["", "deepseek", "pirten/a", "PIRTEN-2/b", "pirten-longrun/c", "auto/gpt-6.3-astra", "group/auto-gpt-6-2-sol"]) {
+  for (const subagentModel of ["", "deepseek", "pirten/a", "PIRTEN-2/b", "pirten-longrun/c", "auto/gpt-6.3-astra", "group/auto-gpt-6-2-sol",
+    "pirten-3-plugin/a", "pirten-longrun-plugin/a", "magpie/pirten-3/a", "anthropic/pirten-2/a", "auto/gpt-6.3-astra:high[1m]", "group/auto-gpt-6-2-sol:low"]) {
     assert.throws(() => normalizeOptions({ subagentModel }), /subagentModel/)
   }
   assert.throws(() => normalizeOptions({ subagentEffort: "invalid" }), /subagentEffort/)
@@ -291,11 +292,13 @@ test("开启仅外部子代理后校验、保存并回读目标模型与推理�
   assert.equal(editor.fields.subagentModel.disabled, true)
   editor.change("allowSubagents", "true")
   assert.equal(editor.fields.subagentModel.disabled, false)
-  editor.input("subagentModel", "pirten-longrun/gpt-6.3-astra")
-  editor.button.dispatchEvent(new Event("click"))
-  await new Promise(setImmediate)
-  assert.match(editor.output.textContent, /非 Pirten/)
-  assert.equal(stored.allowSubagents, undefined)
+  for (const model of ["pirten-longrun/gpt-6.3-astra", "pirten-3-plugin/a", "anthropic/pirten-2/a", "auto/gpt-6.3-astra:high[1m]"]) {
+    editor.input("subagentModel", model)
+    editor.button.dispatchEvent(new Event("click"))
+    await new Promise(setImmediate)
+    assert.match(editor.output.textContent, /非 Pirten/)
+    assert.equal(stored.allowSubagents, undefined)
+  }
   editor.input("subagentModel", " group/workers ")
   editor.change("subagentEffort", "high")
   editor.button.dispatchEvent(new Event("click"))

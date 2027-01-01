@@ -2858,9 +2858,9 @@ test("Magpie 路由前仅改派 Pirten 编码子代理，保留各协议的工�
   const hooks = await import(new URL(magpie.hooks, new URL("../", import.meta.url)))
   const middleware = await import(new URL(magpie.middleware, new URL("../", import.meta.url)))
   const options = { allowSubagents: true, subagentModel: "group/workers", subagentEffort: "high" }
-  function route(body, kind = "subagent", config = options) {
+  function route(body, kind = "subagent", config = options, extra = {}) {
     const protocol = body.messages ? "anthropic" : "responses"
-    const ctx = { protocol, model: body.model, options: config }
+    const ctx = { protocol, model: body.model, options: config, state: {}, ...extra }
     const marked = hooks.onRequest(structuredClone(body), { ...ctx, kind }) ?? body
     assert.equal(marked.model, body.model)
     return middleware.onRequest(structuredClone(marked), { ...ctx, reject(status, message) { throw Error(status + message) } }) ?? marked
@@ -2869,12 +2869,14 @@ test("Magpie 路由前仅改派 Pirten 编码子代理，保留各协议的工�
   const claude = { model: "pirten-2/" + MODEL + "[1m]", stream: false, messages: conversation(1), tools: [{ name: "Agent" }] }
   assert.deepEqual(route(codex), { ...codex, model: options.subagentModel, reasoning: { effort: "high", summary: "auto" } })
   assert.deepEqual(route(claude), { ...claude, model: options.subagentModel, output_config: { effort: "high" } })
-  for (const model of ["pirten/" + MODEL, "auto/" + MODEL, "group/auto-gpt-6-3-astra"]) {
+  for (const model of ["pirten/" + MODEL, "auto/" + MODEL, "group/auto-gpt-6-3-astra", MODEL,
+    "pirten-longrun-plugin/" + MODEL, "pirten-3/" + MODEL, "auto/" + MODEL + ":high[1m]", "group/auto-gpt-6-3-astra:low"]) {
     assert.equal(route({ ...codex, model }).model, options.subagentModel)
   }
   assert.equal(route({ ...codex, client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_source: "subagent" }) } }, "").model, options.subagentModel)
   assert.deepEqual(route(codex, ""), codex)
-  assert.deepEqual(route(codex, "subagent", {}), codex)
+  assert.throws(() => route(codex, "subagent", {}), /400/)
+  assert.deepEqual(route(claude, "subagent", options, { protocol: "chat" }), { ...claude, model: options.subagentModel, reasoning_effort: "high" })
   for (const model of ["google/gemini", "other/" + MODEL, "group/workers"]) {
     assert.deepEqual(route({ ...codex, model }), { ...codex, model })
   }
@@ -2884,6 +2886,161 @@ test("Magpie 路由前仅改派 Pirten 编码子代理，保留各协议的工�
   }
   assert.equal(route(claude, "subagent", { allowSubagents: true }).model, "auto/deepseek-v4.1-flash")
   assert.throws(() => route(codex, "subagent", { ...options, subagentModel: "pirten/" + MODEL }), /400/)
+
+  const t3 = { agent: "claude", session: "t3-session" }
+  const inherited = { ...claude, model: "t3-thread" }
+  assert.deepEqual(route(claude, "", options, t3), claude)
+  assert.deepEqual(route(inherited, "", options, t3), inherited)
+  assert.equal(route(inherited, "subagent", options, t3).model, options.subagentModel)
+  assert.deepEqual(route(inherited, "subagent", options, { ...t3, session: "elsewhere" }), inherited)
+  assert.deepEqual(route(inherited, "subagent", options, { ...t3, key: { id: "other" } }), inherited)
+  const external = { ...claude, model: "other/model" }
+  assert.deepEqual(route(external, "subagent", options, t3), external)
+  assert.equal(route(inherited, "subagent", options, t3).model, options.subagentModel)
+  assert.deepEqual(route(external, "", options, t3), external)
+  assert.deepEqual(route(inherited, "subagent", options, t3), inherited)
+})
+
+test("子代理投递前检查 Magpie 分组、直连 API 与回落，失败时拒绝且不泄露任务", async () => {
+  const hooks = await import("../src/subagent-hooks.mjs")
+  const middleware = await import("../src/subagent-routing.mjs")
+  await withPlugin(async ({ dir }) => {
+    const plans = new Map([
+      ["group/workers", ["external", "other"]],
+      ["group/nested", ["external", "pirten-3"]],
+      ["group/unknown", ["missing-provider"]],
+      ["group/auto-deepseek-v4-1-flash", ["external"]],
+      ["group/empty", []],
+      ["group/limit", Array(64).fill("external")],
+    ])
+    const requests = []
+    globalThis.fetch = async (url, init) => {
+      const target = new URL(url)
+      assert.equal(init.redirect, "error")
+      assert.equal(init.body, undefined)
+      if (target.pathname.startsWith("/v1/models/")) {
+        const id = decodeURIComponent(target.pathname.slice(11))
+        return id === "external/a" ? Response.json({ id, owned_by: "external" }) : new Response(null, { status: 404 })
+      }
+      assert.equal(target.pathname, "/v1/magpie/plan")
+      const model = target.searchParams.get("model")
+      requests.push(model)
+      if (model === "group/down") throw new Error("offline")
+      if (!plans.has(model)) return new Response(null, { status: 404 })
+      return Response.json({ members: plans.get(model).map(provider => ({ provider })) })
+    }
+    const setup = async fallback => writeFile(join(dir, "providers.json"), JSON.stringify({ providers: [
+      { id: "external", fallback }, { id: "proxy", chat: "https://free.pirten.com/v1/chat/completions" },
+      { id: "pirten-3", models: ["third"] }, { id: "other", models: ["alternate"] },
+    ] }))
+    const route = async (subagentModel, model = "pirten-longrun/" + MODEL, extra = {}) => {
+      const ctx = { options: { allowSubagents: true, subagentModel }, state: {}, kind: "subagent", model, ...extra }
+      const body = { model, input: "private task" }
+      const marked = await hooks.onRequest(body, ctx) ?? body
+      return middleware.onRequest(marked, { ...ctx, reject: status => status }) ?? marked
+    }
+    await setup([])
+    const previousClaudeDir = process.env.CLAUDE_CONFIG_DIR
+    const previousAddr = process.env.MAGPIE_ADDR
+    process.env.CLAUDE_CONFIG_DIR = dir
+    process.env.MAGPIE_ADDR = "127.0.0.1:3425"
+    hooks.setMagpieDirectory(dir)
+    try {
+      const expectModel = model => ({ model, input: "private task" })
+      assert.deepEqual(await route("group/workers"), expectModel("group/workers"))
+      assert.deepEqual(await route(undefined), expectModel("auto/deepseek-v4.1-flash"))
+      assert.equal(await route("missing/none"), 400)
+      assert.equal(await route("external/a", "third"), 400)
+      assert.equal(await route("external/a", "unowned"), 400)
+      assert.deepEqual(await route("external/a", "other/third"), expectModel("other/third"))
+      assert.deepEqual(await route("external/a", "alternate"), expectModel("alternate"))
+      for (const model of ["group/nested:high[1m]", "group/unknown", "group/down", "group/missing", "group/empty", "group/limit", "proxy/a"]) {
+        assert.equal(await route(model), 400, model)
+        assert.equal(await route("other/b", model), 400, model)
+      }
+      const t3 = { agent: "claude", session: "plan-session" }
+      assert.equal(await route("other/b", "t3-thread", t3), 400)
+      await route("other/b", "group/nested", { ...t3, kind: "" })
+      assert.equal(await route("other/b", "t3-thread", t3), 400)
+      assert.ok(requests.includes("group/nested"))
+      await setup(["group/nested"])
+      assert.equal(await route("external/a"), 400)
+      assert.deepEqual(await route("external/a", "other/b"), expectModel("other/b"))
+      await setup(["group/workers"])
+      assert.deepEqual(await route("external/a"), expectModel("external/a"))
+      const settings = join(dir, "settings.json")
+      for (const codexSubagentModel of ["pirten-3/a", "group/nested", "lead"]) {
+        await writeFile(settings, JSON.stringify({ codexSubagentModel }))
+        assert.equal(await route("group/workers", "other/b", { agent: "codex" }), 400, codexSubagentModel)
+        assert.deepEqual(await route("other/b", "other/b", t3), expectModel("other/b"))
+      }
+      const env = { ANTHROPIC_BASE_URL: "http://127.0.0.1:3425", CLAUDE_CODE_SUBAGENT_MODEL: "group/nested" }
+      await writeFile(settings, JSON.stringify({ env }))
+      assert.equal(await route("external/a", "pirten-3/a", t3), 400)
+      await route("other/b", "other/b", { ...t3, kind: "" })
+      assert.deepEqual(await route("other/b", "t3-thread", t3), expectModel("t3-thread"))
+      await writeFile(join(dir, "settings.json"), JSON.stringify({ fallback: ["pirten-3/a"] }))
+      assert.equal(await route("external/a"), 400)
+      await writeFile(join(dir, "settings.json"), "{")
+      assert.equal(await route("external/a"), 400)
+    } finally {
+      hooks.setMagpieDirectory(undefined)
+      if (previousClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previousClaudeDir
+      if (previousAddr === undefined) delete process.env.MAGPIE_ADDR
+      else process.env.MAGPIE_ADDR = previousAddr
+    }
+  })
+})
+
+test("仅有网关子代理标记时，外部组失败后回落 LongRun 仍返回 400 且零出站", async () => {
+  const hooks = await import("../src/subagent-hooks.mjs")
+  const middleware = await import("../src/subagent-routing.mjs")
+  const options = { allowSubagents: true, subagentModel: "group/workers" }
+  await withPlugin(async ({ loader, dir }) => {
+    let calls = 0
+    globalThis.fetch = async () => { calls++; return Response.json({ status: "completed", output: [] }) }
+    for (const model of ["pirten-longrun/" + MODEL, "group/custom", "other/model"]) {
+      const ctx = { protocol: "responses", model, options, state: {} }
+      const body = { model, input: conversation(1), tools: codingTools, instructions: "Work on code." }
+      const marked = hooks.onRequest(structuredClone(body), { ...ctx, kind: "subagent" }) ?? body
+      const routed = middleware.onRequest(structuredClone(marked), ctx) ?? marked
+      const expected = model.startsWith("pirten-") ? options.subagentModel : model
+      assert.deepEqual(routed, { ...body, model: expected })
+      const attempt = id => middleware.onProvider(structuredClone(routed), { ...ctx, provider: { id } }) ?? routed
+      assert.deepEqual(attempt("external"), routed)
+      for (const provider of ["pirten", "pirten-2", "pirten-3-plugin"]) {
+        assert.deepEqual(middleware.onAccount({ provider }, ctx), { skip: true })
+      }
+      assert.equal(middleware.onAccount({ provider: "other" }, ctx), undefined)
+      for (const id of ["pirten-longrun", "pirten-longrun-plugin"]) {
+        const fallback = attempt(id)
+        assert.equal(fallback.input, undefined)
+        const response = await send(loader, [], {}, { ...fallback, model: MODEL })
+        assert.equal(response.status, 400)
+        assert.match((await response.json()).error.message, /外部模型/)
+      }
+      assert.deepEqual(attempt("external"), routed)
+      assert.equal(middleware.onProvider(body, { ...ctx, state: {}, provider: { id: "pirten-longrun" } }), undefined)
+    }
+    // Magpie rebuilds Responses from Chat / Messages and drops unknown top-level fields.
+    for (const protocol of ["chat", "anthropic"]) {
+      const ctx = { protocol, options, state: {}, provider: { id: "pirten-longrun" } }
+      const body = { model: "pirten-longrun/" + MODEL, messages: conversation(1), stream: true }
+      const marked = hooks.onRequest(body, { ...ctx, kind: "subagent" })
+      const routed = middleware.onRequest(marked, ctx)
+      const fallback = middleware.onProvider(routed, ctx)
+      assert.equal(fallback.messages, undefined)
+      const name = protocol === "chat" ? fallback.tools[0].function.name : fallback.tools[0].name
+      const translated = { tools: [{ type: "function", name }], stream: true }
+      const response = await send(loader, [], {}, translated)
+      assert.equal(response.status, 400)
+      assert.match((await response.json()).error.message, /外部模型/)
+      assert.deepEqual(routed.messages, conversation(1))
+    }
+    assert.equal(calls, 0)
+    await assert.rejects(readFile(join(dir, "sessions.json")), { code: "ENOENT" })
+  }, options)
 })
 
 test("仅外部子代理模式在别名、压缩和 Pirten 出站前拦截遗漏或回落的子请求", async () => {

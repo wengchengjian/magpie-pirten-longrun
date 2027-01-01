@@ -9,7 +9,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.65` |
+| 当前版本 | `0.1.67` |
 | 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
@@ -17,12 +17,12 @@
 
 ```text
 分支        main
-版本        0.1.65
+版本        0.1.67
 发布流程    合并 main 后 release.yml 自动校验、打 tag、建 Release 并发布 npm；本地无需打包或推 tag。
 脚本门禁    合规/文档/评分卡拒绝非对象与损坏清单，保留 Git 原始文件名以检出中文路径断链。
 运行器      取消/超时互斥并在 close 后收尾，拒绝隐式布尔/数值转换；生成、分发与恢复清单保留布尔覆盖、零值和阈值，冲突远端判定统一 unknown。
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
-本批改动    #49：Magpie 外部压缩后遇到旧交接点失配时，以新的标准 Codex 摘要开新段，按指纹拒绝已归档摘要。
+本批改动    子代理投递前检查 Magpie 分组、回落和宿主强制改派，拒绝未知 provider，按 T3 线程识别继承目标，补齐协议转换后的拦截。
 节点链修复  sessions.json 保存历史 alias 节点；quality-repair 在临时 CODEX_HOME fork 并以原 alias 续接旧会话。
 缓存复用    工具摘录按出站大小计算，临时阶段提示只计入当次预算，裁剪时为后续追加预留空间。
 预算恢复    250K 重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。
@@ -63,6 +63,8 @@
 - `npm pack --dry-run`：25 个文件，质量接口/补全/切片脚本与新增 `browser-local-storage` / `proxy` 模块均在包内。
 
 ## 三、下一步
+
+- 改动子代理路由时按 AGENTS-REFERENCE 第 68 项验证外部组、回落、未知 provider 和 T3 继承。
 
 - 改动压缩路由时按 AGENTS-REFERENCE 第 65 项回归插件内压缩和 Magpie 单独指定压缩模型两条路径。
 - 改动门禁脚本时运行 `node --test tests/script-gates.test.mjs`，核对异常清单、中文路径断链和评分诊断。

@@ -3,6 +3,7 @@ import { createAliasStore, sessionHash } from "./src/continuity.mjs"
 import { chooseUserAgent, createLoader } from "./src/loader.mjs"
 import { matchPausedKey, normalizeOptions } from "./src/options.mjs"
 import { createRoutingGroupCatalog } from "./src/routing-groups.mjs"
+import { setMagpieDirectory } from "./src/subagent-hooks.mjs"
 
 export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
   const pluginOptions = normalizeOptions(options)
@@ -14,6 +15,7 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
   const routingGroups = createRoutingGroupCatalog({ userAgent: chooseUserAgent("") })
 
   if (host.magpie) {
+    setMagpieDirectory(host.directory)
     loader.cacheMetrics?.syncPanel?.()
   }
   if (host.magpie && String(process.env.MAGPIE_ADDR ?? "").trim()) {

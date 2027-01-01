@@ -120,6 +120,7 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 65 | **上下文压缩后原会话持续报 `handoff_mismatch`，无法继续** | 插件接管压缩时，`rememberHistory` 在旧交接点失配后仍登记摘要指纹和轮次基线，不缓存未核验尾部。Magpie 单独指定 Codex 压缩模型会绕过插件。此时失配仅允许用单份、未归档的标准 Codex 摘要自动续跑或在真实续问处开新段，禁止覆盖待核对摘要、复用旧别名或重放已归档摘要。运行 `node --test --test-name-pattern "压缩请求历史形态变化|交接后的压缩只接受|Magpie 单独指定 Codex" tests/plugin.test.mjs`。 | `src/loader.mjs` · `tests/plugin.test.mjs` |
 | 66 | **独立运行时本地已收到请求，但上游立即返回 Cloudflare 403 `restricted region`** | Node `fetch` 默认不读取 Windows 系统代理。独立运行时启动时通过 `applyNodeProxyFromEnv` 解析环境变量或系统代理，临时注入 `http.setGlobalProxyFromEnv()` 并恢复调用环境，保留回环直连。判据：`node --test tests/standalone-runtime.test.mjs` 与真实单 Worker 全流程通过。 | `src/proxy.mjs` · `src/runtime.mjs` · `tests/standalone-runtime.test.mjs` |
 | 67 | **清单为 `null` 或中文文件中的断链被门禁放过** | 合规检查拒绝非对象清单；文档检查用 `git ls-files -z` 读取原始文件名并报告损坏清单；评分卡区分清单缺失、解析失败和缺少注册表条目。判据：`node --test tests/script-gates.test.mjs`。 | `scripts/check.mjs` · `scripts/check-docs.mjs` · `scripts/score.mjs` · `tests/script-gates.test.mjs` |
+| 68 | **子代理经分组或强制改派回到 Pirten** | 直连 API 会跳过 `onAccount`，`onProvider` 的拒绝也无法终止请求。用 `node --test --test-name-pattern="子代理" tests/plugin.test.mjs` 验证混合组、强制改派和回落在任务出站前被拦截，纯外部组与 T3 切换模型后能按预期路由。 | `src/subagent-hooks.mjs` · `src/subagent-routing.mjs` · `src/loader.mjs` |
 
 
 
