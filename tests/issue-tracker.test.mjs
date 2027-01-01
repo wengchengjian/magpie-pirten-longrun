@@ -668,6 +668,68 @@ test("超时不标记为 fix_failed：落账 timeout_resumable，下轮优先入
   assert.equal(report.dispatchedIssues[0].number, 42, "timeout_resumable issue #42 must be prioritized ahead of new #43")
 })
 
+test("track 独立运行时无需 --account 即可将 --api-key-file 透传给 task-runner", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "issue-tracker-standalone-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const { bareDir } = await createUpstreamBareRepo(root)
+  const campaignDir = join(root, "camp")
+  const denylistFile = join(root, "denylist.json")
+  const keyFile = join(root, "d699.key")
+  await writeFile(keyFile, "sk-track-standalone-d699\n", "utf8")
+  const fakeClient = {
+    hasAuth: () => true,
+    getAuthenticatedUser: async () => ({ login: "me" }),
+    getRepo: async () => ({ default_branch: "main", license: { spdx_id: "MIT" } }),
+    listOpenPulls: async () => [],
+    listOpenIssues: async (_o, _r, { page }) => (page === 1
+      ? [{
+          number: 10, state: "open", title: "[Bug] add() returns NaN on undefined",
+          body: "Steps to reproduce: calling add(1, undefined) returns NaN in index.js, expected TypeError",
+          labels: [{ name: "bug" }], comments: 0, assignees: [], updated_at: "2026-12-30T10:00:00Z",
+        }]
+      : []),
+    listIssueTimeline: async () => [],
+    listIssueComments: async () => [],
+  }
+  const spawned = []
+  const cli = parseOrchestratorCli([
+    "track", "demo/open-lib",
+    "--campaign", campaignDir,
+    "--once",
+    "--concurrency", "1",
+    "--repo-denylist", denylistFile,
+    "--api-key-file", keyFile,
+    "--json",
+  ])
+  const res = await runTrackCommand(cli, {
+    stdout: () => {},
+    deps: {
+      client: fakeClient,
+      checkBinary: () => true,
+      gitExec: (cwd, args, opts) => {
+        const rewritten = args.map((a) => (a === "https://github.com/demo/open-lib.git" ? bareDir : a))
+        return execFileSync("git", rewritten, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts })
+      },
+      spawnAndWait: async (_bin, args) => {
+        spawned.push(args)
+        return { exitCode: 0, stdout: "", stderr: "" }
+      },
+      now: () => Date.parse("2026-12-31T08:05:00Z"),
+    },
+  })
+  assert.equal(res.exitCode, 0)
+  assert.equal(spawned.length, 1)
+  const args = spawned[0]
+  assert.equal(args[args.indexOf("--api-key-file") + 1], keyFile)
+  assert.equal(
+    args[args.indexOf("--runtime-state-dir") + 1],
+    join(campaignDir, "runs", "issue-10", "runtime-state"),
+  )
+  assert.equal(args.includes("--gateway-api-key-file"), false)
+  assert.equal(args.includes("--browser-profile"), false)
+  assert.equal(args.includes("--key"), false)
+})
+
 test("track UX: live phase heartbeats, buildTrackerStatusSnapshot, and auto-generated SUMMARY.md", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "tracker-ux-live-"))
   t.after(async () => rm(root, { recursive: true, force: true }))

@@ -1109,6 +1109,72 @@ test("pirten-quality --session 读取最终 task_complete 并在坏令牌文件�
   }
 })
 
+test("pirten-quality --key 配合显式令牌或离线质量文件时不再强制 accountProfiles 映射", async () => {
+  const home = await mkdtemp(join(tmpdir(), "pirten-quality-standalone-key-"))
+  try {
+    const sid = "01a2c1f6-e5a0-7bd1-a102-20641531bdce"
+    const dir = join(home, "sessions", "2026", "12", "29")
+    await mkdir(dir, { recursive: true })
+    const rows = [
+      { timestamp: "2026-12-29T10:00:00.000Z", type: "session_meta", payload: { id: sid, thread_source: "user" } },
+      { timestamp: "2026-12-29T10:00:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "独立运行时复核" }] } },
+      ...Array.from({ length: 15 }, (_, index) => ({
+        timestamp: new Date(Date.parse("2026-12-29T10:00:02.000Z") + index * 1000).toISOString(),
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `结论 ${index + 1}` }] },
+      })),
+      { timestamp: "2026-12-29T10:00:20.000Z", type: "event_msg", payload: { type: "task_complete" } },
+    ]
+    await writeFile(join(dir, `rollout-${sid}.jsonl`), rows.map((row) => JSON.stringify(row)).join("\n") + "\n")
+    const snapshot = join(home, "quality.json")
+    await writeFile(snapshot, JSON.stringify([{ recorded_at: "2026-12-29T10:00:20.000Z", verdict: "pass" }]), "utf8")
+    const tokenFile = join(home, "token.txt")
+    await writeFile(tokenFile, "quality-page-token", "utf8")
+    const env = {
+      MAGPIE_PIRTEN_LONGRUN_DIR: join(home, "empty-state"),
+      PIRTEN_NO_BROWSER_CREDS: "1",
+    }
+    let output = ""
+    const result = await runCli([
+      "--key", "d699",
+      "--auth-token-file", tokenFile,
+      "--quality-file", snapshot,
+      "--session", sid,
+      "--codex-home", home,
+      "--wait-ms", "1000",
+      "--json",
+    ], { stdout: (text) => { output += text }, env })
+    assert.equal(result.exitCode, 0)
+    const parsed = JSON.parse(output)
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.verdict, "pass")
+
+    await assert.rejects(
+      () => runCli([
+        "--key", "sk-full-key-value",
+        "--auth-token-file", tokenFile,
+        "--quality-file", snapshot,
+        "--session", sid,
+        "--codex-home", home,
+        "--wait-ms", "1000",
+        "--json",
+      ], { stdout: () => {}, env }),
+      /key suffix|full sk-/i,
+    )
+
+    await assert.rejects(
+      () => runCli([
+        "--key", "ffff",
+        "--session", sid,
+        "--codex-home", home,
+      ], { stdout: () => {}, env: { ...env, PIRTEN_NO_BROWSER_CREDS: "1" } }),
+      /has no mapped browser profile/,
+    )
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 test("LocalStorage 空串值不会误解为有效 token，截断尾批不丢弃前置记录，且支持 data.records", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pirten-ls-edge-"))
   try {

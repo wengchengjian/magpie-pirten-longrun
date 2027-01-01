@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { getEventListeners } from "node:events"
 import { existsSync } from "node:fs"
 import test from "node:test"
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -26,6 +26,7 @@ import {
   classifyFailure,
   cloneGithubRepos,
   compactVerifyFailureOutput,
+  createIsolatedExecRunner,
   createSampleManifest,
   createRemoteQualityInspector,
   detectProjectStack,
@@ -5661,4 +5662,180 @@ test("固定精选池、同仓视角复用与三层全局拒绝列表（克隆/�
   })
   assert.equal(safetyExecCount, 1, "denied repo must be blocked before invoking Codex")
   assert.ok(run2.skipped.some((item) => /repository denied \(safety_policy\)/i.test(item.reason)))
+})
+
+test("parseCliArgs 支持独立运行时参数并拒绝与 Magpie 网关 key 混用", () => {
+  const parsed = parseCliArgs(["--api-key-file", "d699.key", "--runtime-state-dir", "state"])
+  assert.equal(parsed.apiKeyFile, "d699.key")
+  assert.equal(parsed.runtimeStateDir, "state")
+  assert.throws(
+    () => parseCliArgs(["--api-key-file", "d699.key", "--gateway-api-key-file", "gateway.key"]),
+    /cannot be combined/,
+  )
+})
+
+test("createIsolatedExecRunner 独立运行时生成 pirten-longrun 配置且不复制宿主模型目录", async (context) => {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-standalone-isolation-"))
+  context.after(() => rm(dir, { recursive: true, force: true }))
+  const hostHome = join(dir, "host-home")
+  const host = createIsolatedExecRunner({
+    isolation: "host",
+    isolatedCodexHome: hostHome,
+    gatewayApiKey: "magpie-gateway-key",
+    standaloneRuntime: { port: 49001, clientToken: "local-runtime-token" },
+    platform: process.platform,
+    env: {},
+    baseRunner: async () => ({ status: 0, stdout: "", stderr: "" }),
+  })
+  const hostConfig = await readFile(join(host.codexHome, "config.toml"), "utf8")
+  const hostAuth = JSON.parse(await readFile(join(host.codexHome, "auth.json"), "utf8"))
+  assert.match(hostConfig, /model = "gpt-6\.3-astra"/)
+  assert.match(hostConfig, /model_provider = "pirten-longrun"/)
+  assert.match(hostConfig, /base_url = "http:\/\/127\.0\.0\.1:49001\/v1"/)
+  assert.doesNotMatch(hostConfig, /model_catalog_json/)
+  assert.equal(hostAuth.OPENAI_API_KEY, "local-runtime-token")
+  assert.equal(existsSync(join(host.codexHome, "magpie-models.json")), false)
+
+  const workspace = join(dir, "workspace")
+  await mkdir(workspace, { recursive: true })
+  const container = createIsolatedExecRunner({
+    isolation: "container",
+    isolatedCodexHome: join(dir, "container-home"),
+    gatewayApiKey: "magpie-gateway-key",
+    standaloneRuntime: { port: 49002, clientToken: "local-container-token" },
+    platform: process.platform,
+    env: {},
+    detectRuntime: () => ({ fullyReady: true, engine: "podman" }),
+    baseRunner: async () => ({ status: 0, stdout: "", stderr: "" }),
+  })
+  const containerConfig = await readFile(join(container.codexHome, "config.toml"), "utf8")
+  assert.match(containerConfig, /model_provider = "pirten-longrun"/)
+  assert.match(containerConfig, /base_url = "http:\/\/host\.containers\.internal:49002\/v1"/)
+  assert.doesNotMatch(containerConfig, /model_catalog_json/)
+})
+
+test("task-runner CLI --api-key-file 全流程使用独立运行时隔离 CODEX_HOME", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-standalone-e2e-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const repoDir = join(root, "repo")
+  const keyFile = join(root, "d699.key")
+  const runtimeStateDir = join(root, "runtime-state")
+  const stateFile = join(root, "state.json")
+  const reportFile = join(root, "report.md")
+  const manifestFile = join(root, "tasks.json")
+  await mkdir(repoDir, { recursive: true })
+  await writeFile(keyFile, "sk-standalone-e2e-d699\n", "utf8")
+  await writeFile(manifestFile, JSON.stringify({
+    tasks: [{
+      id: "standalone-task",
+      cwd: repoDir,
+      prompt: "Inspect the standalone runtime wiring.",
+      model: "pirten-longrun/gpt-6.3-astra",
+      effort: "low",
+      timeoutMs: 30_000,
+    }],
+  }), "utf8")
+  const fakeScript = join(root, "fake-codex.mjs")
+  await writeFile(fakeScript, `
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+const args = process.argv.slice(2)
+const modelIndex = args.indexOf("-m")
+const codexHome = process.env.CODEX_HOME || ""
+const configFile = join(codexHome, "config.toml")
+const authFile = join(codexHome, "auth.json")
+writeFileSync(join(process.cwd(), "codex-seen.json"), JSON.stringify({
+  args,
+  model: modelIndex >= 0 ? args[modelIndex + 1] : "",
+  codexHome,
+  config: existsSync(configFile) ? readFileSync(configFile, "utf8") : "",
+  token: existsSync(authFile) ? JSON.parse(readFileSync(authFile, "utf8")).OPENAI_API_KEY : "",
+}))
+console.log("session id: 55555555-6666-4777-8888-999999999999")
+`, "utf8")
+  let codexBin = fakeScript
+  if (process.platform === "win32") {
+    codexBin = join(root, "fake-codex.cmd")
+    await writeFile(codexBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`, "utf8")
+  } else {
+    await chmod(fakeScript, 0o755)
+  }
+  const runnerScript = fileURLToPath(new URL("../scripts/task-runner.mjs", import.meta.url))
+  const result = spawnSync(process.execPath, [
+    runnerScript,
+    "--tasks", manifestFile,
+    "--apply",
+    "--concurrency", "1",
+    "--no-verify-session",
+    "--api-key-file", keyFile,
+    "--runtime-state-dir", runtimeStateDir,
+    "--codex", codexBin,
+    "--state", stateFile,
+    "--report", reportFile,
+    "--json",
+  ], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, CODEX_HOME: join(root, "host-codex") },
+    timeout: 30_000,
+  })
+  assert.equal(result.status, 0, result.stderr || result.stdout)
+  const summary = JSON.parse(result.stdout)
+  assert.equal(summary.done, 1)
+  const state = loadState(stateFile)
+  const record = state.tasks["standalone-task"]
+  assert.equal(record.model, "pirten-longrun/gpt-6.3-astra")
+  assert.equal(record.codexModel, "gpt-6.3-astra")
+  assert.equal(record.runtimeBinding.keyHint, "d699")
+  assert.equal(record.runtimeBinding.apiKeyFile, keyFile)
+  assert.equal(record.runtimeBinding.runtimeStateDir, runtimeStateDir)
+  assert.ok(record.runtimeBinding.runtimePort > 0)
+  const seen = JSON.parse(await readFile(join(repoDir, "codex-seen.json"), "utf8"))
+  assert.equal(seen.model, "gpt-6.3-astra")
+  assert.equal(seen.codexHome, join(root, "isolated-codex-home"))
+  assert.match(seen.config, /model_provider = "pirten-longrun"/)
+  assert.match(seen.config, new RegExp(`base_url = "http://127\\.0\\.0\\.1:${record.runtimeBinding.runtimePort}/v1"`))
+  assert.doesNotMatch(seen.config, /model_catalog_json/)
+  assert.ok(seen.token && seen.token !== "magpie")
+})
+
+test("task-runner --api-key-file 在启动独立运行时前拒绝非 Pirten 模型任务", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-standalone-model-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const repoDir = join(root, "repo")
+  const keyFile = join(root, "d699.key")
+  const runtimeStateDir = join(root, "runtime-state")
+  const manifestFile = join(root, "tasks.json")
+  await mkdir(repoDir, { recursive: true })
+  await writeFile(keyFile, "sk-standalone-model-d699\n", "utf8")
+  await writeFile(manifestFile, JSON.stringify({
+    tasks: [{
+      id: "non-pirten",
+      cwd: repoDir,
+      prompt: "must be rejected before runtime startup",
+      model: "openai/gpt-5-codex",
+      effort: "low",
+      timeoutMs: 30_000,
+    }],
+  }), "utf8")
+  const runnerScript = fileURLToPath(new URL("../scripts/task-runner.mjs", import.meta.url))
+  const result = spawnSync(process.execPath, [
+    runnerScript,
+    "--tasks", manifestFile,
+    "--apply",
+    "--no-verify-session",
+    "--api-key-file", keyFile,
+    "--runtime-state-dir", runtimeStateDir,
+    "--state", join(root, "state.json"),
+    "--report", join(root, "report.md"),
+    "--json",
+  ], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, CODEX_HOME: join(root, "host-codex") },
+    timeout: 30_000,
+  })
+  assert.notEqual(result.status, 0)
+  assert.match(`${result.stderr}\n${result.stdout}`, /standalone runtime requires a Pirten model/)
+  assert.equal(existsSync(runtimeStateDir), false)
 })

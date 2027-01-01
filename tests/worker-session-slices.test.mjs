@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import test from "node:test"
@@ -524,4 +524,72 @@ test("split-worker-sessions CLI 将 SFT 段单独写入 sft 分桶", async (cont
   assert.equal(dirname(segment.segmentFile), join(outDir, "sft"))
   assert.equal(existsSync(segment.segmentFile), true)
   assert.equal(existsSync(join(outDir, "report.json")), true)
+})
+
+test("split-worker-sessions 自动发现并合并 campaign 下独立运行时的多个 sessions.json", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "worker-session-standalone-states-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const campaignDir = join(root, "campaign")
+  const cases = [
+    {
+      home: join(campaignDir, "workers", "worker-1", "isolated-codex-home"),
+      stateDir: join(campaignDir, "workers", "worker-1", "runtime-state"),
+      sid: "11111111-2222-4333-8444-555555555555",
+      alias: "aaaaaaaa-1111-4111-8111-111111111111",
+      accountKey: "a".repeat(64),
+      keyHint: "…d699",
+    },
+    {
+      home: join(campaignDir, "runs", "issue-42", "isolated-codex-home"),
+      stateDir: join(campaignDir, "runs", "issue-42", "runtime-state"),
+      sid: "22222222-3333-4444-8555-666666666666",
+      alias: "bbbbbbbb-2222-4222-8222-222222222222",
+      accountKey: "b".repeat(64),
+      keyHint: "…a001",
+    },
+  ]
+  for (const item of cases) {
+    const sessionsDir = join(item.home, "sessions", "2027", "01", "01")
+    await mkdir(sessionsDir, { recursive: true })
+    await mkdir(item.stateDir, { recursive: true })
+    const rowKey = createHash("sha256").update(`${item.accountKey}\0${item.sid}`).digest("hex")
+    await writeFile(join(item.stateDir, "sessions.json"), JSON.stringify({
+      version: 1,
+      accounts: { [item.accountKey]: { keyHint: item.keyHint, lastSeen: GATE_T0 + 5_000 } },
+      sessions: {
+        [rowKey]: {
+          alias: item.alias,
+          count: 1,
+          lastSeen: GATE_T0 + 5_000,
+          nodes: [{
+            alias: item.alias,
+            index: 0,
+            createdAt: GATE_T0,
+            lastSeen: GATE_T0 + 5_000,
+            count: 1,
+          }],
+        },
+      },
+    }), "utf8")
+    await writeFile(join(sessionsDir, `rollout-${item.sid}.jsonl`), [
+      { timestamp: iso(GATE_T0 + 1_000), type: "session_meta", payload: { session_id: item.sid } },
+      { timestamp: iso(GATE_T0 + 2_000), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "定位并修复失败用例" }] } },
+      { timestamp: iso(GATE_T0 + 3_000), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "已完成定位" }] } },
+      { timestamp: iso(GATE_T0 + 4_000), type: "event_msg", payload: { type: "task_complete" } },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8")
+  }
+  let stdout = ""
+  await runCli(["--campaign", campaignDir, "--json"], {
+    stdout: (value) => { stdout += value },
+    stderr: () => {},
+    env: { MAGPIE_PIRTEN_LONGRUN_DIR: join(root, "empty-magpie-state") },
+  })
+  const report = JSON.parse(stdout)
+  assert.equal(report.stateFiles.length, 2)
+  assert.equal(report.sessions.length, 2)
+  assert.ok(report.sessions.every((session) => session.matched === true))
+  assert.deepEqual(
+    report.sessions.map((session) => session.aliasChainRoot).sort(),
+    cases.map((item) => item.alias).sort(),
+  )
 })

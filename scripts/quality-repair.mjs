@@ -21,6 +21,7 @@ import { isDeepStrictEqual } from "node:util"
 import { isMainThread, MessageChannel, receiveMessageOnPort, Worker, workerData } from "node:worker_threads"
 
 import { NEON_ID, RESPONSES_MODELS } from "../src/context.mjs"
+import { buildMinimalCodexConfigToml } from "../src/container-sandbox.mjs"
 import {
   createAliasStore,
   defaultStateDir,
@@ -35,11 +36,17 @@ import {
   formatQualityRepairPrompt,
   isAccountKeyPaused,
   matchAccountProfile,
+  normalizeAccountKeyId,
   normalizeOptions,
   normalizePirtenEffort,
   normalizePromptPrefix,
   parsePirtenModel,
 } from "../src/options.mjs"
+import {
+  resolvePirtenApiKeyBinding,
+  standaloneCodexModel,
+  startPirtenRuntimeServer,
+} from "../src/runtime.mjs"
 import {
   claudeProjectsFiles,
   defaultAgentLocations,
@@ -479,6 +486,9 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     browserProfile: env.PIRTEN_BROWSER_PROFILE || "",
     browserCreds: true,
     scanCache: true,
+    codexHomeExplicit: false,
+    apiKeyFile: "",
+    runtimeStateDir: "",
     accountKey: "",
     allAccounts: false,
     pausedKeys: [...config.pausedKeys],
@@ -555,8 +565,11 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
       case "--codex-home":
         opts.sessionsDir = resolve(next())
         opts.agentLocations.codex = opts.sessionsDir
+        opts.codexHomeExplicit = true
         explicitLocationClients.add("codex")
         break
+      case "--api-key-file": opts.apiKeyFile = resolve(next()); break
+      case "--runtime-state-dir": opts.runtimeStateDir = resolve(next()); break
       case "--claude-home":
         opts.claudeHome = resolve(next())
         opts.agentLocations.claude = opts.claudeHome
@@ -702,6 +715,8 @@ function printHelp(configured = DEFAULT_OPTIONS, write = (line) => console.log(l
   --auth-token-file <path> 从文件读取 Pirten 登录令牌
   --plugin-options-file <path> 读取插件选项 JSON 或 Magpie plugins.json
   --codex-home <dir>      本地 Codex 数据目录（默认 ~/.codex；续跑时透传为 CODEX_HOME）
+  --api-key-file <path>   独立运行时上游 Pirten key 文件；配合隔离 CODEX_HOME 续跑时使用
+  --runtime-state-dir <dir> 独立运行时状态目录（默认取隔离 CODEX_HOME 的同级 runtime-state）
   --claude-home <dir>     本地 Claude 数据目录（默认 ~/.claude）
   --json                  输出机器可读结果
   -h, --help              显示帮助
@@ -772,6 +787,98 @@ export function repairHomeForAccount(scannedHome, accountKey) {
   return basename(parent).toLowerCase() === "repair-homes"
     ? join(parent, accountKey)
     : resolved
+}
+
+function readJsonObject(file) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"))
+    return object(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function discoverStandaloneRepairContext(opts, env = process.env) {
+  const explicitKeyFile = String(opts?.apiKeyFile || "").trim() ? resolve(opts.apiKeyFile) : ""
+  const sessionsDir = String(opts?.sessionsDir || "").trim()
+  if (!sessionsDir || (!opts?.codexHomeExplicit && !explicitKeyFile)) return null
+  const home = resolve(sessionsDir)
+  const homeDir = dirname(home)
+  const candidateKeyFiles = []
+  const addKeyFile = (value) => {
+    const file = String(value || "").trim()
+    if (!file) return
+    const abs = resolve(file)
+    if (!candidateKeyFiles.includes(abs)) candidateKeyFiles.push(abs)
+  }
+  let recordedStateDir = ""
+  const readBinding = (binding) => {
+    if (!object(binding)) return
+    addKeyFile(binding.apiKeyFile)
+    if (!recordedStateDir && String(binding.runtimeStateDir || "").trim()) {
+      recordedStateDir = resolve(String(binding.runtimeStateDir))
+    }
+  }
+  const bindingDocs = ["leader-session.json", "worker.json", "state.json", ".task-runner-state.json"]
+    .map((name) => readJsonObject(join(homeDir, name)))
+  for (const doc of bindingDocs) {
+    readBinding(doc?.runtimeBinding)
+    for (const entry of Object.values(doc?.tasks || {})) readBinding(entry?.runtimeBinding)
+  }
+  const workerDoc = readJsonObject(join(homeDir, "worker.json"))
+  const workersDir = dirname(homeDir)
+  if (basename(workersDir).toLowerCase() === "workers") {
+    const mission = readJsonObject(join(dirname(workersDir), "mission.json"))
+    const workerId = workerDoc?.workerId || basename(homeDir)
+    addKeyFile(mission?.workerApiKeyFiles?.[workerId])
+    addKeyFile(mission?.apiKeyFile)
+  }
+  let stateDir = String(opts?.runtimeStateDir || "").trim() ? resolve(opts.runtimeStateDir) : ""
+  const hasAliasState = (dir) => Boolean(dir) && existsSync(join(dir, "sessions.json"))
+  if (!stateDir && hasAliasState(join(home, "runtime-state"))) {
+    stateDir = join(home, "runtime-state")
+  }
+  if (!stateDir) {
+    let ancestor = homeDir
+    for (let depth = 0; depth < 4; depth++) {
+      const candidate = join(ancestor, "runtime-state")
+      if (hasAliasState(candidate)) {
+        stateDir = candidate
+        break
+      }
+      const parent = dirname(ancestor)
+      if (parent === ancestor) break
+      ancestor = parent
+    }
+  }
+  if (!stateDir) stateDir = recordedStateDir
+  if (!stateDir && explicitKeyFile) {
+    stateDir = opts.codexHomeExplicit ? join(homeDir, "runtime-state") : defaultStateDir(env)
+  }
+  if (!stateDir) return null
+  return {
+    codexHome: home,
+    stateDir,
+    apiKeyFile: explicitKeyFile,
+    candidateKeyFiles,
+  }
+}
+
+function standaloneKeyFileFor(context, opts, env = process.env) {
+  if (context?.apiKeyFile) return context.apiKeyFile
+  const candidates = context?.candidateKeyFiles || []
+  if (opts.accountKey) {
+    const matched = candidates.filter((file) => {
+      try {
+        resolvePirtenApiKeyBinding({ apiKeyFile: file, accountId: opts.accountKey, env })
+        return true
+      } catch {
+        return false
+      }
+    })
+    if (matched.length === 1) return matched[0]
+  }
+  return candidates.length === 1 ? candidates[0] : ""
 }
 
 function findAliasSession(store, sessionId, { accountProfiles = {}, accountKey = "" } = {}) {
@@ -2228,10 +2335,11 @@ export function resolveModel({ provider = "", model = "" }) {
   return resolvePirtenModelParts({ provider, model, field: "--model" }).ref
 }
 
-export function buildResumeArgs({ provider, model, effort, prompt, sessionId }) {
+export function buildResumeArgs({ provider, model, effort, prompt, sessionId, standalone = false }) {
+  const resolved = resolveModel({ provider, model })
   return [
     "exec", "resume",
-    "-m", resolveModel({ provider, model }),
+    "-m", standalone ? standaloneCodexModel(resolved) : resolved,
     "--effort", effort,
     "-c", 'approval_policy="never"',
     "--skip-git-repo-check",
@@ -2708,7 +2816,23 @@ function createRepairSnapshot(plan, opts, raw, sourceFile, lineageFiles = null) 
       const source = templateHomes.map((dir) => join(dir, name)).find((file) => existsSync(file))
       if (source) copyFileSync(source, join(home, name))
     }
-    if (plan.node?.alias) {
+    if (plan.standaloneRuntime) {
+      let configText = buildMinimalCodexConfigToml({
+        gatewayBaseOrigin: plan.standaloneRuntime.url,
+        sandboxMode: "workspace-write",
+        model: standaloneCodexModel(opts.model),
+        providerId: "pirten-longrun",
+        includeModelCatalog: false,
+        hostWindows: process.platform === "win32",
+      })
+      if (plan.node?.alias) configText = withCodexNodeHeader(configText, plan.node.alias)
+      writeFileSync(join(home, "config.toml"), configText, { encoding: "utf8", mode: 0o600 })
+      writeFileSync(
+        join(home, "auth.json"),
+        JSON.stringify({ OPENAI_API_KEY: plan.standaloneRuntime.clientToken }, null, 2) + "\n",
+        { encoding: "utf8", mode: 0o600 },
+      )
+    } else if (plan.node?.alias) {
       const configFile = join(home, "config.toml")
       if (!existsSync(configFile)) throw new Error("cannot prepare node snapshot without config.toml")
       writeFileSync(configFile, withCodexNodeHeader(readFileSync(configFile, "utf8"), plan.node.alias), "utf8")
@@ -2772,6 +2896,7 @@ async function executeResume(match, opts, onStderr) {
       effort: opts.effort,
       prompt,
       sessionId: match.summary.sessionId,
+      standalone: Boolean(match.standaloneRuntime),
     })
   } else {
     throw new Error(`client "${client}" is unsupported`)
@@ -2835,18 +2960,25 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const defaults = loadPluginOptionsForRun(argv, deps, env)
   const opts = parseArgs(argv, defaults, env)
   opts.env = env
+  const standaloneContext = discoverStandaloneRepairContext(opts, env)
+  const standaloneRuntimeState = { handle: null, binding: null }
+  const startRuntime = deps.startRuntime || startPirtenRuntimeServer
   const accountProfiles = deps.accountProfiles || loadAccountProfilesOption({ pluginOptionsFile: opts.pluginOptionsFile, env })
   let sessionBoundKey = ""
   let sessionBindingError = ""
   if (opts.accountKey) {
-    const resolved = resolveProfileForKey(opts.accountKey, {
-      accountProfiles,
-      pluginOptionsFile: opts.pluginOptionsFile || "",
-      env,
-    })
-    opts.accountKey = resolved.key
-    opts.browserProfile = resolved.profile
-  } else if (opts.session && !opts.browserProfile && !opts.allAccounts && !opts.authTokenFile
+    if (standaloneContext) {
+      opts.accountKey = normalizeAccountKeyId(opts.accountKey, "--key")
+    } else {
+      const resolved = resolveProfileForKey(opts.accountKey, {
+        accountProfiles,
+        pluginOptionsFile: opts.pluginOptionsFile || "",
+        env,
+      })
+      opts.accountKey = resolved.key
+      opts.browserProfile = resolved.profile
+    }
+  } else if (!standaloneContext && opts.session && !opts.browserProfile && !opts.allAccounts && !opts.authTokenFile
     && !(opts.authTokenFiles && opts.authTokenFiles.length) && !opts.authToken) {
     const sessionBound = resolveSessionProfileBinding(opts.session, {
       accountProfiles,
@@ -2860,6 +2992,18 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       sessionBindingError = `session account owner has no unique fresh browser profile binding (${sessionBound.status}: ${sessionBound.reason || "unknown"})`
     }
   }
+  if (opts.apply && standaloneContext && opts.clients.includes("codex")) {
+    const keyFile = standaloneKeyFileFor(standaloneContext, opts, env)
+    if (keyFile) {
+      resolvePirtenApiKeyBinding({ apiKeyFile: keyFile, accountId: opts.accountKey || "", env })
+    } else if (!String(env.PIRTEN_API_KEY || "").trim()) {
+      throw new Error(
+        (standaloneContext.candidateKeyFiles?.length > 1
+          ? "multiple standalone runtime key files were recorded; pass --api-key-file"
+          : "standalone Codex repair requires --api-key-file, runtimeBinding apiKeyFile, or PIRTEN_API_KEY"),
+      )
+    }
+  }
   if (opts.browserProfile || opts.authTokenFiles.length) {
     opts.env = { ...env }
     delete opts.env.PIRTEN_AUTH_TOKEN
@@ -2871,7 +3015,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const scan = deps.scanRollouts || scanRollouts
   const unarchive = deps.ensureUnarchived || ensureUnarchived
   const resume = deps.executeResume || executeResume
-  const pluginStateDir = deps.pluginStateDir || defaultStateDir(env)
+  const pluginStateDir = deps.pluginStateDir || standaloneContext?.stateDir || defaultStateDir(env)
   let aliasStoreCache = null
   const aliasStore = () => {
     if (!aliasStoreCache) aliasStoreCache = createAliasStore({ stateDir: pluginStateDir, persist: true })
@@ -2893,6 +3037,35 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
   const ownerKey = (sessionId) => {
     if (!owners.has(sessionId)) owners.set(sessionId, resolveOwner(sessionId))
     return owners.get(sessionId)?.key?.toLowerCase() || ""
+  }
+  let standaloneRuntimePromise = null
+  const ensureStandaloneRuntime = async () => {
+    if (!standaloneContext) return null
+    if (!standaloneRuntimePromise) {
+      standaloneRuntimePromise = (async () => {
+        const keyFile = standaloneKeyFileFor(standaloneContext, opts, env)
+        const directKey = String(env.PIRTEN_API_KEY || "").trim()
+        const resolved = keyFile
+          ? resolvePirtenApiKeyBinding({ apiKeyFile: keyFile, accountId: opts.accountKey || "", env })
+          : resolvePirtenApiKeyBinding({ apiKey: directKey, accountId: opts.accountKey || "", env })
+        const handle = await startRuntime({
+          port: 0,
+          apiKey: resolved.apiKey,
+          stateDir: standaloneContext.stateDir,
+          env,
+        })
+        standaloneRuntimeState.handle = handle
+        standaloneRuntimeState.binding = {
+          ...resolved.binding,
+          runtimeVersion: handle.version || null,
+          runtimeUrl: handle.url || "",
+          runtimePort: handle.port || null,
+          runtimeStateDir: standaloneContext.stateDir,
+        }
+        return standaloneRuntimeState
+      })()
+    }
+    return await standaloneRuntimePromise
   }
   const lock = deps.acquireLock || acquireLock
   let releaseRunLock = () => {}
@@ -3162,6 +3335,14 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       let after
       let snapshotHome = ""
       try {
+        if (standaloneContext && (plan.summary?.client || "codex") === "codex") {
+          const runtime = await ensureStandaloneRuntime()
+          plan.standaloneRuntime = {
+            url: runtime.handle.url,
+            clientToken: runtime.handle.clientToken,
+            keyHint: runtime.binding?.keyHint || "",
+          }
+        }
         if (plan.rewind) {
           const fresh = rewindRolloutLineage(plan.summary, Date.parse(plan.rewind.at))
           if (!fresh || fresh.summary.sessionId !== plan.summary.sessionId
@@ -3196,7 +3377,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           report("skipped", block)
           return
         }
-        if (!plan.rewind && plan.node?.alias) {
+        if (!plan.rewind && (plan.node?.alias || plan.standaloneRuntime)) {
           const snapshot = createRepairSnapshot(plan, opts, readFileSync(before.file), before.file)
           snapshotHome = snapshot.home
           plan.codexHome = snapshot.home
@@ -3342,6 +3523,7 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
     }
     return { exitCode: summary.failed > 0 || summary.partial > 0 ? 1 : 0, summary }
   } finally {
+    await standaloneRuntimeState.handle?.close?.()
     releaseRunLock()
   }
 }

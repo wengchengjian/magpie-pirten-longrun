@@ -34,11 +34,11 @@ import {
   normalizeIsolationMode,
 } from "../src/container-sandbox.mjs"
 import { isPirtenModelRef } from "../src/agent-sessions.mjs"
+import { resolvePirtenApiKeyBinding } from "../src/runtime.mjs"
 import {
   DEFAULT_OPTIONS,
   isAccountKeyPaused,
   normalizeAccountKeyId,
-  normalizeAccountProfiles,
   normalizeBrowserProfileName,
   normalizePausedKeys,
 } from "../src/options.mjs"
@@ -191,6 +191,7 @@ const TERMINAL_STATUSES = new Set(["completed", "paused", "stopped_gracefully", 
 const ACCOUNT_ENV_KEYS = [
   "PIRTEN_AUTH_TOKEN",
   "PIRTEN_AUTH_TOKEN_FILE",
+  "PIRTEN_API_KEY",
   "PIRTEN_BROWSER_PROFILE",
   "PIRTEN_NO_BROWSER_CREDS",
   "CODEX_HOME",
@@ -1098,7 +1099,8 @@ export function resolveOrchestratorAccounts(config, {
         id: entry.id ?? entry.key ?? entry.keySuffix,
         profile: entry.profile ?? entry.browserProfile,
         authTokenFile: entry.authTokenFile || entry.tokenFile || "",
-        gatewayKeyFile: entry.gatewayKeyFile || entry.gatewayKey || entry.apiKeyFile || "",
+        gatewayKeyFile: entry.gatewayKeyFile || entry.gatewayKey || "",
+        apiKeyFile: entry.apiKeyFile || "",
       }
     })
   } else if (isObject(rawAccounts)) {
@@ -1107,9 +1109,10 @@ export function resolveOrchestratorAccounts(config, {
           id,
           profile: value.profile ?? value.browserProfile,
           authTokenFile: value.authTokenFile || value.tokenFile || "",
-          gatewayKeyFile: value.gatewayKeyFile || value.gatewayKey || value.apiKeyFile || "",
+          gatewayKeyFile: value.gatewayKeyFile || value.gatewayKey || "",
+          apiKeyFile: value.apiKeyFile || "",
         }
-      : { id, profile: value, authTokenFile: "", gatewayKeyFile: "" })
+      : { id, profile: value, authTokenFile: "", gatewayKeyFile: "", apiKeyFile: "" })
   } else if (rawAccounts === null || rawAccounts === undefined) {
     const discovered = loadProfiles({
       pluginOptionsFile: config.pluginOptionsFile || "",
@@ -1150,24 +1153,26 @@ export function resolveOrchestratorAccounts(config, {
     const entry = entries[index]
     const id = normalizeAccountKeyId(entry.id, `accounts[${index}].id`)
     const lenient = config.qualityMode === "lenient"
-    const profile = lenient && (entry.profile === undefined || entry.profile === null || entry.profile === "")
+    const standalone = Boolean(String(entry.apiKeyFile || "").trim())
+    const emptyProfile = entry.profile === undefined || entry.profile === null || entry.profile === ""
+    const profile = emptyProfile && (lenient || standalone)
       ? ""
       : normalizeBrowserProfileName(entry.profile, `accounts[${index}].profile`)
     if (!/^[a-z0-9_-]{4,64}$/i.test(id)) throw new Error(`invalid account id: ${entry.id}`)
     if (profileMap[id]) throw new Error(`duplicate account id: ${id}`)
     profileMap[id] = profile
   }
-  const normalizedProfiles = config.qualityMode === "lenient"
-    ? (() => {
-        const seen = new Map()
-        for (const [id, profile] of Object.entries(profileMap)) {
-          if (!profile) continue
-          if (seen.has(profile)) throw new Error(`accounts ${seen.get(profile)} and ${id} share browser profile ${profile}`)
-          seen.set(profile, id)
-        }
-        return profileMap
-      })()
-    : normalizeAccountProfiles(profileMap, "accountProfiles")
+  const seenProfiles = new Map()
+  for (const [id, profile] of Object.entries(profileMap)) {
+    if (!profile) continue
+    const canonical = profile.trim().toLowerCase()
+    if (seenProfiles.has(canonical)) {
+      throw new Error(
+        `accounts ${seenProfiles.get(canonical)} and ${id} share browser profile ${profile}; each key must map 1-to-1 to a distinct profile`,
+      )
+    }
+    seenProfiles.set(canonical, id)
+  }
   const tokenFiles = new Map(entries.map((entry) => {
     const id = normalizeAccountKeyId(entry.id, "accounts.id")
     return [
@@ -1186,7 +1191,16 @@ export function resolveOrchestratorAccounts(config, {
         : "",
     ]
   }))
-  return Object.entries(normalizedProfiles).map(([id, profile]) => {
+  const apiKeyFiles = new Map(entries.map((entry) => {
+    const id = normalizeAccountKeyId(entry.id, "accounts.id")
+    return [
+      id,
+      entry.apiKeyFile
+        ? resolve(config.accountsBaseDir || config.baseDir || config.campaignDir, String(entry.apiKeyFile))
+        : "",
+    ]
+  }))
+  return Object.entries(profileMap).map(([id, profile]) => {
     const shardId = accountShardId(id)
     return {
       id,
@@ -1194,6 +1208,7 @@ export function resolveOrchestratorAccounts(config, {
       profile,
       authTokenFile: tokenFiles.get(id) || null,
       gatewayKeyFile: gatewayKeyFiles.get(id) || null,
+      apiKeyFile: apiKeyFiles.get(id) || null,
       shardId,
       isolatedCodexHome: join(config.campaignDir, "accounts", shardId, "isolated-codex-home"),
     }
@@ -1230,11 +1245,18 @@ export function validateAccountIsolation({
   readGatewayKeyBinding = resolveGatewayKeyBinding,
 } = {}) {
   const list = Array.isArray(accounts) ? accounts : Object.values(accounts || {})
-  if (list.length <= 1) {
-    if (config.qualityMode === "lenient" || !list.length) return
+  if (!list.length) return
+  if (list.length === 1) {
     const account = list[0]
+    if (account.apiKeyFile) {
+      resolvePirtenApiKeyBinding({ apiKeyFile: account.apiKeyFile, accountId: account.id, env })
+      return
+    }
+    if (config.qualityMode === "lenient") return
     if (!account.gatewayKeyFile) {
-      throw new Error(`strict single-account mode requires a dedicated Magpie gateway key (gatewayKeyFile); account ${account.id} has none`)
+      throw new Error(
+        `strict single-account mode requires a dedicated Magpie gateway key (gatewayKeyFile) or standalone apiKeyFile; account ${account.id} has none`,
+      )
     }
     let binding
     try {
@@ -1251,10 +1273,23 @@ export function validateAccountIsolation({
     throw new Error("multi-account isolation requires host or container isolation with isolated CODEX_HOME; refusing isolation=off")
   }
   const seen = new Map()
+  const seenStandalone = new Map()
   for (const account of list) {
+    if (account?.apiKeyFile) {
+      const resolved = resolvePirtenApiKeyBinding({ apiKeyFile: account.apiKeyFile, accountId: account.id, env })
+      const fingerprint = resolved.binding.keyFingerprint
+      const prior = seenStandalone.get(fingerprint)
+      if (prior) {
+        throw new Error(
+          `accounts ${prior} and ${account.id} use the same standalone Pirten API key; each account needs its own apiKeyFile`,
+        )
+      }
+      seenStandalone.set(fingerprint, account.id)
+      continue
+    }
     if (!account?.gatewayKeyFile) {
       throw new Error(
-        `multi-account isolation requires a distinct Magpie gateway key per account (gatewayKeyFile); account ${account?.id || "unknown"} has none`,
+        `multi-account isolation requires a distinct Magpie gateway key (gatewayKeyFile) or standalone apiKeyFile per account; account ${account?.id || "unknown"} has none`,
       )
     }
     const key = readGatewayKeyFile(account.gatewayKeyFile)
@@ -2124,6 +2159,7 @@ function ensureRoundAccount(state, round, accountId) {
     expectedAccountSource: (round.qualityMode || state.config.qualityMode) === "lenient"
       ? ""
       : account.probe?.accountSource || (account.profile ? `browser:${account.profile}` : ""),
+    apiKeyFile: account.apiKeyFile || "",
     isolatedCodexHome: account.isolatedCodexHome,
     manifestPath: join(shardDir, "tasks.json"),
     statePath: join(shardDir, "state.json"),
@@ -3268,7 +3304,15 @@ function buildAccountInvocation({
   if (config.issueLedgerFile) args.push("--issue-ledger", config.issueLedgerFile)
   if (config.qualityMode !== "lenient" && account.profile) args.push("--browser-profile", account.profile)
   if (config.qualityMode !== "lenient" && account.authTokenFile) args.push("--auth-token-file", account.authTokenFile)
-  if (account.gatewayKeyFile) args.push("--gateway-api-key-file", account.gatewayKeyFile)
+  if (account.apiKeyFile) {
+    args.push(
+      "--api-key-file", account.apiKeyFile,
+      "--runtime-state-dir", join(dirname(entry.isolatedCodexHome), "runtime-state"),
+      "--key", account.id,
+    )
+  } else if (account.gatewayKeyFile) {
+    args.push("--gateway-api-key-file", account.gatewayKeyFile)
+  }
   if (config.qualityMode !== "lenient" && entry.expectedAccountSource) {
     args.push("--expected-account-source", entry.expectedAccountSource)
   }
@@ -3825,6 +3869,7 @@ function prepareRecoveryRound({ state, config, now }) {
         profile: account.profile || "",
         authTokenFile: account.authTokenFile || "",
         gatewayKeyFile: account.gatewayKeyFile || "",
+        apiKeyFile: account.apiKeyFile || "",
         expectedAccountSource: sourceAccountEntry?.expectedAccountSource || account.probe?.accountSource || "",
         concurrency: Math.max(1, Number(account.maxConcurrency) || 1),
         manifestPath: join(accDir, "tasks.json"),
@@ -3907,6 +3952,12 @@ async function runPriorClientSessionRepair({ state, config, env, deps, now, shou
       "--key", account.id,
     ]
     if (account.authTokenFile) argv.push("--auth-token-file", account.authTokenFile)
+    if (account.apiKeyFile) {
+      argv.push("--api-key-file", account.apiKeyFile)
+      if (account.isolatedCodexHome) {
+        argv.push("--runtime-state-dir", join(dirname(account.isolatedCodexHome), "runtime-state"))
+      }
+    }
     if (config.pluginOptionsFile) argv.push("--plugin-options-file", config.pluginOptionsFile)
     if (config.browserCreds) argv.push("--browser-creds")
     else argv.push("--no-browser-creds")
@@ -4507,6 +4558,14 @@ function mergeIncomingConfig(state, rawConfig, { campaignDir, env, deps }) {
         if (!existing.gatewayKeyFile && incoming.gatewayKeyFile) {
           existing.gatewayKeyFile = incoming.gatewayKeyFile
         } else if (existing.gatewayKeyFile && !incoming.gatewayKeyFile) {
+          throw new Error("accounts cannot change after campaign state has been created")
+        }
+        if (existing.apiKeyFile && existing.apiKeyFile !== incoming.apiKeyFile) {
+          throw new Error("accounts cannot change after campaign state has been created")
+        }
+        if (!existing.apiKeyFile && incoming.apiKeyFile) {
+          existing.apiKeyFile = incoming.apiKeyFile
+        } else if (existing.apiKeyFile && !incoming.apiKeyFile) {
           throw new Error("accounts cannot change after campaign state has been created")
         }
       }
@@ -5180,7 +5239,10 @@ export function buildQuickStartConfig(options, {
   const allAccounts = booleanOption(options, "allAccounts")
   const curatedRepos = booleanOption(options, "curatedRepos")
   const githubSearch = booleanOption(options, "githubSearch")
-  const hasQuickAccount = allAccounts || (Array.isArray(options.accounts) && options.accounts.length > 0)
+  const quickApiKeyFile = options.apiKeyFile ? resolve(options.apiKeyFile) : ""
+  const hasQuickAccount = allAccounts
+    || (Array.isArray(options.accounts) && options.accounts.length > 0)
+    || Boolean(quickApiKeyFile)
   const hasCuratedCli = curatedRepos || (Array.isArray(options.repos) && options.repos.length > 0) || Boolean(options.reposFile)
   const zeroConfigQuickStart = (hasQuickAccount || hasCuratedCli) && !options.config
   if (options.pluginOptionsFile) raw = { ...raw, pluginOptionsFile: resolve(options.pluginOptionsFile) }
@@ -5253,6 +5315,9 @@ export function buildQuickStartConfig(options, {
       },
     )
     if (allAccounts) {
+      if (quickApiKeyFile) {
+        throw new Error("--all-accounts cannot be combined with --api-key-file; pass one --account or use accounts-file apiKeyFile entries")
+      }
       const skippedPaused = []
       const entries = Object.entries(discovered)
         .filter(([id]) => {
@@ -5284,9 +5349,22 @@ export function buildQuickStartConfig(options, {
         delete raw.accountProfiles
       }
     } else {
-      const single = options.accounts.length === 1
-      const entries = options.accounts.map((rawId) => {
-        const resolved = resolveProfileEntryFromMap(rawId, discovered)
+      if (quickApiKeyFile && options.accounts.length > 1) {
+        throw new Error("--api-key-file requires exactly one --account")
+      }
+      if (quickApiKeyFile && options.gatewayKeyFile) {
+        throw new Error("--api-key-file and --gateway-key-file cannot be combined")
+      }
+      const requestedAccounts = options.accounts.length
+        ? options.accounts
+        : (quickApiKeyFile
+            ? [resolvePirtenApiKeyBinding({ apiKeyFile: quickApiKeyFile, env }).binding.accountId]
+            : [])
+      const single = requestedAccounts.length === 1
+      const entries = requestedAccounts.map((rawId) => {
+        const resolved = quickApiKeyFile
+          ? { id: normalizeAccountKeyId(rawId, "--account"), profile: options.browserProfile || "" }
+          : resolveProfileEntryFromMap(rawId, discovered)
         const pausedMatch = isAccountKeyPaused(resolved.id, pausedKeys)
         if (pausedMatch) {
           throw new Error(
@@ -5294,20 +5372,23 @@ export function buildQuickStartConfig(options, {
           )
         }
         const profile = (single && options.browserProfile) ? options.browserProfile : resolved.profile
-        if (effectiveQualityMode !== "lenient" && !profile) {
+        if (effectiveQualityMode !== "lenient" && !profile && !quickApiKeyFile) {
           throw new Error(
             `account "${resolved.id}" has no mapped browser profile; pass --browser-profile <name>, configure accountProfiles, or run "node scripts/pirten-quality.mjs --map-accounts"`,
           )
         }
-        const gatewayKeyFile = (single && options.gatewayKeyFile)
-          ? resolve(options.gatewayKeyFile)
-          : findGatewayKeyInDir(options.gatewayKeysDir, resolved.id)
+        const gatewayKeyFile = quickApiKeyFile
+          ? ""
+          : ((single && options.gatewayKeyFile)
+              ? resolve(options.gatewayKeyFile)
+              : findGatewayKeyInDir(options.gatewayKeysDir, resolved.id))
         const authTokenFile = (single && options.authTokenFile) ? resolve(options.authTokenFile) : ""
         return {
           id: resolved.id,
           profile,
           ...(authTokenFile ? { authTokenFile } : {}),
           ...(gatewayKeyFile ? { gatewayKeyFile } : {}),
+          ...(quickApiKeyFile ? { apiKeyFile: quickApiKeyFile } : {}),
         }
       })
       raw = { ...raw, accounts: entries }
@@ -5403,7 +5484,7 @@ export function planCampaign({ config, env = process.env, deps = {} } = {}) {
   } catch (error) {
     errors.push(sanitizeLogMessage(error))
   }
-  if (accounts.length > 1) {
+  if (accounts.length > 1 || accounts.some((account) => Boolean(account?.apiKeyFile))) {
     try {
       validateAccountIsolation({
         config,
@@ -5488,6 +5569,7 @@ export function planCampaign({ config, env = process.env, deps = {} } = {}) {
       profile: a.profile || null,
       hasAuthTokenFile: Boolean(a.authTokenFile),
       hasGatewayKeyFile: Boolean(a.gatewayKeyFile),
+      hasApiKeyFile: Boolean(a.apiKeyFile),
     })),
     sandbox: sandbox ? { engine: sandbox.engine, ready: sandbox.ready, fullyReady: sandbox.fullyReady } : null,
     errors,
@@ -6086,18 +6168,21 @@ export async function runTrackCommand(options, {
   // Resolve optional account profile & pausedKeys guard if --account / --all-accounts is supplied
   let selectedAccount = null
   const allAccounts = booleanOption(options, "allAccounts")
-  const hasAccounts = allAccounts || (Array.isArray(options.accounts) && options.accounts.length > 0)
+  const standaloneApiKeyFile = String(options.apiKeyFile || "").trim() ? resolve(options.apiKeyFile) : ""
+  const hasAccounts = allAccounts
+    || (Array.isArray(options.accounts) && options.accounts.length > 0)
+    || Boolean(standaloneApiKeyFile)
   if (hasAccounts) {
-    if (String(options.apiKeyFile || "").trim()) {
+    if (standaloneApiKeyFile) {
       if (allAccounts) {
         throw new Error("--all-accounts cannot be combined with --api-key-file; pass one --account or omit --account")
       }
       selectedAccount = {
-        id: normalizeAccountKeyId(options.accounts[0], "--account"),
+        id: options.accounts?.[0] ? normalizeAccountKeyId(options.accounts[0], "--account") : "",
         profile: options.browserProfile || "",
         authTokenFile: options.authTokenFile ? resolve(options.authTokenFile) : "",
         gatewayKeyFile: options.gatewayKeyFile ? resolve(options.gatewayKeyFile) : "",
-        apiKeyFile: resolve(options.apiKeyFile),
+        apiKeyFile: standaloneApiKeyFile,
       }
     } else {
     const loadProfiles = deps.loadProfiles || loadAccountProfilesOption
@@ -6537,7 +6622,12 @@ export async function runTrackCommand(options, {
       if (allowCopyleft) args.push("--allow-copyleft")
       if (qualityMode !== "lenient" && selectedAccount?.profile) args.push("--browser-profile", selectedAccount.profile)
       if (qualityMode !== "lenient" && selectedAccount?.authTokenFile) args.push("--auth-token-file", selectedAccount.authTokenFile)
-      if (selectedAccount?.gatewayKeyFile) args.push("--gateway-api-key-file", selectedAccount.gatewayKeyFile)
+      if (selectedAccount?.apiKeyFile) {
+        args.push("--api-key-file", selectedAccount.apiKeyFile, "--runtime-state-dir", join(runDir, "runtime-state"))
+        if (selectedAccount.id) args.push("--key", selectedAccount.id)
+      } else if (selectedAccount?.gatewayKeyFile) {
+        args.push("--gateway-api-key-file", selectedAccount.gatewayKeyFile)
+      }
       if (options.pluginOptionsFile) args.push("--plugin-options-file", resolve(options.pluginOptionsFile))
       const res = await runner(process.execPath, args, { env: trackEnv, cwd: campaignDir })
       const savedState = readJsonIfExists(statePath)

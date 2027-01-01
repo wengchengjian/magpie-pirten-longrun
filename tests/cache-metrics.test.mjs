@@ -349,3 +349,48 @@ test("settings panel renders live cache metrics from __LONGRUN_CACHE_STATS__ and
   const rawScript = cacheStatsScript({ drift: "</script><img onerror=1>" })
   assert.ok(!rawScript.includes("</script>"))
 })
+
+test("cache-metrics 汇总 campaign 下多个独立运行时 runtime-state 的 cache-stats.json", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "cache-metrics-standalone-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const campaignDir = join(root, "campaign")
+  const writeStats = async (dir, records) => {
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, "cache-stats.json"), JSON.stringify({
+      version: 1,
+      updatedAt: "2027-01-01T00:00:00.000Z",
+      summary: summarizeCacheRecords(records),
+      records,
+    }), "utf8")
+  }
+  const baseRecord = {
+    aliasHash: "a1",
+    isContinuation: true,
+    prefixStable: true,
+    instructionsStable: true,
+    toolsStable: true,
+    prefixAppendOnly: true,
+    driftCause: null,
+    outputTokens: 10,
+  }
+  await writeStats(join(campaignDir, "runs", "issue-1", "runtime-state"), [
+    { ...baseRecord, at: "2027-01-01T00:00:01.000Z", isContinuation: false, inputTokens: 10_000, cachedTokens: 0, hitRatePct: 0 },
+    { ...baseRecord, at: "2027-01-01T00:00:02.000Z", inputTokens: 12_000, cachedTokens: 11_160, hitRatePct: 93 },
+  ])
+  await writeStats(join(campaignDir, "workers", "worker-1", "runtime-state"), [
+    { ...baseRecord, at: "2027-01-01T00:00:03.000Z", isContinuation: false, inputTokens: 8_000, cachedTokens: 0, hitRatePct: 0 },
+    { ...baseRecord, at: "2027-01-01T00:00:04.000Z", inputTokens: 10_000, cachedTokens: 9_500, hitRatePct: 95 },
+  ])
+  let out = ""
+  const res = runCacheMetricsCli(["--live", "--campaign", campaignDir, "--json"], {
+    stdout: (value) => { out += value },
+  })
+  assert.equal(res.exitCode, 0)
+  const payload = JSON.parse(out)
+  assert.equal(payload.live.sources, 2)
+  assert.equal(payload.live.stateDirs.length, 2)
+  assert.equal(payload.live.records.length, 4)
+  assert.equal(payload.live.summary.totalRequests, 4)
+  assert.equal(payload.live.summary.continuationRequests, 2)
+  assert.equal(payload.live.summary.overall.cachedTokens, 20_660)
+})

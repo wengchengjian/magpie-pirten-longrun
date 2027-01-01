@@ -14,6 +14,7 @@ import {
   clearScanCaches,
   dedupeQualityRecords,
   DEFAULT_SHORT_TRAJECTORY_PROMPTS,
+  discoverStandaloneRepairContext,
   extractPluginOptions,
   fetchQuality,
   isAutoMatchCandidate,
@@ -2525,6 +2526,227 @@ test("未传 --rewind-at 的节点修复也复制完整 rollout，原会话不�
   assert.match(captured.config, new RegExp(`"x-pirten-longrun-node" = "${nodeAlias}"`))
   assert.deepEqual(readFileSync(file), original)
   assert.equal(existsSync(captured.codexHome), false)
+})
+
+test("独立运行时隔离 CODEX_HOME 自动发现 key 与 runtime-state 并在临时快照续跑", async t => {
+  const root = await mkdtemp(join(tmpdir(), "quality-repair-standalone-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const runDir = join(root, "runs", "issue-42")
+  const codexHome = join(runDir, "isolated-codex-home")
+  const runtimeStateDir = join(runDir, "runtime-state")
+  const sessionDir = join(codexHome, "sessions", "2026", "12", "31")
+  await mkdir(sessionDir, { recursive: true })
+  const sid = "aaaaaaaa-1111-4111-8111-111111111111"
+  const nodeAlias = "bbbbbbbb-2222-4222-8222-222222222222"
+  const keyFile = join(root, "worker-d699.key")
+  await writeFile(keyFile, "sk-quality-repair-d699\n", "utf8")
+  await writeFile(join(runDir, "leader-session.json"), JSON.stringify({
+    runtimeBinding: { apiKeyFile: keyFile, keyHint: "d699" },
+  }), "utf8")
+  await writeNodeState(runtimeStateDir, {
+    accountKey: "c".repeat(64),
+    sessionId: sid,
+    nodeAlias,
+    ownerKey: "d699",
+    createdAt: Date.parse("2026-12-31T10:00:00.000Z"),
+    count: 2,
+  })
+  const rolloutFile = join(sessionDir, `rollout-${sid}.jsonl`)
+  const rows = [
+    {
+      timestamp: "2026-12-31T10:00:00.000Z",
+      type: "session_meta",
+      payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture", model: "pirten/gpt-6.3-astra" },
+    },
+    { timestamp: "2026-12-31T10:00:01.000Z", type: "turn_context", payload: { model: "pirten/gpt-6.3-astra" } },
+    {
+      timestamp: "2026-12-31T10:00:02.000Z",
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "先检查现有实现。" }] },
+    },
+    ...Array.from({ length: 2 }, (_, index) => ({
+      timestamp: new Date(Date.parse("2026-12-31T10:00:10.000Z") + index * 1000).toISOString(),
+      type: "response_item",
+      payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `已有回答 ${index}` }] },
+    })),
+    { timestamp: "2026-12-31T10:01:00.000Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "完成" } },
+  ]
+  await writeFile(rolloutFile, jsonl(rows), "utf8")
+  const staleConfig = [
+    'model = "gpt-6.3-astra"',
+    'model_provider = "pirten-longrun"',
+    'openai_base_url = "http://127.0.0.1:1/backend-api/codex"',
+    "[model_providers.pirten-longrun]",
+    'base_url = "http://127.0.0.1:1/v1"',
+    "",
+  ].join("\n")
+  await writeFile(join(codexHome, "config.toml"), staleConfig, "utf8")
+  await writeFile(join(codexHome, "auth.json"), '{"OPENAI_API_KEY":"stale-local-token"}\n', "utf8")
+  const original = readFileSync(rolloutFile, "utf8")
+  const started = []
+  const closed = []
+  let captured
+  const res = await run([
+    "--direct", "--session", sid, "--apply", "--key", "d699",
+    "--codex-home", codexHome, "--state", join(root, "repair-state.json"),
+  ], { stdout: () => {} }, {
+    loadPluginOptions: () => ({}),
+    env: {},
+    startRuntime: async (options) => {
+      started.push(options)
+      return {
+        version: 1,
+        url: "http://127.0.0.1:48123",
+        port: 48123,
+        clientToken: "local-repair-token",
+        close: async () => { closed.push(true) },
+      }
+    },
+    executeResume: (match) => {
+      captured = {
+        config: readFileSync(join(match.codexHome, "config.toml"), "utf8"),
+        auth: JSON.parse(readFileSync(join(match.codexHome, "auth.json"), "utf8")),
+        codexHome: match.codexHome,
+        node: match.node,
+        standalone: match.standaloneRuntime,
+      }
+      appendFileSync(
+        match.summary.file,
+        jsonl(repairRows(match.prompt, 13, Date.parse("2026-12-31T10:20:00.000Z"))),
+      )
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 5 }
+    },
+  })
+  assert.equal(res.exitCode, 0, JSON.stringify(res.summary))
+  assert.equal(res.summary.applied, 1)
+  assert.equal(started.length, 1)
+  assert.equal(started[0].apiKey, "sk-quality-repair-d699")
+  assert.equal(started[0].stateDir, runtimeStateDir)
+  assert.deepEqual(closed, [true])
+  assert.ok(captured)
+  assert.equal(captured.node.alias, nodeAlias)
+  assert.notEqual(captured.codexHome, codexHome)
+  assert.match(captured.config, /model = "gpt-6\.3-astra"/)
+  assert.match(captured.config, /model_provider = "pirten-longrun"/)
+  assert.match(captured.config, /base_url = "http:\/\/127\.0\.0\.1:48123\/v1"/)
+  assert.doesNotMatch(captured.config, /model_catalog_json/)
+  assert.match(captured.config, new RegExp(`"x-pirten-longrun-node" = "${nodeAlias}"`))
+  assert.equal(captured.auth.OPENAI_API_KEY, "local-repair-token")
+  assert.equal(captured.standalone.url, "http://127.0.0.1:48123")
+  assert.equal(readFileSync(rolloutFile, "utf8"), original)
+  assert.equal(readFileSync(join(codexHome, "config.toml"), "utf8"), staleConfig)
+  assert.equal(existsSync(captured.codexHome), false)
+})
+
+test("独立运行时修复上下文识别 task-runner 状态，并为无隔离 home 的显式 key 回落默认状态目录", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "quality-repair-standalone-context-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const keyFile = join(root, "task-d699.key")
+  await writeFile(keyFile, "sk-context-d699\n", "utf8")
+  const isolatedHome = join(root, "task", "isolated-codex-home")
+  const runtimeStateDir = join(root, "task", "runtime-state")
+  await mkdir(isolatedHome, { recursive: true })
+  await mkdir(runtimeStateDir, { recursive: true })
+  await writeFile(join(runtimeStateDir, "sessions.json"), '{"version":1,"sessions":{}}\n', "utf8")
+  await writeFile(join(root, "task", ".task-runner-state.json"), JSON.stringify({
+    version: 1,
+    tasks: {
+      task: {
+        id: "task",
+        runtimeBinding: {
+          apiKeyFile: keyFile,
+          runtimeStateDir,
+        },
+      },
+    },
+  }), "utf8")
+  const isolatedOpts = parseArgs([
+    "--codex-home", isolatedHome,
+    "--direct", "--session", "aaaaaaaa-1111-4111-8111-111111111111",
+  ], undefined, {})
+  const isolated = discoverStandaloneRepairContext(isolatedOpts, {})
+  assert.equal(isolated?.stateDir, runtimeStateDir)
+  assert.deepEqual(isolated?.candidateKeyFiles, [keyFile])
+
+  const defaultHome = join(root, "default-codex")
+  const defaultStateRoot = join(root, "state-root")
+  await mkdir(defaultHome, { recursive: true })
+  const env = { CODEX_HOME: defaultHome, MAGPIE_PIRTEN_LONGRUN_DIR: defaultStateRoot }
+  const defaultOpts = parseArgs([
+    "--api-key-file", keyFile,
+    "--direct", "--session", "bbbbbbbb-2222-4222-8222-222222222222",
+  ], undefined, env)
+  assert.equal(defaultOpts.codexHomeExplicit, false)
+  assert.equal(discoverStandaloneRepairContext(defaultOpts, env)?.stateDir, defaultStateRoot)
+
+  const claudeOnly = parseArgs(["--client", "claude", "--api-key-file", keyFile], undefined, env)
+  assert.equal(discoverStandaloneRepairContext(claudeOnly, env), null)
+})
+
+test("独立运行时并发修复共享同一个本地 runtime", async (t) => {
+  const { dir, file, rows } = await fixture()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const secondId = rows[0].payload.session_id.slice(0, -1) + "9"
+  const secondFile = file.replace(rows[0].payload.session_id, secondId)
+  const secondRows = structuredClone(rows)
+  secondRows[0].payload.session_id = secondId
+  secondRows.at(-1).timestamp = new Date(Date.parse(secondRows.at(-1).timestamp) + 2_000).toISOString()
+  await writeFile(secondFile, jsonl(secondRows))
+  const keyFile = join(dir, "d699.key")
+  await writeFile(keyFile, "sk-concurrent-repair-d699\n", "utf8")
+  let starts = 0
+  let closes = 0
+  const result = await run([
+    "--scan-local", "--apply", "--concurrency", "2", "--limit", "2",
+    "--api-key-file", keyFile,
+    "--codex-home", dir,
+    "--state", join(dir, "state.json"),
+  ], { stdout: () => {} }, {
+    env: {},
+    loadPluginOptions: () => ({}),
+    accountProfiles: {},
+    ensureUnarchived: () => "",
+    startRuntime: async () => {
+      starts++
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      return {
+        version: 1,
+        url: "http://127.0.0.1:48123",
+        port: 48123,
+        clientToken: "local-concurrent-token",
+        close: async () => { closes++ },
+      }
+    },
+    executeResume: async ({ summary, prompt }) => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      appendFileSync(summary.file, jsonl(repairRows(prompt)))
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 10 }
+    },
+  })
+  assert.equal(result.exitCode, 0, JSON.stringify(result.summary))
+  assert.equal(result.summary.applied, 2)
+  assert.equal(starts, 1)
+  assert.equal(closes, 1)
+})
+
+test("buildResumeArgs 独立运行时传裸模型，Magpie 模式保留 provider 前缀", () => {
+  const standalone = buildResumeArgs({
+    provider: "pirten-longrun",
+    model: "gpt-6.3-astra",
+    effort: "low",
+    prompt: "复核",
+    sessionId: "cccccccc-dddd-7eee-8fff-111111111111",
+    standalone: true,
+  })
+  assert.equal(standalone[standalone.indexOf("-m") + 1], "gpt-6.3-astra")
+  const magpie = buildResumeArgs({
+    provider: "pirten-longrun",
+    model: "gpt-6.3-astra",
+    effort: "low",
+    prompt: "复核",
+    sessionId: "cccccccc-dddd-7eee-8fff-111111111111",
+  })
+  assert.equal(magpie[magpie.indexOf("-m") + 1], "pirten-longrun/gpt-6.3-astra")
 })
 
 async function paginatedLineageFixture() {

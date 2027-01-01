@@ -217,6 +217,18 @@ node scripts/quality-orchestrator.mjs mission init <repo> --goal "<目标>" --wo
 
 同一批次只要任一项启用独立运行时，其余项也必须提供 key 文件或已有 `runtimeBinding`；缺失时在启动任何运行时或 Worker 前以 `worker_account_binding_not_ready` 阻断，不会静默回退 Magpie。
 
+其余执行与离线质量工具也兼容独立运行时：
+
+- `task-runner`：`--api-key-file <file>` 让任务经独立运行时执行（`--isolation off|host|container` 均可用），`--runtime-state-dir <dir>` 覆盖状态目录（默认 `<state 所在目录>/runtime-state`）；任务记录写入无密钥 `runtimeBinding`，Codex 使用裸模型 ID，独立运行时只接受 Pirten 模型。
+- `quality-orchestrator`：`track` 批量执行、`run`/`daemon` campaign 账号配置（`accounts.<id>.apiKeyFile`）以及 `--api-key-file <file>` 快速启动（省略 `--account` 时按 key 末尾 4 位推导账号）都会向 `task-runner` 透传 `--api-key-file`、`--runtime-state-dir` 与账号 key 后缀；`mission` 的 `--worker-api-key-file` 与异步 Worker 同样可用。
+- `quality-repair`：`--codex-home <隔离 CODEX_HOME>` 会自动从同级或上级 `runtime-state/` 与 `leader-session.json` / `worker.json` / `state.json` / `.task-runner-state.json` 的 `runtimeBinding` 发现 alias 状态和 key 文件；发现不到时传 `--api-key-file <file>`（`--runtime-state-dir <dir>` 可覆盖）。续跑在临时快照中重写 `config.toml` / `auth.json` 并改用裸模型 ID，不修改原隔离目录。
+- `split-worker-sessions`：`--campaign <dir>` 自动发现并合并 campaign 下所有 `runtime-state/sessions.json`（`--state` 仍可重复传入）；`cache-metrics`：`--campaign <dir>` 汇总所有 `runtime-state/cache-stats.json`（`--state-dir` 可重复传入）。
+- `pirten-quality`：`--key <suffix>` 配合显式 `--auth-token-file` / `PIRTEN_AUTH_TOKEN` 或离线 `--quality-file` 时不再强制要求 `accountProfiles` 映射；`quality-slices` / `quality-trim` 直接使用隔离 `CODEX_HOME`（`--codex-home` / `--template-home`）。
+
+独立运行时的状态目录按隔离 `CODEX_HOME` 的同级目录约定：`runs/issue-N/runtime-state/`、`workers/worker-N/runtime-state/`、campaign 账号的 `accounts/<shard>/runtime-state/`；上述扫描工具按此自动发现。
+
+独立运行时配合 `strict` 质量门时仍需 Pirten 质量接口登录态：传 `--auth-token-file` 或设置 `PIRTEN_AUTH_TOKEN`（可配 `--no-browser-creds`），不需要浏览器 Profile；只需本地验收时用 `--quality-mode lenient`。
+
 原有的 `--account` / `--gateway-key-file` / Magpie 插件面板仍可使用；需要 Magpie 统一网关、会话级账号锁定或质量记录核对时启用。
 
 ## 插件参数

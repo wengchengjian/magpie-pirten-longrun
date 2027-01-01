@@ -26,6 +26,7 @@ import {
   runDenylistCommand,
   runTrackCommand,
   superviseCampaign,
+  validateAccountIsolation,
   watchCampaign,
 } from "../scripts/quality-orchestrator.mjs"
 import { loadRepoDenylist, recordDeniedRepo } from "../src/repo-policy.mjs"
@@ -522,6 +523,185 @@ test("多账号隔离要求每账号独立 gatewayKeyFile，缺失、重复或�
       deps: { now: () => NOW, probeAccount },
     }),
     /isolated CODEX_HOME|isolation=off/i,
+  )
+})
+
+test("campaign 账号支持每账号独立 apiKeyFile，并校验 key 后缀与重复 key", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-standalone-keys-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const keyA = join(root, "d699.key")
+  const keyB = join(root, "a001.key")
+  await writeFile(keyA, "sk-campaign-d699\n", "utf8")
+  await writeFile(keyB, "sk-campaign-a001\n", "utf8")
+  const campaignDir = join(root, "campaign")
+  await mkdir(campaignDir, { recursive: true })
+  const accounts = resolveOrchestratorAccounts({
+    campaignDir,
+    qualityMode: "strict",
+    accounts: { d699: { apiKeyFile: keyA, authTokenFile: keyA } },
+  }, { env: {}, loadProfiles: () => ({}) })
+  assert.equal(accounts.length, 1)
+  assert.equal(accounts[0].profile, "")
+  assert.equal(accounts[0].apiKeyFile, keyA)
+  assert.equal(accounts[0].gatewayKeyFile, null)
+  validateAccountIsolation({ config: { qualityMode: "strict", isolation: "host" }, accounts, env: {} })
+
+  const duplicate = resolveOrchestratorAccounts({
+    campaignDir,
+    qualityMode: "strict",
+    accounts: {
+      d699: { apiKeyFile: keyA },
+      xd699: { apiKeyFile: keyA },
+    },
+  }, { env: {}, loadProfiles: () => ({}) })
+  assert.throws(
+    () => validateAccountIsolation({ config: { qualityMode: "strict", isolation: "host" }, accounts: duplicate, env: {} }),
+    /same standalone Pirten API key/,
+  )
+
+  const mismatch = resolveOrchestratorAccounts({
+    campaignDir,
+    qualityMode: "strict",
+    accounts: { d699: { apiKeyFile: keyB } },
+  }, { env: {}, loadProfiles: () => ({}) })
+  assert.throws(
+    () => validateAccountIsolation({ config: { qualityMode: "strict", isolation: "host" }, accounts: mismatch, env: {} }),
+    /worker_account_binding_mismatch/,
+  )
+  assert.throws(
+    () => validateAccountIsolation({ config: { qualityMode: "lenient", isolation: "off" }, accounts: mismatch, env: {} }),
+    /worker_account_binding_mismatch/,
+  )
+})
+
+test("runCampaign 独立运行时账号向 task-runner 透传 api-key-file、runtime-state-dir 与账号后缀", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-standalone-run-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const keyFile = join(root, "d699.key")
+  await writeFile(keyFile, "sk-campaign-run-d699\n", "utf8")
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { d699: { apiKeyFile: keyFile } },
+    config: { qualityMode: "lenient", verifySession: true },
+  })
+  const invocations = []
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: testGatewayEnv,
+    deps: {
+      now: () => NOW,
+      spawnTaskRunner: async (invocation) => {
+        invocations.push(invocation)
+        return writeRunnerState(invocation, { "task-a": doneRecord })
+      },
+    },
+  })
+  assert.equal(result.outcome, "completed", result.state.statusReason)
+  assert.equal(invocations.length, 1)
+  const invocation = invocations[0]
+  assert.equal(invocation.args[invocation.args.indexOf("--api-key-file") + 1], keyFile)
+  assert.equal(invocation.args[invocation.args.indexOf("--key") + 1], "d699")
+  assert.equal(
+    invocation.args[invocation.args.indexOf("--runtime-state-dir") + 1],
+    join(dirname(dirname(dirname(invocation.isolatedCodexHome))), "runtime-state"),
+  )
+  assert.equal(invocation.args.includes("--gateway-api-key-file"), false)
+  assert.equal(invocation.args.includes("--browser-profile"), false)
+  assert.equal(invocation.args.includes("--expected-account-source"), false)
+  assert.equal(invocation.account.apiKeyFile, keyFile)
+})
+
+test("run 快速启动的 --account/--api-key-file 无需 accountProfiles 映射", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-standalone-quickstart-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const keyFile = join(root, "d699.key")
+  await writeFile(keyFile, "sk-quickstart-d699\n", "utf8")
+  const cli = parseOrchestratorCli([
+    "run",
+    "--campaign", join(root, "campaign"),
+    "--account", "d699",
+    "--api-key-file", keyFile,
+    "--quality-mode", "lenient",
+    "--tier", "s-tier",
+    "--repos", "colinhacks/zod",
+  ])
+  const config = buildQuickStartConfig(cli, { env: {}, loadProfiles: () => ({}) })
+  const accounts = resolveOrchestratorAccounts(config, { env: {}, loadProfiles: () => ({}) })
+  assert.equal(accounts.length, 1)
+  assert.equal(accounts[0].id, "d699")
+  assert.equal(accounts[0].profile, "")
+  assert.equal(accounts[0].apiKeyFile, keyFile)
+  assert.equal(accounts[0].gatewayKeyFile, null)
+})
+
+test("run 快速启动只传 --api-key-file 时按 key 后缀推导单账号", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrator-standalone-single-key-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const keyFile = join(root, "d699.key")
+  await writeFile(keyFile, "local-quickstart-d699\n", "utf8")
+  const cli = parseOrchestratorCli([
+    "run",
+    "--campaign", join(root, "campaign"),
+    "--api-key-file", keyFile,
+    "--quality-mode", "lenient",
+    "--tier", "s-tier",
+    "--repos", "colinhacks/zod",
+    "--isolation", "host",
+  ])
+  const config = buildQuickStartConfig(cli, { env: {}, loadProfiles: () => ({}) })
+  const accounts = resolveOrchestratorAccounts(config, { env: {}, loadProfiles: () => ({}) })
+  assert.equal(accounts.length, 1)
+  assert.equal(accounts[0].id, "d699")
+  assert.equal(accounts[0].apiKeyFile, keyFile)
+  validateAccountIsolation({ config: { qualityMode: "lenient", isolation: "off" }, accounts, env: {} })
+  const plan = planCampaign({ config, env: {}, deps: { loadProfiles: () => ({}) } })
+  assert.equal(plan.ok, true, plan.errors.join("; "))
+  assert.equal(plan.accountCount, 1)
+})
+
+test("runPriorClientSessionRepair 独立账号向 quality-repair 透传 key 与 runtime-state", async (context) => {
+  const keyFile = join(tmpdir(), `orchestrator-repair-key-${process.pid}-${Date.now()}-d699.key`)
+  context.after(() => rm(keyFile, { force: true }))
+  await writeFile(keyFile, "sk-repair-prior-d699\n", "utf8")
+  const fixture = await makeFixture(context, {
+    taskIds: ["task-a"],
+    accounts: { d699: { apiKeyFile: keyFile } },
+    config: {
+      qualityMode: "strict",
+      repairPriorSessions: true,
+      maxRounds: 1,
+      tasksPerRound: 1,
+      concurrency: 1,
+    },
+  })
+  const repairs = []
+  const result = await runCampaign({
+    campaignDir: fixture.campaignDir,
+    config: fixture.config,
+    env: testGatewayEnv,
+    deps: {
+      now: () => NOW,
+      probeAccount: ({ account }) => ({
+        ready: true,
+        concurrency: 1,
+        accountSource: `file:${join(fixture.root, "token.txt")}`,
+        authSource: `file:${join(fixture.root, "token.txt")}`,
+      }),
+      runQualityRepair: ({ argv }) => {
+        repairs.push(argv)
+        return { exitCode: 0, report: { results: [] } }
+      },
+      spawnTaskRunner: (invocation) => writeRunnerState(invocation, { "task-a": doneRecord }),
+    },
+  })
+  assert.equal(result.outcome, "completed", result.state.statusReason)
+  assert.equal(repairs.length, 1)
+  assert.equal(repairs[0][repairs[0].indexOf("--api-key-file") + 1], keyFile)
+  assert.equal(repairs[0][repairs[0].indexOf("--key") + 1], "d699")
+  assert.equal(
+    repairs[0][repairs[0].indexOf("--runtime-state-dir") + 1],
+    join(dirname(result.state.accounts.d699.isolatedCodexHome), "runtime-state"),
   )
 })
 

@@ -1522,7 +1522,8 @@ Options:
   --api <url>              Quality API URL (default: ${DEFAULT_QUALITY_API})
   --auth-token-file <path> Read Pirten auth_token from a file (repeatable for multi-account)
   --browser-profile <name> Select a specific browser profile (e.g. "Profile 1" or "Chrome/Profile 1")
-  --key <suffix>           Resolve browser profile strictly from accountProfiles for this key suffix (e.g. 182b)
+  --key <suffix>           Resolve browser profile from accountProfiles for this key suffix (e.g. 182b);
+                           with --auth-token-file / PIRTEN_AUTH_TOKEN or --quality-file, missing mapping is allowed
   --plugin-options-file <p> Read accountProfiles from a plugin options JSON or Magpie plugins.json
   --map-accounts           Correlate Magpie pirten-longrun keys with logged-in browser profiles
   --days <n>               With --map-accounts, usage lookback days (default: 14)
@@ -1590,24 +1591,41 @@ function formatReport(report) {
   return lines.join("\n") + "\n"
 }
 
-export async function runCli(argv = process.argv.slice(2), { stdout = (text) => process.stdout.write(text) } = {}) {
+export async function runCli(argv = process.argv.slice(2), {
+  stdout = (text) => process.stdout.write(text),
+  env = process.env,
+} = {}) {
   const opts = parseCliArgs(argv)
   if (opts.help) {
     printHelp()
     return { exitCode: 0 }
   }
   let browserProfile = opts.browserProfile
+  const hasExplicitCredential = Boolean(
+    opts.qualityFile
+    || opts.authTokenFile
+    || (opts.authTokenFiles && opts.authTokenFiles.length)
+    || env.PIRTEN_AUTH_TOKEN
+    || env.PIRTEN_AUTH_TOKEN_FILE,
+  )
   if (opts.key) {
-    const resolved = resolveProfileForKey(opts.key, {
-      pluginOptionsFile: opts.pluginOptionsFile,
-      env: process.env,
-    })
-    browserProfile = resolved.profile
+    try {
+      const resolved = resolveProfileForKey(opts.key, {
+        pluginOptionsFile: opts.pluginOptionsFile,
+        env,
+      })
+      browserProfile = resolved.profile
+    } catch (error) {
+      if (!hasExplicitCredential || !/has no mapped browser profile/.test(String(error?.message || ""))) {
+        throw error
+      }
+    }
   } else if (opts.session && !browserProfile && !opts.allAccounts && !opts.authTokenFile
-    && !(opts.authTokenFiles && opts.authTokenFiles.length) && !process.env.PIRTEN_AUTH_TOKEN) {
+    && !(opts.authTokenFiles && opts.authTokenFiles.length) && !env.PIRTEN_AUTH_TOKEN
+    && !env.PIRTEN_AUTH_TOKEN_FILE) {
     const sessionBound = resolveSessionProfileBinding(opts.session, {
       pluginOptionsFile: opts.pluginOptionsFile,
-      env: process.env,
+      env,
     })
     if (sessionBound.status === "mapped") browserProfile = sessionBound.profile
     else if (sessionBound.status === "unmapped" || sessionBound.status === "ambiguous") {
@@ -1627,7 +1645,7 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
     browserCreds: opts.browserCreds,
     userAgent: opts.userAgent,
     proxy: opts.proxy,
-    env: process.env,
+    env,
   }
   if (opts.mapAccounts) {
     const accRes = runMagpieSync(["accounts", "pirten-longrun", "--json"])
@@ -1640,7 +1658,7 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
       usageCsv,
       records: report.records,
     })
-    const configured = loadAccountProfilesOption({ pluginOptionsFile: opts.pluginOptionsFile, env: process.env })
+    const configured = loadAccountProfilesOption({ pluginOptionsFile: opts.pluginOptionsFile, env })
     const payload = {
       ...correlation,
       configuredAccountProfiles: configured,
@@ -1664,7 +1682,7 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
     }
     return { exitCode: correlation.complete ? 0 : 1, result: payload }
   }
-  const codexHome = resolve(opts.codexHome || process.env.CODEX_HOME || `${homedir()}/.codex`)
+  const codexHome = resolve(opts.codexHome || env.CODEX_HOME || `${homedir()}/.codex`)
   if (opts.locate) {
     const report = await fetchPirtenQuality(requestOptions)
     const result = locateSession(report, opts, codexHome)
