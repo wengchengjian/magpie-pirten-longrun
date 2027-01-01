@@ -248,7 +248,7 @@ test("离线模拟 2: 主会话派生的子代理、Guardian、独立 session-id
       },
     )
     assert.equal(subCross.status, 400)
-    assert.match((await subCross.json()).error.message, /拒绝跨 key 路由/)
+    assert.match((await subCross.json()).error.message, /外部模型/)
     assert.equal(upstreamCountFor(keyB), 0)
 
     // Guardian review subagent under same root session routed to Key B -> MUST block with 400!
@@ -287,8 +287,8 @@ test("离线模拟 2: 主会话派生的子代理、Guardian、独立 session-id
     assert.equal(forkMetaCross.status, 400)
     assert.equal(upstreamCountFor(keyB), 0)
 
-    // Same subagent & forked thread routed to original Key A -> allowed cleanly
-    const subOk = await gw.sendToKey(
+    // A subagent may not reach even its owner's key. An ordinary fork still can.
+    const subOnOwner = await gw.sendToKey(
       keyA,
       [{ role: "user", content: "Subagent work on owner key" }],
       {
@@ -297,7 +297,7 @@ test("离线模拟 2: 主会话派生的子代理、Guardian、独立 session-id
         "x-openai-subagent": "collab_spawn",
       },
     )
-    assert.equal(subOk.status, 200)
+    assert.equal(subOnOwner.status, 400)
     const forkOk = await gw.sendToKey(
       keyA,
       [{ role: "user", content: "Forked work on owner key" }],
@@ -307,7 +307,7 @@ test("离线模拟 2: 主会话派生的子代理、Guardian、独立 session-id
       },
     )
     assert.equal(forkOk.status, 200)
-    assert.equal(upstreamCountFor(keyA), 3)
+    assert.equal(upstreamCountFor(keyA), 2)
     assert.equal(upstreamCountFor(keyB), 0)
   })
 })
@@ -506,7 +506,7 @@ test("离线模拟 7: 4 账号完整 1 对 1 并发多任务隔离演练（各�
     const gw = await createGateway()
     for (const key of keys) await gw.loadAccount(key)
 
-    // Launch 4 concurrent independent tasks (one per key), each doing 2 main turns + 1 subagent turn
+    // Only the two main turns per key may reach Pirten.
     await Promise.all(keys.map(async (key, idx) => {
       const sid = `concurrent-task-${idx}`
       const r1 = await gw.sendToKey(key, [{ role: "user", content: `Task ${idx} turn 1` }], { "x-magpie-session": sid })
@@ -516,13 +516,13 @@ test("离线模拟 7: 4 账号完整 1 对 1 并发多任务隔离演练（各�
         [{ role: "user", content: `Task ${idx} subagent` }],
         { "x-magpie-session": sid, "x-magpie-subagent": `sub-${idx}`, "x-openai-subagent": "collab_spawn" },
       )
-      assert.equal(rSub.status, 200)
+      assert.equal(rSub.status, 400)
       const r2 = await gw.sendToKey(key, [{ role: "user", content: `Task ${idx} turn 2` }], { "x-magpie-session": sid })
       assert.equal(r2.status, 200)
     }))
 
-    assert.equal(upstreamLog.length, 12)
-    for (const key of keys) assert.equal(upstreamCountFor(key), 3)
+    assert.equal(upstreamLog.length, 8)
+    for (const key of keys) assert.equal(upstreamCountFor(key), 2)
 
     // Now try every possible cross-key matrix pair (4 * 3 = 12 cross attempts): ALL must be 400 and 0 upstream calls
     for (let ownerIdx = 0; ownerIdx < keys.length; ownerIdx++) {
@@ -536,8 +536,7 @@ test("离线模拟 7: 4 账号完整 1 对 1 并发多任务隔离演练（各�
         assert.equal(res.status, 400, `Expected 400 when routing task-${ownerIdx} to key[${otherIdx}]`)
       }
     }
-    // Upstream request count must still be exactly 12 (zero cross-key leakage across all 12 pairs)
-    assert.equal(upstreamLog.length, 12)
+    assert.equal(upstreamLog.length, 8)
   })
 })
 

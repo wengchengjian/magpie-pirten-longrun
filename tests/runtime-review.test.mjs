@@ -67,7 +67,7 @@ const completedJson = (text = "完成。") => Response.json({
   output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
 })
 
-test("主会话和子代理收尾后只转发客户端请求", async (t) => {
+test("主会话收尾后只转发客户端请求，回落的子代理零出站", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   await withLoader({ allowSubagents: true }, async ({ loader }) => {
     let calls = 0
@@ -82,7 +82,9 @@ test("主会话和子代理收尾后只转发客户端请求", async (t) => {
     const main = await send(loader, makeToolHistory(14), {}, { stream: false })
     assert.deepEqual(await main.json(), reply)
     const child = await send(loader, makeToolHistory(14), { "x-magpie-subagent": "child", "session-id": "child" })
-    assert.equal(await child.text(), sse)
+    assert.equal(child.status, 400)
+    const streamed = await send(loader, makeToolHistory(14), { "session-id": "streamed" })
+    assert.equal(await streamed.text(), sse)
     await new Promise(setImmediate)
     t.mock.timers.tick(60_000)
     await new Promise(setImmediate)

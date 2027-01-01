@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.64 — 2027-01-02
+
+- 强化出站脱敏：凭据赋值不论值长短、是否带引号、驼峰/下划线/连字符写法（含 `pass`、`auth`、`oauth`、`login`、`jwt`、`x-api-key`、`x-goog-api-key`、`x-auth-token`、`x-csrf-token` 等）连同键名整段替换为统一的 `[REDACTED]`；`Bearer` 前缀与值一并清除，中文“密码/密钥/令牌：…”赋值同样清除；`headers.set('x-api-key', …)` 与 `headers['authorization']` 等写法、行首认证/凭据请求头整行清除；对象中的敏感字段直接删除（仅 Magpie 原生占位符值保留），占位符前的敏感键名也会先被改写。所有脱敏标记不再包含 `SECRET`、`HEADER`、`KEY`、`TOKEN`、`PASSWORD` 等可联想到凭据的字样。
+- 脱敏规则可配置：`redactSecrets`、`redactTerms`、`redactPatterns` 成为正式插件选项并写入 `package.json` 默认值、校验与 README；`redactPatterns` 支持 `{label, pattern, flags, replacement}`，模式长度上限提高到 1024 字符，自定义规则先于内置规则执行，改插件 Options 即可增补或覆盖脱敏规则，无需改源码重新发包；`redactSecrets: false` 仅关闭内置规则，自定义规则、词表和内容守卫继续生效。
+
 ## 0.1.63 — 2027-01-02
 
 - 长会话交接改为按 80 轮模型输出或 90 次请求触发：连续工具回传在下一组完整工具结果处交接（`turn_limit` / `tool_limit`），旧上游会话不再接收后续请求；新会话首包只带交接摘要、最后一组工具和接续提示，不再在同一个上游会话内把高质量历史反复折叠成检查点。

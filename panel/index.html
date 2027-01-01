@@ -127,11 +127,25 @@
       <h2 id="sessionTitle">会话设置</h2>
       <label>子代理支持
         <select name="allowSubagents">
-          <option value="false">关闭（推荐：单会话连续完成，高缓存命中）</option>
-          <option value="true">开启</option>
+          <option value="false">关闭</option>
+          <option value="true">仅外部模型</option>
         </select>
       </label>
-      <p>关闭后将拦截子代理请求并从主会话剥离子代理工具，所有任务留在同一主会话内连续完成，避免碎片子会话并最大化 Prompt Cache 命中率。</p>
+      <label>子代理模型
+        <input name="subagentModel" list="subagentModels" value="auto/deepseek-v4.1-flash" aria-describedby="subagentHint" spellcheck="false" required disabled>
+      </label>
+      <datalist id="subagentModels"></datalist>
+      <label>子代理推理强度
+        <select name="subagentEffort" disabled>
+          <option value="">沿用请求</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+          <option value="max">max</option>
+        </select>
+      </label>
+      <p id="subagentHint">关闭时隐藏派工工具。开启后，发往 Pirten 的编码子代理会把任务和上下文交给指定模型，回落到 LongRun 时会被拦截。请填写外部供应商/模型 ID，或只含外部模型的路由组。</p>
     </section>
     <section aria-labelledby="cacheTitle">
       <header>
@@ -189,7 +203,7 @@
             <option value="false">关闭</option>
           </select>
         </label>
-        <p>开启后，同一会话及其子代理始终使用首次选中的 API key，故障转移不会切到其他账号。</p>
+        <p>开启后，同一会话及其分支始终使用首次选中的 API key，故障转移不会切到其他账号。</p>
       </div>
     </details>
     <details id="pauseSettings">

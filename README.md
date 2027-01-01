@@ -103,7 +103,7 @@
 - GPT/Codex 请求使用官方 `codex_cli_rs` UA；输入 UA 合法且版本不低于 `0.178.0` 时保留，否则使用 `codex_cli_rs/0.178.0`。
 - 不接受 `previous_response_id` / `conversation` 续链；插件要求完整 `input` 历史并会移除这两个字段。
 - 发往 Pirten 的非文本媒体块统一替换为文本占位；`compaction` 元数据、`context_management` 压缩配置和历史压缩项会在出站前转换或清理。
-- 默认开启出站自动脱敏，递归覆盖 `instructions`、消息与工具输出、`tools` / `additional_tools`、`metadata` / `client_metadata` 及各类调用参数；覆盖 PEM/PGP、JWT、常见 token、连接串、凭据赋值、认证头与私钥块。认证头定义会连同头名、Bearer/Basic 前缀和后续拼接值整段移除，JSON 中的认证头字段直接删除，避免上游仍把它识别为认证头代码；普通权限比较与策略文案不受影响，同时保留 Magpie `{{...}}` 占位符、协议 ID、签名与加密字段。Codex 提示中的客户端模板变量（如 `{{plugin_id}}`、`{{connector_id}}`）会在出站前改写为 `<plugin_id>` / `<connector_id>`，避免被上游误判为脱敏占位符。不会修改原请求对象，上兆请求的脱敏耗时约十几毫秒。
+- 默认开启出站自动脱敏，递归覆盖 `instructions`、消息与工具输出、`tools` / `additional_tools`、`metadata` / `client_metadata` 及各类调用参数；覆盖 PEM/PGP、JWT、常见 token、连接串、凭据赋值、认证头与私钥块。凭据赋值不论值长短、是否加引号、驼峰/下划线/连字符写法（含 `pass`、`auth`、`login`、`jwt` 及 `x-api-key`、`x-goog-api-key`、`x-auth-token` 等请求头名）都会连同键名整段替换为统一的 `[REDACTED]`，Bearer 前缀与值一并清除，中文“密码/密钥/令牌：…”赋值同样清除；认证头定义连同头名、方案与多行拼接值整段移除，JSON 中的认证头字段直接删除，避免上游仍把它识别为认证头代码；普通权限比较与策略文案不受影响，同时保留 Magpie `{{...}}` 占位符、协议 ID、签名与加密字段。Codex 提示中的客户端模板变量（如 `{{plugin_id}}`、`{{connector_id}}`）会在出站前改写为 `<plugin_id>` / `<connector_id>`，避免被上游误判为脱敏占位符。脱敏规则可通过插件选项 `redactPatterns`、`redactTerms`、`redactSecrets` 调整，无需改源码重新发包（见下方“插件参数”）。不会修改原请求对象，上兆请求的脱敏耗时约十几毫秒。
 - 出站内容守卫（默认脱敏）在发往 Pirten 前检测常见版权/保密声明头、私有仓库标记及 `contentGuardTerms` / `contentGuardPatterns` 配置的组织名、私有域名或正则。`block` 命中时本地返回 400，给出字段、规则和字符数且不访问上游；`redact` 在发送前将命中片段替换为空格，不新增 `{{...}}` 占位符。
 
 ## 子代理
@@ -246,6 +246,7 @@ Magpie 会把 `plugins.json` 中本插件条目的 `options` 作为插件函数�
 ```bash
 magpie plugin options magpie-pirten-longrun '{"compactionMode":"model","compactionModel":"openkodo/deepseek-v4.1-flash-1214","compactionEffort":"low","qualityRepairModel":"pirten-longrun/gpt-6.3-astra"}'
 magpie plugin options magpie-pirten-longrun '{"contentGuardMode":"block","contentGuardTerms":["acme.internal","Acme Corp"],"contentGuardPatterns":["INTERNAL-[0-9]+"]}'
+magpie plugin options magpie-pirten-longrun '{"redactPatterns":[{"label":"CUSTOM_TOKEN","pattern":"(?:my_service_key|x-internal-token)\\s*[:=]\\s*\\S+","flags":"gi","replacement":"[REDACTED]"}]}'
 magpie plugin options magpie-pirten-longrun off
 ```
 
@@ -266,13 +267,17 @@ magpie plugin options magpie-pirten-longrun off
 | `allowSubagents` | `false` | 子代理支持开关（默认关闭）：关闭时拦截子代理/Guardian 请求（返回 400，零上游出站）并确定性保序剥离主会话 `tools`/`additional_tools` 中的子代理工具，让全部任务在单一主会话内连续完成以最大化 Prompt Cache 命中率；设为 `true` 可临时恢复子代理放行 |
 | `allowLegacyHandoffRecovery` | `false` | 旧版工具交接状态缺少归一化 `replay` 指纹，或重建历史导致精确 hash / `replay` 指纹失配时的兼容恢复开关；仍校验交接索引、完整工具配对与真实用户历史，默认严格拒绝 |
 | `contentGuardMode` | `"redact"` | 出站内容守卫：`"off"` 关闭；`"block"` 在发往 Pirten 前本地拦截并返回 400；`"redact"` 在发送前将命中片段替换为空格（默认） |
-| `contentGuardTerms` | `[]` | `block` / `redact` 使用的自定义高风险字面关键词（如组织名、私有域名），不区分大小写，最多 64 项、每项最多 256 字符 |
-| `contentGuardPatterns` | `[]` | `block` / `redact` 使用的自定义正则规则，格式与 `redactPatterns` 相同（字符串或 `{pattern,flags,replacement}`），最多 32 项、模式最多 256 字符 |
+| `contentGuardTerms` | `[]` | `block` / `redact` 使用的自定义高风险字面关键词（如组织名、私有域名），不区分大小写，最多 64 项、每项最多 1024 字符 |
+| `contentGuardPatterns` | `[]` | `block` / `redact` 使用的自定义正则规则，格式与 `redactPatterns` 相同（字符串或 `{label,pattern,flags,replacement}`），最多 32 项、模式最多 1024 字符 |
 | `accountProfiles` | `{}` | 可选的手工映射（旧配置兼容，通常留空即可）：key 末 4 位（或 SHA-256 前缀，禁止填完整 `sk-` 密钥）到浏览器 Profile 的 1 对 1 映射表，例如 `{"d124":"Chrome/Default","182b":"Chrome/Profile 3"}`；显式配置时仍优先采用，自动对齐结果保存在 `account-bindings.json` |
 | `pausedKeys` | `[]` | 暂停使用的 key 列表（填 key 末 4 位或 SHA-256 前缀，禁止填完整 `sk-` 密钥，如 `["182b"]`）；开启后 `auth.usage` 会将已暂停 key 上报为 `used: 100`（「已暂停」）沉底路由、启用 key 上报 `used: 0` 优先路由；若仍被命中则零出站返回带 600 秒 `Retry-After` / `resets_at` 的 `429 rate_limited` 供 Magpie 自动切换其他可用 key，质量脚本（`quality-orchestrator`、`quality-repair`）也会自动跳过。可在 LongRun 设置面板勾选开关或手动编辑 |
-| `redactSecrets` | `true` | 出站自动脱敏开关（布尔值）；设为 `false` 仅关闭本地内置文本脱敏规则，不影响客户端模板占位符改写与上游敏感内容检查 |
+| `redactSecrets` | `true` | 出站自动脱敏开关（布尔值）；设为 `false` 仅关闭本地内置文本规则，仍执行 `redactPatterns` / `redactTerms` / 内容守卫与客户端模板占位符改写，不影响上游敏感内容检查 |
+| `redactTerms` | `[]` | 出站脱敏使用的自定义字面词，不区分大小写，替换为 `[REDACTED_TERM]`，最多 64 项、每项最多 1024 字符 |
+| `redactPatterns` | `[]` | 出站脱敏使用的自定义正则规则：字符串或 `{label, pattern, flags, replacement}` 对象（默认替换 `[REDACTED_PATTERN]`，`flags` 只接受 `i/m/s/u` 且始终带 `g`），最多 32 条、模式最多 1024 字符；先于内置规则执行，可覆盖内置表现 |
 
 `contentGuardMode` 为 `block` / `redact` 时共用内置规则（常见版权/保密声明头、私有仓库标记）与 `contentGuardTerms` / `contentGuardPatterns`；内置规则是启发式的，可能误伤，默认 `redact`；如需阻断而非脱敏可设为 `block`。`redact` 默认将内容守卫命中片段替换为空格，不新增 `{{...}}` 占位符，且不受 `redactSecrets: false` 关闭；`block` 的本地 400 诊断只列出字段路径、规则和字符数。
+
+`redactPatterns` 与 `redactTerms` 修改后由 Magpie 热重载生效，不需要改源码或重新发包：审阅到上游拦截的新写法时，直接把对应正则加进 `redactPatterns` 即可（自定义规则先于内置规则执行，因此也能覆盖内置规则的替换结果）；需要完全自定义规则集时把 `redactSecrets` 设为 `false` 并只配置自己的规则与词表。
 
 插件将阶段检查（`stage_check`）、交接预警（`handoff_warning`）、延后交接（`handoff_deferred`）和实际轮换（`handoff`）写入 `session_handoff` 日志。通过 `session` 关联同一线程，通过 `previousAlias` 和 `alias` 区分新旧会话。会话、账号和别名仅记录摘要前 12 位。
 
