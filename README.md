@@ -112,6 +112,8 @@ GPT 模型声明 `multiAgentVersion: "v1"`。当领队使用 Astra 或 Sol 时�
 
 LongRun 识别 `collab_spawn`、`thread_spawn`、`agent_job` 和 `subagent`。同一根会话下，优先用 `x-magpie-subagent` 区分子线程，其次用 Codex 的线程 ID。缺少独立线程 ID 时，用模型和首条用户输入生成摘要，相同模型和相同开头的任务可能共用别名。
 
+开启 `allowSubagents`（面板显示「仅外部模型」）后：发往 Pirten 的编码子代理会由钩子打上 `__longrun_subagent` 标记，中间件把模型改写为 `subagentModel`（默认 `auto/deepseek-v4.1-flash`，必须是非 Pirten 的 `供应商/模型` 或只含外部模型的路由组），并按 `subagentEffort` 设置推理强度（`responses` 写 `reasoning.effort`、`anthropic` 写 `output_config.effort`、`chat` 写 `reasoning_effort`）。外部路由失败或回落到 Pirten 时返回 400，不会复用 LongRun；请求来源同时识别 `x-claude-code-agent-id` 与 `x-magpie-subagent` 等标记。
+
 如果 Magpie 开启了单模型自动分组，Codex 实际看到的可能是 `group/auto-gpt-6-3-astra`，而不是 `pirten-longrun/gpt-6.3-astra`。旧版 Magpie 的自动分组会丢失成员的 v1 声明，把该组标成 v2；临时可执行 `magpie group auto skip pirten-longrun` 让插件模型直接暴露为 v1，根治方案是让全 V1 成员的分组继承 v1。
 
 如果领队是 ChatGPT 模型，Codex 仍会密封子代理任务，而 Pirten 无法解密。请在 Magpie 的 Agents 页面开启 **Codex subagents on any model** 并新开线程，或把子代理模型设为 ChatGPT 账号模型；已经密封的旧线程无法恢复，只能从非 ChatGPT 领队重新派生子代理。
@@ -264,7 +266,9 @@ magpie plugin options magpie-pirten-longrun off
 | `qualityRepairPromptPrefix` | `""` | 可选的自定义追问前缀（默认关闭，不向会话注入自动化标记） |
 | `qualityRepairTimeoutMs` | `120000` | 质量修复脚本单次续跑的超时时间（毫秒） |
 | `strictAccountBinding` | `true` | 多账号严格绑定开关：同一会话及其子代理/Fork 锁定在发起时的 key（拒绝跨 key 路由与跨 key 重试），不要求浏览器 Profile；质量脚本所需的 key→Profile 对应关系由后台自动对齐，缺失、过期或冲突时 fail-closed。旧的手工 `accountProfiles` 配置继续兼容并优先 |
-| `allowSubagents` | `false` | 子代理支持开关（默认关闭）：关闭时拦截子代理/Guardian 请求（返回 400，零上游出站）并确定性保序剥离主会话 `tools`/`additional_tools` 中的子代理工具，让全部任务在单一主会话内连续完成以最大化 Prompt Cache 命中率；设为 `true` 可临时恢复子代理放行 |
+| `allowSubagents` | `false` | 子代理策略：`false` 拦截子代理/Guardian 请求（返回 400，零上游出站）并从主会话 `tools` / `additional_tools` 剥离子代理工具，保持单会话连续完成；`true` 仅外部模型：编码子代理改走 `subagentModel`，未命中外部路由回落 LongRun 时返回 400 |
+| `subagentModel` | `"auto/deepseek-v4.1-flash"` | `allowSubagents: true` 时子代理改用的非 Pirten Magpie 模型（`供应商/模型` 或只含外部模型的路由组），保存与加载时校验，Pirten 模型会被拒绝 |
+| `subagentEffort` | `""` | 子代理推理强度：空字符串沿用请求，可选 `low` / `medium` / `high` / `xhigh` / `max`；按协议写入 `reasoning.effort`、`output_config.effort` 或 `reasoning_effort` |
 | `allowLegacyHandoffRecovery` | `false` | 旧版工具交接状态缺少归一化 `replay` 指纹，或重建历史导致精确 hash / `replay` 指纹失配时的兼容恢复开关；仍校验交接索引、完整工具配对与真实用户历史，默认严格拒绝 |
 | `contentGuardMode` | `"redact"` | 出站内容守卫：`"off"` 关闭；`"block"` 在发往 Pirten 前本地拦截并返回 400；`"redact"` 在发送前将命中片段替换为空格（默认） |
 | `contentGuardTerms` | `[]` | `block` / `redact` 使用的自定义高风险字面关键词（如组织名、私有域名），不区分大小写，最多 64 项、每项最多 1024 字符 |
