@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.65 — 2027-01-02
+
+- 修复 #49：已交接的线程在 Magpie 单独指定 Codex 压缩模型时，压缩请求绕过插件。收到新的标准 Codex 摘要后，LongRun 在原线程开启新段，支持自动续跑、手动追问及重启重放。已归档摘要、冲突摘要和指定节点的失配仍会被拒绝。
+
 ## 0.1.64 — 2027-01-02
 
 - 新增子代理外部模型路由：`allowSubagents: true`（面板「仅外部模型」）时，发往 Pirten 的编码子代理按 `subagentModel`（默认 `auto/deepseek-v4.1-flash`，必须是非 Pirten 模型）与可选 `subagentEffort` 改走外部模型，`responses` / `anthropic` / `chat` 及 GUI/Gemini 请求均生效；回落到 LongRun 返回 400，关闭时继续剥离子代理工具保持单会话。面板新增子代理模型与推理强度选择并校验。

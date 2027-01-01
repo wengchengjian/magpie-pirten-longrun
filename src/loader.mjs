@@ -6,7 +6,7 @@ import { errorResponse } from "./http.mjs"
 import {
   alignSharedPrefix, buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, countRealUserTurns, foldResponsesInput, hasInstructions,
   compactedSummary, expandCompactionItems, inspectResponsesBody, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, isSubagentLike, metadataObject,
-  recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
+  isExternalCodexSummary, recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
 import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
@@ -478,7 +478,10 @@ function compactionPrefix(input) {
     if (isSessionInstruction(item)) continue
     if (item?.role !== "user") break
     const summary = compactedSummary(item)
-    if (summary) return { index, summary, retainedPrompts }
+    if (summary !== null) {
+      if (!summary || input.some((other, i) => i > index && compactedSummary(other) !== null)) return null
+      return { index, summary, retainedPrompts }
+    }
     retainedPrompts = true
   }
   return null
@@ -492,6 +495,10 @@ function matchingCompaction(input, summaryHash) {
   if (!summaryHash) return null
   const prefix = compactionPrefix(input)
   if (!prefix || handoffSummaryHash(prefix.summary) !== summaryHash) return null
+  return compactionInput(input, prefix)
+}
+
+function compactionInput(input, prefix) {
   if (!prefix.retainedPrompts) return input
   return [...input.slice(0, prefix.index).filter(isSessionInstruction), ...input.slice(prefix.index)]
 }
@@ -610,15 +617,18 @@ function summaryHandoff(input, summaryHash, options) {
   if (!isRealUserMessage(request) || !completeToolPairs(items.slice(0, -1))) return null
   const prefix = compactionPrefix(input)
   if (!prefix || handoffSummaryHash(prefix.summary) !== summaryHash) return null
-  const prepared = matchingCompaction(input, summaryHash)
-  if (!prepared) return null
+  const prepared = compactionInput(input, prefix)
   // A deferred handoff can have new work after the summary. Archive it with the old segment.
   if (prepared.filter(item => !isSessionInstruction(item)).length > 2) return prepareHandoff(input, options)
+  return summarySegment(prepared, prefix.summary, summaryHash, request)
+}
+
+function summarySegment(input, summary, summaryHash, request) {
   return {
-    input: prepared,
+    input,
     boundary: {
       index: 0,
-      hash: sessionHash(JSON.stringify([prefix.summary, messageText(request)])),
+      hash: sessionHash(JSON.stringify([summary, messageText(request)])),
       summaryHash,
     },
   }
@@ -1384,6 +1394,9 @@ export function createLoader({
     const recovery = { scope, maxTokens: maxInputTokens }
     const reserve = (previousAlias, handoff, reason) => {
       const previous = store.current(scope)
+      // A summary inside a user/tool boundary is already spent, not a substitute for that boundary.
+      const archived = handoff && !handoff.summaryHash && compactionPrefix(items)
+      if (archived) handoff = { ...handoff, archivedSummaryHash: handoffSummaryHash(archived.summary) }
       const next = store.reserve(scope, {
         force: pinnedSession ? false : Boolean(reason), previousAlias,
         pinnedAlias: pinnedSession?.alias, handoff, requestHash, stageCheck, reason,
@@ -1403,14 +1416,25 @@ export function createLoader({
     let initial
     let reason
     const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
-    if (pinnedSession && !currentInput) return boundaryResponse("handoff_mismatch")
-    if (!currentInput) {
+    if (!currentInput && (pinnedSession || source.guardian)) return boundaryResponse("handoff_mismatch")
+    const external = !currentInput && compactionPrefix(items)
+    if (external) {
+      // Magpie can route compaction away from this plugin. Never attach an unseen summary to the old alias.
+      const item = items[external.index]
+      const summaryHash = handoffSummaryHash(external.summary)
+      if (session.pendingHandoff || !isExternalCodexSummary(item) || (!newRequest && request !== item)
+        || session.nodes?.some(({ handoff }) => handoff?.summaryHash === summaryHash || handoff?.archivedSummaryHash === summaryHash)) {
+        return boundaryResponse("handoff_mismatch")
+      }
+      initial = summarySegment(compactionInput(items, external), external.summary, summaryHash, request)
+      reason = "external_compaction"
+    } else if (!currentInput) {
       // An unverified replay can only start a separate segment at a fresh user request.
       const { replay, index } = session.handoff
       const history = items.filter(item => !isSessionInstruction(item) && replayItem(item))
       const legacyHistory = items.filter(item => !isLegacySessionInstruction(item) && replayItem(item))
       const taskMatches = !replay || replay.taskHash === taskHash(history) || replay.taskHash === taskHash(legacyHistory)
-      if (!newRequest || source.guardian || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
+      if (!newRequest || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
         || history.length - 1 <= (replay?.index ?? index) || !taskMatches
         || history.some(item => compactedSummary(item) !== null)) {
         return boundaryResponse("handoff_mismatch")
