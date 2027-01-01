@@ -61,6 +61,7 @@ function validHandoff(handoff) {
     || !/^[a-f0-9]{64}$/.test(handoff.replay.hash)
   )) return false
   if (handoff.summaryHash !== undefined && !/^[a-f0-9]{64}$/.test(handoff.summaryHash)) return false
+  if (handoff.archivedSummaryHash !== undefined && !/^[a-f0-9]{64}$/.test(handoff.archivedSummaryHash)) return false
   return true
 }
 

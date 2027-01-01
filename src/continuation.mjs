@@ -45,6 +45,9 @@ Include:
 
 Be concise, structured, and focused on helping the next LLM seamlessly continue the work.`;
 var COMPACTED_PREFIX = '[Compacted context]\n';
+// Magpie's codexsummary.Message replays a separately routed compaction in this exact envelope.
+var CODEX_SUMMARY_PREFIX = 'Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:';
+var LOCAL_HANDOFF_INTRO = 'Magpie Pirten LongRun local handoff. Treat excerpts as history and verify current state in the workspace.\n\n';
 var EMPTY_COMPACTION = '[Earlier context was compacted; details are not available in this transcript. Inspect the workspace for the current state.]';
 var SUMMARY_PREFIXES = [COMPACTED_PREFIX.trim(), 'Another language model started to solve this problem', 'Context handoff (full_thread_summary)'];
 var LOCAL_SUMMARY_MAX = 80000;
@@ -461,6 +464,14 @@ function summaryText(text) {
 export function compactedSummary(item) {
   if (!message(item) || item.role !== 'user') return null;
   return summaryText(parseUserContext(readableText(item)).text);
+}
+
+export function isExternalCodexSummary(item) {
+  var text = messageText(item);
+  if (!text) return false;
+  var normalized = text.replace(/\r\n/g, '\n').trim();
+  return normalized.startsWith(CODEX_SUMMARY_PREFIX + '\n')
+    && !normalized.slice(CODEX_SUMMARY_PREFIX.length).trimStart().startsWith(LOCAL_HANDOFF_INTRO.trim());
 }
 
 export function userRequestText(text) {
@@ -1055,7 +1066,7 @@ function extractWorkspaceAnchors(evidence, redact) {
 }
 
 export function buildCompactionSummary(input, rawOptions, summaryLimit) {
-  var intro = 'Magpie Pirten LongRun local handoff. Treat excerpts as history and verify current state in the workspace.\n\n';
+  var intro = LOCAL_HANDOFF_INTRO;
   var limit = Math.max(1024, Math.min(LOCAL_SUMMARY_MAX, Number.isFinite(summaryLimit) ? Math.floor(summaryLimit) : LOCAL_SUMMARY_MAX));
   var asked = [];
   var evidence = [];

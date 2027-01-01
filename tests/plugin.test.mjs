@@ -1260,6 +1260,63 @@ test("交接后的压缩只接受当前会话生成的摘要，旧摘要不能�
   }, {}, key)
 })
 
+test("Magpie 单独指定 Codex 压缩模型后，自动续跑或手动追问可从外部摘要交接并跨重启重放", async () => {
+  const key = "external-compact-test"
+  const summary = text => ({
+    type: "message", role: "user",
+    content: [{ type: "input_text", text: "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n" + text }],
+  })
+  for (const followUp of [[], [{ role: "user", content: "finish verification" }]]) {
+    await withPlugin(async ({ dir, loader }) => {
+      const sent = []
+      globalThis.fetch = async (_url, init) => {
+        sent.push(parseBody(init))
+        return sent.length === 1 ? jsonError(TURN_LIMIT) : Response.json({ status: "completed", output: [] })
+      }
+      const history = heavyHistory(2, 8).slice(0, -1)
+      assert.equal((await send(loader, history)).status, 200)
+      const oldAlias = sent[1].prompt_cache_key
+      const rules = { role: "developer", content: "Keep project instructions" }
+      const compact = summary("EXTERNAL_RESULT: build passed")
+      const input = [history[0], rules, compact, ...followUp]
+      const question = { role: "user", content: "continue" }
+      const tools = heavyHistory(1, 8).slice(1, -1)
+      for (const invalid of [
+        [summary(" "), question],
+        [summary("Magpie Pirten LongRun local handoff. Treat excerpts as history and verify current state in the workspace."), question],
+        [{ type: "compaction_summary", summary: "unknown" }, question],
+        [summary("older"), compact, question],
+        [compact, ...tools],
+      ]) assert.equal((await send(loader, invalid)).status, 400)
+      assert.equal((await send(loader, input, { "x-pirten-longrun-node": oldAlias })).status, 400)
+      assert.equal(sent.length, 2)
+
+      const resumed = await send(loader, input)
+      assert.equal(resumed.status, 200, await resumed.text())
+      const first = sent[2]
+      assert.notEqual(first.prompt_cache_key, oldAlias)
+      assert.deepEqual(first.input, [rules, compact, ...followUp])
+      assert.equal(countRealUserTurns(first.input), followUp.length)
+
+      const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+      const restarted = await plugin.auth.loader(async () => ({ type: "api", key }))
+      assert.equal((await send(restarted, [...input, ...tools])).status, 200)
+      assert.equal(sent[3].prompt_cache_key, first.prompt_cache_key)
+      assert.deepEqual(sent[3].input, [...first.input, ...tools])
+      assert.equal((await send(restarted, [summary("second compaction"), question])).status, 200)
+      assert.notEqual(sent[4].prompt_cache_key, first.prompt_cache_key)
+      assert.equal((await send(restarted, input)).status, 400)
+      assert.equal((await send(restarted, [summary("second compaction"), compact, question])).status, 400)
+      assert.equal(sent.length, 5)
+      const imported = { "x-magpie-session": "already-compacted" }
+      assert.equal((await send(restarted, [compact, question], imported)).status, 200)
+      assert.equal((await send(restarted, [compact, { role: "user", content: "changed" }], imported)).status, 400)
+      assert.equal(sent.length, 6)
+      assert.doesNotMatch(await readFile(join(dir, "sessions.json"), "utf8"), /EXTERNAL_RESULT|finish verification/)
+    }, {}, key)
+  }
+})
+
 test("压缩请求历史形态变化后仍登记本次摘要并允许原会话继续", async () => {
   const key = "compaction-history-change-test"
   await withPlugin(async ({ dir, loader }) => {
