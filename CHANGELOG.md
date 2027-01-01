@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.1.55 — 2027-01-01
+
+- 合规检查拒绝顶层为 `null` 等非对象的 `package.json`；文档检查遇到损坏清单会报告文件名与原因并退出 2，并以 `git ls-files -z` 保留 Git 原始文件名，修复中文路径下的断链漏报；评分卡 D3 的扣分说明区分清单缺失、解析失败和缺少注册表条目。新增 `tests/script-gates.test.mjs` 覆盖上述异常路径。
+- `task-runner` 子进程执行支持 `AbortSignal`：取消与超时互斥、等待 `close` 后再收尾、清理 abort 监听并正确终止 Windows 进程树；清单默认值、命令行默认与任务字段在合并前逐项校验，拒绝字符串布尔值、数组和非法数值，同时保留显式 `false`、`0` 次自修复、质量门槛与隔离/预算覆盖。
+- 编排器的生成、槽位、账号与恢复清单统一走带校验的写出逻辑，修复 `--pr-ready`、`--no-verify-session` 重载丢失、audit 任务被强制开启提交以及任务级 `maxSelfCorrections` 被全局配置覆盖的问题；严格质量门、轮次统计与 `recheck` 均将撤回记录和内外 `verdict` 冲突判为 `unknown`，带原因码的普通远端 `pending` 保留为待核完成记录，`short_trajectory` / `few_user_turns` 仍进入续审。
+- 跨 key 离线模拟显式使用临时 `plugins.json`，避免宿主机手工 Profile 映射污染测试结果。
+
 ## 0.1.54 — 2027-01-01
 
 - 新增独立运行的 Pirten Responses 运行时（`src/runtime.mjs` / `scripts/pirten-runtime.mjs` / `npm run pirten-runtime`）：不再依赖 Magpie 即可提供本地 `/v1/responses` 与模型目录入口；支持“服务端固定 key + 本地随机 token”和“每个请求自带 `Authorization: Bearer <Pirten key>`”两种模式，SSE 原样流式透传并沿用别名续跑、交接、脱敏与预算控制；启动时自动继承环境变量或 Windows 系统代理并注入 Node 全局代理，避免 Node `fetch` 绕过系统代理直连触发 Cloudflare 地区拦截。

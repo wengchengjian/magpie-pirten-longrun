@@ -133,14 +133,15 @@ const dDetail = []
 }
 
 // D3 · registry-entry（3）
+const { pkg: idPkg, error: pkgError } = readPkg()
 {
-  const pkg = readPkg()
   const p = join(ROOT, "registry-entry.json")
-  if (!existsSync(p) || !pkg) dDetail.push("D3 0/3：没有 registry-entry.json")
+  if (pkgError) dDetail.push(`D3 0/3：${pkgError}`)
+  else if (!existsSync(p)) dDetail.push("D3 0/3：没有 registry-entry.json")
   else {
     try {
       const re = JSON.parse(readFileSync(p, "utf8"))
-      const npmName = publishAsName(pkg)
+      const npmName = publishAsName(idPkg)
       const nameOk = re.package === npmName
       const zhOk = typeof re.summary?.zh === "string" && re.summary.zh.length > 4
       const enOk = typeof re.summary?.en === "string" && re.summary.en.length > 4
@@ -179,9 +180,15 @@ rows.push({
 
 function readPkg() {
   try {
-    return JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
-  } catch {
-    return null
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
+    if (!pkg || typeof pkg !== "object" || Array.isArray(pkg)) {
+      return { error: "package.json 顶层必须是 JSON 对象" }
+    }
+    return { pkg }
+  } catch (error) {
+    if (error.code === "ENOENT") return { error: "package.json 缺失" }
+    if (error instanceof SyntaxError) return { error: "package.json 解析失败" }
+    return { error: `package.json 读取失败：${error.message}` }
   }
 }
 
@@ -201,7 +208,6 @@ const PLACEHOLDER_MARKERS = ["未命名", "Unnamed", "TODO"]
 
 // ── 身份门：模板原样不算分 ────────────────────────────────────────────
 
-const idPkg = readPkg()
 let idRe = null
 try {
   idRe = JSON.parse(readFileSync(join(ROOT, "registry-entry.json"), "utf8"))

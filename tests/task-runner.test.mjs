@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { getEventListeners } from "node:events"
 import { existsSync } from "node:fs"
 import test from "node:test"
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises"
@@ -105,6 +106,20 @@ test("报告仅对首次通过适用质量门的任务标记五分钟目标", ()
   }
 })
 
+test("严格质量门拒绝已撤回或两层 verdict 冲突的通过记录，兼容只存内层判定的记录", () => {
+  const remote = { ok: true, applicable: true, status: "pass", record: { verdict: "pass" } }
+  assert.equal(qualityGatePassed({ remoteQuality: remote }), true)
+  assert.equal(qualityGatePassed({ remoteQuality: { ...remote, verdict: "fail" } }), false)
+  const retracted = { ...remote, record: { verdict: "pass", retracted: true } }
+  assert.equal(qualityGatePassed({ remoteQuality: retracted }), false)
+  assert.equal(qualityGatePassed({ quality: { ok: true }, remoteQuality: retracted }, "lenient"), true)
+  for (const record of [{ verdict: "pass", retracted: true }, { verdict: "fail" }, { verdict: false }]) {
+    const remoteQuality = { ...remote, verdict: "pass", record }
+    assert.equal(qualityGatePassed({ remoteQuality }), false)
+  }
+  assert.equal(isRecoverableLowQualityRecord({ status: "done", sessionId: "review", remoteQuality: retracted }), false)
+})
+
 test("parseManifest 校验清单结构、默认值合并与重复 ID 拦截", () => {
   const { tasks } = parseManifest({
     defaults: { model: "pirten-longrun/gpt-6.3-astra", effort: "low", verifyCmd: "npm test" },
@@ -166,6 +181,65 @@ test("parseManifest 校验清单结构、默认值合并与重复 ID 拦截", ()
   }), /invalid commitChanges/)
   const sample = parseManifest(createSampleManifest(), { manifestDir: tmpdir() })
   assert.deepEqual(sample.tasks.map(task => task.cwd), [join(tmpdir(), "my-repo-a"), join(tmpdir(), "my-repo-b")])
+})
+
+test("parseManifest 继承布尔默认值并拒绝字符串布尔值和非法数值", () => {
+  const { tasks } = parseManifest({
+    defaults: {
+      worktreeIsolated: true,
+      allowCopyleft: true,
+      unboundedBudget: true,
+      requireDiffFiles: 3,
+    },
+    tasks: [{ id: "defaults", cwd: "/tmp", prompt: "x" }],
+  })
+  assert.equal(tasks[0].worktreeIsolated, true)
+  assert.equal(tasks[0].allowCopyleft, true)
+  assert.equal(tasks[0].unboundedBudget, true)
+  assert.equal(tasks[0].requireDiffFiles, 3)
+
+  for (const field of ["requireDiff", "commitChanges", "worktreeIsolated", "allowCopyleft", "unboundedBudget"]) {
+    assert.throws(() => parseManifest({
+      tasks: [{ id: field, cwd: "/tmp", prompt: "x", [field]: "false" }],
+    }), new RegExp(`invalid ${field}`))
+  }
+  assert.throws(() => parseManifest({
+    tasks: [{ id: "bad-stars", cwd: "/tmp", prompt: "x", stars: "not-a-number" }],
+  }), /invalid stars/)
+  assert.throws(() => parseManifest({
+    tasks: [{ id: "bad-files", cwd: "/tmp", prompt: "x", requireDiffFiles: "not-a-number" }],
+  }), /invalid requireDiffFiles/)
+})
+
+test("parseManifest 的计数字段拒绝空白、数组、布尔值及非自然数", () => {
+  const parse = (fields) => parseManifest({ tasks: [{ id: "count", cwd: ".", prompt: "x", ...fields }] }).tasks[0]
+  for (const field of ["stars", "requireDiffFiles", "maxSelfCorrections", "minToolCalls", "minAssistants", "maxAssistants"]) {
+    for (const value of ["  ", [20], true, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.throws(() => parse({ [field]: value }), new RegExp(`invalid ${field}`))
+    }
+  }
+  assert.throws(() => parse({ timeoutMs: [1000] }), /invalid timeoutMs/)
+  const valid = parse({ stars: "0", minToolCalls: "0", requireDiffFiles: "3", timeoutMs: "1000" })
+  assert.equal(valid.stars, 0)
+  assert.equal(valid.qualityThresholds.baseMinToolCalls, 0)
+  assert.equal(valid.requireDiffFiles, 3)
+  assert.equal(valid.timeoutMs, 1000)
+})
+
+test("parseManifest 校验被任务或命令行覆盖的清单默认值", () => {
+  const task = { id: "override", cwd: ".", prompt: "x", allowCopyleft: false, stars: 0 }
+  const parse = (defaults) => parseManifest({ defaults, tasks: [task] }, {
+    cliDefaults: { timeoutMs: 5000, commitChanges: true },
+  })
+  assert.throws(() => parse([]), /defaults/)
+  for (const [field, value] of [["allowCopyleft", "false"], ["commitChanges", 0], ["timeoutMs", [1000]], ["stars", true]]) {
+    assert.throws(() => parse({ [field]: value }), new RegExp(field))
+  }
+  const [resolved] = parse({ commitChanges: false, timeoutMs: "1000", allowCopyleft: true, stars: "10" }).tasks
+  assert.equal(resolved.commitChanges, true)
+  assert.equal(resolved.timeoutMs, 5000)
+  assert.equal(resolved.allowCopyleft, false)
+  assert.equal(resolved.stars, 0)
 })
 
 test("仓库身份归一化兼容 HTTPS、SSH、凭据与本地子目录", async (context) => {
@@ -432,12 +506,111 @@ test("验收命令保留引号内的测试过滤表达式", async () => {
 
 test("runProcessAsync 超时会及时结束并返回 timedOut", async () => {
   const startedAt = Date.now()
+  const { signal } = new AbortController()
   const result = await runProcessAsync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
     cwd: process.cwd(),
     timeoutMs: 200,
+    signal,
   })
   assert.equal(result.timedOut, true)
+  assert.equal(result.cancelled, false)
+  assert.equal(getEventListeners(signal, "abort").length, 0)
   assert.ok(Date.now() - startedAt < 5_000)
+})
+
+test("runProcessAsync 取消后等待 close 时跨过超时点只记录取消", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const controller = new AbortController()
+  const pending = runProcessAsync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+    timeoutMs: 200,
+    signal: controller.signal,
+  })
+  controller.abort()
+  t.mock.timers.tick(200)
+  const result = await pending
+  assert.equal(result.cancelled, true)
+  assert.equal(result.timedOut, false)
+})
+
+test("runProcessAsync 超时先触发时后续取消不覆盖超时，close 后移除监听", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const controller = new AbortController()
+  const pending = runProcessAsync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+    timeoutMs: 200,
+    signal: controller.signal,
+  })
+  t.mock.timers.tick(200)
+  controller.abort()
+  const result = await pending
+  assert.equal(result.timedOut, true)
+  assert.equal(result.cancelled, false)
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0)
+})
+
+test("runProcessAsync 在 Windows 取消时终止持有输出管道的孙进程", { skip: process.platform !== "win32" }, async () => {
+  const controller = new AbortController()
+  const descendant = "process.stdout.write(String(process.pid)); setTimeout(() => process.stdout.write('orphan'), 1500)"
+  const parent = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: "inherit", windowsHide: true })`
+  const result = await runProcessAsync(process.execPath, ["-e", parent], {
+    signal: controller.signal,
+    timeoutMs: 5000,
+    onOutput: () => controller.abort(),
+  })
+  assert.equal(result.cancelled, true)
+  assert.match(result.stdout, /^\d+$/)
+  assert.throws(() => process.kill(Number(result.stdout), 0), { code: "ESRCH" })
+})
+
+test("runProcessAsync 正常收尾保留 stderr 空白并移除取消监听", async () => {
+  const { signal } = new AbortController()
+  const pending = runProcessAsync(process.execPath, ["-e", "process.stderr.write('  details\\n')"], { signal })
+  assert.equal(getEventListeners(signal, "abort").length, 1)
+  const result = await pending
+  assert.equal(result.status, 0)
+  assert.equal(result.stderr, "  details\n")
+  assert.equal(getEventListeners(signal, "abort").length, 0)
+})
+
+test("runProcessAsync 启动失败时统一返回空退出码并移除取消监听", async () => {
+  const { signal } = new AbortController()
+  for (const [bin, args] of [[process.execPath, ["\0"]], [join(process.execPath, "missing.exe"), []]]) {
+    const result = await runProcessAsync(bin, args, { signal })
+    assert.ok(result.error)
+    assert.equal(result.status, null)
+    assert.equal(result.cancelled, false)
+    assert.equal(result.timedOut, false)
+    assert.equal(getEventListeners(signal, "abort").length, 0)
+  }
+})
+
+test("runProcessAsync 响应取消信号并在子进程结束前保留完整输出边界", async () => {
+  const controller = new AbortController()
+  const resultPromise = runProcessAsync(process.execPath, [
+    "-e",
+    "process.stdout.write('before-cancel'); setTimeout(() => process.stdout.write('after-cancel'), 500)",
+  ], {
+    cwd: process.cwd(),
+    timeoutMs: 5_000,
+    signal: controller.signal,
+    onOutput: () => controller.abort(new Error("stop requested")),
+  })
+  const result = await resultPromise
+  assert.equal(result.cancelled, true)
+  assert.equal(result.timedOut, false)
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0)
+  assert.match(result.stdout, /before-cancel/)
+  assert.doesNotMatch(result.stdout, /after-cancel/)
+
+  const alreadyCancelled = new AbortController()
+  alreadyCancelled.abort(new Error("already stopped"))
+  const immediate = await runProcessAsync(process.execPath, ["-e", "process.stdout.write('unexpected')"], {
+    cwd: process.cwd(),
+    timeoutMs: 5_000,
+    signal: alreadyCancelled.signal,
+  })
+  assert.equal(immediate.cancelled, true)
+  assert.equal(immediate.timedOut, false)
+  assert.equal(immediate.stdout, "")
 })
 
 test("端到端执行：干跑校验、双阶段续跑、验收命令、断点续跑与报告落盘", async () => {
@@ -2703,6 +2876,48 @@ test("严格门只认远程 pass，宽松门跳过远程并对本地门槛执行
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test("严格模式把带原因码的远程 pending 保留为待核完成记录", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "task-runner-remote-pending-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const sessionId = "01a2c0d0-abcd-7b50-bc49-7a5d9227f823"
+  const stateFile = join(root, "state.json")
+  const result = await runTasks({
+    tasks: parseManifest({
+      tasks: [{ id: "pending", cwd: root, prompt: "审查", model: "pirten/test" }],
+    }).tasks,
+    stateFile,
+    apply: true,
+    maxQualityContinuations: 0,
+    execRunner: async () => ({ status: 0, stdout: `session id: ${sessionId}\n`, stderr: "" }),
+    sessionInspector: async () => ({
+      ok: true,
+      userTurns: 1,
+      meaningfulUserTurns: 1,
+      assistantTurns: 15,
+      toolCalls: 1,
+      status: "complete",
+      finishedAt: "2026-12-31T10:00:00.000Z",
+      reasons: [],
+    }),
+    remoteQualityInspector: async () => ({
+      ok: false,
+      applicable: true,
+      status: "pending",
+      verdict: "pending",
+      record: { verdict: "pending", reasonCode: "awaiting_review" },
+      reasons: ["remote quality record is still pending"],
+    }),
+    diffReader: () => "",
+  })
+  const record = loadState(stateFile).tasks.pending
+  assert.equal(result.done, 1)
+  assert.equal(result.failed, 0)
+  assert.equal(record.status, "done")
+  assert.equal(record.qualityGatePassed, false)
+  assert.equal(qualityGatePassed(record, "strict"), false)
+  assert.equal(qualityGatePassed(record, "lenient"), true)
 })
 
 test("宽松门允许无远程验收的自动提交，并记录本地 1.5 倍门槛结果", async (context) => {

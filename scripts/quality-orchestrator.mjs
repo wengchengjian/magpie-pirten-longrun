@@ -83,11 +83,13 @@ import {
   loadRepoLedger,
   parseSessionId,
   qualityGatePassed,
+  remoteQualityOutcome,
   normalizeQualityMode,
   normalizeQualityTier,
   isAccountMismatch,
   normalizeRepoIdentity,
   parseManifest,
+  parseOptionNumber,
   renderMarkdownReport,
   repoClaimKeyFor,
   runProcessAsync,
@@ -200,7 +202,7 @@ const nowIso = (now) => new Date(now()).toISOString()
 
 function integerOption(value, field, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
   if (value === undefined || value === null || value === "") return fallback
-  const number = Number(value)
+  const number = parseOptionNumber(value)
   if (!Number.isSafeInteger(number) || number < min || number > max) {
     throw new Error(`${field} must be an integer from ${min} to ${max}`)
   }
@@ -220,8 +222,10 @@ function configForRound(config, round) {
   return qualityMode === config.qualityMode ? config : { ...config, qualityMode }
 }
 
-function booleanOption(value, fallback) {
-  return value === undefined ? fallback : Boolean(value)
+function booleanOption(options, field, fallback = false) {
+  const value = options[field] ?? fallback
+  if (typeof value !== "boolean") throw new Error(`${field} must be a boolean`)
+  return value
 }
 
 function readJson(path) {
@@ -869,9 +873,7 @@ function normalizeSource(raw, { baseDir, campaignDir, tier = "standard" }) {
       seen.add(entry.repoKey)
       deduped.push(entry.fullName)
     }
-    const includeCurated = source.includeCurated === undefined || source.includeCurated === null
-      ? deduped.length === 0
-      : Boolean(source.includeCurated)
+    const includeCurated = booleanOption(source, "includeCurated", deduped.length === 0)
     return {
       type: "curated-pool",
       limit: source.limit === undefined || source.limit === null || source.limit === ""
@@ -880,10 +882,10 @@ function normalizeSource(raw, { baseDir, campaignDir, tier = "standard" }) {
       repos: deduped,
       ...(reposFile ? { reposFile } : {}),
       includeCurated,
-      reuseRepos: Boolean(source.reuseRepos),
+      reuseRepos: booleanOption(source, "reuseRepos"),
       language: String(source.language || "").trim(),
       exclude: Array.isArray(source.exclude) ? source.exclude.map(String).filter(Boolean) : [],
-      allowVerifyCmd: Boolean(source.allowVerifyCmd),
+      allowVerifyCmd: booleanOption(source, "allowVerifyCmd"),
     }
   }
   if (source.type === "github-search") {
@@ -904,7 +906,7 @@ function normalizeSource(raw, { baseDir, campaignDir, tier = "standard" }) {
       maxSizeKb: integerOption(source.maxSizeKb, "source.maxSizeKb", 20_000, { min: 0 }),
       language: String(source.language || "").trim(),
       exclude: Array.isArray(source.exclude) ? source.exclude.map(String).filter(Boolean) : [],
-      allowVerifyCmd: Boolean(source.allowVerifyCmd),
+      allowVerifyCmd: booleanOption(source, "allowVerifyCmd"),
     }
   }
   throw new Error(`Unsupported source.type: ${source.type}`)
@@ -958,6 +960,7 @@ export function normalizeCampaignConfig(raw, {
   const qualityMode = qualityModeOption(raw.qualityMode)
   const resolvedPreset = String(raw.preset || raw.source?.preset || (isSTier ? "engineering" : "audit")).trim()
   const isIssuePreset = resolvedPreset === "issue"
+  const submitPr = booleanOption(raw, "submitPr")
   const resolvedQualityBudget = integerOption(
     raw.qualityTimeBudgetMs,
     "qualityTimeBudgetMs",
@@ -986,7 +989,7 @@ export function normalizeCampaignConfig(raw, {
     repoCatalogFile,
     repoDenylistFile,
     catalogTtlMs: integerOption(raw.catalogTtlMs, "catalogTtlMs", 7 * 24 * 60 * 60 * 1000, { min: 0 }),
-    refreshCatalog: booleanOption(raw.refreshCatalog, false),
+    refreshCatalog: booleanOption(raw, "refreshCatalog"),
     reposDir,
     model: String(raw.model || DEFAULT_OPTIONS.qualityRepairModel).trim(),
     effort: String(raw.effort || (isIssuePreset ? "high" : isSTier ? "medium" : "low")).trim(),
@@ -998,7 +1001,7 @@ export function normalizeCampaignConfig(raw, {
     maxSelfCorrections: integerOption(raw.maxSelfCorrections, "maxSelfCorrections", isIssuePreset ? 5 : 2, { min: 0 }),
     stallWarnMs: integerOption(raw.stallWarnMs, "stallWarnMs", isIssuePreset ? 600_000 : DEFAULT_STALL_WARN_MS, { min: 5_000 }),
     cloneConcurrency: integerOption(raw.cloneConcurrency, "cloneConcurrency", isSTier ? 12 : 8, { min: 1, max: 16 }),
-    prefetchNextRound: booleanOption(raw.prefetchNextRound, true),
+    prefetchNextRound: booleanOption(raw, "prefetchNextRound", true),
     rollingWindowSize: integerOption(raw.rollingWindowSize, "rollingWindowSize", 50, { min: 1, max: 200 }),
     rollingPassRateTargetPct: integerOption(raw.rollingPassRateTargetPct, "rollingPassRateTargetPct", isSTier ? 95 : 90, { min: 1, max: 100 }),
     maxRetries: integerOption(raw.maxRetries, "maxRetries", 2, { min: 0 }),
@@ -1010,28 +1013,28 @@ export function normalizeCampaignConfig(raw, {
     containerImage: String(raw.containerImage || DEFAULT_SANDBOX_IMAGE).trim(),
     containerMemory: String(raw.containerMemory || "4g").trim(),
     containerCpus: String(raw.containerCpus || "2").trim(),
-    verifySession: booleanOption(raw.verifySession, true),
-    commitChanges: booleanOption(raw.commitChanges, booleanOption(raw.submitPr, false)),
-    submitPr: booleanOption(raw.submitPr, false),
-    prDraft: !booleanOption(raw.prReady, false),
-    runPrePrChecks: booleanOption(raw.runPrePrChecks, false),
+    verifySession: booleanOption(raw, "verifySession", true),
+    commitChanges: booleanOption(raw, "commitChanges", submitPr),
+    submitPr,
+    prDraft: raw.prReady == null ? booleanOption(raw, "prDraft", true) : !booleanOption(raw, "prReady"),
+    runPrePrChecks: booleanOption(raw, "runPrePrChecks"),
     maxPrs: integerOption(raw.maxPrs, "maxPrs", DEFAULT_MAX_PRS_PER_RUN, { min: 0 }),
     issueRepos: Array.isArray(raw.issueRepos) ? raw.issueRepos.map((s) => String(s).trim()).filter(Boolean) : [],
     issueLabels: Array.isArray(raw.issueLabels) ? raw.issueLabels.map((s) => String(s).trim()).filter(Boolean) : [],
-    issueSearch: booleanOption(raw.issueSearch, false),
+    issueSearch: booleanOption(raw, "issueSearch"),
     issueLedgerFile: raw.issueLedgerFile
       ? resolve(configBase, String(raw.issueLedgerFile))
       : join(campaignDir, "issue-ledger.json"),
-    browserCreds: booleanOption(raw.browserCreds, false),
-    probeSummary: booleanOption(raw.probeSummary, true),
-    autoInstallSandbox: booleanOption(raw.autoInstallSandbox, false),
+    browserCreds: booleanOption(raw, "browserCreds"),
+    probeSummary: booleanOption(raw, "probeSummary", true),
+    autoInstallSandbox: booleanOption(raw, "autoInstallSandbox"),
     maxRounds: integerOption(raw.maxRounds, "maxRounds", 1, { min: 0 }),
     tasksPerRound: integerOption(raw.tasksPerRound, "tasksPerRound", 0, { min: 0 }),
     concurrency,
     maxConcurrency,
     maxReplacementsPerSlot: integerOption(raw.maxReplacementsPerSlot, "maxReplacementsPerSlot", 3, { min: 0 }),
     maxSessionRecoveries: integerOption(raw.maxSessionRecoveries, "maxSessionRecoveries", 2, { min: 0, max: 10 }),
-    repairPriorSessions: booleanOption(raw.repairPriorSessions, false),
+    repairPriorSessions: booleanOption(raw, "repairPriorSessions"),
     repairClients: String(raw.repairClients || "resumable").trim() || "resumable",
     pauseAfterFailures: integerOption(raw.pauseAfterFailures, "pauseAfterFailures", 4, { min: 0 }),
     pauseAfterFailuresExplicit: raw.pauseAfterFailures !== undefined && raw.pauseAfterFailures !== null,
@@ -1043,12 +1046,12 @@ export function normalizeCampaignConfig(raw, {
     stopPollMs: integerOption(raw.stopPollMs, "stopPollMs", DEFAULT_STOP_POLL_MS, { min: 5 }),
     roundPauseMs: integerOption(raw.roundPauseMs, "roundPauseMs", 0, { min: 0 }),
     cleanup: {
-      enabled: booleanOption(cleanupRaw.enabled, true),
+      enabled: booleanOption(cleanupRaw, "enabled", true),
       idleMs: integerOption(cleanupRaw.idleMs, "cleanup.idleMs", DEFAULT_CLEANUP_IDLE_MS, { min: 1_000 }),
       minAgeMs: integerOption(cleanupRaw.minAgeMs, "cleanup.minAgeMs", DEFAULT_CLEANUP_MIN_AGE_MS, { min: 0 }),
       maxRepos: integerOption(cleanupRaw.maxRepos, "cleanup.maxRepos", DEFAULT_CLEANUP_MAX_REPOS, { min: 0 }),
-      keepFailed: booleanOption(cleanupRaw.keepFailed, true),
-      tempFiles: booleanOption(cleanupRaw.tempFiles, true),
+      keepFailed: booleanOption(cleanupRaw, "keepFailed", true),
+      tempFiles: booleanOption(cleanupRaw, "tempFiles", true),
     },
   }
 }
@@ -1286,6 +1289,7 @@ function loadManifestQueue(config, accounts) {
       model: config.model,
       effort: config.effort,
       timeoutMs: config.timeoutMs,
+      maxSelfCorrections: raw?.defaults?.maxSelfCorrections ?? config.maxSelfCorrections,
       ...(config.sandbox ? { sandbox: config.sandbox } : {}),
       commitChanges: config.commitChanges,
     },
@@ -2108,47 +2112,6 @@ function chooseAccountForTask(task, readyAccounts, loads) {
   return best
 }
 
-function sanitizedTask(task) {
-  const thresholds = task.qualityThresholds || {}
-  return {
-    id: task.id,
-    cwd: task.cwd,
-    prompt: task.prompt,
-    ...(task.followUpPrompt ? { followUpPrompt: task.followUpPrompt } : {}),
-    ...(task.verifyCmd ? { verifyCmd: task.verifyCmd } : {}),
-    ...(task.sandbox ? { sandbox: task.sandbox } : {}),
-    ...(task.repoUrl ? { repoUrl: task.repoUrl } : {}),
-    ...(task.commit ? { commit: task.commit } : {}),
-    ...(task.keyword ? { keyword: task.keyword } : {}),
-    ...(Number.isFinite(Number(task.stars)) ? { stars: Number(task.stars) } : {}),
-    ...(task.requireDiff ? { requireDiff: true, requireDiffFiles: task.requireDiffFiles || 2 } : {}),
-    ...(task.tier && task.tier !== "standard" ? { tier: task.tier } : {}),
-    ...(task.focusAngle ? { focusAngle: task.focusAngle } : {}),
-    ...(task.archetype ? { archetype: task.archetype } : {}),
-    ...(task.repoClaimKey ? { repoClaimKey: task.repoClaimKey } : {}),
-    ...(Number.isSafeInteger(task.maxSelfCorrections) && task.maxSelfCorrections > 0 ? { maxSelfCorrections: task.maxSelfCorrections } : {}),
-    model: task.model,
-    effort: task.effort,
-    timeoutMs: task.timeoutMs,
-    commitChanges: Boolean(task.commitChanges),
-    ...(thresholds.baseMinAssistants != null ? { minAssistants: thresholds.baseMinAssistants } : {}),
-    ...(thresholds.maxAssistants != null ? { maxAssistants: thresholds.maxAssistants } : {}),
-    ...(thresholds.baseMinToolCalls != null ? { minToolCalls: thresholds.baseMinToolCalls } : {}),
-  }
-}
-
-function manifestForTasks(config, tasks) {
-  return {
-    defaults: {
-      model: config.model,
-      effort: config.effort,
-      timeoutMs: config.timeoutMs,
-      qualityMode: config.qualityMode,
-    },
-    tasks: tasks.map(sanitizedTask),
-  }
-}
-
 function ensureRoundAccount(state, round, accountId) {
   if (round.accounts[accountId]) return round.accounts[accountId]
   const account = state.accounts[accountId]
@@ -2175,12 +2138,10 @@ function writeRoundManifests(state, round) {
   const config = configForRound(state.config, round)
   const owners = round.taskOwners || {}
   for (const [accountId, entry] of Object.entries(round.accounts)) {
-    const tasks = round.tasks
-      .filter((task) => owners[task.id] === accountId)
-      .map(sanitizedTask)
-    writeJsonAtomic(entry.manifestPath, manifestForTasks(config, tasks))
+    const tasks = round.tasks.filter((task) => owners[task.id] === accountId)
+    writeJsonAtomic(entry.manifestPath, generatedManifest(tasks, config))
   }
-  writeJsonAtomic(join(round.dir, "tasks.json"), manifestForTasks(config, round.tasks))
+  writeJsonAtomic(join(round.dir, "tasks.json"), generatedManifest(round.tasks, config))
 }
 
 function roundSummary(round, accountStates) {
@@ -2213,11 +2174,7 @@ function roundSummary(round, accountStates) {
     if (record.quality?.engineeringDepth === "s_tier" || (record.quality?.hasClosedLoop && record.selfCorrections?.length > 0)) {
       sTierClosedLoopCount++
     }
-    const remote = record.remoteQuality
-    let remoteKey = "missing"
-    if (remote?.applicable === false || remote?.status === "skipped") remoteKey = "skipped"
-    else if (remote?.ok === true) remoteKey = "pass"
-    else if (remote) remoteKey = String(remote.status || remote.verdict || "unknown")
+    const remoteKey = remoteQualityOutcome(record.remoteQuality)
     remoteCounts[remoteKey] = (remoteCounts[remoteKey] || 0) + 1
     if (remoteKey === "pass" || remoteKey === "fail") {
       pirtenTotal++
@@ -2340,9 +2297,8 @@ function renderRoundReport(round, accountStates, summary) {
   for (const slot of round.slots || []) {
     const record = accountStates[slot.accountId]?.tasks?.[slot.currentTaskId]
     const local = record?.quality ? (record.quality.ok ? "PASS" : "FAIL") : "—"
-    const remote = record?.remoteQuality
-      ? record.remoteQuality.ok ? "PASS" : (record.remoteQuality.status || "WARN")
-      : "—"
+    const outcome = remoteQualityOutcome(record?.remoteQuality)
+    const remote = !record?.remoteQuality ? "—" : outcome === "pass" ? "PASS" : outcome
     const error = String(record?.error || slot.failureReason || "").replace(/\|/g, "\\|").replace(/\s+/g, " ").slice(0, 240)
     lines.push(`| ${slot.slotId} | ${slot.accountId} | \`${slot.currentTaskId}\` | ${slot.status} | ${local} | ${remote} | ${record?.commitStatus || "—"} | ${error || "—"} |`)
   }
@@ -3053,8 +3009,8 @@ export async function defaultGenerateTasks({ limit, config, state, env, deps }) 
       effort: config.effort,
       timeoutMs: config.timeoutMs,
       sandbox: config.sandbox || undefined,
-      commitChanges: Boolean(config.commitChanges || config.submitPr),
-      submitPr: Boolean(config.submitPr),
+      commitChanges: config.commitChanges ?? Boolean(config.submitPr),
+      submitPr: config.submitPr,
       qualityMode: config.qualityMode,
       tier: config.tier,
       maxSelfCorrections: config.maxSelfCorrections,
@@ -3067,11 +3023,7 @@ export async function defaultGenerateTasks({ limit, config, state, env, deps }) 
     })
     const manifestObj = generatedManifest(builtTasks, cliDefaults)
     writeJsonAtomic(outPath, manifestObj)
-    const parsed = parseManifest(manifestObj, { manifestDir: outDir }).tasks.map((task) => ({
-      ...task,
-      commitChanges: config.commitChanges,
-      qualityMode: config.qualityMode,
-    }))
+    const parsed = parseManifest(manifestObj, { manifestDir: outDir }).tasks
     return { tasks: parsed, exhausted: false }
   }
   const args = [
@@ -3274,7 +3226,8 @@ function buildAccountInvocation({
   const statePath = recovery ? entry.statePath : join(slotDir, "state.json")
   const reportPath = join(slotDir, "report.md")
   const manifestPath = recovery ? entry.manifestPath : join(slotDir, "tasks.json")
-  if (!recovery) writeJsonAtomic(manifestPath, manifestForTasks(config, [round.tasks.find((task) => task.id === taskId)]))
+  const task = round.tasks.find((item) => item.id === taskId)
+  if (!recovery) writeJsonAtomic(manifestPath, generatedManifest([task], config))
   const args = [
     TASK_RUNNER_PATH,
     "--apply",
@@ -3300,8 +3253,9 @@ function buildAccountInvocation({
     "--quality-mode", config.qualityMode,
   ]
   if (config.tier && config.tier !== "standard") args.push("--tier", config.tier)
-  if (Number.isSafeInteger(config.maxSelfCorrections)) {
-    args.push("--max-self-corrections", String(config.maxSelfCorrections))
+  const maxSelfCorrections = task.maxSelfCorrections ?? config.maxSelfCorrections
+  if (Number.isSafeInteger(maxSelfCorrections)) {
+    args.push("--max-self-corrections", String(maxSelfCorrections))
   }
   if (config.verifySession) args.push("--verify-session")
   else args.push("--no-verify-session")
@@ -5223,15 +5177,18 @@ export function buildQuickStartConfig(options, {
     raw = readJson(configPath)
     baseDir = dirname(configPath)
   }
-  const hasQuickAccount = (Array.isArray(options.accounts) && options.accounts.length > 0) || Boolean(options.allAccounts)
-  const hasCuratedCli = Boolean(options.curatedRepos) || (Array.isArray(options.repos) && options.repos.length > 0) || Boolean(options.reposFile)
+  const allAccounts = booleanOption(options, "allAccounts")
+  const curatedRepos = booleanOption(options, "curatedRepos")
+  const githubSearch = booleanOption(options, "githubSearch")
+  const hasQuickAccount = allAccounts || (Array.isArray(options.accounts) && options.accounts.length > 0)
+  const hasCuratedCli = curatedRepos || (Array.isArray(options.repos) && options.repos.length > 0) || Boolean(options.reposFile)
   const zeroConfigQuickStart = (hasQuickAccount || hasCuratedCli) && !options.config
   if (options.pluginOptionsFile) raw = { ...raw, pluginOptionsFile: resolve(options.pluginOptionsFile) }
   if (options.tasks) {
     raw = { ...raw, source: { type: "manifest", manifest: resolve(options.tasks) } }
-  } else if (options.githubSearch) {
+  } else if (githubSearch) {
     const existingSource = isObject(raw.source) && raw.source.type === "github-search" ? raw.source : {}
-    const allowVerify = options.allowGithubVerifyCmd || (zeroConfigQuickStart && existingSource.allowVerifyCmd === undefined)
+    const allowVerify = booleanOption(options, "allowGithubVerifyCmd") || (zeroConfigQuickStart && existingSource.allowVerifyCmd === undefined)
     raw = {
       ...raw,
       source: {
@@ -5246,14 +5203,14 @@ export function buildQuickStartConfig(options, {
     }
   } else if (hasCuratedCli || (hasQuickAccount && !raw.source && !raw.tasks)) {
     const existingSource = isObject(raw.source) && raw.source.type === "curated-pool" ? raw.source : {}
-    const allowVerify = options.allowGithubVerifyCmd || (zeroConfigQuickStart && existingSource.allowVerifyCmd === undefined)
+    const allowVerify = booleanOption(options, "allowGithubVerifyCmd") || (zeroConfigQuickStart && existingSource.allowVerifyCmd === undefined)
     const cliRepos = Array.isArray(options.repos) && options.repos.length ? options.repos : null
     const mergedRepos = cliRepos
       ? [...(Array.isArray(existingSource.repos) ? existingSource.repos : []), ...cliRepos]
       : (Array.isArray(existingSource.repos) ? existingSource.repos : [])
     const includeCurated = options.includeCurated !== null && options.includeCurated !== undefined
-      ? Boolean(options.includeCurated)
-      : (options.curatedRepos
+      ? options.includeCurated
+      : (curatedRepos
           ? true
           : (existingSource.includeCurated !== undefined
               ? existingSource.includeCurated
@@ -5266,7 +5223,7 @@ export function buildQuickStartConfig(options, {
         ...(mergedRepos.length ? { repos: mergedRepos } : {}),
         ...(options.reposFile ? { reposFile: resolve(options.reposFile) } : {}),
         includeCurated,
-        ...(options.reuseRepos ? { reuseRepos: true } : {}),
+        ...(booleanOption(options, "reuseRepos") ? { reuseRepos: true } : {}),
         ...(options.language ? { language: options.language } : {}),
         ...(options.sourceLimit !== null && options.sourceLimit !== undefined ? { limit: options.sourceLimit } : {}),
         ...(allowVerify ? { allowVerifyCmd: true } : {}),
@@ -5274,7 +5231,8 @@ export function buildQuickStartConfig(options, {
     }
   }
   if (options.accountsFile) raw = { ...raw, accountsFile: resolve(options.accountsFile) }
-  const effectiveQualityMode = options.qualityModeExplicit
+  const qualityModeExplicit = booleanOption(options, "qualityModeExplicit")
+  const effectiveQualityMode = qualityModeExplicit
     ? options.qualityMode
     : qualityModeOption(raw.qualityMode, "strict")
   if (hasQuickAccount) {
@@ -5294,7 +5252,7 @@ export function buildQuickStartConfig(options, {
         allowAutoDiscovery: true,
       },
     )
-    if (options.allAccounts) {
+    if (allAccounts) {
       const skippedPaused = []
       const entries = Object.entries(discovered)
         .filter(([id]) => {
@@ -5371,7 +5329,7 @@ export function buildQuickStartConfig(options, {
   }
   if (options.isolation) raw = { ...raw, isolation: options.isolation }
   else if (zeroConfigQuickStart && !raw.isolation) raw = { ...raw, isolation: "host" }
-  if (options.autoInstallSandbox) raw = { ...raw, autoInstallSandbox: true }
+  if (booleanOption(options, "autoInstallSandbox")) raw = { ...raw, autoInstallSandbox: true }
   if (options.browserCreds !== null) raw = { ...raw, browserCreds: options.browserCreds }
   if (options.rounds !== null) raw = { ...raw, maxRounds: options.rounds }
   else if (zeroConfigQuickStart && (options.command === "supervise" || options.command === "daemon") && raw.maxRounds === undefined) {
@@ -5393,29 +5351,30 @@ export function buildQuickStartConfig(options, {
   if (options.maxSelfCorrections !== null && options.maxSelfCorrections !== undefined) {
     raw = { ...raw, maxSelfCorrections: options.maxSelfCorrections }
   }
-  if (options.commitChanges !== null) raw = { ...raw, commitChanges: Boolean(options.commitChanges) }
+  if (options.verifySession != null) raw = { ...raw, verifySession: options.verifySession }
+  if (options.commitChanges != null) raw = { ...raw, commitChanges: options.commitChanges }
   else if (zeroConfigQuickStart && raw.commitChanges === undefined) raw = { ...raw, commitChanges: true }
-  if (options.submitPr !== null) raw = { ...raw, submitPr: Boolean(options.submitPr) }
-  if (options.prReady) raw = { ...raw, prReady: true }
-  if (options.runPrePrChecks) raw = { ...raw, runPrePrChecks: true }
+  if (options.submitPr != null) raw = { ...raw, submitPr: options.submitPr }
+  if (booleanOption(options, "prReady")) raw = { ...raw, prReady: true }
+  if (booleanOption(options, "runPrePrChecks")) raw = { ...raw, runPrePrChecks: true }
   if (options.maxPrs !== null && options.maxPrs !== undefined) raw = { ...raw, maxPrs: options.maxPrs }
   if (options.issueRepos.length) raw = { ...raw, issueRepos: options.issueRepos }
   if (options.issueLabels.length) raw = { ...raw, issueLabels: options.issueLabels }
-  if (options.issueSearch) raw = { ...raw, issueSearch: true }
+  if (booleanOption(options, "issueSearch")) raw = { ...raw, issueSearch: true }
   if (options.issueLedger) raw = { ...raw, issueLedgerFile: resolve(options.issueLedger) }
   if (options.repoCatalog) raw = { ...raw, repoCatalogFile: resolve(options.repoCatalog) }
   else if (zeroConfigQuickStart && !raw.repoCatalogFile && !env?.PIRTEN_REPO_CATALOG_FILE) {
     raw = { ...raw, repoCatalogFile: resolveDefaultRepoCatalogPath() }
   }
   if (options.repoDenylist) raw = { ...raw, repoDenylistFile: resolve(options.repoDenylist) }
-  if (options.refreshCatalog) raw = { ...raw, refreshCatalog: true }
+  if (booleanOption(options, "refreshCatalog")) raw = { ...raw, refreshCatalog: true }
   if (options.catalogTtlMs !== null && options.catalogTtlMs !== undefined) {
     raw = { ...raw, catalogTtlMs: options.catalogTtlMs }
   }
-  if (options.qualityModeExplicit) raw = { ...raw, qualityMode: options.qualityMode }
-  if (options.tierExplicit) {
+  if (qualityModeExplicit) raw = { ...raw, qualityMode: options.qualityMode }
+  if (booleanOption(options, "tierExplicit")) {
     raw = { ...raw, tier: options.tier }
-  } else if ((hasQuickAccount || options.githubSearch || hasCuratedCli) && !options.config && !raw.tier) {
+  } else if ((hasQuickAccount || githubSearch || hasCuratedCli) && !options.config && !raw.tier) {
     raw = { ...raw, tier: "s-tier" }
   }
   if (options.prefetchNextRound !== null) raw = { ...raw, prefetchNextRound: options.prefetchNextRound }
@@ -5424,7 +5383,7 @@ export function buildQuickStartConfig(options, {
   }
   if (options.repairPriorSessions !== null) {
     raw = { ...raw, repairPriorSessions: options.repairPriorSessions }
-  } else if (hasQuickAccount && !options.allAccounts && options.accounts.length === 1 && !options.config && effectiveQualityMode !== "lenient") {
+  } else if (hasQuickAccount && !allAccounts && options.accounts.length === 1 && !options.config && effectiveQualityMode !== "lenient") {
     raw = { ...raw, repairPriorSessions: true }
   }
   if (options.repairClients) raw = { ...raw, repairClients: options.repairClients }
@@ -5847,7 +5806,7 @@ export async function runPrLifecycleCommand(options, {
   const manifest = generatedManifest(tasks, {
     model: options.model || DEFAULT_OPTIONS.qualityRepairModel,
     effort: options.effort || "high",
-    timeoutMs: options.timeoutMs || 1_800_000,
+    timeoutMs: integerOption(options.timeoutMs, "timeoutMs", 1_800_000, { min: 1_000 }),
   })
   if (options.out) {
     const outPath = resolve(options.out)
@@ -6101,27 +6060,36 @@ export async function runTrackCommand(options, {
   const repoDenylistFile = resolve(
     options.repoDenylist || env?.PIRTEN_REPO_DENYLIST_FILE || resolveDefaultRepoDenylistPath(),
   )
-  const concurrency = options.concurrency ?? DEFAULT_TRACKER_CONCURRENCY
-  const maxActivePrsPerRepo = options.trackMaxActivePrs ?? DEFAULT_TRACKER_MAX_ACTIVE_PRS
-  const intervalMs = options.intervalExplicit ? options.intervalMs : DEFAULT_TRACKER_INTERVAL_MS
-  const submitPr = options.submitPr !== null && options.submitPr !== undefined ? Boolean(options.submitPr) : true
-  const prDraft = !Boolean(options.prReady)
-  const qualityMode = options.qualityModeExplicit ? options.qualityMode : "strict"
+  const concurrency = integerOption(options.concurrency, "concurrency", DEFAULT_TRACKER_CONCURRENCY, { min: 1, max: MAX_CONCURRENCY })
+  const maxActivePrsPerRepo = integerOption(options.trackMaxActivePrs, "trackMaxActivePrs", DEFAULT_TRACKER_MAX_ACTIVE_PRS, { min: 1 })
+  const intervalMs = booleanOption(options, "intervalExplicit")
+    ? integerOption(options.intervalMs, "intervalMs", DEFAULT_TRACKER_INTERVAL_MS, { min: 50 })
+    : DEFAULT_TRACKER_INTERVAL_MS
+  const submitPr = booleanOption(options, "submitPr", true)
+  const prDraft = !booleanOption(options, "prReady")
+  const qualityMode = booleanOption(options, "qualityModeExplicit") ? options.qualityMode : "strict"
   const model = options.model || DEFAULT_OPTIONS.qualityRepairModel
   const effort = options.effort || "high"
-  const timeoutMs = options.timeoutMs || 30 * 60 * 1000
-  const maxSelfCorrections = options.maxSelfCorrections ?? 5
+  const timeoutMs = integerOption(options.timeoutMs, "timeoutMs", 1_800_000, { min: 1_000 })
+  const maxSelfCorrections = integerOption(options.maxSelfCorrections, "maxSelfCorrections", 5)
   const isolation = options.isolation || "host"
-  const shouldVerifySession = options.verifySession !== null && options.verifySession !== undefined
-    ? Boolean(options.verifySession)
-    : isPirtenModelRef(model)
+  const shouldVerifySession = booleanOption(options, "verifySession", isPirtenModelRef(model))
+  const trackOnce = booleanOption(options, "trackOnce")
+  const trackPlan = booleanOption(options, "trackPlan")
+  const trackAutoPromote = booleanOption(options, "trackAutoPromote")
+  const runPrePrChecks = booleanOption(options, "runPrePrChecks")
+  const trackAllowCopyleft = booleanOption(options, "trackAllowCopyleft")
+  const trackIncludeEnhancements = booleanOption(options, "trackIncludeEnhancements")
+  const trackAllowHardwareIssues = booleanOption(options, "trackAllowHardwareIssues")
+  const trackMaxPages = integerOption(options.trackMaxPages, "trackMaxPages", DEFAULT_TRACKER_MAX_PAGES, { min: 1, max: 10 })
 
   // Resolve optional account profile & pausedKeys guard if --account / --all-accounts is supplied
   let selectedAccount = null
-  const hasAccounts = (Array.isArray(options.accounts) && options.accounts.length > 0) || Boolean(options.allAccounts)
+  const allAccounts = booleanOption(options, "allAccounts")
+  const hasAccounts = allAccounts || (Array.isArray(options.accounts) && options.accounts.length > 0)
   if (hasAccounts) {
     if (String(options.apiKeyFile || "").trim()) {
-      if (options.allAccounts) {
+      if (allAccounts) {
         throw new Error("--all-accounts cannot be combined with --api-key-file; pass one --account or omit --account")
       }
       selectedAccount = {
@@ -6138,7 +6106,7 @@ export async function runTrackCommand(options, {
       { pluginOptionsFile: options.pluginOptionsFile || "" },
       { env, loadProfiles, loadPausedKeys: deps.loadPausedKeys, allowAutoDiscovery: true },
     )
-    if (options.allAccounts) {
+    if (allAccounts) {
       const entries = Object.entries(discovered).filter(([id]) => !isAccountKeyPaused(id, pausedKeys))
       if (!entries.length) {
         throw new Error("no active (non-paused) mapped accounts available for track")
@@ -6233,10 +6201,10 @@ export async function runTrackCommand(options, {
       subsystems: options.trackSubsystems || [],
       requiredLabels: options.issueLabels || [],
       excludeLabels: options.trackExcludeLabels || [],
-      includeEnhancements: Boolean(options.trackIncludeEnhancements),
-      allowHardwareIssues: Boolean(options.trackAllowHardwareIssues),
-      allowCopyleft: Boolean(options.trackAllowCopyleft),
-      maxPages: options.trackMaxPages ?? DEFAULT_TRACKER_MAX_PAGES,
+      includeEnhancements: trackIncludeEnhancements,
+      allowHardwareIssues: trackAllowHardwareIssues,
+      allowCopyleft: trackAllowCopyleft,
+      maxPages: trackMaxPages,
       repoDenylistFile,
       issueLedgerFile,
       client: deps.client || null,
@@ -6446,7 +6414,7 @@ export async function runTrackCommand(options, {
       submitPr,
       prDraft,
       runPrePrChecks: Boolean(options.runPrePrChecks),
-      allowCopyleft: Boolean(options.trackAllowCopyleft),
+      allowCopyleft: trackAllowCopyleft,
       maxActivePrsPerRepo,
       verifySession: shouldVerifySession,
       qualityMode,
@@ -6632,24 +6600,24 @@ export async function runTrackCommand(options, {
     const result = await runIssueTrackerDaemon({
       repo: parsed.fullName,
       campaignDir,
-      once: Boolean(options.trackOnce),
-      planOnly: Boolean(options.trackPlan),
+      once: trackOnce,
+      planOnly: trackPlan,
       intervalMs,
       maxCycles: deps.maxCycles || 0,
       submitPr,
       prDraft,
-      autoPromote: Boolean(options.trackAutoPromote),
-      runPrePrChecks: Boolean(options.runPrePrChecks),
-      allowCopyleft: Boolean(options.trackAllowCopyleft),
+      autoPromote: trackAutoPromote,
+      runPrePrChecks,
+      allowCopyleft: trackAllowCopyleft,
       concurrency,
       maxActivePrsPerRepo,
       requiredLabels: options.issueLabels || [],
       excludeLabels: options.trackExcludeLabels || [],
       subsystems: options.trackSubsystems || [],
       explicitIssues: options.trackIssues || [],
-      includeEnhancements: Boolean(options.trackIncludeEnhancements),
-      allowHardwareIssues: Boolean(options.trackAllowHardwareIssues),
-      maxPages: options.trackMaxPages ?? DEFAULT_TRACKER_MAX_PAGES,
+      includeEnhancements: trackIncludeEnhancements,
+      allowHardwareIssues: trackAllowHardwareIssues,
+      maxPages: trackMaxPages,
       repoDenylistFile,
       issueLedgerFile,
       model,

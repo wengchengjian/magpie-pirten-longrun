@@ -101,7 +101,12 @@ let pkg = null
 const pkgPath = join(ROOT, "package.json")
 if (ok(existsSync(pkgPath), "package.json 存在", "插件必须是一个 npm 包")) {
   try {
-    pkg = JSON.parse(readFileSync(pkgPath, "utf8"))
+    const manifest = JSON.parse(readFileSync(pkgPath, "utf8"))
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      ok(false, "package.json 顶层是 JSON 对象", "请提供包含 name 和 version 等字段的对象")
+    } else {
+      pkg = manifest
+    }
   } catch (e) {
     ok(false, "package.json 可解析", String(e.message ?? e))
   }

@@ -104,7 +104,9 @@ export function savedVerdict(remote, quality) {
   if (remote.sessionId !== quality.sessionId || !quality.finishedAt || remote.finishedAt !== quality.finishedAt) return "stale"
   if (remote.record?.retracted) return "retracted"
   if (remote.status !== "pass" && remote.status !== "fail") return remote.status || "unknown"
-  if (remote.verdict !== remote.status || remote.ok !== (remote.status === "pass")) return "unknown"
+  const verdict = remote.verdict ?? remote.record?.verdict
+  if (remote.record?.verdict != null && remote.record.verdict !== verdict) return "unknown"
+  if (verdict !== remote.status || remote.ok !== (remote.status === "pass")) return "unknown"
   return remote.status
 }
 

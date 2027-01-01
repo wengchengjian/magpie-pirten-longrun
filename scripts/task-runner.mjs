@@ -396,9 +396,7 @@ export function applyQualityThresholds(quality, thresholds) {
 export function qualityGatePassed(record, qualityMode = record?.qualityMode || "strict") {
   const mode = normalizeQualityMode(qualityMode)
   if (mode === "lenient") return record?.quality?.ok === true
-  const remote = record?.remoteQuality
-  const verdict = remote?.verdict || remote?.record?.verdict
-  return remote?.applicable === true && remote?.ok === true && remote?.status === "pass" && verdict === "pass"
+  return remoteQualityOutcome(record?.remoteQuality) === "pass"
 }
 
 const SESSION_ID_RE = /session id:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
@@ -1825,28 +1823,49 @@ export function runProcessAsync(bin, args, {
   timeoutMs = DEFAULT_TIMEOUT_MS,
   windowsVerbatimArguments = false,
   onOutput = null,
+  signal = null,
 } = {}) {
   return new Promise((resolvePromise) => {
+    if (signal?.aborted) {
+      resolvePromise({ status: null, signal: null, stdout: "", stderr: "", error: signal.reason ?? null, timedOut: false, cancelled: true })
+      return
+    }
     const resolved = resolveExecutable(bin)
     const childEnv = resolved.nodePath
       ? { ...env, NODE_PATH: resolved.nodePath }
       : env
     const stdoutBuf = createBoundedBufferCollector()
     const stderrBuf = createBoundedBufferCollector()
-    let timedOut = false
+    let child
+    let termination = null
     let settled = false
     let killTimer = null
     let exitTimer = null
-    const finish = (result) => {
+    let timer = null
+    const onAbort = () => terminate("cancelled")
+    const finish = (code, signalName, error = null) => {
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
       if (killTimer) clearTimeout(killTimer)
       if (exitTimer) clearTimeout(exitTimer)
-      resolvePromise(result)
+      signal?.removeEventListener?.("abort", onAbort)
+      const stderr = stderrBuf.toString()
+      resolvePromise({
+        status: error ? null : code,
+        signal: signalName,
+        stdout: stdoutBuf.toString(),
+        stderr: error ? [stderr, error.message].filter(Boolean).join("\n") : stderr,
+        error,
+        timedOut: termination === "timeout",
+        cancelled: termination === "cancelled",
+      })
     }
 
-    const terminate = () => {
+    const terminate = (reason) => {
+      if (settled || termination) return
+      termination = reason
+      if (timer) clearTimeout(timer)
       if (process.platform === "win32" && child?.pid) {
         try {
           const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
@@ -1856,9 +1875,10 @@ export function runProcessAsync(bin, args, {
           killer.on("error", () => {})
           killer.unref?.()
         } catch {}
+      } else {
+        try { child.kill("SIGTERM") } catch {}
       }
-      try { child.kill("SIGTERM") } catch {}
-      exitTimer = setTimeout(() => finish({ status: null, signal: "SIGTERM", stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), error: null, timedOut: true }), 15_000)
+      exitTimer = setTimeout(() => finish(null, "SIGTERM"), 15_000)
       exitTimer.unref?.()
       killTimer = setTimeout(() => {
         try { child.kill("SIGKILL") } catch {}
@@ -1866,8 +1886,6 @@ export function runProcessAsync(bin, args, {
       killTimer.unref?.()
     }
 
-    let timer
-    let child
     try {
       const spawnBin = resolved.cmdFallback ? (process.env.ComSpec || "cmd.exe") : resolved.bin
       const spawnArgs = resolved.cmdFallback
@@ -1881,16 +1899,12 @@ export function runProcessAsync(bin, args, {
         windowsVerbatimArguments: windowsVerbatimArguments || resolved.cmdFallback,
       })
     } catch (error) {
-      finish({ status: null, stdout: "", stderr: String(error?.message || error), error, timedOut: false })
+      finish(null, null, error)
       return
     }
 
-    timer = timeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true
-          terminate()
-        }, timeoutMs)
-      : null
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    timer = timeoutMs > 0 ? setTimeout(() => terminate("timeout"), timeoutMs) : null
     timer?.unref?.()
 
     child.stdout?.on("data", (chunk) => {
@@ -1906,11 +1920,9 @@ export function runProcessAsync(bin, args, {
         try { onOutput(chunk, "stderr") } catch {}
       }
     })
-    child.on("error", (error) => finish({ status: null, stdout: stdoutBuf.toString(), stderr: `${stderrBuf.toString()}\n${error.message}`.trim(), error, timedOut }))
-    child.on("exit", (code, signal) => {
-      if (timedOut) finish({ status: code, signal, stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), error: null, timedOut: true })
-    })
-    child.on("close", (code) => finish({ status: code, stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), error: null, timedOut }))
+    let spawnError = null
+    child.on("error", (error) => { spawnError = error })
+    child.on("close", (code, signalName) => finish(code, signalName, spawnError))
   })
 }
 
@@ -2120,7 +2132,7 @@ export function isRecoverableLowQualityRecord(record, { qualityMode = null } = {
   const error = String(record.error || "")
   const remoteStatus = String(record.remoteQuality?.status || "")
   const remoteReasonCode = String(record.remoteQuality?.record?.reasonCode || "")
-  if (remoteStatus === "account_mismatch" || remoteStatus === "retracted") return false
+  if (remoteStatus === "account_mismatch" || remoteStatus === "retracted" || record.remoteQuality?.record?.retracted) return false
   if (NON_RECOVERABLE_SESSION_ERROR_RE.test(error)) return false
   if (Number.isInteger(record.baselineExitCode) && record.baselineExitCode !== 0) return false
   if (record.status === "running") return true
@@ -2160,21 +2172,49 @@ export function buildSessionRecoveryPrompt(prevRecord = {}, { tier = "standard",
     : `上次会话轨迹未达质量门槛，请围绕同一任务做一次有实质证据的补充核查与验证，${verifyPart}，完成后给出清晰总结。不要联网或提交。`
 }
 
+export function parseOptionNumber(value) {
+  if (typeof value === "number") return value
+  return typeof value === "string" && value.trim() ? Number(value) : NaN
+}
+
+function parseManifestOptions(fields, owner) {
+  for (const key of ["requireDiff", "commitChanges", "worktreeIsolated", "allowCopyleft", "unboundedBudget"]) {
+    if (fields[key] != null && typeof fields[key] !== "boolean") throw new Error(`${owner} has invalid ${key}`)
+  }
+  const parsed = { ...fields }
+  for (const key of ["timeoutMs", "requireDiffFiles", "stars", "maxSelfCorrections", "minAssistants", "maxAssistants", "minToolCalls"]) {
+    const value = fields[key]
+    if (value == null) continue
+    if (value === "" && key !== "timeoutMs" && key !== "requireDiffFiles") {
+      parsed[key] = null
+      continue
+    }
+    const number = parseOptionNumber(value)
+    const min = key === "timeoutMs" ? 1_000 : 0
+    if (!Number.isSafeInteger(number) || number < min) throw new Error(`${owner} has invalid ${key}: ${value}`)
+    parsed[key] = number
+  }
+  return parsed
+}
+
 export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = {} } = {}) {
   if (!isObject(raw)) throw new Error("Task manifest must be a JSON object")
-  const defaults = isObject(raw.defaults) ? raw.defaults : {}
+  if (raw.defaults != null && !isObject(raw.defaults)) throw new Error("Task manifest defaults must be an object")
+  // Validate each source before a higher-priority value can mask an invalid default.
+  const defaults = parseManifestOptions(raw.defaults ?? {}, "Task manifest defaults")
+  const cli = parseManifestOptions(cliDefaults, "CLI defaults")
   const list = Array.isArray(raw.tasks) ? raw.tasks : null
   if (!list || list.length === 0) throw new Error("Task manifest must contain a non-empty 'tasks' array")
 
   const seenIds = new Set()
   const tasks = []
   for (let i = 0; i < list.length; i++) {
-    const entry = list[i]
-    if (!isObject(entry)) throw new Error(`tasks[${i}] must be an object`)
-    const id = String(entry.id ?? "").trim()
+    if (!isObject(list[i])) throw new Error(`tasks[${i}] must be an object`)
+    const id = String(list[i].id ?? "").trim()
     if (!id) throw new Error(`tasks[${i}].id must be a non-empty string`)
     if (seenIds.has(id)) throw new Error(`Duplicate task id "${id}"`)
     seenIds.add(id)
+    const entry = parseManifestOptions(list[i], `Task "${id}"`)
 
     const rawCwd = String(entry.cwd ?? defaults.cwd ?? "").trim()
     if (!rawCwd) throw new Error(`Task "${id}" must specify a 'cwd' directory`)
@@ -2186,53 +2226,34 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
     const followUpPrompt = String((entry.followUpPrompt === undefined ? defaults.followUpPrompt : entry.followUpPrompt) ?? "").trim()
     const verifyCmd = String((entry.verifyCmd === undefined ? defaults.verifyCmd : entry.verifyCmd) ?? "").trim()
 
-    const model = String(entry.model ?? cliDefaults.model ?? defaults.model ?? DEFAULT_OPTIONS.qualityRepairModel).trim()
-    const effort = String(entry.effort ?? cliDefaults.effort ?? defaults.effort ?? DEFAULT_EFFORT).trim()
-    const sandbox = String(entry.sandbox ?? cliDefaults.sandbox ?? defaults.sandbox ?? "").trim()
+    const model = String(entry.model ?? cli.model ?? defaults.model ?? DEFAULT_OPTIONS.qualityRepairModel).trim()
+    const effort = String(entry.effort ?? cli.effort ?? defaults.effort ?? DEFAULT_EFFORT).trim()
+    const sandbox = String(entry.sandbox ?? cli.sandbox ?? defaults.sandbox ?? "").trim()
     const repoUrl = String(entry.repoUrl ?? defaults.repoUrl ?? "").trim() || null
     const commit = String(entry.commit ?? defaults.commit ?? "").trim() || null
     const keyword = String(entry.keyword ?? defaults.keyword ?? "").trim() || null
-    const rawStars = entry.stars ?? defaults.stars
-    const stars = rawStars !== null && rawStars !== undefined && Number.isFinite(Number(rawStars))
-      ? Number(rawStars)
-      : null
+    const stars = entry.stars ?? defaults.stars ?? null
     const requireDiff = entry.requireDiff ?? defaults.requireDiff ?? false
-    if (typeof requireDiff !== "boolean") throw new Error(`Task "${id}" has invalid requireDiff`)
-    const commitChanges = entry.commitChanges ?? cliDefaults.commitChanges ?? defaults.commitChanges ?? false
-    if (typeof commitChanges !== "boolean") throw new Error(`Task "${id}" has invalid commitChanges`)
-    const requireDiffFiles = Number(entry.requireDiffFiles ?? defaults.requireDiffFiles ?? 2)
-    const rawTier = entry.tier ?? cliDefaults.tier ?? defaults.tier
+    const commitChanges = entry.commitChanges ?? cli.commitChanges ?? defaults.commitChanges ?? false
+    const requireDiffFiles = entry.requireDiffFiles ?? defaults.requireDiffFiles ?? 2
+    const rawTier = entry.tier ?? cli.tier ?? defaults.tier
     const tier = rawTier === undefined || rawTier === null || rawTier === ""
       ? "standard"
       : normalizeQualityTier(rawTier)
     const focusAngle = String(entry.focusAngle ?? defaults.focusAngle ?? "").trim() || null
     const archetype = String(entry.archetype ?? defaults.archetype ?? "").trim() || null
-    const rawSelfCorrections = entry.maxSelfCorrections ?? cliDefaults.maxSelfCorrections ?? defaults.maxSelfCorrections
-    const maxSelfCorrections = rawSelfCorrections === undefined || rawSelfCorrections === null || rawSelfCorrections === ""
-      ? (requireDiff ? DEFAULT_MAX_SELF_CORRECTIONS : 0)
-      : Number(rawSelfCorrections)
-    if (!Number.isSafeInteger(maxSelfCorrections) || maxSelfCorrections < 0) {
-      throw new Error(`Task "${id}" has invalid maxSelfCorrections: ${rawSelfCorrections}`)
-    }
-    const rawQualityMode = entry.qualityMode ?? cliDefaults.qualityMode ?? defaults.qualityMode
+    const maxSelfCorrections = entry.maxSelfCorrections ?? cli.maxSelfCorrections ?? defaults.maxSelfCorrections
+      ?? (requireDiff ? DEFAULT_MAX_SELF_CORRECTIONS : 0)
+    const rawQualityMode = entry.qualityMode ?? cli.qualityMode ?? defaults.qualityMode
     const qualityMode = rawQualityMode === undefined || rawQualityMode === null || rawQualityMode === ""
       ? null
       : normalizeQualityMode(rawQualityMode)
-    const rawMinAssistants = entry.minAssistants ?? defaults.minAssistants ?? cliDefaults.minAssistants
-    const rawMaxAssistants = entry.maxAssistants ?? defaults.maxAssistants ?? cliDefaults.maxAssistants
-    const rawMinToolCalls = entry.minToolCalls ?? defaults.minToolCalls ?? cliDefaults.minToolCalls
-    const optionalThreshold = (value, label) => {
-      if (value === undefined || value === null || value === "") return null
-      const number = Number(value)
-      if (!Number.isSafeInteger(number) || number < 0) throw new Error(`Task "${id}" has invalid ${label}: ${value}`)
-      return number
-    }
-    const baseMinAssistants = optionalThreshold(rawMinAssistants, "minAssistants")
+    const baseMinAssistants = entry.minAssistants ?? defaults.minAssistants ?? cli.minAssistants ?? null
     if (baseMinAssistants !== null && baseMinAssistants < DEFAULT_GITHUB_MIN_ASSISTANTS) {
       throw new Error(`Task "${id}" minAssistants must be at least ${DEFAULT_GITHUB_MIN_ASSISTANTS}`)
     }
-    const baseMaxAssistants = optionalThreshold(rawMaxAssistants, "maxAssistants") ?? DEFAULT_GITHUB_MAX_ASSISTANTS
-    const baseMinToolCalls = optionalThreshold(rawMinToolCalls, "minToolCalls")
+    const baseMaxAssistants = entry.maxAssistants ?? defaults.maxAssistants ?? cli.maxAssistants ?? DEFAULT_GITHUB_MAX_ASSISTANTS
+    const baseMinToolCalls = entry.minToolCalls ?? defaults.minToolCalls ?? cli.minToolCalls ?? null
     resolveQualityThresholds({
       qualityMode: qualityMode || "strict",
       expectFollowUp: Boolean(followUpPrompt),
@@ -2243,13 +2264,10 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
     if (requireDiff && (!verifyCmd || !followUpPrompt)) {
       throw new Error(`Engineering task "${id}" requires verifyCmd and followUpPrompt`)
     }
-    if (requireDiff && (!Number.isSafeInteger(requireDiffFiles) || requireDiffFiles < 2)) {
+    if (requireDiff && requireDiffFiles < 2) {
       throw new Error(`Engineering task "${id}" requires at least 2 files`)
     }
-    const timeoutMs = Number(entry.timeoutMs ?? cliDefaults.timeoutMs ?? defaults.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000) {
-      throw new Error(`Task "${id}" has invalid timeoutMs: ${timeoutMs}`)
-    }
+    const timeoutMs = entry.timeoutMs ?? cli.timeoutMs ?? defaults.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
     tasks.push({
       id,
@@ -2272,12 +2290,13 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
       focusAngle,
       archetype,
       repoClaimKey: String(entry.repoClaimKey || "").trim() || null,
-      worktreeIsolated: Boolean(entry.worktreeIsolated),
-      allowCopyleft: Boolean(entry.allowCopyleft),
+      worktreeIsolated: entry.worktreeIsolated ?? defaults.worktreeIsolated ?? false,
+      allowCopyleft: entry.allowCopyleft ?? defaults.allowCopyleft ?? false,
       maxSelfCorrections,
       issue: isObject(entry.issue) ? entry.issue : null,
       prFeedback: isObject(entry.prFeedback) ? entry.prFeedback : null,
-      unboundedBudget: Boolean(entry.unboundedBudget || isObject(entry.issue) || isObject(entry.prFeedback)),
+      unboundedBudget: (entry.unboundedBudget ?? defaults.unboundedBudget ?? false)
+        || isObject(entry.issue) || isObject(entry.prFeedback),
       qualityMode,
       qualityThresholds: {
         baseMinAssistants,
@@ -2286,7 +2305,7 @@ export function parseManifest(raw, { manifestDir = process.cwd(), cliDefaults = 
       },
     })
   }
-  return { defaults, tasks }
+  return { defaults: raw.defaults ?? {}, tasks }
 }
 
 export function loadState(stateFile) {
@@ -3660,8 +3679,8 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
   const usedIds = new Set()
   const model = String(cliDefaults.model ?? DEFAULT_OPTIONS.qualityRepairModel).trim()
   const effort = String(cliDefaults.effort ?? (resolvedTier === "s-tier" ? DEFAULT_S_TIER_EFFORT : DEFAULT_EFFORT)).trim()
-  const timeoutMs = Number(cliDefaults.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-  const commitChanges = Boolean(cliDefaults.commitChanges || (preset === "issue" && cliDefaults.submitPr))
+  const timeoutMs = parseOptionNumber(cliDefaults.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  const commitChanges = cliDefaults.commitChanges ?? (preset === "issue" && cliDefaults.submitPr === true)
   const maxSelfCorrections = cliDefaults.maxSelfCorrections ?? DEFAULT_MAX_SELF_CORRECTIONS
 
   return repos.filter(repo => (
@@ -3669,6 +3688,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
     || (repo.verifyCmd?.trim() && (preset !== "issue" || repo.issue?.number))
   )).map((repo) => {
     const verifyCmd = allowRepoVerify ? (repo.verifyCmd || null) : null
+    const stars = repo.stars == null || repo.stars === "" ? null : parseOptionNumber(repo.stars)
     const taskCommitChanges = preset === "audit" || !verifyCmd ? false : commitChanges
     const baseId = preset === "issue" && repo.issue?.number
       ? `${slugifyTaskId(repo.name)}-issue-${repo.issue.number}`
@@ -3692,7 +3712,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         contributionGuide,
       })
       const issueEffort = String(cliDefaults.effort ?? DEFAULT_ISSUE_EFFORT).trim()
-      const issueTimeoutMs = Number(cliDefaults.timeoutMs ?? DEFAULT_ISSUE_TIMEOUT_MS)
+      const issueTimeoutMs = parseOptionNumber(cliDefaults.timeoutMs ?? DEFAULT_ISSUE_TIMEOUT_MS)
       const issueMaxSelfCorrections = cliDefaults.maxSelfCorrections ?? DEFAULT_ISSUE_MAX_SELF_CORRECTIONS
       return {
         id,
@@ -3700,7 +3720,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         repoUrl: repo.repoUrl || null,
         commit: repo.commit || null,
         keyword: repo.keyword || null,
-        stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
+        stars,
         commitChanges: taskCommitChanges,
         tier: resolvedTier,
         archetype: "issue-fix",
@@ -3725,7 +3745,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         repoUrl: repo.repoUrl || null,
         commit: repo.commit || null,
         keyword: repo.keyword || null,
-        stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
+        stars,
         commitChanges: taskCommitChanges,
         tier: resolvedTier,
         ...(repo.focusAngle ? { focusAngle: repo.focusAngle } : {}),
@@ -3746,7 +3766,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         repoUrl: repo.repoUrl || null,
         commit: repo.commit || null,
         keyword: repo.keyword || null,
-        stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
+        stars,
         commitChanges: taskCommitChanges,
         tier: resolvedTier,
         ...(repo.focusAngle ? { focusAngle: repo.focusAngle } : {}),
@@ -3784,7 +3804,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
         repoUrl: repo.repoUrl || null,
         commit: repo.commit || null,
         keyword: repo.keyword || null,
-        stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
+        stars,
         commitChanges: taskCommitChanges,
         tier: resolvedTier,
         focusAngle: focus.id,
@@ -3821,7 +3841,7 @@ export function buildPresetTasks(repos, { preset = "audit", cliDefaults = {}, al
       repoUrl: repo.repoUrl || null,
       commit: repo.commit || null,
       keyword: repo.keyword || null,
-      stars: Number.isFinite(Number(repo.stars)) ? Number(repo.stars) : null,
+      stars,
       commitChanges: taskCommitChanges,
       tier: resolvedTier,
       ...(repo.focusAngle ? { focusAngle: repo.focusAngle } : {}),
@@ -3870,7 +3890,9 @@ function isRemoteQualityWarning(remoteQuality) {
   if (remoteQuality.status === "covered") return true
   if (remoteQuality.status === "missing") return true
   if (remoteQuality.status === "pending") {
-    return !String(remoteQuality.record?.reasonCode || "").trim()
+    return !["short_trajectory", "few_user_turns"].includes(
+      String(remoteQuality.record?.reasonCode || "").trim(),
+    )
   }
   return remoteQuality.status === "error" &&
     (remoteQuality.reasons || []).some((reason) => /timed out|timeout|HTTP 429|\b429\b|rate.?limit|cloudflare|temporarily blocked|HTTP 403/i.test(String(reason)))
@@ -3897,10 +3919,25 @@ function isUnresolvedDoneTask(prev, expectedAccountSource) {
   return !qualityGatePassed(prev, "strict")
 }
 
+export function remoteQualityOutcome(remoteQuality) {
+  if (!remoteQuality) return "missing"
+  if (remoteQuality.applicable === false || remoteQuality.status === "skipped") return "skipped"
+  if (remoteQuality.record?.retracted) return "retracted"
+  const { status, record } = remoteQuality
+  if (typeof status !== "string" || !status) return "unknown"
+  if (status !== "pass" && status !== "fail") return status
+  if (remoteQuality.applicable !== true || remoteQuality.ok !== (status === "pass")) return "unknown"
+  const verdict = remoteQuality.verdict ?? record?.verdict
+  if (verdict !== status || (record?.verdict != null && record.verdict !== status)) return "unknown"
+  return status
+}
+
 function remoteQualityStatus(remoteQuality) {
   if (!remoteQuality) return "—"
-  if (remoteQuality.applicable === false || remoteQuality.status === "skipped") return "SKIPPED"
-  if (remoteQuality.ok) return "PASS"
+  const outcome = remoteQualityOutcome(remoteQuality)
+  if (outcome === "skipped") return "SKIPPED"
+  if (outcome === "pass") return "PASS"
+  if (outcome === "unknown") return "UNKNOWN"
   return isRemoteQualityWarning(remoteQuality) ? "WARN" : "FAIL"
 }
 
@@ -4786,8 +4823,7 @@ async function runTasksUnlocked({
       }
       if (!remoteQuality) return false
       record.remoteQuality = remoteQuality
-      return qualityGatePassed(record, "strict") && !remoteQuality.record?.retracted &&
-        !isAccountMismatch(record, expectedAccountSource)
+      return qualityGatePassed(record, "strict") && !isAccountMismatch(record, expectedAccountSource)
     }
 
     try {
@@ -6545,7 +6581,7 @@ Options:
 }
 
 export function generatedManifest(tasks, cliDefaults) {
-  return {
+  const manifest = {
     defaults: {
       model: cliDefaults.model ?? DEFAULT_OPTIONS.qualityRepairModel,
       effort: cliDefaults.effort ?? (cliDefaults.tier === "s-tier" ? DEFAULT_S_TIER_EFFORT : DEFAULT_EFFORT),
@@ -6554,33 +6590,44 @@ export function generatedManifest(tasks, cliDefaults) {
       ...(cliDefaults.tier && cliDefaults.tier !== "standard" ? { tier: cliDefaults.tier } : {}),
     },
     tasks: tasks.map(({
-      id, cwd, prompt, followUpPrompt, verifyCmd, sandbox, repoUrl, commit, keyword, stars,
+      id, cwd, prompt, followUpPrompt, verifyCmd, sandbox, repoUrl, commit, keyword, stars, model, effort, timeoutMs,
+      qualityThresholds, minAssistants, maxAssistants, minToolCalls,
       requireDiff, commitChanges, requireDiffFiles, tier, focusAngle, archetype, repoClaimKey, worktreeIsolated, allowCopyleft, maxSelfCorrections, issue, prFeedback, unboundedBudget,
     }) => ({
       id,
       cwd,
       prompt,
+      model,
+      effort,
+      timeoutMs,
       ...(followUpPrompt ? { followUpPrompt } : {}),
       ...(verifyCmd ? { verifyCmd } : {}),
       ...(sandbox ? { sandbox } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(commit ? { commit } : {}),
       ...(keyword ? { keyword } : {}),
-      ...(stars !== null && stars !== undefined && Number.isFinite(Number(stars)) ? { stars: Number(stars) } : {}),
-      ...(requireDiff ? { requireDiff: true, requireDiffFiles } : {}),
+      ...(stars != null ? { stars } : {}),
+      ...(requireDiff != null ? { requireDiff } : {}),
+      ...(requireDiffFiles != null ? { requireDiffFiles } : {}),
       ...(tier && tier !== "standard" ? { tier } : {}),
       ...(focusAngle ? { focusAngle } : {}),
       ...(archetype ? { archetype } : {}),
       ...(repoClaimKey ? { repoClaimKey } : {}),
-      ...(worktreeIsolated ? { worktreeIsolated: true } : {}),
-      ...(allowCopyleft ? { allowCopyleft: true } : {}),
-      ...(Number.isSafeInteger(maxSelfCorrections) && maxSelfCorrections > 0 ? { maxSelfCorrections } : {}),
-      ...(unboundedBudget ? { unboundedBudget: true } : {}),
+      ...(worktreeIsolated != null ? { worktreeIsolated } : {}),
+      ...(allowCopyleft != null ? { allowCopyleft } : {}),
+      ...(maxSelfCorrections != null ? { maxSelfCorrections } : {}),
+      ...(unboundedBudget != null ? { unboundedBudget } : {}),
       ...(issue ? { issue } : {}),
       ...(prFeedback ? { prFeedback } : {}),
-      commitChanges: Boolean(commitChanges),
+      commitChanges: commitChanges ?? false,
+      minAssistants: minAssistants ?? qualityThresholds?.baseMinAssistants ?? undefined,
+      maxAssistants: maxAssistants ?? qualityThresholds?.maxAssistants ?? undefined,
+      minToolCalls: minToolCalls ?? qualityThresholds?.baseMinToolCalls ?? undefined,
     })),
   }
+  // Validate before serialization can turn non-finite numbers into null or hide invalid flags.
+  if (tasks.length) parseManifest(manifest)
+  return manifest
 }
 
 export function createIsolatedExecRunner({
@@ -6722,6 +6769,7 @@ export function createIsolatedExecRunner({
           cwd: safeCwd,
           timeoutMs: opts.timeoutMs,
           env: engineEnv,
+          ...(opts.signal ? { signal: opts.signal } : {}),
           ...(opts.onOutput ? { onOutput: opts.onOutput } : {}),
         })
       }
@@ -6747,6 +6795,7 @@ export function createIsolatedExecRunner({
       cwd: safeCwd,
       timeoutMs: opts.timeoutMs,
       env: engineEnv,
+      ...(opts.signal ? { signal: opts.signal } : {}),
       ...(opts.onOutput ? { onOutput: opts.onOutput } : {}),
     })
   }
