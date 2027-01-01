@@ -7,7 +7,7 @@
 ## 铁律：默认分支只接受通过门禁的 PR
 
 **不许直接 `git push origin main`，不许从没合并的功能分支打 tag / 发 npm。**
-唯一路径是：功能分支 → 本地检查 → 推分支 → **提 PR** → `rules` 全绿 → 合并 → 从 `main` 发布。
+唯一路径是：功能分支 → 推分支 → **提 PR** → `rules` 全绿 → 合并到 `main` → CI 自动发布。
 **为什么 PR 不能省**：受保护分支硬性要求走 PR 通道 —— 实测直推报
 `GH006: Protected branch update failed ... Changes must be made through a pull request`。
 能省的是 **required approvals**（保持 0，自己就能合并），不是 PR 本身。
@@ -18,7 +18,7 @@
 这不是自己发明的流程。[GitHub 的 protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
 用「必需 PR + 必需状态检查 + 分支必须最新 + 管理员同样受限」强制执行；
 [release-please](https://github.com/googleapis/release-please) 进一步把版本号与 CHANGELOG 也做成 Release PR。
-本仓库保留现有 `release.mjs`，不引入另一套机器人，但采用同一道门：**先审一个可验证的 PR，再发布合并结果。**
+本仓库用 `release.yml` 在合并 `main` 后自动完成校验、tag、GitHub Release 与 npm 发布，不引入另一套机器人，但采用同一道门：**先审一个可验证的 PR，再发布合并结果。**
 
 逐条勾 [CHECKLIST.md](./CHECKLIST.md) 的 B 表，别凭记忆。
 
@@ -104,13 +104,17 @@ npm version patch --no-git-tag-version     # 0.1.7 → 0.1.8；minor/major 同�
 - **显示名**（`<中文> <English>`，可带空格）：`package.json.magpie.name`、provider 的 `name`、`registry-entry.json.name`；
 - **包名 / npm 名**（slug，无空格）：`package.json.name`、`publish:npm` 脚本里的 `PUBLISH_AS`、`registry-entry.json.package`、README 安装命令。
 
-### 第 2 步 · 本地检查，测试不是可选项
+### 第 2 步 · 检查与测试（CI 会跑，测试不是可选项）
+
+PR 的 `rules` 与合并后的 `release.yml` 都会跑：
 
 ```bash
 node scripts/check.mjs       # 派生仓库若没有自己的，就跑脚手架那份并指向当前仓库
 npm test                     # 没有 test 脚本时，运行仓库实际的 tests/*.test.mjs / smoke 测试
 npm pack --dry-run           # README、CHANGELOG、docs 都在包里吗
 ```
+
+**本地不必再执行打包或发布脚本**；如果要在提交前先自查，也可以手动跑上面三条。
 
 ⚠ 模板默认的 `name = "unnamed-plugin"` / `magpie.name = "⚠ 未命名插件 Unnamed Plugin"` /
 `⚠ 未命名供应商 Unnamed Provider` 不改，`check.mjs` 会退出 1 并打印
@@ -150,20 +154,19 @@ gh pr checks --watch
 | Do not allow bypassing settings / enforce admins | 开 |
 | Force pushes / deletions | 都关 |
 
-### 第 5 步 · 回到已合并的默认分支，再发 npm
+### 第 5 步 · 合并到 main，CI 自动发 npm
 
-```bash
-git switch main
-git pull --ff-only origin main
-node scripts/release.mjs              # 预演；HEAD 必须和 origin/main 完全一致
-node scripts/release.mjs --yes --npm  # 真做；有 publish:npm 脚本会自动用它
-```
+PR 合并到 `main` 后，[`.github/workflows/release.yml`](./.github/workflows/release.yml) 自动触发：
 
-`release.mjs` **不再执行 `git push origin main`**。本地领先远端一个提交都会拒绝；
-它还会在任何远端副作用之前重跑合规检查、测试和 `npm pack --dry-run`。
+1. 从 `package.json` 的 `version` 推导 tag `v<version>`；
+2. 重跑合规检查、语义测试与 `npm pack --dry-run`；
+3. 全部通过后创建并推送 tag，建 GitHub Release，再发布 npm（有 `publish:npm` 就自动用它）。
+
+这些都在 GitHub Actions 里完成，**不需要在本地执行 `release.mjs`、`npm pack` 或手动推 tag**。
 
 ⚠ 同版本号重复 publish 会被拒；改了代码必须 bump。
-⚠ npm 名与 `package.json.name` 不同时，一律走 `npm run publish:npm`；裸 `npm publish` 会被 registry 拒（或发错名）。
+⚠ 合并到 `main` 时若 tag 已指向旧提交（本次没 bump version），workflow 会跳过自动发布；要发新版先把 `version` 与 `CHANGELOG` 一起写进下一个 PR。
+⚠ npm 名与 `package.json.name` 不同时，CI 会自动走 `npm run publish:npm`；裸 `npm publish` 会被 registry 拒（或发错名）。
 `publish:npm` 失败时脚本会还原 `package.json.name`，并提示「版本已存在就 bump」。
 
 #### NPM_TOKEN：CI 发布不能假绿
@@ -181,43 +184,44 @@ node scripts/release.mjs --yes --npm  # 真做；有 publish:npm 脚本会自动
    （选 **Automation** 或 Classic 的 publish 权限；只给这个仓库用，别复用个人 token）。
 2. GitHub 仓库 → **Settings → Secrets and variables → Actions → New repository secret**
    → Name 填 `NPM_TOKEN`，Value 粘 token。
-3. 推送 `v*` tag 时 `release.yml` 会在 Release 后自动执行 npm 步骤，在日志中确认 `+ <包名>@<版本>`；补发已有标签时手动运行 `release.yml` 并勾选「同时发布到 npm」。
+3. 合并到 `main` 或推送 `v*` tag 时，`release.yml` 会在 Release 后自动执行 npm 步骤，在日志中确认 `+ <包名>@<版本>`；补发已有标签时手动运行 `release.yml` 并勾选「同时发布到 npm」。
 
-缺少 `NPM_TOKEN` 会使自动或手动 npm 步骤显式失败（不再假绿）。推送标签会依次触发 GitHub Release 与 npm 发布；手动重跑已有标签时用 `publish_npm` 输入控制是否补发 npm。
+缺少 `NPM_TOKEN` 会使自动或手动 npm 步骤显式失败（不再假绿）。合并 `main` 与推 `v*` tag 都会触发 GitHub Release 与 npm 发布；手动重跑已有标签时用 `publish_npm` 输入控制是否补发 npm。
 
 **已经手工发过之后重跑 workflow 是安全的**：npm 步骤先查 `npm view <pkg>@<version> version`；
 已存在就 `already published, skipping` + `exit 0`（保持绿），不会再因 E409 变红。
 `node scripts/release.mjs --npm` 也有同一守卫：已存在时跳过 npm，tag/Release 继续。
 
-### 第 6 步 · tag + GitHub Release
+### 第 6 步 · tag + GitHub Release（自动完成）
 
 **这一步是给人看的，不是给 magpie 看的**，但用户需要它确认「这一版改了什么」。
 
 | 路 | 怎么做 | 适合 |
 |---|---|---|
-| **`node scripts/release.mjs --yes [--npm]`** | 校验已合并 HEAD、版本、CHANGELOG、干净工作区、检查与测试、tag 未占用 → 只推 tag → 建 Release | 默认 |
-| 有 `release.yml` | 推 `v*` tag；workflow 再验一次「tag 对应版本、提交已进默认分支、测试与 pack 全绿」 | CI 长期接管 |
+| **合并 `main`（默认）** | `release.yml` 校验通过后自动创建并推送 tag，再建 Release、发 npm | 默认；不用本地打包或推 tag |
+| 推 `v*` tag / 手动运行 `release.yml` | 补发或刷新已有版本的 Release 正文；`publish_npm` 控制是否补发 npm | 补发 / 排障 |
 | 手工 | 网页 Draft a new release，正文把 CHANGELOG 那段粘过去 | 一次性仓库；仍只能选已合并提交 |
 
 它**故意不帮你做**第 0~4 步：分支、PR 和合并必须先在 GitHub 上完成。
 
 #### workflow 是发布门禁，不只是省事工具
 
-仍在维护的仓库默认带 `ci.yml` 与 `release.yml`：前者拦 PR，后者拦不符合发布条件的 tag。
+仍在维护的仓库默认带 `ci.yml` 与 `release.yml`：前者拦 PR，后者在合并 `main` 后把验证、tag、Release、npm 串成一次自动发布。
 只有明确归档、不再向用户分发的仓库才不必补。
 
-#### 有 workflow 的话：推个 tag 就完事
+#### 合并 main 后自动发布（默认）
 
 本模板带了 [`.github/workflows/release.yml`](./.github/workflows/release.yml)。
-推一个 `v*` tag 后，它先验证：tag 与 `package.json` 版本一致、tag 提交是默认分支祖先、
-合规检查 / 语义测试 / pack 预演全过。任一不符就停止，**不会建 Release，也不会发 npm**。
-全部通过后才从 `CHANGELOG.md` 抽正文建 Release。
+合并到 `main` 后，它先验证 `package.json` 版本对应的 `CHANGELOG` 小节存在、tag 未占用、
+合规检查 / 语义测试 / pack 预演全过；任一不符就停止，**不建 tag、不建 Release、也不发 npm**。
+全部通过后才创建并推送 `v<version>` tag，从 `CHANGELOG.md` 抽正文建 Release，再发 npm。
 
-```bash
-git tag v0.1.8 && git push origin v0.1.8
-```
-
-推 `v*` tag 会自动执行 npm 步骤；补发已有标签时，手动运行工作流、指定标签并勾选「同时发布到 npm」。需要免长期 token 时，可按
+- `GITHUB_TOKEN` 推的 tag 不会再次触发 workflow，所以 `release.yml` 在同一次 run 里接着完成 Release 和 npm。
+- 合并到 `main` 但没有 bump version（tag 已指向旧提交）时，workflow 会跳过自动发布。
+- 补发已有标签时，手动运行 `release.yml`、指定标签并勾选「同时发布到 npm」。
+- 推 `v*` tag 仍会触发同一套门禁，供手工补发使用。
+- 本地 `scripts/release.mjs` 只作手工应急，不再是默认发版路径。
+- 需要免长期 token 时，可按
 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/) 绑定这个 `release.yml` 与 OIDC。
 
 ⚠⚠ **别用「删 tag 再重推」来刷新正文。** 删 tag 并不会删掉 Release —— GitHub 把它
@@ -597,10 +601,10 @@ README 里只留路标 —— 别把 changelog 抄一遍进 README，那是两�
 □ 从最新 main 起了功能分支，没有在 main 上直接提交 / 推送
 □ CHANGELOG 里这个版本那几条写好了（一条一行，说人话）
 □ version 已经 bump（npm 源检测就看它）
-□ 合规检查、语义测试、npm pack --dry-run 全过，没有用 || true 掩盖失败
+□ PR 的 `rules` 全绿（CI 已跑合规检查、语义测试、npm pack --dry-run；本地可选）
 □ 推的是功能分支，PR 的 `rules` 全绿后才合并进默认分支
-□ 本地 main 与 origin/main 完全一致，release.mjs 预演通过
-□ npm publish 成功（npm 名与 `package.json.name` 不同时用 `npm run publish:npm`）
+□ 合并 main 后 `release.yml` 全绿：自动创建 tag、建 Release、发布 npm
+□ npm 发布成功（CI 自动用 `publish:npm`；npm 名与 `package.json.name` 不同时也不会发错）
 □ GitHub Release 发了：tag `v<version>`，说明里一条条列了这次的更新
 □ npm view <包名> version 已是新版本
 □ 线上 tarball 抓下来看过（不只是版本号）

@@ -122,9 +122,9 @@
       判据：CHANGELOG 顶部是这个版本；package.json 的 version 变了
       出处：UPDATING 二 / 四
 
-□ 第 2 步 · 合规、语义测试、打包面全过
+□ 第 2 步 · 合规、语义测试、打包面全过（PR 的 rules 与合并后的 release verify 都会跑）
       命令：node scripts/check.mjs && npm test && npm pack --dry-run
-      判据：三条退出码全是 0；没有 || true；包里有 README / CHANGELOG / docs
+      判据：PR 的 rules 成功即可，本地不必重复打包；没有 || true；包里有 README / CHANGELOG / docs
       出处：UPDATING 二 · 第 2 步
 
 □ 第 3 步 · 提交并推功能分支
@@ -136,18 +136,17 @@
       判据：rules 成功、分支最新、讨论已解决，然后才合并
       出处：UPDATING 二 · 第 4 步
 
-□ 第 5 步 · 从已合并的默认分支发 npm
-      命令：git switch main && git pull --ff-only origin main
-            node scripts/release.mjs --yes --npm
-           （npm 名与 package.json.name 不同时自动用 npm run publish:npm）
-      判据：HEAD == origin/main；发布脚本没有推 main；返回 `+ <包名>@<版本>`；
-            `npm run publish:npm` 发完 package.json.name 仍是 slug（不是 npm 名）；magpie.name 仍是显示名；
+□ 第 5 步 · 合并 main，由 release.yml 自动发布
+      命令：gh run watch <release run id>  # 或 GitHub Actions → release
+      判据：workflow 全绿；verify 通过后才创建并推送 v<version> tag；
+            release job 建 Release；npm job 返回 `+ <包名>@<版本>`；
+            npm run publish:npm 发完 package.json.name 仍是 slug（不是 npm 名）；magpie.name 仍是显示名；
             release.yml 引用 `NPM_TOKEN`；未配 secret 时 workflow **失败**，不能 exit 0 假绿
 
-□ 第 6 步 · tag + GitHub Release
-      命令：git tag v<version> && git push origin v<version>（release.mjs 已做则跳过）
+□ 第 6 步 · tag + GitHub Release（第 5 步同一 workflow 自动完成）
+      命令：无需本地命令；补发或刷新已有版本时才手动 workflow_dispatch 并填 tag
       判据：tag 指向已合并提交且与 version 一致；Release 不是 draft
-      ⚠ release.yml 会再次验证祖先关系、版本、测试和 pack，失败就不发
+      ⚠ release.yml 在 verify 阶段验证版本、测试和 pack，失败就不打 tag、不发 Release 与 npm
 
 □ 第 7 步 · 五条验证（每条都要真跑）
       ⓪ node scripts/check-maintenance.mjs → 退出码 0（改了代码必须 bump / bump 必须打 tag）

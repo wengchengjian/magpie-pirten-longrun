@@ -49,7 +49,7 @@ PR 是 GitHub 对受保护分支的技术要求（直推报 `GH006`），批准�
 | 10 | 改了代码重装，行为一点没变 | 同版本号重打包会命中 bun 缓存（`no changes`）—— 必须 bump `version` | UPDATING 第 1 步 |
 | 11 | `magpie plugin add xxx.tgz` 跑完像成功，实际没装上 | 这个命令有 bug，改 `plugins.json` + `plugins/package.json` 两处 | README 常见坑 1 |
 | 12 | 想让卡片标题/文案对，去改了 magpie 的缓存文件 | 插件对 magpie 的目录**只有读的份**；唯一载体是 `registry-entry.json` | README「不要写 magpie 的缓存」 |
-| 13 | 用户那边没更新 / Release 页面是空的 / 「暂无发布版本」 | 起功能分支 → CHANGELOG + bump → 检查 / 测试 / pack → 推分支 → 提 PR 等 `rules` 绿 → 合并 → npm / tag / Release → 五条验证。**直接推 main 会被分支保护拒绝** | UPDATING 二 · CHECKLIST B |
+| 13 | 用户那边没更新 / Release 页面是空的 / 「暂无发布版本」 | 起功能分支 → CHANGELOG + bump → 推分支 → 提 PR 等 `rules` 绿 → 合并 `main` → `release.yml` 自动 tag / Release / npm → 五条验证。**直接推 main 会被分支保护拒绝** | UPDATING 二 · CHECKLIST B |
 | 14 | 整轮失败，但宿主既不换号也不退避，用户干等一个永远不会好的错误 | 每个错误出口都要 `status` + `code` + 有信息量的 `message`。三个高频错法：① 端点不存在用 **404**（宿主以为是模型坏了，把这个模型搁置）；② 超时/流截断落 **502**（不可重试，宿主不换号，用户只能一直撞墙）；③ `message` 只写「服务异常」，排查时无从下手。词表与模板见 `ERROR-CODES.md`，形态由 `npm run check` 卡门 | ERROR-CODES §2/§4 |
 
 补充两条只在发布侧出现的：
@@ -171,17 +171,17 @@ GITHUB_TOKEN=$(gh auth token) node scripts/check-actions.mjs
 # 显示名（magpie.name，中文 + English）与 npm 包名不同时发布
 #   模板自带 scripts/publish-npm.mjs（PUBLISH_AS = magpie-plugin-scaffold）；
 #   派生仓库由 create.mjs 生成自己的 PUBLISH_AS。
-#   release.mjs 会自动检测：有它就用它，没有就退回 npm publish。
-#   CI 的 release.yml 必须配 NPM_TOKEN；推 v* tag 自动发布 npm，没配会显式失败（不是 exit 0 假绿）。
+#   CI 的 release.yml 会自动检测并调用它；必须配 NPM_TOKEN，没配会显式失败（不是 exit 0 假绿）。
 npm run publish:npm
 
-# 受控发布：只在 PR 合并后运行；脚本不推 main，只推 tag
+# 受控发布：PR 合并进 main 后 release.yml 自动校验 → 打 v<version> tag → 建 Release → 发 npm
+#   不需要本地打包或推 tag；手动补发已有版本用 workflow_dispatch（tag + publish_npm）
+gh workflow run release.yml -f tag=v0.1.8 -f publish_npm=true
+
+# 手工应急（默认流程不用）：脚本不推 main，只在已合并提交上推 tag
 node scripts/release.mjs             # 预演：已合并 HEAD + 检查 / 测试 / pack，什么都不改
 node scripts/release.mjs --yes       # 真做：tag + Release（要 GITHUB_TOKEN 才建 Release）
 node scripts/release.mjs --yes --npm # 再加 npm publish
-
-# 手工版（release.mjs 用不了时）
-git tag v0.1.8 && git push origin v0.1.8
 
 # 重新提取 magpie 二进制里的钩子契约（核对 HOOKS.md 用）
 python extract-contract.py [magpie 可执行文件]

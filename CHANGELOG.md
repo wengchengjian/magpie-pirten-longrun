@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.56 — 2027-01-01
+
+- 发版改为合并 `main` 后由 `release.yml` 自动完成：从 `package.json` 版本推导 `v<version>`，重跑合规检查、语义测试与 `npm pack --dry-run`，通过后创建并推送 tag、建 GitHub Release 并发布 npm；未 bump version 的 `main` 合并会跳过，手推 `v*` tag 与 `workflow_dispatch` 仍可用于补发。
+- 更新发版文档：标准流程不再要求在本地执行 `release.mjs` 或 `npm pack`，本地脚本仅作手工应急。
+
 ## 0.1.55 — 2027-01-01
 
 - 合规检查拒绝顶层为 `null` 等非对象的 `package.json`；文档检查遇到损坏清单会报告文件名与原因并退出 2，并以 `git ls-files -z` 保留 Git 原始文件名，修复中文路径下的断链漏报；评分卡 D3 的扣分说明区分清单缺失、解析失败和缺少注册表条目。新增 `tests/script-gates.test.mjs` 覆盖上述异常路径。
