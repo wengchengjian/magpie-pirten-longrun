@@ -27,7 +27,7 @@ const MIN_CODEX_VERSION = [0, 178, 0]
 const STAGE_CHECK_START = 50
 const STAGE_CHECK_END = 60
 const WARN_AFTER_REQUESTS = 70
-const HANDOFF_AFTER_REQUESTS = 75
+const HANDOFF_AFTER_REQUESTS = 90
 const TOOL_HANDOFF_DEADLINE = 90
 const MIN_HANDOFF_ASSISTANTS = 15
 const MAX_CONTEXT_RETRIES = 2
@@ -952,18 +952,19 @@ export function createLoader({
     const { scope, maxTokens, forceTurns, vaultRecovery, sensitiveRecovery } = recovery
     const cacheable = !vaultRecovery && !sensitiveRecovery
     const saved = prefixes.get(scope)
+    const turnThreshold = recovery.skipFold && !forceTurns ? Number.POSITIVE_INFINITY : triggerTurns
     // Whether a developer instruction is repeated depends on the original tail too.
     if (cacheable && !forceTurns && saved && input.length >= saved.length
       && sessionHash(JSON.stringify(input.slice(0, saved.length))) === saved.hash) {
       const combined = applyPreviews(saved.prefix.concat(input.slice(saved.end)), saved.previews)
-      if (countModelTurns(combined) < triggerTurns && overheadTokens + estimateTokens(combined) <= maxTokens) {
+      if (countModelTurns(combined) < turnThreshold && overheadTokens + estimateTokens(combined) <= maxTokens) {
         recovery.pendingPrefix = saved
         recovery.rewriteReason = ""
         return combined
       }
     }
 
-    const folded = foldResponsesInput(input, {
+    const folded = turnThreshold === Number.POSITIVE_INFINITY ? null : foldResponsesInput(input, {
       triggerTurns,
       maxRetainedTurns: forceTurns ?? retainedTurns,
       force: Boolean(forceTurns),
@@ -1422,6 +1423,7 @@ export function createLoader({
       else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
       else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
       if (reason && session && !ready) {
+        recovery.skipFold = true
         logHandoff({
           ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
         })
@@ -1429,11 +1431,13 @@ export function createLoader({
         initial = pending ?? prepareHandoff(items, redactOptions)
       }
     } else if (!pinnedSession && !source.guardian && session && isPairedToolOutput(request)) {
-      // Mid-tool-loop handoffs always wait until TOOL_HANDOFF_DEADLINE so finishing a task
-      // between request 75 and 90 does not spawn a short-tail session with zero real user turns;
-      // clean user boundaries still rotate at HANDOFF_AFTER_REQUESTS.
+      // Long tool loops hand off at the next complete tool group once visible turns reach
+      // triggerTurns; the request deadline is only the fallback when turns lag behind requests.
       if (session.count >= TOOL_HANDOFF_DEADLINE) {
         reason = "tool_limit"
+        initial = prepareHandoff(items, redactOptions)
+      } else if (turns.assistantTurns >= triggerTurns) {
+        reason = "turn_limit"
         initial = prepareHandoff(items, redactOptions)
       }
     }
