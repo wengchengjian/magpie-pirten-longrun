@@ -1,8 +1,9 @@
-# Isolated multi-language coding sandbox for magpie-pirten-longrun quality workflows.
+# Isolated Node/Python/Go coding sandbox for magpie-pirten-longrun quality workflows.
 # Contains NO host files, NO personal Codex config/MCP/skills, and runs as non-root user.
 FROM node:22-bookworm-slim
 
 ARG CODEX_VERSION=latest
+ARG PNPM_VERSION=10.20.0
 ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -16,11 +17,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pytest \
     python3-venv \
     ripgrep \
-    build-essential \
   && rm -rf /var/lib/apt/lists/*
 
 # Install Codex CLI globally so isolated tasks run with the exact same CLI interface.
-RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
+RUN npm install -g "@openai/codex@${CODEX_VERSION}" "pnpm@${PNPM_VERSION}" \
   && npm cache clean --force
 
 # Create non-root sandbox user (reuse UID 1000 if already taken by node user in base image).

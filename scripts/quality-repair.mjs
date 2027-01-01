@@ -66,7 +66,21 @@ import {
   resolveProfileForSession,
   resolveSessionProfileBinding,
 } from "./pirten-quality.mjs"
-import { assistantTurnRows, contentText, isMeaningfulUser, rolloutEventType, toolPairing } from "./quality-slices.mjs"
+import {
+  assistantTurnRows,
+  contentText,
+  findLatestCodexSessionForCwd,
+  inspectCodexSessionFile,
+  inspectSessionRows,
+  isMeaningfulUser,
+  rolloutEventType,
+  toolPairing,
+} from "./quality-slices.mjs"
+import {
+  computeNodeSplits,
+  resolveAliasRow,
+  segmentMetrics,
+} from "./split-worker-sessions.mjs"
 
 export { isPirtenModelRef }
 export { fetchQuality }
@@ -98,11 +112,6 @@ const PLUGIN_OPTION_KEYS = new Set(Object.keys(DEFAULT_OPTIONS))
 const SNAPSHOT_TEMPLATE_FILES = ["config.toml", "auth.json", "magpie-models.json"]
 const NODE_HEADER = "x-pirten-longrun-node"
 export const REPAIRABLE_REASON_CODES = Object.freeze(new Set(["few_user_turns", "short_trajectory"]))
-export const DEFAULT_SHORT_TRAJECTORY_PROMPTS = Object.freeze([
-  "请结合刚才的改动或结论，进一步核查最容易漏测的 2 个边界分支与调用链上下文，运行或核对对应的最小验证命令并汇报具体文件与行号结论（不要提交或推送）。",
-  "请基于当前进展补充一轮深度复核：检查异常/并发/回退路径是否存在竞态或静默失败，对照相关源码与测试核实后给出可验证结论（不要提交或推送）。",
-  "请沿着刚才定位到的模块继续核查上游调用方与下游消费者，验证关键不变量与边界输入是否已被测试覆盖，并汇总验证结果（不要提交或推送）。",
-])
 const CODEX_HAS_MODEL_RE = /"type"\s*:\s*"turn_context"|"model"\s*:/
 const CODEX_PIRTEN_MODEL_RE = /(?:pirten|gpt-6(?:[.-]3[.-]astra|[.-]2[.-]sol))/i
 const CODEX_PAGINATED_RE = /"history_mode"\s*:\s*"paginated"/
@@ -494,7 +503,6 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     accountKey: "",
     allAccounts: false,
     pausedKeys: [...config.pausedKeys],
-    explicitPrompts: Boolean(env.QUALITY_REPAIR_PROMPT),
     sessionsDir: locations.codex,
     claudeHome: locations.claude,
     agentLocations: { codex: locations.codex, claude: locations.claude },
@@ -621,7 +629,6 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
   if (cliPrompts.length) {
     opts.prompts = cliPrompts
     opts.prompt = cliPrompts[0]
-    opts.explicitPrompts = true
   }
   let selected = configuredModel
   if (env.QUALITY_REPAIR_PROVIDER || env.QUALITY_REPAIR_MODEL) {
@@ -1856,6 +1863,101 @@ export function scanRollouts(codexHome, {
   return results
 }
 
+function loadAliasStateForCodexHome(codexHome) {
+  const candidates = [
+    join(dirname(resolve(codexHome)), "runtime-state", "sessions.json"),
+    join(defaultStateDir(), "sessions.json"),
+  ]
+  for (const file of [...new Set(candidates)]) {
+    if (!existsSync(file)) continue
+    try {
+      return JSON.parse(readFileSync(file, "utf8"))
+    } catch {}
+  }
+  return null
+}
+
+function assistantTurnsByAliasNode(rows, state, sessionId, fallbackAssistantTurns) {
+  const matches = state ? resolveAliasRow(state, sessionId) : []
+  const aliasRow = matches
+    .slice()
+    .sort((left, right) => Number(right?.row?.lastSeen || 0) - Number(left?.row?.lastSeen || 0))[0] || null
+  const nodes = Array.isArray(aliasRow?.row?.nodes)
+    ? aliasRow.row.nodes.slice().sort((left, right) => Number(left?.index || 0) - Number(right?.index || 0))
+    : []
+  if (!nodes.length) {
+    return { maxAssistantTurnsPerNode: fallbackAssistantTurns, assistantTurnsByNode: [] }
+  }
+  const boundaries = computeNodeSplits(rows, nodes)
+  const assistantTurnsByNode = nodes.map((node, index) => {
+    const metrics = segmentMetrics(rows.slice(boundaries[index], boundaries[index + 1]))
+    return {
+      index: Number.isFinite(Number(node?.index)) ? Number(node.index) : index,
+      assistantTurns: metrics.assistantTurns,
+      syntheticContinuation: Boolean(metrics.syntheticContinuation),
+    }
+  })
+  return {
+    maxAssistantTurnsPerNode: Math.max(0, ...assistantTurnsByNode.map((node) => node.assistantTurns)),
+    assistantTurnsByNode,
+  }
+}
+
+export function inspectCodexSessionStatus({ codexHome = "", sessionId = "", cwd = "" } = {}) {
+  if (!codexHome) return null
+  let targetId = String(sessionId || "").trim()
+  if (!targetId && cwd) targetId = findLatestCodexSessionForCwd(codexHome, cwd)?.sessionId || ""
+  if (!targetId) return null
+
+  const summaries = scanRollouts(codexHome, {
+    client: "codex",
+    sessionId: targetId,
+    fresh: true,
+  })
+  if (!summaries.length) return null
+  const targetLower = targetId.toLowerCase()
+  const matching = summaries.filter((item) =>
+    String(item.sessionId || "").toLowerCase() === targetLower
+    || (item.pageIds || []).some((id) => String(id).toLowerCase() === targetLower)
+  )
+  const userMatching = matching.filter((item) => !item.threadSource || item.threadSource === "user")
+  const summary = userMatching[0] || matching[0] || summaries[0]
+  const files = Array.isArray(summary.files) && summary.files.length
+    ? summary.files
+    : [summary.file].filter(Boolean)
+  const inspected = files.map((file) => inspectCodexSessionFile(file))
+  const rows = inspected.flatMap((hit) => hit.rows)
+  const metrics = inspectSessionRows(rows)
+  const aliasState = loadAliasStateForCodexHome(codexHome)
+  const nodeMetrics = assistantTurnsByAliasNode(
+    rows,
+    aliasState,
+    summary.sessionId || targetId,
+    metrics.assistantTurns,
+  )
+  return {
+    ...metrics,
+    ...nodeMetrics,
+    rows,
+    file: summary.file || files.at(-1) || null,
+    files,
+    ambiguousRollouts: (userMatching.length || matching.length) > 1,
+    sessionId: summary.sessionId || targetId,
+    pageCount: summary.pageCount || files.length,
+    historyMode: summary.historyMode || "",
+    historyBase: summary.historyBase || "",
+    threadSource: summary.threadSource || "user",
+    badLines: inspected.reduce((sum, hit) => sum + (hit.badLines || 0), 0),
+    forkedFrom: summary.forkedFrom || "",
+    models: summary.models || [],
+    startedAt: summary.startedAt || "",
+    lastActivityAt: summary.lastActivityAt || "",
+    taskOpen: Boolean(summary.taskOpen),
+    realUserTurns: metrics.userTurns,
+    finishedAt: metrics.segments.at(-1)?.finishedAt || metrics.lastEventAt || summary.lastAssistantAt || null,
+  }
+}
+
 function lowerBound(values, target, valueOf = (value) => value) {
   let low = 0
   let high = values.length
@@ -2840,20 +2942,9 @@ function preflight(match, opts) {
 }
 
 export function buildPrompt(opts, random, match = null) {
-  const needsDepthBoost = Boolean(
-    match
-    && !opts.explicitPrompts
-    && (
-      match.record?.reason_code === "short_trajectory"
-      || match.record?.reason_code === "local_short_trajectory"
-      || (Number.isFinite(Number(match.record?.assistant_turns)) && Number(match.record?.assistant_turns) < SHORT_TRAJECTORY_THRESHOLD - 1)
-    ),
-  )
-  const pool = needsDepthBoost
-    ? [...DEFAULT_SHORT_TRAJECTORY_PROMPTS]
-    : Array.isArray(opts.prompts) && opts.prompts.length
-      ? opts.prompts.map((item) => String(item || "").trim()).filter(Boolean)
-      : [String(opts.prompt || "").trim()].filter(Boolean)
+  const pool = Array.isArray(opts.prompts) && opts.prompts.length
+    ? opts.prompts.map((item) => String(item || "").trim()).filter(Boolean)
+    : [String(opts.prompt || "").trim()].filter(Boolean)
   if (!pool.length) throw new Error("prompt must not be empty")
   let index = 0
   if (pool.length > 1) {

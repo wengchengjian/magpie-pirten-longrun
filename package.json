@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.59",
+  "version": "0.1.60",
   "description": "Pirten Responses continuation runtime for Codex and Magpie, keeping long conversations past call, turn, and context limits, with a standalone local server.",
   "type": "module",
   "main": "./index.mjs",
@@ -79,7 +79,7 @@
         "请基于当前进展，用不超过 200 字中文给出 2 条最关键的验收标准，用于确认刚才的处理确实生效且没有引入副作用。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
         "请基于刚才的排查结果，用不超过 200 字中文指出：并发、重试或异常路径上最可能潜藏的一处隐患是什么、为什么。不要调用工具，不要读写文件，不要提交，也不要访问网络。"
       ],
-      "qualityRepairPromptPrefix": "[quality-repair]",
+      "qualityRepairPromptPrefix": "",
       "qualityRepairTimeoutMs": 120000,
       "contentGuardMode": "redact",
       "contentGuardTerms": [],

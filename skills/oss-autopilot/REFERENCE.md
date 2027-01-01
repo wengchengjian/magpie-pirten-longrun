@@ -7,9 +7,8 @@
 ## 0. 单仓深度 `track` 目录布局与状态字段
 
 - **默认目录**：`~/pirten-quality-campaigns/track-<owner>-<repo>/`
-  - `run-verify.cjs`：`brief` 自动生成的验证入口；在任一 `worktrees/issue-<N>/` 根目录运行 `node ../../run-verify.cjs`，脚本自动读取该 Issue 最新 `brief.json` 的 `verifyCmd`，透传输出与退出码
   - `mirror/`：上游主镜像（每轮 `git fetch origin --prune`）
-  - `worktrees/issue-<N>/`：每个 Issue 独占的 `git worktree` 与 `fix/issue-<N>-<slug>` 分支（PR 合并/关闭后自动清理）
+  - `worktrees/issue-<N>/`：每个 Issue 独占的独立克隆（`.git` 为目录，不共享 mirror 的 linked worktree，PR 合并/关闭后自动清理）与 `fix/issue-<N>-<slug>` 分支；Worker 容器只把该目录挂到 `/workspace`，并只挂载该 Worker 的隔离 `CODEX_HOME`
   - `runs/issue-<N>/`：持久化任务目录（交互式模式：`brief.json` / `leader-session.json` / `isolated-codex-home/`；无人值守模式：`tasks.json` / `state.json` / `report.md` / `isolated-codex-home/`），支持原地续跑
   - `leader-prompts.json`：跨 Issue 提示词指纹与去同质化台账（拦截模板复用与机械凑轮）
   - `pr-drafts/`：降级本地模式下的 `.patch` 与 PR 说明 `.md`
@@ -20,17 +19,17 @@
   - `SUMMARY.md`：每轮及 `skip/retry/stop` 后自动刷新的可读 Markdown 战报
 - **无人值守复杂目标 + 固定长寿命 Worker 池（`mission`）**：
   - 目录布局（`~/pirten-quality-campaigns/mission-<repo>-<hash>/`）：`mission.json`、`memory.json`、`MEMORY.md`、`workers/worker-1..N/{worktree,isolated-codex-home,worker.json,worker.log}`、`leader-prompts.json`、`MISSION-SUMMARY.md`、`stop.request`
-  - 默认启用固定长寿命 Worker 模式（`fixedWorkers: true`）：一会话对应一条连贯复杂多文件主线分支（分阶段递增提交并沿用同一 `sessionId`，禁止中途切无关分支）；每个任务必须是一个有限交付物（1 个明确缺陷/交付物 + 指定文件/符号 + 可执行验收 + 完成即停止），首轮后最多追加 1 轮聚焦复核，禁止开放式扩题；`init` 自动探测工具链并预连接本地被忽略依赖（`node_modules`/`.venv`，可选 `--setup-deps` 预装）并基线实测 `verifyCmd`；`assign` 前强制校验 `environment.workerCanSelfVerify=true`（基线失败零 Worker 启动），内置 DAG `dependsOn` 依赖与跨 Worker `scope` 文件范围防撞以及 SWE `baseCommit` 检出；每次派发自动追加 Worker 执行契约（禁装依赖、改 lockfile/包清单/构建测试配置/测试 runner、弱化测试与环境凑红，要求真实红灯→源码修复→转绿后立即停止）；`inspect` 返回结构化失败诊断（`diagnostics`）、零修改合入冲突预检（`mergeReadiness`）、调度阻塞状态（`scheduling`）与共享项目记忆（`memory`）；退役硬校验 Worker 自身 rollout 证据（`codeEditCalls>=1`、`testRunPassed>=1`、`hasSelfCorrection=true`、`engineeringDepth=s_tier` 与累计 `≥2` 源码 + `≥1` 测试）
+  - 默认启用固定长寿命 Worker 模式（`fixedWorkers: true`）：一会话对应一条连贯复杂多文件主线分支（分阶段递增提交并沿用同一 `sessionId`，禁止中途切无关分支）；每个任务必须是一个有限交付物（1 个明确缺陷/交付物 + 指定文件/符号 + 可执行验收 + 完成即停止），首轮后最多追加 1 轮聚焦复核，禁止开放式扩题；`init` 自动探测工具链并准备本地被忽略依赖（`node_modules`/`.venv`，容器模式下复制进各自工作目录而非创建指向宿主的链接，可选 `--setup-deps` 预装）并基线实测 `verifyCmd`；`assign` 前强制校验 `environment.workerCanSelfVerify=true`（基线失败零 Worker 启动），内置 DAG `dependsOn` 依赖与跨 Worker `scope` 文件范围防撞以及 SWE `baseCommit` 检出；Worker 默认在容器沙箱中执行，只暴露自己的工作目录与隔离 `CODEX_HOME`，`host`/`off` 会被拒绝；提示词原样发送（不追加执行契约），并经过 `forbidden_worker_instruction`、`open_ended_task` 与 `automation_trace_leak` 门禁；`inspect` 返回结构化失败诊断（`diagnostics`）、零修改合入冲突预检（`mergeReadiness`）、调度阻塞状态（`scheduling`）与共享项目记忆（`memory`）；退役硬校验 Worker 自身 rollout 证据（`codeEditCalls>=1`、`testRunPassed>=1`、`hasSelfCorrection=true`、`engineeringDepth=s_tier` 与累计 `≥2` 源码 + `≥1` 测试）
   - 命令集：`mission quickstart [repo|localPath] [--simulate]` / `discover [--source auto|github|hotspots|both|swe-dataset] [--file <dataset.jsonl>] [--language go] [--out tasks.json] [--enqueue]` / `init [--setup-deps]` / `enqueue` / `assign [--async]` / `reply [--async]` / `inspect` / `wait [--wait-all]` / `complete [--retire-session] [--lesson "..."]` / `memory [list|add]` / `stop` / `resume` / `summary` / `prompt`
 - **Leader 交互式多 Worker 控制（S 档首选）**：
   - **真实轨迹拆分与训练数据门禁**：`node scripts/split-worker-sessions.mjs --campaign <campaignDir> [--out-dir <dir>] [--quality-file <quality.json>]`。它读取 `sessions.json` 的 alias 节点链，把交接/压缩后的单条 rollout 按远端会话拆成多段，逐段输出用户/助手轮次、工具调用、改码、测试、自纠偏、远端质量匹配与 `trainingGate`，并可写出每段独立 JSONL；`--out-dir` 按 `trainingGate.verdict` 自动写入 `sft/`、`preference/`、`rejected/` 子目录并在报告顶层给出 `datasetDirs`，完整多轮流程为首轮 `track send` + 1 次基于真实 diff 的 `track reply`（至少 2 个有意义 user 轮）后再执行拆分与门禁；`--quality-file` 可用 `pirten-quality.mjs --json --all-accounts` 的输出。`trainingGate` 含 `verdict`（`sft` / `preference` / `rejected`）、`accepted_for_sft`、`accepted_for_preference`、`rejected`、`reasons`、`warnings` 与 `evidence`，三者互斥分桶，报告顶层含 `trainingGateSummary`。准入口径：`sft` 要求完整自包含 alias 段（非 handoff/合成续接碎片）、`2+` 有意义用户轮次、`15..100` 助手轮次、源码与测试均有真实修改、真实测试失败→源码修复→最终测试转绿，且无依赖/锁文件/测试配置/测试脚本/弱化断言改动或环境报错凑红；`preference` 为无污染但未达 SFT 的真实轨迹（如高测试噪声、最终未转绿、缺测试改动或未形成真实自纠偏）；`rejected` 包含篡改测试/依赖、仅环境或 lint 报错、纯测试/纯 lint、超长或重复无进展、续接/交接碎片等。远端匹配仅作审计，不参与本地训练门禁。
   - `track leader-prompt [repo] [--account <key>] [--concurrency N]`：输出可直接粘贴到主会话的 S 档首席工程负责人专家提示词（完整版亦收录于 [`LEADER-PROMPT.md`](./LEADER-PROMPT.md)）
-  - `track brief <repo> [issue#,...] [--limit N] [--json --compact]`：准备独立 `worktree`、复杂度评级、文件树与最近提交，检测已有会话（`resume_existing`）防止重复开窗；自动生成 `<campaign>/run-verify.cjs`，并在 brief 中写入 `verifyScript`（`node ../../run-verify.cjs`，无验证命令时为 `null`）
+  - `track brief <repo> [issue#,...] [--limit N] [--json --compact]`：准备独立克隆 worktree、复杂度评级、文件树与最近提交，检测已有会话（`resume_existing`）防止重复开窗；brief 只提供仓库原生 `verifyCmd`（无验证命令时为 `null`），不再生成包装脚本或 `verifyScript`
 - 独立运行时与每个 Worker 独立 key：`node scripts/pirten-runtime.mjs --api-key-file <file>`（固定 key + 本地 token）或 `--client-keys`（每个客户端 `Authorization: Bearer <Pirten key>`）可脱离 Magpie 提供 `/v1/responses`；`track send/reply` 使用 `--api-key-file` 或批量项 `apiKeyFile`，`mission init/assign/reply` 使用 `--api-key-file` 作默认值并用可重复的 `--worker-api-key-file worker-1=<file>` 按 Worker 覆盖。每轮派发前重新读取 key 文件、校验账号后缀、启动独立运行时并记录 `runtimeBinding`（路径、末 4 位、指纹、本地地址；不含密钥）；`worker_account_binding_not_ready` / `worker_account_binding_mismatch` 在启动 Worker 前阻断。
 - 独立运行时全工具链：`task-runner --api-key-file`（可配 `--runtime-state-dir`）与 `quality-orchestrator` 的 `track` 批量执行、`run`/`daemon` campaign 账号 `apiKeyFile`、仅 `--api-key-file` 或 `--account <id> --api-key-file` 快速启动都会走本地运行时；状态默认写在隔离 `CODEX_HOME` 同级的 `runtime-state/`。`quality-repair --codex-home <隔离目录>` 自动发现上级 `runtime-state` 与 `leader-session.json` / `worker.json` / `state.json` / `.task-runner-state.json` 中的 `runtimeBinding`（找不到时用 `--api-key-file` / `--runtime-state-dir`），在临时快照重写 provider 配置并传裸模型 ID；`split-worker-sessions --campaign` 合并多个 `runtime-state/sessions.json`，`cache-metrics --campaign` 汇总多个 `runtime-state/cache-stats.json`；`pirten-quality --key` 配合显式令牌或 `--quality-file` 不再强制 `accountProfiles`；`quality-slices --codex-home` / `quality-trim --template-home` 直接处理隔离目录。`strict` 质量门仍需质量接口登录态（`--auth-token-file` / `PIRTEN_AUTH_TOKEN`），不需要浏览器 Profile；本地验收用 `--quality-mode lenient`。
-  - **派前环境硬门禁**：协调者先按仓库 CI 完成 submodule、依赖安装、构建并统一 Node/npm/ABI、`PATH` 与必要兼容 preload；`track send` 在任何 Worker 启动前**自动**运行基线 `node ../../run-verify.cjs`，校验 `baseCommit`/`verifyCmd`/`run-verify.cjs` 指纹，写入 `runs/issue-N/environment.json` 与 `<campaign>/ENVIRONMENT.md`。基线失败以 `worker_environment_not_ready` 拒绝启动全部 Worker 并给出 setup 提示；修复环境后重试 `send`。派发前还校验提示词，命中 `forbidden_worker_instruction`（要求 Worker 装依赖/改 lockfile、包清单、测试配置或测试 runner/跳过或弱化测试）直接拒绝。不得把环境搭建转嫁给 Worker。
-  - `track send <repo> <issue#> --prompt "..."` 或 `--batch <file> [--concurrency N]`：并发派发 Turn 1，提示词中的验证要求统一写 `brief.verifyScript`（`node ../../run-verify.cjs`），不要粘贴原始 `verifyCmd`；每次 `send`/`reply` 自动追加 Worker 执行契约（禁止装依赖/升级包、改 lockfile/包清单/构建测试配置/测试 runner、跳过或弱化测试、用环境报错凑红灯；要求真实断言失败→源码修复→验证转绿→立即停止）。执行前即时写入 `running` 实时心跳；内置反同质化、反模板、反短句与**派前复杂度准入门禁**——拦截纯只读、typo/浅任务、`low` 复杂度、剧透 diff/大段代码、无验证闭环、空泛无锚点首问与开放式任务；非开放式浅任务可用 `--allow-low-complexity` 显式放行，`open_ended_task` 不可绕过；若该 Issue 已有活跃会话自动原地续接
-  - `track inspect <repo> [issue#,...] [--no-diff] [--stall-warn-ms <ms>] [--json --compact]`：即时查看各 Worker 的实时运行态（`status`、`livePhase`、`elapsedSec`、`idleSec`、`stalled`）、真实 `git diff`、`verifyCmd` 输出、Codex 轮次指标与 S 档缺口（`sTier.gaps` / `next`）
+  - **派前环境硬门禁**：协调者先按仓库 CI 完成 submodule、依赖安装、构建并统一 Node/npm/ABI、`PATH` 与必要兼容 preload；`track send` 在任何 Worker 启动前**自动**直接运行基线 `verifyCmd`，校验 `baseCommit`/`verifyCmd`，写入 `runs/issue-N/environment.json` 与 `<campaign>/ENVIRONMENT.md`。基线失败以 `worker_environment_not_ready` 拒绝启动全部 Worker 并给出 setup 提示；修复环境后重试 `send`。派发前还校验提示词，命中 `forbidden_worker_instruction`（要求 Worker 装依赖/改 lockfile、包清单、测试配置或测试 runner/跳过或弱化测试）、`open_ended_task` 或 `automation_trace_leak`（campaign 路径、`run-verify.cjs`、`brief.verifyCmd`、`[quality-repair]`、旧契约标记等自动化内部痕迹）直接拒绝。不得把环境搭建转嫁给 Worker。
+  - `track send <repo> <issue#> --prompt "..."` 或 `--batch <file> [--concurrency N]`：并发派发 Turn 1，Worker 在容器沙箱中执行，只挂载自己的工作目录（`/workspace`）与隔离 `CODEX_HOME`；`--isolation host`/`off` 会被拒绝。验证要求直接写仓库原生 `brief.verifyCmd`，不要写 campaign 路径、包装脚本或内部字段；`send`/`reply` 原样传递提示词，不追加执行契约，也不在提示词里保留任何自动化标记。执行前即时写入 `running` 实时心跳；内置反同质化、反模板、反短句与**派前复杂度准入门禁**——拦截纯只读、typo/浅任务、`low` 复杂度、剧透 diff/大段代码、无验证闭环、空泛无锚点首问与开放式任务；非开放式浅任务可用 `--allow-low-complexity` 显式放行，`open_ended_task` 不可绕过；若该 Issue 已有活跃会话自动原地续接
+  - `track inspect <repo> [issue#,...] [--no-diff] [--stall-warn-ms <ms>] [--json --compact]`：即时查看各 Worker 的实时运行态（`status`、`livePhase`、`elapsedSec`、`idleSec`、`stalled`）、真实 `git diff`、`verifyCmd` 输出、Codex 轮次指标与 S 档缺口（`sTier.gaps` / `next`）；轮次统一复用 `quality-repair` 的 `scanRollouts` 按完整分页 lineage 聚合，长对话交接压缩不会被误判为重复 rollout，子代理页不计入主会话；输出节点级 `maxAssistantTurnsPerNode` / `assistantTurnsByNode`，单节点 100 上限按节点判断
   - `track reply <repo> <issue#> --prompt "..."` 或 `--batch <file> [--concurrency N]`：基于真实 diff/报错向同一 Worker 会话发送最多 1 轮聚焦复核（硬限制：第 3 轮自动拒绝）；提示词必须引用当前 diff 的文件/符号或 `verify.out` 的具体报错，`readyToFinalize=true` 时直接 `finalize`；只跟进 1 个具体缺口并写明验收与完成即停止，禁止全面审查、核对所有调用方或「修复发现的问题」
   - `track finalize <repo> <issue#,...> [--account <key>] [--pr-ready] [--force-finalize] [--summary "<完整 diff 的根因/解法/验证摘要>"]`：终验 `verifyCmd` + Diff 卫生 + S 档门槛 + Pirten 远端验收 + 提交 Draft PR / 本地 `.patch`；`--summary` 由 Leader 基于完整 diff 填写，不能只复述 Worker 最后一轮输出；新 PR 正文优先按仓库模板字段填写，无模板则回退 `Root Cause` / `Solution` / `Verification`，并自动附 `AI assistance from GPT 6.3 Astra` 披露；除用户明确要求外，历史 PR 不追改
   - `track triage <repo> <issue#,...> --status already_fixed|not_reproducible|needs_info --reason "..."`：诚实分诊记账并清理 worktree
@@ -47,11 +46,12 @@
 
 ## 1. 两档隔离细节与容器授权流程
 
-1. **原生轻量隔离（`--isolation host`，推荐 8–48 并发日常批次）**：
+1. **原生轻量隔离（`--isolation host`，仅保留给 `task-runner` 通用批次，`track`/`mission` Worker 拒绝使用）**：
    - 单任务启动 ~0.1s，零 VM 内存上限与跨系统 I/O 衰减，完整扛住 32–48 并发。
    - 自动生成最小匿名 `CODEX_HOME`（仅含 Magpie 网关地址与模型目录、关闭 `web_search`、零个人 `AGENTS.md`/MCP/插件/hooks），深度清洗宿主凭据环境变量，使用匿名 Git 身份，并拒绝挂载 `$HOME`、根目录、敏感配置目录或含 `.env`/私钥的目录。
-2. **容器 OS 隔离（`--isolation container`，按需用于 1–4 并发陌生/高风险第三方仓库）**：
-   - 仅挂载单个目标公开开源仓库（`/workspace`）与隔离 `CODEX_HOME`（`/home/sandbox/.codex`），非 root `sandbox` + `--cap-drop=ALL` + `--security-opt=no-new-privileges` + 内存/CPU/PID 限额，自动改写回环代理并保护 `NO_PROXY` 直连 Magpie `3425`。
+2. **容器 OS 隔离（`--isolation container`，Worker 默认且 `track`/`mission` 唯一可用）**：
+   - 仅挂载单个目标公开开源仓库（`/workspace`）与隔离 `CODEX_HOME`（`/home/sandbox/.codex`），非 root `sandbox` + `--cap-drop=ALL` + `--security-opt=no-new-privileges` + 内存/CPU/PID 限额。Worker 的工作目录是独立克隆（没有指向 campaign mirror 的 `.git` 文件），提示词中也不携带任何 campaign 路径或内部字段。
+   - **禁止公网**：Worker 只接入 `pirten-sandbox-internal` 内部网络（无公网出口），不注入 `HTTP_PROXY`/`HTTPS_PROXY`。模型调用走同次运行启动的模型代理侧车：它只把请求固定转发到宿主运行时 / Magpie 网关端口，不提供任意域名出口；内部网络、侧车启动或连通性任一失败都直接拒绝启动 Worker，不回退到可访问公网的网络。
    - **安装前必走授权门禁**：先跑 `node scripts/setup-sandbox.mjs --check`，若 `fullyReady=false`，先向用户列出缺失项、命令、磁盘占用（~1.2GB）与是否需要管理员权限，获得明确授权后再跑 `node scripts/setup-sandbox.mjs --authorized`（或给编排器传 `--auto-install-sandbox`）。
 
 ---
@@ -64,7 +64,7 @@
   - **`pending` 细分**：`pending/short_trajectory` 进入同会话续审（受 `maxContinuations` 限制），达上限仍不足按明确未通过处理；带 `few_user_turns` 等不可通过续审修复原因码的 `pending` 直接按明确未通过处理并触发换库。
 - **`lenient`**：
   - 不调用远程质量接口或远程账号探针、不要求浏览器 Profile。
-  - 本地门槛统一 `ceil(基础门槛 × 1.5)`：带复核用户/有效用户 `2 → 3`、无复核 `1 → 2`、助手下限 `15 → 23`、工具调用 `1 → 2`，助手 `100` 上限不变。
+  - 本地门槛统一 `ceil(基础门槛 × 1.5)`：带复核用户/有效用户 `2 → 3`、无复核 `1 → 2`、助手下限 `15 → 23`、工具调用 `1 → 2`，助手单节点 `100` 上限不变（按 `maxAssistantTurnsPerNode` 判定）。
 - **S 档标准（`--tier s-tier`）**：
   - 对标近 50 次通过率 `≥ 95%` 且 0 硬违规、复杂多文件真实项目与完整「定位根因 → 改代码 → 跑测试验证 → 自主纠偏」闭环、32 基线 / 48 高峰并发。
   - 启用 `preset=engineering`、`effort=medium`、`maxSelfCorrections=2`、`maxContinuations=2`（非凑轮次提示）、`keywordPreset=s-tier`、`minSizeKb=50`、`minSourceFiles=3` 与玩具/违规仓库排除；实时追踪 `rollingPassRatePct`、`sTierTargetMet`、`sTierClosedLoops`、`selfCorrections`。
@@ -179,5 +179,5 @@ $round = Join-Path $campaign ("round-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 New-Item -ItemType Directory -Force -Path $round | Out-Null
 
 node scripts/task-runner.mjs --github-search --tier s-tier --clone-concurrency 12 --limit 16 --github-workdir "$campaign/repos" --repo-ledger "$repoLedger" --commit-changes --out "$round/tasks.json"
-node scripts/task-runner.mjs --tasks "$round/tasks.json" --state "$round/state.json" --report "$round/report.md" --repo-ledger "$repoLedger" --isolation host --codex-home "$isolatedCodexHome" --tier s-tier --commit-changes --verify-session --concurrency 16 --apply
+node scripts/task-runner.mjs --tasks "$round/tasks.json" --state "$round/state.json" --report "$round/report.md" --repo-ledger "$repoLedger" --isolation container --codex-home "$isolatedCodexHome" --tier s-tier --commit-changes --verify-session --concurrency 16 --apply
 ```

@@ -5,7 +5,7 @@ description: 通用的开源仓库 Issue 自动攻关、PR 生命周期闭环、
 
 # OSS Autopilot —— 开源仓 Issue 自动攻关与质量编排手册
 
-> 在仓库根目录执行。`$skillDir` 为本文件所在目录（`skills/oss-autopilot`）。所有运行态均落盘至持久目录（`~/pirten-quality-campaigns/mission-<slug>`、`track-<owner>-<repo>` 或 `acct-<key>`），默认启用宿主轻量隔离（`--isolation host`）、四层许可拦截、派前复杂度准入门禁与全局仓库拒绝列表（`~/pirten-quality-campaigns/repo-denylist.json`）。
+> 在仓库根目录执行。`$skillDir` 为本文件所在目录（`skills/oss-autopilot`）。所有运行态均落盘至持久目录（`~/pirten-quality-campaigns/mission-<slug>`、`track-<owner>-<repo>` 或 `acct-<key>`），Worker 默认在容器沙箱（`--isolation container`）中执行，只能访问自己的工作目录与隔离 `CODEX_HOME`，并禁止公网（仅经模型代理侧车访问本地运行时/网关；`track`/`mission` 拒绝回退宿主）；另有四层许可拦截、派前复杂度准入门禁与全局仓库拒绝列表（`~/pirten-quality-campaigns/repo-denylist.json`）。
 
 ## 0. 一句话直达（用户只需说一句人话，主会话自动接管）
 
@@ -55,7 +55,7 @@ node scripts/quality-orchestrator.mjs track brief "<owner/repo>" [--issues 42,58
 - 优先选 `complexity.level=high/medium`、涉及跨文件状态/契约/并发/边界的真实工程问题，**主动跳过纯 typo / 文档 / 单行小修**（易落入 B 档）；
 - 若返回 `sessionMode=resume_existing`，**必须沿原 `sessionId` 续接**，绝不针对同一 Issue 重开新会话。
 
-**派前环境与账号前置硬门禁（零消耗前置）**：`brief` 会在 `<campaign>/run-verify.cjs` 自动生成验证入口，并在每个 brief 中给出 `verifyScript`（`node ../../run-verify.cjs`）。按仓库 CI 先完成 submodule、依赖安装、构建并统一 Node/npm/ABI/`PATH`/兼容 preload；随后 `track send` 会在启动任何 Worker 前**自动**运行基线 `node ../../run-verify.cjs`，校验 `baseCommit`、`verifyCmd` 与 `run-verify.cjs` 指纹并写入 `runs/issue-N/environment.json` 和 `<campaign>/ENVIRONMENT.md`。基线失败会以 `worker_environment_not_ready` 拒绝启动任何 Worker 并给出 setup 提示，修好环境后再 `send`。配置 `--api-key-file`、`--worker-api-key-file`、批量项 `apiKeyFile` 或 Worker 已保存 `runtimeBinding` 时，每个 `send` / `reply` 轮次前置都会重新读取该 Worker 的 key 文件、校验 key 末 4 位与账号绑定、启动独立运行时并记录无密钥 `runtimeBinding`；key 缺失、`worker_account_binding_mismatch` 或运行时启动失败时零 Worker 启动，下一轮改 key 文件立即生效，不再依赖 Magpie。每次 `send` / `reply` 还会自动追加不可绕过的 Worker 执行契约：禁止装依赖/升级包、改 lockfile/包清单/构建测试配置/测试 runner 脚本、跳过或弱化测试、用环境报错充当红灯；要求真实失败→源码修复→验证转绿后立即停止。
+**派前环境与账号前置硬门禁（零消耗前置）**：每个 Issue 的工作目录是独立克隆（`.git` 目录，不共享 campaign mirror 的 linked worktree；容器内只挂载为 `/workspace`，同时只挂载该 Worker 的隔离 `CODEX_HOME`）。`brief` 只给出仓库原生 `verifyCmd`，不再生成包装脚本或 `verifyScript`。按仓库 CI 先完成 submodule、依赖安装、构建并统一 Node/npm/ABI/`PATH`/兼容 preload；随后 `track send` 会在启动任何 Worker 前**自动**直接运行基线 `verifyCmd`，将 `baseCommit`、`verifyCmd` 与结果写入 `runs/issue-N/environment.json` 和 `<campaign>/ENVIRONMENT.md`。基线失败会以 `worker_environment_not_ready` 拒绝启动任何 Worker 并给出 setup 提示，修好环境后再 `send`。配置 `--api-key-file`、`--worker-api-key-file`、批量项 `apiKeyFile` 或 Worker 已保存 `runtimeBinding` 时，每个 `send` / `reply` 轮次前置都会重新读取该 Worker 的 key 文件、校验 key 末 4 位与账号绑定、启动独立运行时并记录无密钥 `runtimeBinding`；key 缺失、`worker_account_binding_mismatch` 或运行时启动失败时零 Worker 启动，下一轮改 key 文件立即生效，不再依赖 Magpie。提示词原样发送，不再追加任何执行契约；派发门禁会拦截 `forbidden_worker_instruction`、`open_ended_task` 与 `automation_trace_leak`（campaign 路径、`run-verify.cjs`、`brief.verifyCmd`/`brief.verifyScript`、`[quality-repair]`、旧契约标记等自动化内部痕迹不得出现在给 Worker 的提示词中）；约束靠自然任务描述、仓库规范与真实验证闭环实现。
 
 独立运行时全工具链：`task-runner --api-key-file`（及 `quality-orchestrator run --api-key-file` / `--account <id> --api-key-file`、campaign `accounts.<id>.apiKeyFile`）直接走本地运行时；`quality-repair --codex-home <隔离 CODEX_HOME>` 自动发现上级 `runtime-state/` 与 `runtimeBinding`（含 `.task-runner-state.json`）中的 key 文件，在临时快照续跑；`split-worker-sessions --campaign` 与 `cache-metrics --campaign` 自动合并各 Worker 的 `runtime-state/`；`pirten-quality --key` 配合显式令牌或 `--quality-file` 不再要求 `accountProfiles` 映射。`strict` 质量门仍需质量接口登录态，不需要浏览器 Profile；只用本地验收时选 `lenient`。
 
@@ -71,7 +71,7 @@ node scripts/quality-orchestrator.mjs track send "<owner/repo>" --batch "<batch.
 ```
 
 **Leader 起草 Turn 1 铁律**（工具内置反同质化门禁，违规会直接拒发）：
-1. **零模板**：禁止套用固定开头/固定清单，结合 `brief` 给出的真实目录、文件、最近提交与 Issue 症状，用自然资深工程师口吻描述问题、复现线索与验证脚本（直接要求运行 brief 的 `verifyScript`，即 `node ../../run-verify.cjs`，不要粘贴原始 `verifyCmd`）；
+1. **零模板**：禁止套用固定开头/固定清单，结合 `brief` 给出的真实目录、文件、最近提交与 Issue 症状，用自然资深工程师口吻描述问题、复现线索与验证方式（直接要求运行 brief 的仓库原生 `verifyCmd`；提示词中不得出现 campaign 路径、包装脚本、`brief.verifyCmd` 等内部字段或 `[quality-repair]` / 契约标记，`automation_trace_leak` 会直接拒绝）；
 2. **单一有限交付物（禁止开放式任务）**：每个 Turn 1 只允许 1 个明确缺陷或交付物、指定文件/符号范围、可执行验收与「完成即停止」条件；严禁「全面审查/审计/重构」「核对所有调用方/所有路径」「定位边界隐患」「修复发现的问题」「尽可能/继续审查」等无限扩题要求，`open_ended_task` 门禁会硬拒绝且不可用 `--allow-low-complexity` 绕过；
 3. **让 Worker 独立定位**：给出清晰症状、限定文件/符号范围与验收标准，**不要**把行级补丁写死喂给 Worker，让 `gpt-6.3-astra` 在给定范围内追踪必要调用链、定位根因、实现修改并补齐回归测试；
 4. **跨题去同质**：同一批次与历史任务之间禁止复用相似句式（内置 n-gram 相似度 ≥ 72% 拦截），按问题性质自然切换切入角度（TDD 先复现 / 根因排查+契约加固 / 跨模块一致性修复）。
@@ -86,13 +86,15 @@ node scripts/quality-orchestrator.mjs track send "<owner/repo>" --batch "<batch.
 node scripts/quality-orchestrator.mjs track inspect "<owner/repo>" [42,58] --json --compact
 ```
 
-主动把控每个 Worker 的实时指标：`status` / `livePhase` / `elapsedSec` / `idleSec` / `stalled`、`diffExcerpt`、`verify`（真实测试输出）、`metrics`（`meaningfulUserTurns` / `assistantTurns` / `toolCalls` / `hasClosedLoop`）、`sTier.gaps` 与 `next`，并按信号立即纠偏：
+长会话发生交接压缩/分页时，状态读取统一复用 `quality-repair` 的 `scanRollouts` lineage 聚合：累计全部 rollout 页的用户/助手轮次，不把续页误判为重复 rollout，子代理页不计入主会话；同时按 `runtime-state/sessions.json` 的 alias 节点拆分，输出 `maxAssistantTurnsPerNode` 与 `assistantTurnsByNode`。累计轮次用于展示和下限，单节点 100 上限只看 `maxAssistantTurnsPerNode`。
+
+主动把控每个 Worker 的实时指标：`status` / `livePhase` / `elapsedSec` / `idleSec` / `stalled`、`diffExcerpt`、`verify`（真实测试输出）、`metrics`（`meaningfulUserTurns` / `assistantTurns` / `maxAssistantTurnsPerNode` / `toolCalls` / `hasClosedLoop`）、`sTier.gaps` 与 `next`，并按信号立即纠偏：
 - **测试失败（`next=reply_fix_verify`）**：剖析真实报错栈与 diff 假定偏差，指出具体疑点让 Worker 自主修正重跑；
 - **跑偏/越界/弱化测试**：一旦发现无关重构、动了 lockfile/测试配置或删弱断言，立刻在 `reply` 点名文件要求清理回滚并聚焦根因；
 - **尚未改源码或只有单文件小改（`next=reply_implement_fix` / `reply_add_tests_or_multi_file`）**：只指定 1 个与当前 diff 直接相关的调用点或 1 条回归断言，写明文件/符号、验收与完成即停止，禁止要求排查所有调用方；
 - **已改通但需评审加固（`next=reply_review_and_deepen`）**：首轮后最多追加 1 轮聚焦复核，只针对当前 diff/报错中的 1 个具体风险，**点名具体修改文件、函数或断言**并限定 1 个修复目标与验收；验收通过立即 `finalize`，禁止「全面审查」「核对所有调用方」「修复发现的问题」等开放式扩题；`reply` 不引用当前 diff/报错证据会被硬拒绝，禁止用泛化复核凑轮；
 - **卡滞或超时（`stalled=true` / `next=intervene_stalled_worker`）**：绝不强杀、绝不重开新会话；先核对现场进展，再通过 `reply` 拆小步原位续接；
-- **轮次偏高（`assistantTurns >= 75`）**：及时引导收敛验证，防止无休止扩张；
+- **轮次偏高（`maxAssistantTurnsPerNode >= 75`）**：及时引导收敛验证，防止无休止扩张；
 - **源码证实无需修改（`next=triage`）**：立刻止损记账并释放槽位，不硬凑假补丁：
   ```powershell
   node scripts/quality-orchestrator.mjs track triage "<owner/repo>" 42 --status already_fixed --reason "<具体源码依据>" --json --compact
@@ -185,7 +187,7 @@ node scripts/quality-orchestrator.mjs mission prompt "<repo>" --goal "<goal>" --
 - **Worker 会话自身轨迹硬校验（不靠外层脚本替代）**：`finalize` / `complete --retire-session` 硬性检查 Worker **自己 Codex rollout 内部**的真实证据：`codeEditCalls >= 1`（自改码）、`testRunPassed >= 1`（自跑测试通过）与 `hasSelfCorrection=true`（真实经历「红灯复现或失败/Review 指出缺陷 → 自主修改纠偏 → 重跑转绿」，即 `engineeringDepth=s_tier`）。缺少任一项都会被拦下并给出精确 `next`（`reply_worker_self_verify` / `reply_tdd_edge_and_correct`）。
 - **真·复杂多文件累计门槛**：固定 Worker 退役前校验自 `sessionBaseCommit` 起累计改动 **`≥2` 个源码文件 + `≥1` 个测试文件（共 `≥3` 个文件）**，杜绝 1 文件小修冒充 S 档。
 - **一会话一连贯复杂主线（禁止中途切无关分支）**：固定 Worker 在一条主线分支上分 2～4 个递进阶段递增提交并沿用同一 `sessionId`，确保上下文与文件 100% 连贯；只有主线收口退役后再开启下一条独立分支。
-- **Worktree 依赖预连接与基线实测**：`mission init` 自动把本地仓被 `.gitignore` 的 `node_modules` / `.venv` 安全软链进各 Worker `worktree`，并实测基线 `verifyCmd`，确保 Worker 进沙箱就能独立跑测试；同时保留 Drain-First、Stop-Drain 与后台 PID 自愈。
+- **Worktree 依赖准备与基线实测**：`mission init` 自动处理被 `.gitignore` 的 `node_modules` / `.venv`，容器模式下复制进各 Worker 自己的工作目录（不创建指向宿主的外部链接），并实测基线 `verifyCmd`，确保 Worker 进沙箱就能独立跑测试；同时保留 Drain-First、Stop-Drain 与后台 PID 自愈。
 
 ---
 

@@ -9,20 +9,20 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.59` |
+| 当前版本 | `0.1.60` |
 | 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
-## 二、当前状态（2027-01-01）
+## 二、当前状态（2027-01-02）
 
 ```text
-分支        main
-版本        0.1.59
+分支        feat/sandboxed-worker-context
+版本        0.1.60
 发布流程    合并 main 后 release.yml 自动校验、打 tag、建 Release 并发布 npm；本地无需打包或推 tag。
 脚本门禁    合规/文档/评分卡拒绝非对象与损坏清单，保留 Git 原始文件名以检出中文路径断链。
 运行器      取消/超时互斥并在 close 后收尾，拒绝隐式布尔/数值转换；生成、分发与恢复清单保留布尔覆盖、零值和阈值，冲突远端判定统一 unknown。
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
-本批改动    独立运行时贯通全工具链：task-runner --api-key-file；quality-orchestrator 独立账号/快速启动/历史补轮；quality-repair 自动发现 runtime-state/runtimeBinding、自动匹配唯一完成/usage 事件并按 fork/rewind 策略在临时快照续跑；split-worker-sessions 与 cache-metrics 用 --campaign 聚合各 Worker 状态；pirten-quality 显式令牌下不强制 Profile 映射；allowLegacyHandoffRecovery 兼容重建历史丢失空工具输出块；保留多账号自动对齐与 fail-closed 绑定。
+本批改动    Worker 去自动化痕迹与沙箱化：track/mission 工作目录改为独立 git 克隆（可迁移旧 linked worktree，脏工作区拒绝），容器内只挂载自己的工作目录（/workspace）与隔离 CODEX_HOME，默认并强制 --isolation container（host/off 拒绝）；容器 Worker 禁止公网，仅接入 internal 网络并经固定转发本地运行时/网关端口的模型代理侧车调用模型，内部网络或侧车异常 fail-closed，运行时 /health 不再暴露 keyHint/mode；移除自动追加的 Worker 执行契约、run-verify.cjs 包装脚本与 verifyScript，预检直接运行仓库原生 verifyCmd；提示词新增 automation_trace_leak 门禁拦截 campaign 路径/包装脚本/旧契约标记；quality-repair 默认去掉 [quality-repair] 前缀并移除短轨迹固定模板池；独立克隆下 mergeReadiness 先同步源仓 base ref。
 节点链修复  sessions.json 保存历史 alias 节点；quality-repair 在临时 CODEX_HOME fork 并以原 alias 续接旧会话。
 缓存复用    工具摘录按出站大小计算，临时阶段提示只计入当次预算，裁剪时为后续追加预留空间。
 预算恢复    250K 重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。
@@ -30,8 +30,8 @@
 
 | 资产 | 数量 |
 |---|---:|
-| `src/` 模块 | 22 个 |
-| `tests/` | 30 个文件 |
+| `src/` 模块 | 23 个 |
+| `tests/` | 31 个文件 |
 | `HOOKS.md` | 21 章字段级钩子契约 |
 | AGENTS-REFERENCE.md 坑表 | 67 条 |
 

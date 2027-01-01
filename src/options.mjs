@@ -3,7 +3,7 @@ import { COMPACT_PROMPT } from "./continuation.mjs"
 
 export const PIR_PROVIDER_IDS = Object.freeze([PROVIDER, "pirten", "pirten-2"])
 export const DEFAULT_COMPACTION_PROMPT = COMPACT_PROMPT
-export const DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX = "[quality-repair]"
+export const DEFAULT_QUALITY_REPAIR_PROMPT_PREFIX = ""
 export const DEFAULT_QUALITY_REPAIR_PROMPTS = Object.freeze([
   "请基于刚才的结论，用不超过 200 字中文回答：最值得优先验证的一项风险是什么、应如何验证。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
   "请基于刚才的改动或结论，用不超过 200 字中文列出 2 个最容易遗漏的边界条件及对应检查点。不要调用工具，不要读写文件，不要提交，也不要访问网络。",

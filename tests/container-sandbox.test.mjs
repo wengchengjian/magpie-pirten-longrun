@@ -1,19 +1,29 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { createServer, request } from "node:http"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { createServer as createNetServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
 import { join, parse } from "node:path"
 import test from "node:test"
 
 import {
+  buildContainerCommandRunArgs,
+  buildContainerModelProxyRunArgs,
   buildContainerExecArgs,
   buildContainerRunArgs,
   buildContainerSessionStartArgs,
   buildContainerStopArgs,
   buildInstallPlan,
+  CONTAINER_HOST_CODEX_HOME,
+  CONTAINER_INTERNAL_NETWORK,
+  CONTAINER_MODEL_PROXY_PORT,
+  CONTAINER_MODEL_PROXY_SCRIPT,
   deepSanitizeEnv,
   DEFAULT_SANDBOX_IMAGE,
   detectContainerRuntime,
   normalizeHostSandboxMode,
+  normalizeWorkspaceMounts,
   prepareIsolatedCodexHome,
   recommendedVmMemoryMb,
   validateIsolationWorkspace,
@@ -178,7 +188,10 @@ test("buildContainerRunArgs 为 Podman/Docker 注入非特权隔离参数与最�
   assert.ok(podmanArgs.includes("--cap-drop=ALL"))
   assert.ok(podmanArgs.includes("--security-opt=no-new-privileges"))
   assert.ok(podmanArgs.includes("F:/repos/demo:/workspace:ro"))
-  assert.ok(podmanArgs.includes("D:/campaign/isolated-codex-home:/home/sandbox/.codex:rw"))
+  assert.ok(podmanArgs.includes(`D:/campaign/isolated-codex-home:${CONTAINER_HOST_CODEX_HOME}:rw`))
+  assert.ok(!podmanArgs.includes("D:/campaign/isolated-codex-home:/home/sandbox/.codex:rw"))
+  assert.ok(podmanArgs.includes("CODEX_HOME=/home/sandbox/.codex"))
+  assert.ok(podmanArgs.includes(`CODEX_HOST_HOME=${CONTAINER_HOST_CODEX_HOME}`))
   assert.ok(podmanArgs.includes("HTTPS_PROXY=http://host.containers.internal:7897"))
   assert.ok(podmanArgs.some((a) => a.startsWith("NO_PROXY=") && a.includes("host.containers.internal")))
   assert.ok(!podmanArgs.includes("--add-host=host.docker.internal:host-gateway"))
@@ -194,6 +207,134 @@ test("buildContainerRunArgs 为 Podman/Docker 注入非特权隔离参数与最�
   })
   assert.ok(dockerArgs.includes("--add-host=host.docker.internal:host-gateway"))
   assert.ok(dockerArgs.includes("/tmp/repo:/workspace:rw"))
+})
+
+test("工作区依赖卷只允许命名卷并挂载在工作区内", () => {
+  assert.deepEqual(
+    normalizeWorkspaceMounts([{ name: "deps-vol", target: "/workspace/node_modules" }]),
+    [{ name: "deps-vol", target: "/workspace/node_modules", readOnly: false }],
+  )
+  assert.throws(() => normalizeWorkspaceMounts([{ name: "../deps", target: "/workspace/node_modules" }]), /invalid workspace volume name/)
+  assert.throws(() => normalizeWorkspaceMounts([{ name: "deps-vol", target: "/workspace" }]), /inside \/workspace/)
+  assert.throws(() => normalizeWorkspaceMounts([{ name: "deps-vol", target: "/etc" }]), /inside \/workspace/)
+  assert.throws(() => normalizeWorkspaceMounts([{ name: "deps-vol", target: "/workspace/../etc" }]), /inside \/workspace/)
+  assert.throws(
+    () => normalizeWorkspaceMounts([
+      { name: "deps-a", target: "/workspace/node_modules" },
+      { name: "deps-b", target: "/workspace/node_modules/" },
+    ]),
+    /duplicate workspace mount target/,
+  )
+
+  const workerArgs = buildContainerRunArgs({
+    engine: "podman",
+    image: DEFAULT_SANDBOX_IMAGE,
+    cwd: "F:\\repos\\demo",
+    codexHomeDir: "D:\\campaign\\isolated-codex-home",
+    codexArgs: ["exec", "fix"],
+    workspaceMounts: [{ name: "deps-vol", target: "/workspace/node_modules" }],
+    platform: "win32",
+  })
+  assert.ok(workerArgs.includes("deps-vol:/workspace/node_modules:rw"))
+  assert.ok(workerArgs.includes("npm_config_manage_package_manager_versions=false"))
+
+  const sessionArgs = buildContainerSessionStartArgs({
+    engine: "podman",
+    name: "sb-test",
+    cwd: "F:\\repos\\demo",
+    codexHomeDir: "D:\\campaign\\isolated-codex-home",
+    workspaceMounts: [{ name: "deps-vol", target: "/workspace/node_modules" }],
+    network: CONTAINER_INTERNAL_NETWORK,
+    injectProxy: false,
+    platform: "win32",
+  })
+  assert.ok(sessionArgs.includes("deps-vol:/workspace/node_modules:rw"))
+})
+
+test("容器命令执行器默认断网、丢弃能力并复用工作区依赖卷", () => {
+  const args = buildContainerCommandRunArgs({
+    engine: "podman",
+    image: DEFAULT_SANDBOX_IMAGE,
+    cwd: "F:\\repos\\demo",
+    command: "npm test",
+    workspaceMounts: [{ name: "deps-vol", target: "/workspace/node_modules" }],
+    memory: "2g",
+    cpus: "2",
+    platform: "win32",
+  })
+  assert.equal(args[0], "run")
+  assert.ok(args.includes("--rm"))
+  assert.ok(args.includes("--http-proxy=false"))
+  assert.ok(args.includes("--cap-drop=ALL"))
+  assert.ok(args.includes("--security-opt=no-new-privileges"))
+  assert.equal(args[args.indexOf("--network") + 1], "none")
+  assert.ok(args.includes("--memory=2g"))
+  assert.ok(args.includes("--cpus=2"))
+  assert.ok(args.includes("F:/repos/demo:/workspace:rw"))
+  assert.ok(args.includes("deps-vol:/workspace/node_modules:rw"))
+  assert.equal(args[args.indexOf("--entrypoint") + 1], "/bin/sh")
+  assert.deepEqual(args.slice(-3), [DEFAULT_SANDBOX_IMAGE, "-c", "npm test"])
+  assert.ok(args.includes("npm_config_manage_package_manager_versions=false"))
+  assert.equal(args.some((arg) => /^(?:https?|no)_proxy=/i.test(arg)), false)
+  const dockerArgs = buildContainerCommandRunArgs({
+    engine: "docker",
+    image: DEFAULT_SANDBOX_IMAGE,
+    cwd: "F:\\repos\\demo",
+    command: "npm test",
+    platform: "win32",
+  })
+  assert.equal(dockerArgs.includes("--http-proxy=false"), false)
+})
+
+test("容器默认禁止公网：Worker 仅接入 internal 网络，模型代理侧车只转发宿主运行时端口", () => {
+  const workerArgs = buildContainerRunArgs({
+    engine: "docker",
+    cwd: "/tmp/repo",
+    codexHomeDir: "/tmp/codex",
+    network: CONTAINER_INTERNAL_NETWORK,
+    injectProxy: false,
+    codexArgs: ["exec", "fix"],
+    platform: "linux",
+    env: { HTTPS_PROXY: "http://127.0.0.1:7897" },
+  })
+  assert.equal(workerArgs[workerArgs.indexOf("--network") + 1], CONTAINER_INTERNAL_NETWORK)
+  assert.equal(workerArgs.includes("--http-proxy=false"), false)
+  assert.equal(workerArgs.includes("--add-host=host.docker.internal:host-gateway"), false)
+  assert.equal(workerArgs.some((arg) => /^(?:https?|no)_proxy=/i.test(arg)), false)
+  assert.ok(workerArgs.includes("/tmp/repo:/workspace:rw"))
+
+  const dockerProxy = buildContainerModelProxyRunArgs({
+    engine: "docker",
+    name: "pirten-model-proxy-test",
+    targetHost: "host.docker.internal",
+    targetPort: 49001,
+    scriptPath: "/repo/src/sandbox-model-proxy.mjs",
+    platform: "linux",
+  })
+  assert.deepEqual(dockerProxy.slice(0, 3), ["run", "-d", "--rm"])
+  assert.ok(dockerProxy.includes("--name"))
+  assert.ok(dockerProxy.includes("pirten-model-proxy-test"))
+  assert.equal(dockerProxy.includes("--http-proxy=false"), false)
+  assert.ok(dockerProxy.includes("--add-host=host.docker.internal:host-gateway"))
+  assert.ok(dockerProxy.includes("/repo/src/sandbox-model-proxy.mjs:/opt/model-proxy.mjs:ro"))
+  assert.ok(dockerProxy.includes("MODEL_PROXY_TARGET_HOST=host.docker.internal"))
+  assert.ok(dockerProxy.includes("MODEL_PROXY_TARGET_PORT=49001"))
+  assert.ok(dockerProxy.includes(`MODEL_PROXY_PORT=${CONTAINER_MODEL_PROXY_PORT}`))
+  assert.equal(dockerProxy[dockerProxy.indexOf("--entrypoint") + 1], "node")
+  assert.equal(dockerProxy.at(-1), "/opt/model-proxy.mjs")
+  assert.ok(dockerProxy.includes("--cap-drop=ALL"))
+
+  const podmanProxy = buildContainerModelProxyRunArgs({
+    engine: "podman",
+    name: "pirten-model-proxy-podman",
+    targetHost: "host.containers.internal",
+    targetPort: 3425,
+    scriptPath: "/repo/src/sandbox-model-proxy.mjs",
+    platform: "linux",
+  })
+  assert.equal(podmanProxy.includes("--add-host=host.docker.internal:host-gateway"), false)
+  assert.ok(podmanProxy.includes("--http-proxy=false"))
+  assert.ok(podmanProxy.includes("MODEL_PROXY_TARGET_HOST=host.containers.internal"))
 })
 
 test("Linux 原生 Podman 只构建镜像，构建后立即重新检测", async () => {
@@ -231,6 +372,82 @@ test("Linux 普通用户挂载工作区时映射文件所有者，保留路径�
     const docker = buildContainerRunArgs({ ...input, engine: "docker" })
     assert.equal(docker[docker.indexOf("--user") + 1], process.getuid() + ":" + process.getgid())
   }
+})
+
+test("模型代理侧车把请求固定转发到宿主运行时并透传流式响应", async (context) => {
+  const upstream = createServer((req, res) => {
+    const chunks = []
+    req.on("data", (chunk) => chunks.push(chunk))
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.write("{")
+      setTimeout(() => {
+        res.end(JSON.stringify({
+          url: req.url,
+          host: req.headers.host,
+          auth: req.headers.authorization,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }).slice(1))
+      }, 5)
+    })
+  })
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+  const upstreamPort = upstream.address().port
+
+  const probe = createNetServer()
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve))
+  const proxyPort = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+
+  const child = spawn(process.execPath, [CONTAINER_MODEL_PROXY_SCRIPT], {
+    env: {
+      ...process.env,
+      MODEL_PROXY_PORT: String(proxyPort),
+      MODEL_PROXY_TARGET_HOST: "127.0.0.1",
+      MODEL_PROXY_TARGET_PORT: String(upstreamPort),
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  })
+  context.after(async () => {
+    child.kill()
+    await new Promise((resolve) => upstream.close(resolve))
+  })
+
+  let ready = false
+  for (let attempt = 0; attempt < 50 && !ready; attempt++) {
+    ready = await new Promise((resolve) => {
+      const req = request({ host: "127.0.0.1", port: proxyPort, path: "/__ready", method: "GET" }, (res) => {
+        res.resume()
+        resolve(res.statusCode === 200)
+      })
+      req.on("error", () => resolve(false))
+      req.end()
+    })
+    if (!ready) await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.equal(ready, true, "model proxy should become ready")
+
+  const response = await new Promise((resolve, reject) => {
+    const req = request({
+      host: "127.0.0.1",
+      port: proxyPort,
+      path: "/v1/models?x=1",
+      method: "POST",
+      headers: { authorization: "Bearer local-token", "content-type": "application/json" },
+    }, (res) => {
+      const chunks = []
+      res.on("data", (chunk) => chunks.push(chunk))
+      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }))
+    })
+    req.on("error", reject)
+    req.end('{"hello":"world"}')
+  })
+  assert.equal(response.status, 200)
+  const seen = JSON.parse(response.body)
+  assert.equal(seen.url, "/v1/models?x=1")
+  assert.equal(seen.host, `127.0.0.1:${upstreamPort}`)
+  assert.equal(seen.auth, "Bearer local-token")
+  assert.equal(seen.body, '{"hello":"world"}')
 })
 
 test("非 Windows 容器引擎缺失或 Linux 原生引擎不可用时给出操作提示", async () => {
@@ -373,11 +590,23 @@ test("task-runner --isolation container 未就绪时拒绝裸跑，就绪时以�
       timeoutMs: 5000,
       signal: controller.signal,
     })
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].bin, "podman")
-    assert.equal(calls[0].opts.signal, controller.signal)
-    assert.ok(calls[0].args.includes("--cap-drop=ALL"))
-    assert.ok(calls[0].args.some((a) => a.endsWith(":/workspace:ro")))
+    const workerCall = calls.find(({ args }) => args[0] === "run" && args.includes("--network"))
+    assert.ok(workerCall)
+    assert.equal(workerCall.bin, "podman")
+    assert.equal(workerCall.opts.signal, controller.signal)
+    assert.ok(workerCall.args.includes("--cap-drop=ALL"))
+    assert.ok(workerCall.args.includes(CONTAINER_INTERNAL_NETWORK))
+    assert.ok(workerCall.args.some((a) => a.endsWith(":/workspace:ro")))
+    assert.equal(workerCall.args.some((a) => /^https?_proxy=/i.test(a)), false)
+
+    const proxyCall = calls.find(({ args }) => args.includes("/opt/model-proxy.mjs"))
+    assert.ok(proxyCall, "model proxy sidecar must be started")
+    assert.equal(proxyCall.args[0], "run")
+    assert.ok(proxyCall.args.includes("-d"))
+    assert.ok(proxyCall.args.includes("MODEL_PROXY_TARGET_HOST=host.containers.internal"))
+    assert.ok(calls.some(({ args }) => args[0] === "network" && args[1] === "connect" && args[2] === CONTAINER_INTERNAL_NETWORK))
+    const cfg = await readFile(join(iso.codexHome, "config.toml"), "utf8")
+    assert.match(cfg, new RegExp(`base_url = "http://pirten-model-proxy-[^"]+:${CONTAINER_MODEL_PROXY_PORT}/v1"`))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -528,7 +757,9 @@ test("隔离首轮只前置预设的固定指令，跨仓库复用且保留用�
     const { execRunner } = createIsolatedExecRunner({
       isolation, isolatedCodexHome: join(dir, isolation), gatewayApiKey: "mock",
       detectRuntime: () => ({ engine: "podman", fullyReady: true }),
-      baseRunner: async (_bin, args) => args,
+      baseRunner: async (_bin, args) => (isolation === "container"
+        ? (args[0] === "run" && args.includes("--network") ? args : { status: 0, stdout: "", stderr: "" })
+        : args),
     })
     for (const preset of ["audit", "engineering", "tests", "hygiene", "issue"]) {
       const tasks = buildPresetTasks(repos, { preset })
@@ -623,7 +854,11 @@ test("container 隔离识别 --sandbox=read-only 并按只读判定规范参数"
       },
     })
     await iso.execRunner("codex", ["exec", "--sandbox=read-only", "audit"], { cwd: repoDir, timeoutMs: 1000 })
-    assert.ok(calls[0].args.some((arg) => arg.endsWith(":/workspace:ro")))
+    const roWorker = calls.find(({ args }) => args[0] === "run" && args.includes("--network"))
+    assert.ok(roWorker.args.some((arg) => arg.endsWith(":/workspace:ro")))
+    assert.ok(roWorker.args.includes("--sandbox=danger-full-access"))
+    const containerToml = await readFile(join(dir, "codex", "config.toml"), "utf8")
+    assert.match(containerToml, /sandbox_mode = "danger-full-access"/)
 
     const forced = []
     const roIso = createIsolatedExecRunner({
@@ -637,9 +872,11 @@ test("container 隔离识别 --sandbox=read-only 并按只读判定规范参数"
       },
     })
     await roIso.execRunner("codex", ["exec", "--sandbox", "workspace-write", "audit"], { cwd: repoDir, timeoutMs: 1000 })
-    assert.ok(forced[0].args.some((arg) => arg.endsWith(":/workspace:ro")))
-    assert.ok(forced[0].args.includes("read-only"))
-    assert.ok(!forced[0].args.includes("workspace-write"))
+    const forcedWorker = forced.find(({ args }) => args[0] === "run" && args.includes("--network"))
+    assert.ok(forcedWorker.args.some((arg) => arg.endsWith(":/workspace:ro")))
+    assert.ok(forcedWorker.args.includes("danger-full-access"))
+    assert.ok(!forcedWorker.args.includes("read-only"))
+    assert.ok(!forcedWorker.args.includes("workspace-write"))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -659,9 +896,12 @@ test("container 单任务复容器（run -d + exec + rm -f）避免多轮冷启�
     })
     assert.ok(startArgs.includes("-d"))
     assert.ok(startArgs.includes("--entrypoint"))
-    assert.deepEqual(buildContainerExecArgs({ containerName: "pirten-test-1", codexArgs: ["exec", "hi"] }), [
-      "exec", "-w", "/workspace", "pirten-test-1", "codex", "exec", "hi",
-    ])
+    const execArgs = buildContainerExecArgs({ containerName: "pirten-test-1", codexArgs: ["exec", "hi"] })
+    assert.deepEqual(execArgs.slice(0, 4), ["exec", "-w", "/workspace", "pirten-test-1"])
+    assert.equal(execArgs[4], "/bin/sh")
+    assert.equal(execArgs[5], "-c")
+    assert.match(execArgs[6], /sync_codex_home/)
+    assert.deepEqual(execArgs.slice(7), ["pirten-codex", "codex", "exec", "hi"])
     assert.deepEqual(buildContainerStopArgs({ containerName: "pirten-test-1" }), ["rm", "-f", "pirten-test-1"])
 
     const calls = []
@@ -680,12 +920,74 @@ test("container 单任务复容器（run -d + exec + rm -f）避免多轮冷启�
     await iso.execRunner("codex", ["exec", "resume", "sid", "turn2"], { cwd: repoDir, timeoutMs: 1000 })
     await iso.cleanupTask(repoDir)
 
-    assert.equal(calls.length, 4, "expected 1 run -d + 2 exec + 1 rm -f")
-    assert.equal(calls[0].args[0], "run")
-    assert.ok(calls[0].args.includes("-d"))
-    assert.equal(calls[1].args[0], "exec")
-    assert.equal(calls[2].args[0], "exec")
-    assert.equal(calls[3].args[0], "rm")
+    const workerStart = calls.find(({ args }) => args[0] === "run" && args.includes("--network"))
+    assert.ok(workerStart)
+    assert.ok(workerStart.args.includes("-d"))
+    assert.ok(workerStart.args.includes(CONTAINER_INTERNAL_NETWORK))
+    const codexExecs = calls.filter(({ args }) => args[0] === "exec" && args.includes("codex"))
+    assert.equal(codexExecs.length, 2)
+    assert.ok(calls.some(({ args }) => args[0] === "network" && args[1] === "connect"))
+    assert.equal(calls.filter(({ args }) => args[0] === "rm").length, 1, "cleanupTask should remove the worker container")
+    await iso.cleanupAll()
+    const removals = calls.filter(({ args }) => args[0] === "rm")
+    assert.equal(removals.length, 2, "cleanupAll should remove the shared model proxy")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("内部网络或模型代理异常时 fail-closed，绝不回退到可访问公网的网络", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-container-egress-fail-"))
+  const repoDir = join(dir, "repo")
+  try {
+    await mkdir(repoDir, { recursive: true })
+
+    const proxyFailureCalls = []
+    const proxyFailure = createIsolatedExecRunner({
+      isolation: "container",
+      isolatedCodexHome: join(dir, "codex-proxy-fail"),
+      detectRuntime: () => ({ engine: "podman", ready: true, imageExists: true, fullyReady: true }),
+      baseRunner: async (bin, args) => {
+        proxyFailureCalls.push({ bin, args })
+        if (args.includes("/opt/model-proxy.mjs")) return { status: 125, stdout: "", stderr: "proxy boom" }
+        return { status: 0, stdout: "", stderr: "" }
+      },
+    })
+    await assert.rejects(
+      () => proxyFailure.execRunner("codex", ["exec", "fix"], { cwd: repoDir, timeoutMs: 1000 }),
+      /failed to start model proxy: proxy boom/,
+    )
+    assert.equal(
+      proxyFailureCalls.some(({ args }) => args[0] === "run" && args.includes("--network")),
+      false,
+      "worker must not start when its egress-isolated model proxy is unavailable",
+    )
+
+    const unsafeNetworkCalls = []
+    const unsafeNetwork = createIsolatedExecRunner({
+      isolation: "container",
+      isolatedCodexHome: join(dir, "codex-net-fail"),
+      detectRuntime: () => ({ engine: "podman", ready: true, imageExists: true, fullyReady: true }),
+      baseRunner: async (bin, args) => {
+        unsafeNetworkCalls.push({ bin, args })
+        if (args[0] === "network" && args[1] === "create") {
+          return { status: 125, stdout: "", stderr: "network already exists" }
+        }
+        if (args[0] === "network" && args[1] === "inspect") {
+          return { status: 0, stdout: JSON.stringify([{ Internal: false }]), stderr: "" }
+        }
+        return { status: 0, stdout: "", stderr: "" }
+      },
+    })
+    await assert.rejects(
+      () => unsafeNetwork.execRunner("codex", ["exec", "fix"], { cwd: repoDir, timeoutMs: 1000 }),
+      /exists but is not internal/,
+    )
+    assert.equal(
+      unsafeNetworkCalls.some(({ args }) => args.includes("/opt/model-proxy.mjs")),
+      false,
+      "model proxy must not start on an unverified non-internal network",
+    )
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

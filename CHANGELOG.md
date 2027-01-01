@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.1.60 — 2027-01-02
+
+- Worker 工作目录改为独立 git 克隆（真实 `.git` 目录，不再是指向 campaign 共享 mirror 的 linked worktree），旧 linked worktree 在干净时自动迁移、脏工作区拒绝并保留现场；清理时直接移除目录。Worker 通过克隆的 `.git` 不再能看到 campaign 路径或 mirror 元数据。
+- `track` / `mission` 的 Worker 默认且强制在容器沙箱中执行：容器只把该 Worker 自己的工作目录挂到 `/workspace`，并只挂载其隔离 `CODEX_HOME`；`--isolation host` / `off` 直接拒绝启动。容器 Worker 默认禁止公网：只接入 `pirten-sandbox-internal` 内部网络，模型请求经只转发本地运行时/网关端口的模型代理侧车发出，不注入公网代理；内部网络或侧车异常时 fail-closed 拒绝启动。运行时 `/health` 不再暴露 `mode` 与 `keyHint`。独立运行时在容器模式下监听 `0.0.0.0` 供侧车访问，`quality-orchestrator` 的帮助与快速启动默认值同步改为 `container`；独立克隆下的 `mergeReadiness` 会先同步源仓 base ref，保持 behind/conflict 判定准确。
+- 清除 Worker 可见的自动化痕迹：移除自动追加的 `[Worker execution contract v1]`、`run-verify.cjs` 包装脚本与 `verifyScript` 字段，预检直接运行仓库原生 `verifyCmd`；提示词新增 `automation_trace_leak` 硬门禁，拒绝 campaign 路径、包装脚本、brief 内部字段、`[quality-repair]` 与旧契约标记；`quality-repair` 默认不再添加 `[quality-repair]` 前缀并移除短轨迹专用固定模板池。
+- 沙箱镜像精简为 Node/npm、Go、Python（pip/venv/pytest）、Git、ripgrep、jq，去掉完整 C/C++ 编译链；Worker 与模型侧车容器显式 `--http-proxy=false`，避免 Podman 把宿主代理环境自动注入隔离容器。
+- 更新 `package.json` 插件默认选项、技能/维护文档与回归测试（独立克隆迁移/清理、容器挂载与拒绝宿主执行、提示词泄漏门禁、独立运行时配置）。
+
 ## 0.1.59 — 2027-01-01
 
 - 独立运行时成为全工具链一等运行方式：`task-runner` 新增 `--api-key-file` 与 `--runtime-state-dir`，自动启动本地运行时、生成 `pirten-longrun` 隔离 `CODEX_HOME`、以裸模型 ID 调用 Codex，并把无密钥 `runtimeBinding` 写入任务状态，`off` / `host` / `container` 隔离均可用；动态生成的任务也使用去前缀模型并在启动前拒绝非 Pirten 模型。

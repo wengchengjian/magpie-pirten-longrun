@@ -8,8 +8,6 @@ import test from "node:test"
 
 import { ISSUE_INSTRUCTIONS, issueKey, loadIssueLedger } from "../src/issue-farming.mjs"
 import {
-  applyWorkerExecutionContract,
-  buildWorkerExecutionContract,
   buildExpertLeaderPrompt,
   classifyChangedFiles,
   estimateIssueComplexity,
@@ -172,24 +170,17 @@ test("validateLeaderPrompt 拦截空/短句/机械凑轮/静态模板以及跨 I
   )
 })
 
-test("Worker 执行契约前置禁止装依赖、篡改测试与环境凑红，并保证幂等", () => {
-  const contract = buildWorkerExecutionContract({ verifyCommand: "node ../../run-verify.cjs", turnIndex: 1 })
-  assert.match(contract, /Worker execution contract v1/)
-  assert.match(contract, /禁止运行依赖安装\/升级命令/)
-  assert.match(contract, /禁止改动 lockfile/)
-  assert.match(contract, /禁止 \.skip\/\.only/)
-  assert.match(contract, /不得用缺依赖、命令不存在、配置\/解析错误等环境失败充当红灯/)
-  assert.match(contract, /node \.\.\/\.\.\/run-verify\.cjs/)
-  assert.match(contract, /立即停止/)
-  const first = applyWorkerExecutionContract("修复 src/parser.mjs 的解析缺陷并运行验证。", {
-    verifyCommand: "node ../../run-verify.cjs",
-  })
-  assert.equal(applyWorkerExecutionContract(first), first)
-  const followUp = applyWorkerExecutionContract("修复 src/parser.mjs 的边界回归。", {
-    verifyCommand: "node ../../run-verify.cjs",
-    turnIndex: 2,
-  })
-  assert.match(followUp, /本轮只处理上一条反馈指出的 1 个具体缺口/)
+test("Worker 提示词不追加执行契约，并拒绝泄露自动化内部路径与标记", () => {
+  assert.equal(validateLeaderPrompt("修复 src/parser.mjs 的端口校验缺陷并运行仓库现有测试验证。").ok, true)
+  for (const leaked of [
+    "修复 src/parser.mjs 的端口校验缺陷后运行 node ../../run-verify.cjs 确认测试通过。",
+    "按 Worker execution contract v1 的要求修复 src/parser.mjs 的端口校验缺陷并验证。",
+    "排查 pirten-quality-campaigns 目录下的记录并修复 src/parser.mjs 的端口校验缺陷。",
+    "按 brief.verifyCmd 的要求修复 src/parser.mjs 的端口校验缺陷并完成验证。",
+    "修复 src/parser.mjs 的端口校验缺陷并按 [quality-repair] 的复核要求补充验证。",
+  ]) {
+    assert.equal(validateLeaderPrompt(leaked).violation, "automation_trace_leak", leaked)
+  }
 })
 
 test("validateReplyEvidence 要求引用当前 diff 文件/符号或 verify 具体报错", () => {
@@ -373,30 +364,11 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   assert.equal(briefed.briefs[0].sessionMode, "new_session")
   assert.ok(briefed.briefs[0].worktreeSnapshot.workspaceFiles.includes("src/parser.mjs"))
   assert.equal(briefed.briefs[0].verifyCmd, "npm test")
-  assert.equal(briefed.briefs[0].verifyScript, "node ../../run-verify.cjs")
-  assert.match(briefed.sTierGuidance, /run-verify\.cjs/)
-  assert.equal(existsSync(join(campaignDir, "run-verify.cjs")), true)
-  const runnerBriefPath = join(campaignDir, "runs", `issue-${briefed.briefs[0].issue.number}`, "brief.json")
-  const runnerBriefRaw = await readFile(runnerBriefPath, "utf8")
-  try {
-    const runnerBrief = JSON.parse(runnerBriefRaw)
-    runnerBrief.verifyCmd = `node -e "console.log('VERIFY_SCRIPT_OK')"`
-    await writeFile(runnerBriefPath, JSON.stringify(runnerBrief, null, 2), "utf8")
-    const runnerOut = execFileSync(process.execPath, [join(campaignDir, "run-verify.cjs")], {
-      cwd: briefed.briefs[0].worktreePath,
-      encoding: "utf8",
-    })
-    assert.match(runnerOut, /VERIFY_SCRIPT_OK/)
-    runnerBrief.verifyCmd = `node -e "process.exit(7)"`
-    await writeFile(runnerBriefPath, JSON.stringify(runnerBrief, null, 2), "utf8")
-    const failedRun = spawnSync(process.execPath, [join(campaignDir, "run-verify.cjs")], {
-      cwd: briefed.briefs[0].worktreePath,
-      encoding: "utf8",
-    })
-    assert.equal(failedRun.status, 7)
-  } finally {
-    await writeFile(runnerBriefPath, runnerBriefRaw, "utf8")
-  }
+  assert.equal(briefed.briefs[0].verifyScript, undefined)
+  assert.doesNotMatch(briefed.sTierGuidance, /run-verify\.cjs/)
+  assert.match(briefed.sTierGuidance, /verifyCmd/)
+  assert.match(briefed.sTierGuidance, /container/)
+  assert.equal(existsSync(join(campaignDir, "run-verify.cjs")), false)
 
   // 2. Reject homogenized batch BEFORE spawning any Worker
   let workerCalls = 0
@@ -525,8 +497,13 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   assert.equal(sendRes.results.length, 2)
   const r42Turn1 = sendRes.results.find((r) => r.issueNumber === 42)
   const r58Turn1 = sendRes.results.find((r) => r.issueNumber === 58)
-  assert.match(workerInvocations[0].prompt, /Worker execution contract v1/)
-  assert.match(workerInvocations[0].prompt, /禁止运行依赖安装\/升级命令/)
+  const inv42Turn1 = workerInvocations.find((entry) => entry.issueNumber === 42 && entry.turnIndex === 1)
+  assert.equal(
+    inv42Turn1.prompt,
+    "端口解析模块 src/parser.mjs 对空字符串和负数输入会悄悄返回 0 或负数，请先梳理它的调用契约、定位根因并设计严格校验方案，顺手验证现有测试。",
+  )
+  assert.doesNotMatch(inv42Turn1.prompt, /Worker execution contract|run-verify\.cjs|\[quality-repair\]/)
+  assert.equal(r42Turn1.workerContractVersion, undefined)
   assert.equal(r42Turn1.environment?.ok, true)
   assert.equal(existsSync(join(campaignDir, "ENVIRONMENT.md")), true)
   assert.match(await readFile(join(campaignDir, "ENVIRONMENT.md"), "utf8"), /#42/)
@@ -675,7 +652,10 @@ test("Leader 交互式多 Worker 完整闭环：brief → 并发 send → inspec
   })
   assert.equal(replyRes.ok, true)
   const r42Turn2 = replyRes.results[0]
-  assert.match(workerInvocations.at(-1).prompt, /本轮只处理上一条反馈指出的 1 个具体缺口/)
+  assert.equal(
+    workerInvocations.at(-1).prompt,
+    "刚看 diff 和 npm test 报错，src/parser.mjs 里的 `Number(v) + 1` 把合法端口 80 改成了 81 导致回归失败。请修正整数范围 1..65535 校验，同时在 tests/ 下补一份针对空字符串、负数和边界端口的独立回归测试再重跑验证。",
+  )
   assert.equal(r42Turn2.sessionId, r42Turn1.sessionId)
   assert.equal(workerInvocations.at(-1).mode, "resume")
   assert.equal(r42Turn2.verify.passed, true)
@@ -773,8 +753,6 @@ test("track send 在新会话派发前强制执行环境预检，失败时零 Wo
     gitExec: localGitExec,
   })
   assert.equal(briefed.ok, true)
-  const runnerPath = join(campaignDir, "run-verify.cjs")
-  await writeFile(runnerPath, "process.exit(0)\n", "utf8")
 
   let workerCalls = 0
   let seenCommand = ""
@@ -800,9 +778,8 @@ test("track send 在新会话派发前强制执行环境预检，失败时零 Wo
     }),
     /worker_environment_not_ready/,
   )
-  assert.equal(seenCommand, "node ../../run-verify.cjs")
+  assert.equal(seenCommand, "npm test")
   assert.equal(workerCalls, 0)
-  assert.match(await readFile(runnerPath, "utf8"), /brief not found/)
   const environmentFile = join(campaignDir, "runs", "issue-42", "environment.json")
   const failedEnvironment = JSON.parse(await readFile(environmentFile, "utf8"))
   assert.equal(failedEnvironment.ok, false)
@@ -832,7 +809,11 @@ test("track send 在新会话派发前强制执行环境预检，失败时零 Wo
     gitExec: localGitExec,
   })
   assert.equal(sent.ok, true)
-  assert.match(capturedPrompt, /Worker execution contract v1/)
+  assert.equal(
+    capturedPrompt,
+    "请定位 src/parser.mjs 的端口解析契约缺口，核对调用链与回归测试，最终运行 npm test 验证空串和负数端口行为。",
+  )
+  assert.doesNotMatch(capturedPrompt, /Worker execution contract|run-verify\.cjs|\[quality-repair\]/)
   const passedEnvironment = JSON.parse(await readFile(environmentFile, "utf8"))
   assert.equal(passedEnvironment.ok, true)
   assert.match(await readFile(join(campaignDir, "ENVIRONMENT.md"), "utf8"), /✅/)
@@ -1114,7 +1095,11 @@ test("quality-orchestrator CLI 解析并执行 track brief / inspect / triage �
   const briefCli = parseOrchestratorCli(["track", "brief", "acme/demo-router", "99", "--campaign", campaignDir, "--json", "--compact"])
   const briefRun = await runTrackCommand(briefCli, {
     stdout: (s) => { out += s },
-    deps: { client: gh, gitExec: localGitExec },
+    deps: {
+      client: gh,
+      gitExec: localGitExec,
+      runShell: () => ({ status: 0, stdout: "baseline ok", stderr: "", timedOut: false }),
+    },
   })
   assert.equal(briefRun.exitCode, 0)
   const briefJson = JSON.parse(out)
@@ -1184,8 +1169,10 @@ test("quality-orchestrator CLI 解析并执行 track brief / inspect / triage �
   assert.match(promptOut, /acme\/demo-router/)
   assert.match(promptOut, /--account d699/)
   assert.match(promptOut, /S 档/)
-  assert.match(promptOut, /run-verify\.cjs/)
-  assert.ok(buildExpertLeaderPrompt().includes("brief.verifyScript"))
+  assert.doesNotMatch(promptOut, /run-verify\.cjs/)
+  assert.match(promptOut, /verifyCmd/)
+  assert.match(promptOut, /隔离容器/)
+  assert.ok(buildExpertLeaderPrompt().includes("brief.verifyCmd"))
   assert.match(promptOut, /最多 1 次自动 reply/)
   assert.match(promptOut, /verify\.out 的具体报错/)
   assert.ok(buildExpertLeaderPrompt().includes("track inspect"))
@@ -1227,18 +1214,67 @@ test("quality-orchestrator CLI 解析并执行 track brief / inspect / triage �
   assert.ok(noSelfCorrect.sTier.gaps.some((gap) => /below s_tier/.test(gap)))
   assert.ok(noSelfCorrect.sTier.gaps.every((gap) => !/send one focused|add one concrete|drive one focused|instruct Worker/i.test(gap)))
 
+  const sTierSessionMetrics = {
+    realUserTurns: 2,
+    meaningfulUserTurns: 2,
+    assistantTurns: 20,
+    toolCalls: 8,
+    unmatchedToolCalls: 0,
+    codeEditCalls: 3,
+    testRunCalls: 2,
+    testRunPassed: 1,
+    testRunFailed: 1,
+    selfCorrectionCycles: 1,
+  }
   const fullSTier = evaluateWorkerCheckpoint({
     brief: { issue: { number: 99, title: "ws" }, workspace: { relPath: "." }, verifyCmd: "npm test" },
     sessionRecord: { issueNumber: 99, status: "active", turnCount: 2, sessionId: "s-99", model: "pirten-longrun/gpt-6.3-astra" },
     worktreePath: wt99,
     verifyResult: { command: "npm test", exitCode: 0, passed: true },
-    sessionMetrics: { realUserTurns: 2, meaningfulUserTurns: 2, assistantTurns: 20, toolCalls: 8, unmatchedToolCalls: 0, codeEditCalls: 3, testRunCalls: 2, testRunPassed: 1, testRunFailed: 1, selfCorrectionCycles: 1 },
+    sessionMetrics: sTierSessionMetrics,
     gitExec: localGitExec,
   })
   assert.equal(fullSTier.sTier.rolloutSTier, true)
   assert.equal(fullSTier.sTier.engineeringDepth, "s_tier")
   assert.equal(fullSTier.sTier.readyToFinalize, true)
   assert.equal(fullSTier.recommendedNextAction, "ready_to_finalize")
+
+  const handoffSTier = evaluateWorkerCheckpoint({
+    brief: { issue: { number: 99, title: "ws" }, workspace: { relPath: "." }, verifyCmd: "npm test" },
+    sessionRecord: { issueNumber: 99, status: "active", turnCount: 2, sessionId: "s-99", model: "pirten-longrun/gpt-6.3-astra" },
+    worktreePath: wt99,
+    verifyResult: { command: "npm test", exitCode: 0, passed: true },
+    sessionMetrics: {
+      ...sTierSessionMetrics,
+      assistantTurns: 132,
+      maxAssistantTurnsPerNode: 89,
+      assistantTurnsByNode: [
+        { index: 0, assistantTurns: 89 },
+        { index: 1, assistantTurns: 43, syntheticContinuation: true },
+      ],
+    },
+    gitExec: localGitExec,
+  })
+  assert.equal(handoffSTier.sTier.depthMet, true)
+  assert.equal(handoffSTier.sTier.readyToFinalize, true)
+  assert.equal(handoffSTier.sessionMetrics.maxAssistantTurnsPerNode, 89)
+  assert.ok(handoffSTier.sTier.gaps.every((gap) => !/exceeds 100/.test(gap)))
+
+  const singleNodeOverLimit = evaluateWorkerCheckpoint({
+    brief: { issue: { number: 99, title: "ws" }, workspace: { relPath: "." }, verifyCmd: "npm test" },
+    sessionRecord: { issueNumber: 99, status: "active", turnCount: 2, sessionId: "s-99", model: "pirten-longrun/gpt-6.3-astra" },
+    worktreePath: wt99,
+    verifyResult: { command: "npm test", exitCode: 0, passed: true },
+    sessionMetrics: {
+      ...sTierSessionMetrics,
+      assistantTurns: 132,
+      maxAssistantTurnsPerNode: 101,
+    },
+    gitExec: localGitExec,
+  })
+  assert.equal(singleNodeOverLimit.sTier.depthMet, false)
+  assert.equal(singleNodeOverLimit.sTier.readyToFinalize, false)
+  assert.ok(singleNodeOverLimit.sTier.gaps.some((gap) => /per node 101 exceeds 100/.test(gap)))
 })
 
 test("evaluateTaskDispatchComplexity 派前复杂度门禁拦截只读、浅任务、剧透补丁、无验证闭环、空泛首问与单小文件", async (context) => {
@@ -1399,4 +1435,65 @@ test("evaluateTaskDispatchComplexity 硬拒绝开放式任务，不误伤有限�
     isContinuation: true,
   })
   assert.equal(focusedReply.ok, true)
+})
+
+test("track brief 自动执行离线基线预检并过滤失败候选", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "issue-leader-brief-preflight-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const { bareDir } = await createUpstreamBareRepo(root)
+  const campaignDir = join(root, "camp")
+  const localGitExec = (cwd, args, opts = {}) => {
+    const rewritten = args.map((arg) => (arg === "https://github.com/acme/demo-router.git" ? bareDir : arg))
+    return git(cwd, rewritten, opts.env)
+  }
+  const gh = makeMockGithubClient([
+    {
+      number: 42,
+      title: "parsePort accepts empty string and negative values instead of throwing",
+      body: "Calling parsePort('') returns 0 and parsePort(-1) returns -1 in src/parser.mjs.",
+      labels: [{ name: "bug" }],
+      comments: 0,
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-25T00:00:00Z",
+      html_url: "https://github.com/acme/demo-router/issues/42",
+    },
+  ])
+  const briefCli = () => parseOrchestratorCli([
+    "track", "brief", "acme/demo-router", "42", "--campaign", campaignDir, "--json", "--compact",
+  ])
+
+  let out = ""
+  const blocked = await runTrackCommand(briefCli(), {
+    stdout: (s) => { out += s },
+    deps: {
+      client: gh,
+      gitExec: localGitExec,
+      runShell: () => ({ status: 1, stdout: "", stderr: "getaddrinfo EAI_AGAIN registry.invalid", timedOut: false }),
+    },
+  })
+  assert.equal(blocked.exitCode, 1)
+  const blockedJson = JSON.parse(out)
+  assert.equal(blockedJson.ok, false)
+  assert.equal(blockedJson.status, "baseline_blocked")
+  assert.deepEqual(blockedJson.briefs, [])
+  assert.equal(blockedJson.blockedBriefs[0].issue, 42)
+  assert.match(blockedJson.blockedBriefs[0].reason, /getaddrinfo EAI_AGAIN|worker_environment_not_ready/)
+  const failedEnvironment = JSON.parse(await readFile(join(campaignDir, "runs", "issue-42", "environment.json"), "utf8"))
+  assert.equal(failedEnvironment.ok, false)
+
+  out = ""
+  const ready = await runTrackCommand(briefCli(), {
+    stdout: (s) => { out += s },
+    deps: {
+      client: gh,
+      gitExec: localGitExec,
+      runShell: () => ({ status: 0, stdout: "baseline ok", stderr: "", timedOut: false }),
+    },
+  })
+  assert.equal(ready.exitCode, 0)
+  const readyJson = JSON.parse(out)
+  assert.equal(readyJson.ok, true)
+  assert.equal(readyJson.briefs[0].issue, 42)
+  const passedEnvironment = JSON.parse(await readFile(join(campaignDir, "runs", "issue-42", "environment.json"), "utf8"))
+  assert.equal(passedEnvironment.ok, true)
 })

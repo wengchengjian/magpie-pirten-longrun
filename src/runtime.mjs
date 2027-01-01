@@ -316,8 +316,6 @@ export async function startPirtenRuntimeServer({
           ok: true,
           service: "pirten-runtime",
           version: RUNTIME_VERSION,
-          mode: staticKey ? "fixed-key" : "client-key",
-          ...(binding?.keyHint ? { keyHint: binding.keyHint } : {}),
         })
         return
       }
