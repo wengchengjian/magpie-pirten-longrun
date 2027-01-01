@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.60",
+  "version": "0.1.62",
   "description": "Pirten Responses continuation runtime for Codex and Magpie, keeping long conversations past call, turn, and context limits, with a standalone local server.",
   "type": "module",
   "main": "./index.mjs",
@@ -14,6 +14,9 @@
     "panel/settings.js",
     "src",
     "docker/pirten-sandbox.Dockerfile",
+    "docker/sandbox-hooks.json",
+    "docker/sandbox-RTK.md",
+    "docker/sandbox-AGENTS.md",
     "skills/oss-autopilot",
     "README.md",
     "scripts/quality-repair.mjs",

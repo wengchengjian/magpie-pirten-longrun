@@ -18,7 +18,7 @@ import {
 } from "./quality-slices.mjs"
 
 const VERSION = 1
-const TRAINING_GATE_VERSION = 1
+const TRAINING_GATE_VERSION = 2
 const DATASET_BUCKETS = ["sft", "preference", "rejected"]
 const ROLLOUT_RE = /^rollout-.*\.jsonl$/i
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
@@ -53,7 +53,29 @@ const GATE_LIMITS = {
   sftRepeatedFailuresWithoutEdit: 3,
   sftIdenticalFailedCommands: 3,
   loopIdenticalFailedCommands: 4,
+  minPollingCallsForMechanical: 2,
+  maxSftPollingShare: 0.25,
+  sftConsecutivePollingCalls: 3,
 }
+const AUTOMATION_TRACE_PATTERNS = Object.freeze([
+  { kind: "campaign_root", re: /pirten-quality-campaigns/gi },
+  { kind: "isolated_codex_home", re: /isolated-codex-home/gi },
+  { kind: "run_verify_wrapper", re: /run-verify\.cjs/gi },
+  { kind: "worker_execution_contract", re: /worker execution contract/gi },
+  { kind: "quality_repair_marker", re: /\[quality-repair\]/gi },
+  { kind: "internal_metadata_path", re: /(?:brief\.json|leader-session\.json|runtime-state[\\/]sessions\.json)/gi },
+  { kind: "host_issue_path", re: /[A-Za-z]:[\\/][^\r\n"']*?(?:runs|worktrees)[\\/]issue-\d+/gi },
+  { kind: "host_user_path", re: /[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>]+/gi },
+  { kind: "sandbox_codex_path", re: /\/home\/sandbox\/\.codex\b(?!\/skills\b)/gi },
+  {
+    kind: "codex_home_env",
+    re: /(?:\$env:CODEX_HOME\b|\bCODEX_HOME\s*["']?\s*[:=]\s*["']?[^\s"'`]+|\bCODEX_HOME[\\/]|\$\{?CODEX_HOME\}?[\\/]|\bCODEX_HOST_HOME\b)/gi,
+  },
+  { kind: "gateway_key_field", re: /\b(?:gatewayKeyFile|apiKeyFile)\b/g },
+  { kind: "harness_repo_path", re: /magpie-pirten-longrun/gi },
+  { kind: "brief_verify_field", re: /\bverify(?:Cmd|Script)\b/g, scope: "text" },
+  { kind: "internal_cli", re: /\b(?:quality-orchestrator|task-runner|quality-repair)(?:\.mjs)?\b/gi, scope: "text" },
+])
 
 function sha256(value) {
   return createHash("sha256").update(value).digest("hex")
@@ -643,10 +665,188 @@ function inspectTrainingEvidence(rows, metrics) {
   return evidence
 }
 
+function collectTextValues(value, out, depth = 0) {
+  if (depth > 12 || value === null || value === undefined) return
+  if (typeof value === "string") {
+    if (value) out.push(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectTextValues(item, out, depth + 1)
+    return
+  }
+  if (typeof value === "object") {
+    for (const item of Object.values(value)) collectTextValues(item, out, depth + 1)
+  }
+}
+
+function inspectAutomationTraceLeaks(rows) {
+  const found = new Map()
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index]
+    if (!row || typeof row !== "object") continue
+    const isMessage = row.type === "response_item" && row.payload?.type === "message"
+    const isToolCall = row.type === "response_item"
+      && (row.payload?.type === "function_call" || row.payload?.type === "custom_tool_call")
+    const isTextSurface = isMessage || isToolCall
+    const values = []
+    collectTextValues(row, values)
+    const text = values.join("\n")
+    if (!text) continue
+    const searchText = text.replace(/\\\\/g, "\\")
+    for (const pattern of AUTOMATION_TRACE_PATTERNS) {
+      if (pattern.scope === "text" && !isTextSurface) continue
+      const matches = [...searchText.matchAll(pattern.re)]
+      if (!matches.length) continue
+      const existing = found.get(pattern.kind)
+      if (existing) {
+        existing.count += matches.length
+        continue
+      }
+      found.set(pattern.kind, {
+        kind: pattern.kind,
+        count: matches.length,
+        first_row: index + 1,
+        first_timestamp: String(row.timestamp || ""),
+        first_source: `${row.type || ""}/${row.payload?.type || row.payload?.role || ""}`,
+      })
+    }
+  }
+  return [...found.values()]
+}
+
+function parseObject(value) {
+  if (typeof value !== "string" || !value.trim()) return null
+  try {
+    const parsed = JSON.parse(value)
+    return parsed && typeof parsed === "object" ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeStdinHasInput(payload) {
+  const input = String(payload?.input || "")
+  const args = parseObject(payload?.arguments) || parseObject(input)
+  if (args && Object.hasOwn(args, "chars")) return Boolean(args.chars)
+  const charsMatch = input.match(/\bchars\s*:\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`((?:\\.|[^`\\])*)`)/)
+  if (charsMatch) {
+    if (charsMatch[1] !== undefined) {
+      try {
+        return Boolean(JSON.parse(`"${charsMatch[1]}"`))
+      } catch {}
+    }
+    return Boolean(charsMatch[1] ?? charsMatch[2] ?? charsMatch[3])
+  }
+  if (/\bchars\s*:\s*[A-Za-z_$]/.test(input)) return true
+  return false
+}
+
+function pollingKind(payload) {
+  if (!payload || typeof payload !== "object") return ""
+  const type = String(payload.type || "")
+  const name = String(payload.name || "")
+  const input = String(payload.input || "")
+  if (type === "custom_tool_call") {
+    if (/\btools\.write_stdin\b/.test(input) || name === "write_stdin") {
+      return writeStdinHasInput(payload) ? "" : "write_stdin"
+    }
+    if (/\btools\.(?:sleep|wait)\b/.test(input) || name === "sleep" || name === "wait" || name === "clock.sleep") {
+      return "sleep"
+    }
+    return ""
+  }
+  if (type === "function_call") {
+    if (name === "write_stdin") return writeStdinHasInput(payload) ? "" : "write_stdin"
+    if (name === "sleep" || name === "wait" || name === "clock.sleep") return "sleep"
+  }
+  return ""
+}
+
+function pollingOutputBody(payload) {
+  if (!payload) return ""
+  const raw = toolOutputState(payload.output).text
+  const body = raw.replace(/^\s*Script (?:completed|failed)\s*\n?[\s\S]*?\bOutput:\s*/i, "").trim()
+  if (!body) return ""
+  if (body.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(body)
+      return String(parsed?.output ?? parsed?.text ?? "").trim()
+    } catch {}
+  }
+  return body
+}
+
+function inspectPollingNoise(rows, metrics) {
+  const outputs = new Map()
+  for (const row of rows) {
+    if (row?.type !== "response_item" || !row.payload) continue
+    if (row.payload.type !== "function_call_output" && row.payload.type !== "custom_tool_call_output") continue
+    const id = callId(row.payload)
+    if (id) outputs.set(id, row.payload)
+  }
+  let writeStdinCalls = 0
+  let sleepCalls = 0
+  let emptyPollCalls = 0
+  let failedPollCalls = 0
+  let pollingStreak = 0
+  let maxConsecutivePollingCalls = 0
+  for (const row of rows) {
+    if (row?.type === "response_item" && row.payload?.type === "message" && row.payload?.role === "user") {
+      pollingStreak = 0
+      continue
+    }
+    if (row?.type === "event_msg" && row.payload?.type === "task_started") {
+      pollingStreak = 0
+      continue
+    }
+    if (row?.type !== "response_item" || !row.payload) continue
+    const payload = row.payload
+    if (payload.type !== "function_call" && payload.type !== "custom_tool_call") continue
+    const kind = pollingKind(payload)
+    if (!kind) {
+      pollingStreak = 0
+      continue
+    }
+    if (kind === "write_stdin") writeStdinCalls++
+    else sleepCalls++
+    pollingStreak++
+    maxConsecutivePollingCalls = Math.max(maxConsecutivePollingCalls, pollingStreak)
+    if (kind !== "write_stdin") continue
+    const output = outputs.get(callId(payload))
+    if (!output) continue
+    const body = pollingOutputBody(output)
+    if (!body) emptyPollCalls++
+    if (toolOutputState(output.output).failed || /Unknown process id|write_stdin failed/i.test(body)) {
+      failedPollCalls++
+    }
+  }
+  const pollingCalls = writeStdinCalls + sleepCalls
+  const denominator = Math.max(Number(metrics?.assistantTurns || 0), Number(metrics?.toolCalls || 0), pollingCalls, 1)
+  const pollingShare = pollingCalls / denominator
+  const mechanicalPolling = pollingCalls >= GATE_LIMITS.minPollingCallsForMechanical
+    && (
+      pollingShare >= GATE_LIMITS.maxSftPollingShare
+      || maxConsecutivePollingCalls >= GATE_LIMITS.sftConsecutivePollingCalls
+    )
+  return {
+    pollingCalls,
+    writeStdinCalls,
+    sleepCalls,
+    emptyPollCalls,
+    failedPollCalls,
+    maxConsecutivePollingCalls,
+    pollingShare,
+    mechanicalPolling,
+  }
+}
+
 export function evaluateTrainingGate(segment) {
   const rows = Array.isArray(segment?.rows) ? segment.rows : []
   const metrics = segment?.metrics || segmentMetrics(rows)
   const evidence = inspectTrainingEvidence(rows, metrics)
+  const automationTraceLeaks = inspectAutomationTraceLeaks(rows)
+  const polling = inspectPollingNoise(rows, metrics)
   const hard = []
   const blockers = []
   const warnings = []
@@ -685,6 +885,7 @@ export function evaluateTrainingGate(segment) {
   if (evidence.maxIdenticalFailedCommandCount >= GATE_LIMITS.loopIdenticalFailedCommands) {
     add(hard, "repeated_no_progress_loop")
   }
+  if (automationTraceLeaks.length > 0) add(hard, "automation_trace_leak")
 
   if (users < GATE_LIMITS.minSftUsers || assistants < GATE_LIMITS.minSftAssistants) add(blockers, "below_sft_turns")
   if (status !== "complete") add(blockers, "incomplete_trajectory")
@@ -706,6 +907,7 @@ export function evaluateTrainingGate(segment) {
   ) {
     add(blockers, "repeated_no_progress")
   }
+  if (polling.mechanicalPolling) add(blockers, "mechanical_polling")
   const substantive = evidence.realTestFailures > 0 || evidence.testFiles.size > 0
   if (!substantive) add(hard, "insufficient_training_signal")
 
@@ -760,6 +962,15 @@ export function evaluateTrainingGate(segment) {
       environment_failure_ratio: Number(environmentRatio.toFixed(4)),
       max_consecutive_failures_without_edit: evidence.maxConsecutiveFailuresWithoutEdit,
       max_identical_failed_test_command: evidence.maxIdenticalFailedCommandCount,
+      automation_trace_leaks: automationTraceLeaks,
+      polling_calls: polling.pollingCalls,
+      polling_write_stdin_calls: polling.writeStdinCalls,
+      polling_sleep_calls: polling.sleepCalls,
+      empty_poll_calls: polling.emptyPollCalls,
+      failed_poll_calls: polling.failedPollCalls,
+      max_consecutive_polling_calls: polling.maxConsecutivePollingCalls,
+      polling_share: Number(polling.pollingShare.toFixed(4)),
+      mechanical_polling: polling.mechanicalPolling,
     },
   }
 }
@@ -1158,9 +1369,11 @@ Options:
 
 Training gate (always evaluated per segment):
   sft          Complete, self-contained, source+test edits, real red→fix→green, low noise.
-  preference   Clean real attempt that is not SFT (noisy, incomplete, missing fix/test evidence).
-  rejected     Contaminated, environment/lint-only, too short/long, repeated loop, or fragment.
-  Fields: verdict, accepted_for_sft, accepted_for_preference, rejected, reasons, warnings, evidence.
+  preference   Trace-clean real attempt that is not SFT (noisy, incomplete, polling-heavy).
+  rejected     Contaminated by automation trace leaks, environment/lint-only, too short/long, repeated loop, or fragment.
+  Mechanical polling blocks SFT when polling share >= 25% or >= 3 consecutive write_stdin/sleep calls.
+  Fields: verdict, accepted_for_sft, accepted_for_preference, rejected, reasons, warnings, evidence
+          (evidence includes automation_trace_leaks and polling counters/share).
   Remote quality matching is audit-only and never changes the local gate verdict.
 `
 }

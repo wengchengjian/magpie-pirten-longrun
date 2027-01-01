@@ -9,20 +9,20 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.60` |
+| 当前版本 | `0.1.62` |
 | 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2027-01-02）
 
 ```text
-分支        feat/sandboxed-worker-context
-版本        0.1.60
+分支        main
+版本        0.1.62
 发布流程    合并 main 后 release.yml 自动校验、打 tag、建 Release 并发布 npm；本地无需打包或推 tag。
 脚本门禁    合规/文档/评分卡拒绝非对象与损坏清单，保留 Git 原始文件名以检出中文路径断链。
 运行器      取消/超时互斥并在 close 后收尾，拒绝隐式布尔/数值转换；生成、分发与恢复清单保留布尔覆盖、零值和阈值，冲突远端判定统一 unknown。
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
-本批改动    Worker 去自动化痕迹与沙箱化：track/mission 工作目录改为独立 git 克隆（可迁移旧 linked worktree，脏工作区拒绝），容器内只挂载自己的工作目录（/workspace）与隔离 CODEX_HOME，默认并强制 --isolation container（host/off 拒绝）；容器 Worker 禁止公网，仅接入 internal 网络并经固定转发本地运行时/网关端口的模型代理侧车调用模型，内部网络或侧车异常 fail-closed，运行时 /health 不再暴露 keyHint/mode；移除自动追加的 Worker 执行契约、run-verify.cjs 包装脚本与 verifyScript，预检直接运行仓库原生 verifyCmd；提示词新增 automation_trace_leak 门禁拦截 campaign 路径/包装脚本/旧契约标记；quality-repair 默认去掉 [quality-repair] 前缀并移除短轨迹固定模板池；独立克隆下 mergeReadiness 先同步源仓 base ref。
+本批改动    训练数据门禁加固 + 沙箱效率工具预装：split-worker-sessions 扫描自动化痕迹与 write_stdin/sleep 轮询；镜像升级 Node 24，固定安装 rtk 1.4.0、context-mode 2.2.26 与 MIT 通用工程技能，并在容器模式启用技能索引、预信任 hooks、接入 context-mode MCP；context-mode 与 RTK 数据库落在每 Worker 独立的 CODEX_HOME 并随容器回同步。
 节点链修复  sessions.json 保存历史 alias 节点；quality-repair 在临时 CODEX_HOME fork 并以原 alias 续接旧会话。
 缓存复用    工具摘录按出站大小计算，临时阶段提示只计入当次预算，裁剪时为后续追加预留空间。
 预算恢复    250K 重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。

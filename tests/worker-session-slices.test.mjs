@@ -77,14 +77,15 @@ function patchInput(patchText) {
   return `const patch = "${escaped}";\ntext(await tools.apply_patch(patch));`
 }
 
-function defaultPatchText({ root = "C:\\campaign\\worktrees\\issue-1" } = {}) {
+function defaultPatchText({ root = "" } = {}) {
+  const prefix = root ? `${root}\\` : ""
   return [
     "*** Begin Patch",
-    `*** Update File: ${root}\\src\\retry.js`,
+    `*** Update File: ${prefix}src\\retry.js`,
     "@@",
     "-  return false",
     "+  return true",
-    `*** Update File: ${root}\\test\\retry.test.js`,
+    `*** Update File: ${prefix}test\\retry.test.js`,
     "@@",
     "-  expect(run()).toBe(false)",
     "+  expect(run()).toBe(true)",
@@ -96,6 +97,46 @@ function outputRow(stamp, id, input, output) {
   return [
     toolCallRow(stamp(), id, input),
     toolOutputRow(stamp(), id, output),
+  ]
+}
+
+function writeStdinInput(chars = "") {
+  return `const r = await tools.write_stdin({ session_id: 42, chars: ${JSON.stringify(chars)}, yield_time_ms: 1000 });\ntext(r);`
+}
+
+function writeStdinPollRows(stamp, id, { chars = "", body = "" } = {}) {
+  return outputRow(
+    stamp,
+    id,
+    writeStdinInput(chars),
+    `Script completed\nWall time 5.0 seconds\nOutput:\n${body}`,
+  )
+}
+
+function sleepPollRows(stamp, id) {
+  return [
+    {
+      timestamp: iso(stamp()),
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "sleep",
+        namespace: "clock",
+        arguments: JSON.stringify({ duration_ms: 1000 }),
+        call_id: id,
+        id: `fc_${id}`,
+      },
+    },
+    {
+      timestamp: iso(stamp()),
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: id,
+        id: `fco_${id}`,
+        output: "Wall time: 1.0 seconds\nSleep completed.",
+      },
+    },
   ]
 }
 
@@ -198,6 +239,182 @@ test("training gate 将真实失败→改码→转绿且无污染的完整段判
   assert.equal(gate.evidence.test_runs, 2)
   assert.equal(gate.evidence.unresolved_test_runs, 0)
   assert.equal(gate.warnings.includes("unresolved_test_runs"), false)
+})
+
+test("training gate 将自动化痕迹泄露判为 rejected 并记录命中类型", () => {
+  const cases = [
+    ["campaign_root", "D:\\work\\pirten-quality-campaigns\\track-demo"],
+    ["run_verify_wrapper", "node ../../run-verify.cjs"],
+    ["worker_execution_contract", "[Worker execution contract v1 — hard constraints]"],
+    ["quality_repair_marker", "[quality-repair]"],
+    ["brief_verify_field", "运行 brief 中的完整 verifyCmd"],
+    ["codex_home_env", "CODEX_HOME=/home/sandbox/.codex"],
+    ["sandbox_codex_path", "读取 /home/sandbox/.codex/rtk/history.db"],
+  ]
+  for (const [kind, text] of cases) {
+    const rows = cleanScenarioRows()
+    const prompt = rows.find((row) => (
+      row.type === "response_item"
+      && row.payload?.role === "user"
+      && /Fix the retry logic/.test(row.payload?.content?.[0]?.text || "")
+    ))
+    assert.ok(prompt, kind)
+    prompt.payload.content[0].text += `\n${text}`
+    const gate = gateFor(rows)
+    assert.equal(gate.verdict, "rejected", kind)
+    assert.equal(gate.accepted_for_sft, false, kind)
+    assert.equal(gate.accepted_for_preference, false, kind)
+    assert.ok(gate.reasons.includes("automation_trace_leak"), kind)
+    assert.ok(gate.evidence.automation_trace_leaks.some((item) => item.kind === kind), kind)
+  }
+
+  const toolLeak = gateFor(cleanScenarioRows({
+    extraEvents: (stamp) => outputRow(
+      stamp,
+      "trace-tool",
+      shellInput("printf 'trace'"),
+      "trace: D:\\work\\pirten-quality-campaigns\\track-demo\\runs\\issue-1",
+    ),
+  }))
+  assert.equal(toolLeak.verdict, "rejected")
+  assert.ok(toolLeak.evidence.automation_trace_leaks.some((item) => item.kind === "campaign_root"))
+
+  const metaLeakRows = cleanScenarioRows()
+  metaLeakRows.unshift({
+    timestamp: iso(GATE_T0),
+    type: "session_meta",
+    payload: { cwd: "D:\\work\\pirten-quality-campaigns\\track-demo" },
+  })
+  const metaLeak = gateFor(metaLeakRows)
+  assert.equal(metaLeak.verdict, "rejected")
+  assert.ok(metaLeak.evidence.automation_trace_leaks.some((item) => item.kind === "campaign_root"))
+})
+
+test("training gate 不误伤 Codex 标准 base_instructions 中的 CODEX_HOME 提示", () => {
+  const rows = cleanScenarioRows()
+  rows.unshift({
+    timestamp: iso(GATE_T0),
+    type: "session_meta",
+    payload: {
+      cwd: "/workspace",
+      base_instructions: {
+        text: "Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.",
+      },
+    },
+  })
+  const gate = gateFor(rows)
+  assert.equal(gate.verdict, "sft")
+  assert.equal(gate.evidence.automation_trace_leaks.length, 0)
+})
+
+test("training gate 不误伤沙盒预装技能的根目录", () => {
+  const rows = cleanScenarioRows()
+  rows[0].payload.base_instructions = {
+    text: "### Skill roots\n- `r0` = `/home/sandbox/.codex/skills`\n- `r1` = `/home/sandbox/.codex/skills/.system`",
+  }
+  const gate = gateFor(rows)
+  assert.equal(gate.verdict, "sft")
+  assert.equal(gate.evidence.automation_trace_leaks.length, 0)
+})
+
+test("training gate 将机械轮询降级为 preference 并保留轮询证据", () => {
+  const twoPolls = gateFor(cleanScenarioRows({
+    extraEvents: (stamp) => [
+      ...writeStdinPollRows(stamp, "poll-1"),
+      ...writeStdinPollRows(stamp, "poll-2"),
+    ],
+  }))
+  assert.equal(twoPolls.verdict, "sft")
+  assert.equal(twoPolls.evidence.polling_calls, 2)
+  assert.equal(twoPolls.evidence.mechanical_polling, false)
+
+  const mixedPolls = gateFor(cleanScenarioRows({
+    extraEvents: (stamp) => [
+      ...writeStdinPollRows(stamp, "poll-1"),
+      ...sleepPollRows(stamp, "sleep-1"),
+      ...writeStdinPollRows(stamp, "poll-2"),
+      ...writeStdinPollRows(stamp, "poll-3", { body: "tests passed" }),
+    ],
+  }))
+  assert.equal(mixedPolls.verdict, "preference")
+  assert.equal(mixedPolls.accepted_for_sft, false)
+  assert.equal(mixedPolls.accepted_for_preference, true)
+  assert.ok(mixedPolls.reasons.includes("mechanical_polling"))
+  assert.equal(mixedPolls.evidence.polling_calls, 4)
+  assert.equal(mixedPolls.evidence.polling_write_stdin_calls, 3)
+  assert.equal(mixedPolls.evidence.polling_sleep_calls, 1)
+  assert.equal(mixedPolls.evidence.empty_poll_calls, 2)
+  assert.equal(mixedPolls.evidence.max_consecutive_polling_calls, 4)
+  assert.equal(mixedPolls.evidence.polling_share, Number((4 / 17).toFixed(4)))
+  assert.equal(mixedPolls.evidence.mechanical_polling, true)
+
+  const spreadPolls = gateFor(cleanScenarioRows({
+    extraEvents: (stamp) => [
+      ...writeStdinPollRows(stamp, "poll-a"),
+      ...outputRow(stamp, "read-a", shellInput("printf 'a'"), "a"),
+      ...writeStdinPollRows(stamp, "poll-b"),
+      ...outputRow(stamp, "read-b", shellInput("printf 'b'"), "b"),
+      ...writeStdinPollRows(stamp, "poll-c"),
+      ...writeStdinPollRows(stamp, "poll-d"),
+      ...outputRow(stamp, "read-c", shellInput("printf 'c'"), "c"),
+      ...writeStdinPollRows(stamp, "poll-e"),
+    ],
+  }))
+  assert.equal(spreadPolls.verdict, "preference")
+  assert.ok(spreadPolls.reasons.includes("mechanical_polling"))
+  assert.equal(spreadPolls.evidence.polling_calls, 5)
+  assert.equal(spreadPolls.evidence.max_consecutive_polling_calls, 2)
+  assert.ok(spreadPolls.evidence.polling_share >= 0.25)
+
+  const failedPoll = gateFor(cleanScenarioRows({
+    extraEvents: (stamp) => writeStdinPollRows(stamp, "poll-failed", {
+      body: "Script error:\nwrite_stdin failed: Unknown process id 42",
+    }),
+  }))
+  assert.equal(failedPoll.evidence.failed_poll_calls, 1)
+
+  const interactive = gateFor(cleanScenarioRows({
+    extraEvents: (stamp) => writeStdinPollRows(stamp, "stdin-input", {
+      chars: "y\n",
+      body: "continued",
+    }),
+  }))
+  assert.equal(interactive.verdict, "sft")
+  assert.equal(interactive.evidence.polling_calls, 0)
+
+  const singleQuoted = gateFor(cleanScenarioRows({
+    extraEvents: (stamp) => outputRow(
+      stamp,
+      "stdin-input-single",
+      "const r = await tools.write_stdin({ session_id: 42, chars: 'n\\n' });\ntext(r);",
+      "Script completed\nWall time 5.0 seconds\nOutput:\ncontinued",
+    ),
+  }))
+  assert.equal(singleQuoted.verdict, "sft")
+  assert.equal(singleQuoted.evidence.polling_calls, 0)
+
+  const waitTool = gateFor(cleanScenarioRows({
+    extraEvents: (stamp) => [
+      {
+        timestamp: iso(stamp()),
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          name: "exec",
+          input: "const r = await tools.wait({ duration_ms: 1000 });\ntext(r);",
+          call_id: "wait-1",
+        },
+      },
+      {
+        timestamp: iso(stamp()),
+        type: "response_item",
+        payload: { type: "custom_tool_call_output", call_id: "wait-1", output: "done" },
+      },
+    ],
+  }))
+  assert.equal(waitTool.verdict, "sft")
+  assert.equal(waitTool.evidence.polling_sleep_calls, 1)
+  assert.equal(waitTool.evidence.mechanical_polling, false)
 })
 
 test("training gate 将高测试噪声的真实闭环降级为 preference", () => {

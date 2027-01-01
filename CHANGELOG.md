@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.1.62 — 2027-01-02
+
+- 沙箱镜像升级 Node 24，预装 `rtk 1.4.0`（按架构校验 SHA-256）、`context-mode 2.2.26` 与 12 个固定提交的 MIT 通用工程技能；同步 `ctx-doctor` / `ctx-stats` / `ctx-upgrade`，不注入宿主私有配置或内部技能。
+- 容器模式生成独立 `CODEX_HOME` 时启用技能索引、预信任 `rtk` 与 `context-mode` hooks，并接入 `context-mode` MCP；`CONTEXT_MODE_DATA_DIR` 与 RTK 历史数据库按 Worker 落在隔离 `CODEX_HOME` 中并随容器回同步。
+- 补充容器配置、hooks 信任哈希、镜像预装与路径测试；保留宿主轻量隔离默认不加载技能、不注入 hooks。
+
+## 0.1.61 — 2027-01-02
+
+- 训练数据门禁补齐自动化痕迹扫描：`split-worker-sessions` 对会话正文与工具输出检测 campaign/宿主路径、`run-verify.cjs`、Worker 执行契约、`[quality-repair]`、`verifyCmd/verifyScript`、`brief.json`、`isolated-codex-home`、`CODEX_HOME` 等痕迹；命中即记硬原因 `automation_trace_leak` 并直接 `rejected`，报告输出 `automation_trace_leaks`。
+- 训练数据门禁新增轮询噪声统计：`write_stdin` 空输入轮询与 `sleep/wait` 计入 `polling_calls`，并记录空轮询、失败轮询、最大连续轮询与 `polling_share`；占比 `>=25%` 或连续 `>=3` 次时记 blocker `mechanical_polling`，允许保留为 preference，但不得进入 SFT。
+- 补充泄露硬拒绝、轮询降级、交互式 `write_stdin` 不误伤与真实 rollout 复核；同步技能与维护文档。
+
 ## 0.1.60 — 2027-01-02
 
 - Worker 工作目录改为独立 git 克隆（真实 `.git` 目录，不再是指向 campaign 共享 mirror 的 linked worktree），旧 linked worktree 在干净时自动迁移、脏工作区拒绝并保留现场；清理时直接移除目录。Worker 通过克隆的 `.git` 不再能看到 campaign 路径或 mirror 元数据。
