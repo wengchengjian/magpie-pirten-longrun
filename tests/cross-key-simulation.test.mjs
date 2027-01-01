@@ -5,7 +5,9 @@ import { join } from "node:path"
 import test from "node:test"
 import { MagpiePirtenLongRunPlugin } from "../index.mjs"
 import { correlateUsageWithProfileRecords, parseUsageRequestsByKey } from "../src/account-binding.mjs"
-import { loadAccountProfilesOption, resolveProfileForKey, resolveProfileForSession } from "../scripts/pirten-quality.mjs"
+import {
+  loadAccountProfilesOption, resolveProfileForKey, resolveProfileForSession, resolveSessionProfileBinding,
+} from "../scripts/pirten-quality.mjs"
 import { createRemoteQualityInspector } from "../scripts/task-runner.mjs"
 import { run as runQualityRepair } from "../scripts/quality-repair.mjs"
 
@@ -467,60 +469,31 @@ test("离线模拟 5: 进程重启后 sessions.json 持久拦截跨 key（含子
   })
 })
 
-test("离线模拟 6: Profile 严格映射门禁（漏配/未登录/过期/不同 JWT 但同 user_id 撞号）全部 400 拒绝路由", async () => {
-  const { keys, nowSec } = fourAccountFixture()
-  const [keyA, keyB, keyC] = keys
+test("离线模拟 6: 无浏览器 Profile 时多 key 仍路由，跨 key 会话锁不受影响", async () => {
+  const { keys } = fourAccountFixture()
+  const [keyA, keyB] = keys
+  let discoverCalls = 0
 
-  // 6a. Partial mapping: Key A mapped, Key B unmapped -> Key B strictly refused
   await withOfflineSimulation({
-    accountProfiles: { a001: "Chrome/Default" },
-    verifyBrowserProfileAuth: () => ({
-      token: makeFakeJwt({ user_id: "10001", exp: nowSec + 3600 }),
-      userId: "10001",
-      expired: false,
-      exp: nowSec + 3600,
-    }),
-  }, async ({ createGateway, upstreamCountFor }) => {
-    const gw = await createGateway()
-    const okA = await gw.sendToKey(keyA, [{ role: "user", content: "ok" }], { "x-magpie-session": "partial-a" })
-    const blockB = await gw.sendToKey(keyB, [{ role: "user", content: "blocked" }], { "x-magpie-session": "partial-b" })
-    assert.equal(okA.status, 200)
-    assert.equal(blockB.status, 400)
-    assert.match((await blockB.json()).error.message, /尚未映射浏览器 Profile/)
-    assert.equal(upstreamCountFor(keyA), 1)
-    assert.equal(upstreamCountFor(keyB), 0)
-  })
-
-  // 6b. Different JWT strings issued at different times for the SAME web user_id -> blocked!
-  await withOfflineSimulation({
-    accountProfiles: {
-      a001: "Chrome/Default",
-      b002: "Chrome/Profile 2",
-      c003: "Chrome/Profile 3",
-    },
-    verifyBrowserProfileAuth: (profile) => {
-      if (profile === "Chrome/Default") {
-        return { token: makeFakeJwt({ user_id: 20605, iat: nowSec - 200, exp: nowSec + 3600 }), expired: false, exp: nowSec + 3600 }
-      }
-      if (profile === "Chrome/Profile 2") {
-        // Different iat & token string, SAME user_id=20605!
-        return { token: makeFakeJwt({ user_id: 20605, iat: nowSec - 10, exp: nowSec + 7200 }), expired: false, exp: nowSec + 7200 }
-      }
-      return { token: makeFakeJwt({ user_id: 18166, iat: nowSec - 30, exp: nowSec - 5 }), expired: true, exp: nowSec - 5 }
+    autoDiscoverAccountProfiles: async () => {
+      discoverCalls++
+      return { profiles: {}, metaByKey: {}, reason: "no_browser_profiles" }
     },
   }, async ({ createGateway, upstreamCountFor }) => {
     const gw = await createGateway()
-    const okA = await gw.sendToKey(keyA, [{ role: "user", content: "ok" }], { "x-magpie-session": "same-uid-a" })
-    const dupUidB = await gw.sendToKey(keyB, [{ role: "user", content: "dup uid" }], { "x-magpie-session": "same-uid-b" })
-    const expiredC = await gw.sendToKey(keyC, [{ role: "user", content: "expired" }], { "x-magpie-session": "expired-c" })
+    const okA = await gw.sendToKey(keyA, [{ role: "user", content: "ok A" }], { "x-magpie-session": "no-profile-a" })
+    const okB = await gw.sendToKey(keyB, [{ role: "user", content: "ok B" }], { "x-magpie-session": "no-profile-b" })
     assert.equal(okA.status, 200)
-    assert.equal(dupUidB.status, 400)
-    assert.match((await dupUidB.json()).error.message, /同一个 Pirten 网页登录态/)
-    assert.equal(expiredC.status, 400)
-    assert.match((await expiredC.json()).error.message, /登录态已过期/)
+    assert.equal(okB.status, 200)
     assert.equal(upstreamCountFor(keyA), 1)
-    assert.equal(upstreamCountFor(keyB), 0)
-    assert.equal(upstreamCountFor(keyC), 0)
+    assert.equal(upstreamCountFor(keyB), 1)
+
+    const cross = await gw.sendToKey(keyB, [{ role: "user", content: "cross" }], { "x-magpie-session": "no-profile-a" })
+    assert.equal(cross.status, 400)
+    assert.match((await cross.json()).error.message, /已绑定到账号/)
+    assert.equal(upstreamCountFor(keyB), 1)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(discoverCalls, 1)
   })
 })
 
@@ -724,7 +697,7 @@ test("离线冒烟 8: Pirten 429 每日额度用尽（JSON对象/字符串error/
   })
 })
 
-test("离线冒烟 9: 免手填自动 1 对 1 绑定（高置信度时间线对齐 + 持久化缓存 + 重启 0 网络 + 全新 0 记录 key 绝不瞎猜）", async () => {
+test("离线冒烟 9: 后台高置信度自动对齐（持久化缓存 + 过期不信任 + 全新 key 不瞎猜）", async () => {
   const { keys, verifyBrowserProfileAuth } = fourAccountFixture()
   const [keyA, keyB, keyC, keyD] = keys
   const brandNewKey = "sk-test-sim-acct-e005"
@@ -734,18 +707,40 @@ test("离线冒烟 9: 免手填自动 1 对 1 绑定（高置信度时间线对�
   const usageCsv = [
     "time,duration_ms,status,provider,provider_account",
     `${new Date(baseMs + 0).toISOString()},2000,200,pirten-longrun,API key …a001`,
+    `${new Date(baseMs + 300_000).toISOString()},2000,200,pirten-longrun,API key …a001`,
     `${new Date(baseMs + 60_000).toISOString()},2000,200,pirten-longrun,API key …b002`,
+    `${new Date(baseMs + 360_000).toISOString()},2000,200,pirten-longrun,API key …b002`,
     `${new Date(baseMs + 120_000).toISOString()},2000,200,pirten-longrun,API key …c003`,
+    `${new Date(baseMs + 420_000).toISOString()},2000,200,pirten-longrun,API key …c003`,
     `${new Date(baseMs + 180_000).toISOString()},2000,200,pirten-longrun,API key …d004`,
+    `${new Date(baseMs + 480_000).toISOString()},2000,200,pirten-longrun,API key …d004`,
   ].join("\n")
   const reqsByKey = parseUsageRequestsByKey(usageCsv)
+  const weak = correlateUsageWithProfileRecords({
+    reqsByKey,
+    profileRecords: [{ profile: "Chrome/Default", userId: "10001", timestamps: [baseMs + 2500] }],
+  })
+  assert.deepEqual(weak.profiles, {}, "single coincidental hit must not create an automatic binding")
+  const conflicting = correlateUsageWithProfileRecords({
+    reqsByKey: new Map([
+      ["a001", [{ startMs: baseMs, endMs: baseMs + 100 }]],
+      ["b002", [{ startMs: baseMs, endMs: baseMs + 100 }]],
+    ]),
+    profileRecords: [{
+      profile: "Chrome/Default",
+      userId: "10001",
+      timestamps: [baseMs + 50, baseMs + 60],
+    }],
+  })
+  assert.deepEqual(conflicting.profiles, {}, "conflicting keys must not keep a guessed binding")
+  assert.deepEqual(conflicting.invalidatedKeys.sort(), ["a001", "b002"])
   const correlated = correlateUsageWithProfileRecords({
     reqsByKey,
     profileRecords: [
-      { profile: "Chrome/Default", userId: "10001", timestamps: [baseMs + 2500] },
-      { profile: "Chrome/Profile 2", userId: "10002", timestamps: [baseMs + 62_500] },
-      { profile: "Chrome/Profile 3", userId: "10003", timestamps: [baseMs + 122_500] },
-      { profile: "Chrome/Profile 4", userId: "10004", timestamps: [baseMs + 182_500] },
+      { profile: "Chrome/Default", userId: "10001", timestamps: [baseMs + 2500, baseMs + 302_500] },
+      { profile: "Chrome/Profile 2", userId: "10002", timestamps: [baseMs + 62_500, baseMs + 362_500] },
+      { profile: "Chrome/Profile 3", userId: "10003", timestamps: [baseMs + 122_500, baseMs + 422_500] },
+      { profile: "Chrome/Profile 4", userId: "10004", timestamps: [baseMs + 182_500, baseMs + 482_500] },
     ],
   })
   assert.deepEqual(correlated.profiles, {
@@ -774,6 +769,7 @@ test("离线冒烟 9: 免手填自动 1 对 1 绑定（高置信度时间线对�
       const res = await gw.sendToKey(keys[i], [{ role: "user", content: `auto ${i}` }], { "x-magpie-session": `auto-s-${i}` })
       assert.equal(res.status, 200)
     }
+    await new Promise((resolve) => setImmediate(resolve))
     assert.equal(discoverCalls, 1, "All 4 keys should be satisfied by a single auto-discovery pass")
 
     // Verify account-bindings.json persisted cleanly without raw keys or JWTs
@@ -796,11 +792,13 @@ test("离线冒烟 9: 免手填自动 1 对 1 绑定（高置信度时间线对�
     assert.equal(rAfterRestart.status, 200)
     assert.equal(discoverCalls, callsBeforeRestart, "Restarted plugin must reuse cached account-bindings.json without network discovery")
 
-    // Brand-new key with 0 usage history MUST NOT be guessed -> strictly 400 blocked!
+    // Brand-new key with 0 usage history still routes, without being guessed into a profile.
     const rNew = await gwRestarted.sendToKey(brandNewKey, [{ role: "user", content: "brand new key" }], { "x-magpie-session": "auto-s-new" })
-    assert.equal(rNew.status, 400)
-    assert.match((await rNew.json()).error.message, /尚未映射浏览器 Profile/)
-    assert.equal(upstreamCountFor(brandNewKey), 0)
+    assert.equal(rNew.status, 200)
+    assert.equal(upstreamCountFor(brandNewKey), 1)
+    await new Promise((resolve) => setImmediate(resolve))
+    const rawBindingsAfterNew = await readFile(join(stateDir, "account-bindings.json"), "utf8")
+    assert.ok(!rawBindingsAfterNew.includes("e005"))
 
     // Manual accountProfiles always takes highest priority over cached auto-binding
     const gwManual = await createGateway({
@@ -847,6 +845,7 @@ test("离线冒烟 10: 质量接口闭环（pirten-quality / task-runner / quali
     // Route session-A on Key A and session-C on Key C (auto-binds & persists both sessions.json and account-bindings.json)
     assert.equal((await gw.sendToKey(keyA, [{ role: "user", content: "task A" }], { "x-magpie-session": "sess-qual-a", "session-id": "sess-qual-a" })).status, 200)
     assert.equal((await gw.sendToKey(keyC, [{ role: "user", content: "task C" }], { "x-magpie-session": "sess-qual-c", "session-id": "sess-qual-c" })).status, 200)
+    await new Promise((resolve) => setImmediate(resolve))
 
     // Keep the host's manual profile assignments out of this auto-binding simulation.
     const pluginsFile = join(stateDir, "plugins.json")
@@ -905,5 +904,46 @@ test("离线冒烟 10: 质量接口闭环（pirten-quality / task-runner / quali
       { mode: "key", profile: "Chrome/Profile 3" },
       { mode: "session", profile: "Chrome/Default" },
     ])
+
+    // 5. Stale auto-bindings are not trusted: quality checks fail closed instead of querying a guessed profile.
+    const bindingsPath = join(stateDir, "account-bindings.json")
+    const staleBindings = JSON.parse(await readFile(bindingsPath, "utf8"))
+    for (const row of Object.values(staleBindings.bindings)) row.updatedAt = 1
+    await writeFile(bindingsPath, JSON.stringify(staleBindings), "utf8")
+    const staleBinding = resolveSessionProfileBinding("sess-qual-a", { stateDir, env })
+    assert.equal(staleBinding.status, "unmapped")
+    assert.equal(resolveProfileForSession("sess-qual-a", { stateDir, env }), null)
+    let staleAuthCalls = 0
+    const staleInspector = createRemoteQualityInspector({
+      env,
+      stateDir,
+      resolveAuth: () => {
+        staleAuthCalls++
+        return { token: "stale-guess", source: "browser:Chrome/Default", exp: Math.floor(Date.now() / 1000) + 3600 }
+      },
+      check: async () => assert.fail("stale profile binding must not trigger remote quality matching"),
+    })
+    const staleResult = await staleInspector({
+      sessionId: "sess-qual-a",
+      task: { model: "pirten-longrun/gpt-6.3-astra" },
+      quality: { finishedAt: new Date().toISOString() },
+    })
+    assert.equal(staleResult.status, "account_mismatch")
+    assert.match(staleResult.reasons.join(" "), /fresh browser profile binding/)
+    assert.equal(staleAuthCalls, 0)
+
+    let staleQualityRepairFetches = 0
+    const staleRepair = await runQualityRepair(["--session", "sess-qual-a", "--json"], { stdout: () => {} }, {
+      env,
+      fetchQuality: async () => {
+        staleQualityRepairFetches++
+        return []
+      },
+      scanRollouts: () => [],
+    })
+    assert.equal(staleQualityRepairFetches, 0)
+    assert.equal(staleRepair.summary.selected, 1)
+    assert.equal(staleRepair.summary.skipped, 1)
+    assert.match(staleRepair.summary.results[0].reason, /fresh browser profile binding/)
   })
 })

@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.1.58 — 2027-01-01
+
+- 多账号路由不再依赖浏览器 Profile：删除请求主路径上的 Profile 映射与登录态校验，Docker / 无浏览器环境配置多把 key 即可直接路由；`strictAccountBinding` 继续按 `sessions.json` 锁定同一会话及其子代理/Fork 的 key，跨 key 轮换与重试仍返回 400。旧的手工 `accountProfiles` 保持兼容并继续优先。
+- 后台自动对齐改为 fire-and-forget，不阻塞请求；优先按各浏览器 Profile 的登录态请求 `GET /api/v1/keys`，用该账号名下 API key 的末 4 位与 Magpie key 后缀精确匹配（不保存完整 key），接口不可用时才回退到 usage/质量记录时间线（至少 2 次命中且领先次优候选 3 倍）。约 30 分钟后台刷新、6 小时 TTL；新证据与已有映射冲突时撤销双方旧绑定，重复后缀、网页身份重复或浏览器中消失/过期的 Profile 立即失效；`pirten-quality` / `task-runner` / `quality-repair` 对缺失、过期或冲突绑定 fail-closed。
+- LongRun 设置面板移除 Profile 映射编辑与示例，只保留「同一会话固定 API Key」语义；`accountProfiles` 字段和 `--map-accounts` 保留兼容。
+
 ## 0.1.57 — 2027-01-01
 
 - 修复 `check-maintenance.mjs` 在 CI 自动打 tag 后因本地未 fetch 新 tag 而误报「当前版本没有 tag」：当前版本 tag 校验改为优先查询远端 tag，远端不可达时回退本地；补充回归测试覆盖远端打 tag、本地无该 tag 的场景。

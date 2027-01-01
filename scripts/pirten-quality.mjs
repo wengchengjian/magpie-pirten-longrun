@@ -226,14 +226,14 @@ export function resolveProfileForKey(keySuffix, { accountProfiles = null, plugin
   )
 }
 
-export function resolveProfileForSession(sessionId, {
+export function resolveSessionProfileBinding(sessionId, {
   stateDir = "",
   accountProfiles = null,
   pluginOptionsFile = "",
   env = process.env,
 } = {}) {
   const sid = String(sessionId || "").trim()
-  if (!sid) return null
+  if (!sid) return { status: "unowned", sessionId: "" }
   const dir = String(stateDir || "").trim() || defaultStateDir(env)
   let owner = null
   try {
@@ -242,25 +242,40 @@ export function resolveProfileForSession(sessionId, {
   } catch {
     owner = null
   }
-  if (!owner) return null
+  if (!owner) return { status: "unowned", sessionId: sid }
   let map = {}
   try {
     map = accountProfiles
       ? normalizeAccountProfiles(accountProfiles, "accountProfiles")
       : loadAccountProfilesOption({ pluginOptionsFile, stateDir: dir, env })
   } catch {
-    return null
+    return { status: "unmapped", sessionId: sid, reason: "profile mapping could not be loaded" }
   }
-  if (!Object.keys(map).length) return null
+  if (!Object.keys(map).length) {
+    return { status: "unmapped", sessionId: sid, reason: "no fresh browser profile binding" }
+  }
   const hintRaw = String(owner.keyHint || "").replace(/^(?:\u2026|\.{2,})/, "").trim()
   const matched = matchAccountProfile(hintRaw, owner.accountKey, map)
-  if (!matched || matched.conflict) return null
+  if (!matched) {
+    return { status: "unmapped", sessionId: sid, reason: "no browser profile mapped to the session account" }
+  }
+  if (matched.conflict) {
+    return { status: "ambiguous", sessionId: sid, reason: "conflicting browser profile mappings" }
+  }
   return {
+    status: "mapped",
     sessionId: sid,
     key: matched.id,
     keyHint: owner.keyHint || "",
     profile: matched.profile,
   }
+}
+
+export function resolveProfileForSession(sessionId, options = {}) {
+  const binding = resolveSessionProfileBinding(sessionId, options)
+  return binding.status === "mapped"
+    ? { sessionId: binding.sessionId, key: binding.key, keyHint: binding.keyHint, profile: binding.profile }
+    : null
 }
 
 export function correlateAccountsFromUsage({ accounts = [], usageCsv = "", records = [], toleranceMs = 5_000 } = {}) {
@@ -1590,11 +1605,17 @@ export async function runCli(argv = process.argv.slice(2), { stdout = (text) => 
     browserProfile = resolved.profile
   } else if (opts.session && !browserProfile && !opts.allAccounts && !opts.authTokenFile
     && !(opts.authTokenFiles && opts.authTokenFiles.length) && !process.env.PIRTEN_AUTH_TOKEN) {
-    const sessionBound = resolveProfileForSession(opts.session, {
+    const sessionBound = resolveSessionProfileBinding(opts.session, {
       pluginOptionsFile: opts.pluginOptionsFile,
       env: process.env,
     })
-    if (sessionBound?.profile) browserProfile = sessionBound.profile
+    if (sessionBound.status === "mapped") browserProfile = sessionBound.profile
+    else if (sessionBound.status === "unmapped" || sessionBound.status === "ambiguous") {
+      throw new Error(
+        `session ${opts.session} has an account owner but no unique fresh browser profile binding ` +
+        `(${sessionBound.status}: ${sessionBound.reason || "unknown"})`,
+      )
+    }
   }
   const requestOptions = {
     qualityApi: opts.api,

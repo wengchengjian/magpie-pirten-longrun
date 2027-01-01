@@ -19,7 +19,6 @@ import {
 import {
   isAccountKeyPaused, keyDisplayHint, matchAccountProfile, matchPausedKey, normalizeOptions, parseCompactionModel,
 } from "./options.mjs"
-import { readBrowserAuthToken } from "./browser-local-storage.mjs"
 import { createCacheMetricsTracker } from "./cache-metrics.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
@@ -717,26 +716,6 @@ function magpieGatewayUrl() {
   return new URL("/v1/responses", `${target.origin}/`).toString()
 }
 
-function webAccountIdentity(candidate) {
-  if (!candidate) return ""
-  const direct = candidate.userId ?? candidate.user_id ?? candidate.uid
-  if (direct !== undefined && direct !== null && String(direct).trim()) {
-    return `uid:${String(direct).trim()}`
-  }
-  const token = String(candidate.token || "").trim()
-  const parts = token.split(".")
-  if (parts.length >= 2) {
-    try {
-      const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"))
-      const claim = payload?.user_id ?? payload?.userId ?? payload?.uid ?? payload?.sub
-      if (claim !== undefined && claim !== null && String(claim).trim()) {
-        return `uid:${String(claim).trim()}`
-      }
-    } catch {}
-  }
-  return token ? `token:${token}` : ""
-}
-
 function isInternalSummaryRequest(headers, body, token) {
   if (!token) return false
   if (headers.get(INTERNAL_SUMMARY_HEADER) === token) return true
@@ -823,12 +802,12 @@ export function createLoader({
   const compacted = new Map()
   const recovered = new Map()
   const loadedAccounts = new Map()
-  const profileAuthCache = new Map()
-  const webAccountOwners = new Map()
-  const PROFILE_CHECK_TTL_MS = 60_000
   const AUTO_DISCOVER_COOLDOWN_MS = Number(options.autoDiscoverCooldownMs) > 0
     ? Number(options.autoDiscoverCooldownMs)
     : 60_000
+  const AUTO_DISCOVER_REFRESH_MS = Number(options.autoDiscoverRefreshMs) > 0
+    ? Number(options.autoDiscoverRefreshMs)
+    : 30 * 60_000
   const bindingCache = createBindingCache({ stateDir: store.dir, persist: Boolean(store.file) })
   const autoDiscoverAccountProfiles = options.autoDiscoverAccountProfiles === false
     || options.autoDiscoverAccountProfiles === null
@@ -838,9 +817,6 @@ export function createLoader({
       : (params) => discoverAccountBindings(params)
   let inFlightDiscovery = null
   const failedDiscoveryByKey = new Map()
-  const verifyBrowserProfileAuth = typeof options.verifyBrowserProfileAuth === "function"
-    ? options.verifyBrowserProfileAuth
-    : (profile) => readBrowserAuthToken({ browserProfile: profile })
 
   const effectiveAccountProfiles = () => mergeEffectiveProfiles(
     bindingCache.getProfiles(),
@@ -861,18 +837,12 @@ export function createLoader({
     return ids.size
   }
 
-  const requireProfileMapping = () => {
-    if (!pluginOptions.strictAccountBinding) return false
-    return knownAccountCount() >= 2
-      || Object.keys(pluginOptions.accountProfiles || {}).length > 0
-      || Object.keys(bindingCache.getProfiles()).length > 0
-  }
-
   const tryAutoDiscoverProfile = async (apiKey, accountKey, hint, suffix) => {
     if (!autoDiscoverAccountProfiles) return
     const nowMs = Date.now()
     const failedAt = failedDiscoveryByKey.get(accountKey) || 0
     if (nowMs - failedAt < AUTO_DISCOVER_COOLDOWN_MS) return
+    const beforeUpdatedAt = Number(bindingCache.getEntries()[accountKey]?.updatedAt || 0)
     if (!inFlightDiscovery) {
       inFlightDiscovery = Promise.resolve()
         .then(() => autoDiscoverAccountProfiles({
@@ -882,8 +852,11 @@ export function createLoader({
           targetKeySuffix: suffix,
         }))
         .then((result) => {
-          if (result && isObject(result.profiles) && Object.keys(result.profiles).length > 0) {
-            bindingCache.merge(result.profiles, result.metaByKey || {})
+          if (result && isObject(result.profiles)) {
+            bindingCache.merge(result.profiles, result.metaByKey || {}, {
+              invalidate: Array.isArray(result.invalidatedKeys) ? result.invalidatedKeys : [],
+              availableProfiles: Array.isArray(result.availableProfiles) ? result.availableProfiles : null,
+            })
           }
           return result
         })
@@ -891,8 +864,10 @@ export function createLoader({
         .finally(() => { inFlightDiscovery = null })
     }
     await inFlightDiscovery
+    const entry = bindingCache.getEntries()[accountKey]
     const afterMatch = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
-    if (!afterMatch) {
+    const refreshFailed = beforeUpdatedAt > 0 && Number(entry?.updatedAt || 0) <= beforeUpdatedAt
+    if (!afterMatch || refreshFailed) {
       failedDiscoveryByKey.set(accountKey, Date.now())
     } else {
       failedDiscoveryByKey.delete(accountKey)
@@ -919,74 +894,17 @@ export function createLoader({
     )
   }
 
-  const checkProfileMapping = async (apiKey, accountKey, hint) => {
-    if (!requireProfileMapping()) return null
+  const scheduleProfileDiscovery = (apiKey, accountKey, hint) => {
+    if (!pluginOptions.strictAccountBinding || knownAccountCount() < 2) return
+    const matched = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
+    const entry = bindingCache.getEntries()[accountKey]
+    if (matched && !matched.conflict) {
+      if (!entry || Date.now() - Number(entry.updatedAt || 0) < AUTO_DISCOVER_REFRESH_MS) return
+    } else if (matched?.conflict && !entry) {
+      return
+    }
     const suffix = String(apiKey ?? "").trim().slice(-4).toLowerCase() || "xxxx"
-    let matched = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
-    if (!matched) {
-      await tryAutoDiscoverProfile(apiKey, accountKey, hint, suffix)
-      matched = matchAccountProfile(apiKey, accountKey, effectiveAccountProfiles())
-    }
-    if (!matched) {
-      return errorResponse(
-        `LongRun 多账号严格绑定已拦截：检测到多个 Pirten API key，但账号 ${hint} 尚未映射浏览器 Profile（自动对齐未能唯一确认该账号），已拒绝路由。` +
-        `请在 Magpie 插件设置面板或 plugins.json 的 accountProfiles 中配置 1 对 1 映射（例如 {"${suffix}": "Chrome/Profile 2"}），` +
-        `并在对应浏览器 Profile 登录 https://free.pirten.com/quality。可运行 npm run pirten-quality -- --map-accounts 查看建议映射。`,
-        400,
-        "invalid_request",
-      )
-    }
-    if (matched.conflict) {
-      return errorResponse(
-        `LongRun 多账号严格绑定已拦截：账号 ${hint} 命中了多个冲突的 accountProfiles 映射，已拒绝路由。请修正 accountProfiles，确保每把 key 唯一对应一个浏览器 Profile。`,
-        400,
-        "invalid_request",
-      )
-    }
-    const profileKey = matched.profile.toLowerCase()
-    const nowMs = Date.now()
-    let cached = profileAuthCache.get(profileKey)
-    if (!cached || nowMs - cached.checkedAt >= PROFILE_CHECK_TTL_MS) {
-      let candidate = null
-      try {
-        candidate = verifyBrowserProfileAuth(matched.profile)
-      } catch {
-        candidate = null
-      }
-      cached = { checkedAt: nowMs, candidate }
-      profileAuthCache.set(profileKey, cached)
-    }
-    const candidate = cached.candidate
-    if (!candidate || !nonempty(candidate.token)) {
-      return errorResponse(
-        `LongRun 多账号严格绑定已拦截：账号 ${hint} 映射的浏览器 Profile「${matched.profile}」中未找到 https://free.pirten.com 登录态，已拒绝路由。` +
-        `请在对应 Chrome/Edge Profile 打开 https://free.pirten.com/quality 登录，或更正 accountProfiles 配置。`,
-        400,
-        "invalid_request",
-      )
-    }
-    const expired = Boolean(candidate.expired || (candidate.exp && candidate.exp * 1000 <= nowMs))
-    if (expired) {
-      return errorResponse(
-        `LongRun 多账号严格绑定已拦截：账号 ${hint} 映射的浏览器 Profile「${matched.profile}」登录态已过期（${candidate.expiresAt || "expired"}），已拒绝路由。` +
-        `请在对应浏览器 Profile 重新登录 https://free.pirten.com/quality。`,
-        400,
-        "invalid_request",
-      )
-    }
-    const webIdentity = webAccountIdentity(candidate)
-    const webTokenHash = sessionHash(webIdentity || String(candidate.token))
-    const existingWebOwner = webAccountOwners.get(webTokenHash)
-    if (existingWebOwner && existingWebOwner.accountKey !== accountKey) {
-      return errorResponse(
-        `LongRun 多账号严格绑定已拦截：账号 ${hint} 与账号 ${existingWebOwner.hint} 映射到了同一个 Pirten 网页登录态（Profile「${matched.profile}」），已拒绝路由。` +
-        `请为每把 key 在独立浏览器 Profile 中分别登录对应的 Pirten 账号。`,
-        400,
-        "invalid_request",
-      )
-    }
-    webAccountOwners.set(webTokenHash, { accountKey, hint, profile: matched.profile })
-    return null
+    void tryAutoDiscoverProfile(apiKey, accountKey, hint, suffix).catch(() => {})
   }
   const logHandoff = ({ scope, accountKey, source, input, alias, previousAlias, ...fields }) => {
     if (source.guardian) return
@@ -1397,8 +1315,7 @@ export function createLoader({
     debug("source=%s", source.guardian ? "guardian_review" : source.subagent ? "subagent" : "main")
     const identity = identityKey(shape.headers, original, source)
     const ownerIds = bindingIdentities(shape.headers, original, source)
-    const profileError = await checkProfileMapping(current.key, accountKey, keyHint)
-    if (profileError) return profileError
+    scheduleProfileDiscovery(current.key, accountKey, keyHint)
     const conflict = checkSessionOwner(ownerIds, accountKey, keyHint)
     if (conflict) return conflict
     const scope = `${accountKey}\0${identity}`
@@ -1756,8 +1673,6 @@ export function createLoader({
         const { accountKey, hint } = registerObservedAccount(fresh.key)
         const pausedError = pausedKeyResponse(fresh.key, accountKey, hint)
         if (pausedError) return pausedError
-        const profileError = await checkProfileMapping(fresh.key, accountKey, hint)
-        if (profileError) return profileError
         return directFetch(shape, cleanHeaders(shape.headers, fresh.key))
       },
     }

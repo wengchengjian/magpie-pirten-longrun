@@ -290,7 +290,7 @@ test("settings panel renders live cache metrics from __LONGRUN_CACHE_STATS__ and
   const fields = []
   for (const name of ["compactionMode", "compactionModel", "customModel", "routingModel", "routingChoice",
     "allowSubagents", "silentFollowupMode", "silentFollowupIdleMs", "silentFollowupMinAssistants", "qualityRepairModel",
-    "qualityRepairEffort", "strictAccountBinding", "accountProfiles", "pausedKeys"]) {
+    "qualityRepairEffort", "strictAccountBinding", "pausedKeys"]) {
     const value = name === "silentFollowupIdleMs" ? 45 : name === "strictAccountBinding" ? "true" : name === "allowSubagents" ? "false" : (DEFAULT_OPTIONS[name] ?? "")
     fields[name] = Object.assign(new EventTarget(), {
       name, value: String(value), valueAsNumber: Number(value), reportValidity: () => true, focus() {},

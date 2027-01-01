@@ -154,6 +154,9 @@ test("LongRun 供应商面板随插件打包，选项默认值和可选模型符
   const html = await readFile(new URL(`../${panel.file}`, import.meta.url), "utf8")
   assert.ok(html.includes('src="_magpie/bridge.js"'))
   assert.ok(html.includes('name="allowSubagents"'))
+  assert.ok(html.includes('name="strictAccountBinding"'))
+  assert.ok(!html.includes("accountProfiles"))
+  assert.ok(!html.includes("Chrome/Profile"))
   assert.ok(html.includes('id="cacheHitRate"'))
   assert.ok(!html.includes("silentFollowup"))
   for (const key of ["compactionMode", "compactionModel", "qualityRepairModel", "qualityRepairEffort"]) {
@@ -180,8 +183,8 @@ async function mountSettings(options, catalog, { withKeyToggles = false } = {}) 
   const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
   const fields = []
   for (const name of ["compactionMode", "compactionModel", "customModel", "routingModel", "routingChoice",
-    "allowSubagents", "qualityRepairModel", "qualityRepairEffort", "strictAccountBinding", "accountProfiles", "pausedKeys"]) {
-    const value = name === "accountProfiles" || name === "pausedKeys" ? "" : DEFAULT_OPTIONS[name] ?? ""
+    "allowSubagents", "qualityRepairModel", "qualityRepairEffort", "strictAccountBinding", "pausedKeys"]) {
+    const value = name === "pausedKeys" ? "" : DEFAULT_OPTIONS[name] ?? ""
     fields[name] = Object.assign(new EventTarget(), {
       name, value: String(value), reportValidity: () => true, focus() {},
     })
@@ -253,21 +256,18 @@ async function mountSettings(options, catalog, { withKeyToggles = false } = {}) 
   }
 }
 
-test("折叠分组显示当前选项，保存无效映射时展开账号设置", async () => {
+test("多账号设置只暴露会话锁定语义，不显示 Profile 映射", async () => {
   const editor = await mountSettings({ get: async () => ({ strictAccountBinding: false }) })
   assert.match(editor.repairSummary.textContent, /GPT-6.3 Astra.*low/)
-  assert.match(editor.bindingSummary.textContent, /关闭/)
+  assert.match(editor.bindingSummary.textContent, /允许切换/)
+  assert.equal(editor.fields.accountProfiles, undefined)
   editor.change("qualityRepairEffort", "persistent")
   assert.match(editor.repairSummary.textContent, /persistent/)
   editor.fields.qualityRepairModel.selectedOptions = [{ text: "LongRun / GPT-6.2 Sol" }]
   editor.change("qualityRepairModel", "pirten-longrun/gpt-6.2-sol")
   assert.match(editor.repairSummary.textContent, /GPT-6.2 Sol.*low/)
   editor.change("strictAccountBinding", "true")
-  assert.match(editor.bindingSummary.textContent, /开启/)
-  editor.input("accountProfiles", "missing-profile")
-  editor.button.dispatchEvent(new Event("click"))
-  assert.equal(editor.bindingSettings.open, true)
-  assert.match(editor.output.textContent, /映射行格式无效/)
+  assert.match(editor.bindingSummary.textContent, /固定账号/)
 })
 
 test("路由组列表只提取完整引用，选定后才自动保存，重开和切换本地压缩保留该组", async () => {

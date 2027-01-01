@@ -81,6 +81,7 @@ import {
   checkRemoteQuality, DEFAULT_REMOTE_MATCH_TOLERANCE_MS, DEFAULT_REMOTE_WAIT_MS, fetchPirtenQuality, parseFinishedAtMs,
   createSuspensionListener, isAccountSuspensionMessage, parseSuspensionRetryAt,
   resolveAllPirtenAuthTokens, resolvePirtenAuthToken, resolveProfileForKey, resolveProfileForSession,
+  resolveSessionProfileBinding,
 } from "./pirten-quality.mjs"
 import {
   findCodexSessionFiles,
@@ -5947,6 +5948,7 @@ export function createRemoteQualityInspector({
   resolveAuth = resolvePirtenAuthToken,
   resolveAllAuth = resolveAllPirtenAuthTokens,
   resolveSessionProfile = resolveProfileForSession,
+  resolveSessionBinding = resolveSessionProfileBinding,
   check = checkRemoteQuality,
   fetchQualityImpl = fetchPirtenQuality,
   onLog = () => {},
@@ -6145,11 +6147,22 @@ export function createRemoteQualityInspector({
     }
     let effectiveProfile = browserProfile
     if (!useMulti && !effectiveProfile && !authTokenFile && !(Array.isArray(authTokenFiles) && authTokenFiles.length)
-      && !env?.PIRTEN_AUTH_TOKEN && sessionId && typeof resolveSessionProfile === "function") {
+      && !env?.PIRTEN_AUTH_TOKEN && sessionId && typeof resolveSessionBinding === "function") {
       try {
-        const hit = resolveSessionProfile(sessionId, { pluginOptionsFile, stateDir, env })
-        if (hit?.profile) effectiveProfile = hit.profile
-      } catch {}
+        const binding = resolveSessionBinding(sessionId, { pluginOptionsFile, stateDir, env })
+        if (binding?.status === "mapped" && binding.profile) effectiveProfile = binding.profile
+        else if (binding?.status === "unmapped" || binding?.status === "ambiguous") {
+          return failure(
+            "account_mismatch",
+            `session account owner has no unique fresh browser profile binding (${binding.status}: ${binding.reason || "unknown"})`,
+          )
+        }
+      } catch (error) {
+        return failure(
+          "account_mismatch",
+          `session owner profile could not be verified: ${String(error?.message || error)}`,
+        )
+      }
     }
     let activeAuth = cachedAuth
     if (useMulti) {

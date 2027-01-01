@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -27,6 +27,12 @@ import {
   runCli,
 } from "../scripts/pirten-quality.mjs"
 import { inspectSessionRows } from "../scripts/quality-slices.mjs"
+import {
+  ACCOUNT_BINDING_TTL_MS,
+  bindProfilesFromKeyLists,
+  createBindingCache,
+  extractKeySuffixesFromKeysPayload,
+} from "../src/account-binding.mjs"
 
 function encodeVarint(value) {
   const bytes = []
@@ -1409,4 +1415,92 @@ test("matchRemoteQualityRecord 高并发同秒碰撞按 (assistantTurns, userTur
   assert.equal(matched.status, "matched")
   assert.equal(matched.disambiguatedByTurns, true)
   assert.equal(matched.record.assistant_turns, 29)
+})
+
+test("自动账号绑定会过期刷新，并在新证据冲突时失效而不是继续误用", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pirten-binding-cache-"))
+  const base = Date.parse("2027-01-01T00:00:00.000Z")
+  try {
+    const cache = createBindingCache({ stateDir: dir, now: () => base })
+    assert.equal(cache.merge({ a001: "Chrome/Default" }, { a001: { userId: "10001", hits: 3 } }), true)
+    assert.deepEqual(cache.getProfiles({ at: base }), { a001: "Chrome/Default" })
+    assert.deepEqual(cache.getProfiles({ at: base + ACCOUNT_BINDING_TTL_MS + 1 }), {})
+
+    const refreshedAt = base + 1_000
+    const refreshed = createBindingCache({ stateDir: dir, now: () => refreshedAt })
+    refreshed.merge({ a001: "Chrome/Default" }, { a001: { userId: "10001", hits: 4 } })
+    const persisted = JSON.parse(await readFile(join(dir, "account-bindings.json"), "utf8"))
+    assert.equal(persisted.bindings.a001.updatedAt, refreshedAt)
+
+    refreshed.merge({ b002: "Chrome/Default" }, { b002: { userId: "10002", hits: 5 } })
+    assert.deepEqual(refreshed.getProfiles({ at: refreshedAt }), {})
+    refreshed.merge(
+      { a001: "Chrome/Default", b002: "Chrome/Profile 2" },
+      { a001: { userId: "10001", hits: 5 }, b002: { userId: "10002", hits: 5 } },
+    )
+    assert.deepEqual(refreshed.getProfiles({ at: refreshedAt }), {
+      a001: "Chrome/Default",
+      b002: "Chrome/Profile 2",
+    })
+
+    // 新证据与旧绑定冲突时，冲突双方的旧映射都必须撤销，不能留下可疑绑定。
+    refreshed.merge({ a001: "Chrome/Profile 2" }, { a001: { userId: "10001", hits: 6 } })
+    assert.deepEqual(refreshed.getProfiles({ at: refreshedAt }), {})
+
+    refreshed.merge(
+      { a001: "Chrome/Default", b002: "Chrome/Profile 2" },
+      { a001: { userId: "10001", hits: 5 }, b002: { userId: "10002", hits: 5 } },
+    )
+    refreshed.merge({}, {}, { invalidate: ["a001"] })
+    assert.deepEqual(refreshed.getProfiles({ at: refreshedAt }), { b002: "Chrome/Profile 2" })
+
+    // 浏览器里已不存在 / 已过期 / 网页身份重复的 Profile 不能再保留旧绑定。
+    refreshed.merge(
+      { a001: "Chrome/Default", b002: "Chrome/Profile 2" },
+      { a001: { userId: "10001", hits: 5 }, b002: { userId: "10002", hits: 5 } },
+    )
+    refreshed.merge({}, {}, { availableProfiles: ["Chrome/Default"] })
+    assert.deepEqual(refreshed.getProfiles({ at: refreshedAt }), { a001: "Chrome/Default" })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("keys API 精确映射只保留 key 末 4 位，拒绝重复项与跨 Profile 冲突", () => {
+  const payload = {
+    code: 0,
+    message: "success",
+    data: {
+      page: 1,
+      page_size: 100,
+      pages: 2,
+      items: [
+        { id: 1, user_id: 16002, key: "fixture-key-only-aaaa" },
+        { id: 2, user_id: 16002, key: "fixture-key-only-bbbb" },
+        { id: 3, user_id: 99999, key: "fixture-other-user-cccc" },
+        { id: 4, user_id: 16002, key: "short" },
+        { id: 5, user_id: 16002, key: "fixture-key-only-aaaa" },
+      ],
+    },
+  }
+  const extracted = extractKeySuffixesFromKeysPayload(payload, { expectedUserId: "16002" })
+  assert.deepEqual(extracted.suffixes, ["bbbb"])
+  assert.deepEqual(extracted.ambiguous, ["aaaa"])
+  assert.equal(extracted.count, 3)
+  assert.equal(extracted.pages, 2)
+  assert.equal(extractKeySuffixesFromKeysPayload({ code: 1, data: { items: [] } }), null)
+  assert.equal(extractKeySuffixesFromKeysPayload({ code: 0, data: {} }), null)
+
+  const bound = bindProfilesFromKeyLists([
+    { profile: "Chrome/Default", userId: "16002", suffixes: ["bbbb"], ambiguous: ["aaaa"] },
+    { profile: "Chrome/Profile 2", userId: "16003", suffixes: ["dddd", "eeee"], ambiguous: [] },
+    { profile: "Chrome/Profile 3", userId: "16004", suffixes: ["eeee"], ambiguous: [] },
+  ])
+  assert.deepEqual(bound.profiles, {
+    bbbb: "Chrome/Default",
+    dddd: "Chrome/Profile 2",
+  })
+  assert.deepEqual(bound.invalidatedKeys.sort(), ["aaaa", "eeee"])
+  assert.equal(bound.metaByKey.bbbb.method, "keys_api")
+  assert.ok(!JSON.stringify(bound).includes("fixture-key-only"))
 })
