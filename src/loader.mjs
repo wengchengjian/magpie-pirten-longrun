@@ -20,6 +20,7 @@ import {
   isAccountKeyPaused, keyDisplayHint, matchAccountProfile, matchPausedKey, normalizeOptions, parseCompactionModel,
 } from "./options.mjs"
 import { createCacheMetricsTracker } from "./cache-metrics.mjs"
+import { BLOCKED_SUBAGENT, SUBAGENT_DISABLED_MESSAGE } from "./subagent-routing.mjs"
 import { inspectStream, probeNonStream } from "./stream.mjs"
 
 export const CODEX_UA = "codex_cli_rs/0.178.0"
@@ -85,7 +86,6 @@ const nonempty = (value) => typeof value === "string" && value.trim().length > 0
 const debug = debuglog("pirten-longrun")
 
 const SUBAGENT_KINDS = new Set(["subagent", "collab_spawn", "thread_spawn", "agent_job"])
-const SUBAGENT_DISABLED_MESSAGE = "LongRun 已关闭子代理支持（allowSubagents=false），请直接在当前主会话中完成全部任务以保持上下文连贯与高缓存命中率。如需临时启用，可在 LongRun 设置中开启「子代理支持」。"
 export const SUBAGENT_TOOL_NAMES = Object.freeze(new Set([
   "spawn_agent",
   "send_input",
@@ -261,7 +261,8 @@ export function requestSource(headers, body) {
   }
   const childId = sources.flatMap(meta => [meta["x-magpie-subagent"], meta["x-claude-code-agent-id"]]).find(nonempty)
   const worker = childId || subagent || [...threadSources, ...requestKinds].some(kind => SUBAGENT_KINDS.has(kind))
-  if (worker || body.__longrun_subagent === true) return { subagent: true }
+  const blockedAttempt = !body.input?.length && body.tools?.length === 1 && body.tools[0]?.name === BLOCKED_SUBAGENT
+  if (worker || body.__longrun_subagent === true || blockedAttempt) return { subagent: true }
   if (!guardian) {
     return { goal: triggers[0] === "goal" }
   }

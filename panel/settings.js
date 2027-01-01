@@ -302,7 +302,7 @@ function routingCatalogGroups() {
 
 function externalModel(ref) {
   return modelReference.test(ref) && ref.replace(unsafeRoutingId, "") === ref
-    && !/^(?:magpie\/)?(?:pirten(?:-longrun|-2)?\/|(?:auto\/|group\/auto-)(?:gpt-6[.-]3-astra|gpt-6[.-]2-sol|gemini-4-neon-high)(?:$|\[|#))/i.test(ref)
+    && !/^(?:(?:magpie|anthropic)\/)?(?:pirten(?:-longrun|-\d+)?(?:-plugin)?\/|(?:auto\/|group\/auto-)?(?:gpt-6[.-]3-astra|gpt-6[.-]2-sol|gemini-4-neon-high)(?:$|\[|#|:))/i.test(ref)
 }
 
 function showRoutingCatalog() {
