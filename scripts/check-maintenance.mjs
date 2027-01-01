@@ -65,9 +65,11 @@ if (!warn(!!lastTag, "至少打过一次 tag", "没有 tag ⇒ GitHub 右侧永�
 // 「发了新版本但没打 tag」是最常见的一种：本地全对，用户拿不到。
 
 const currentTag = `v${version}`
-ok(localTags.includes(currentTag),
+// CI 自动打出的 tag 本地可能还没 fetch；当前版本校验要看远端全量 tag，而不是只看本地。
+const publishedTags = allTags()
+ok(publishedTags.tags.includes(currentTag),
    `当前版本 ${version} 有 tag（${currentTag}）`,
-   "版本号改了但没打 tag ⇒ 用户看 Release 是空的；npm 有、git 源没有",
+   `版本号改了但没打 tag ⇒ 用户看 Release 是空的；npm 有、git 源没有（tag 来源：${publishedTags.source}）`,
    `git tag ${currentTag} && git push origin ${currentTag}`)
 
 // ── ④ 自上次 tag 以来，代码变了但版本没变 ────────────────────────────
@@ -118,7 +120,7 @@ function parseSemver(s) {
 }
 const verKey = (s) => parseSemver(s)?.[0] * 1e6 + parseSemver(s)?.[1] * 1e3 + parseSemver(s)?.[2]
 
-/** 全量 tag：优先问远程（浅克隆也能拿全），失败退回本地 */
+/** 全量 tag：优先问远程（CI 创建的 tag 本地可能还没 fetch，浅克隆也能拿全），失败退回本地 */
 function allTags() {
   const remote = git(["ls-remote", "--tags", "origin"], { timeout: 30000 })
   if (remote) {
@@ -142,7 +144,7 @@ function changelogVersions() {
 }
 
 if (changelog) {
-  const { tags: all, source } = allTags()
+  const { tags: all, source } = publishedTags
   const tagSet = new Set(all.map((t) => t.replace(/^v/, "")))
   const clSet = new Set(changelogVersions())
 
