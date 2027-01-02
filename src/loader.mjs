@@ -486,14 +486,17 @@ function compactionPrefix(input) {
   return null
 }
 
-function handoffSummaryHash(summary) {
-  return sessionHash(redactRefs(String(summary ?? "").trim()))
+// Store the LF digest first. Saved summaries and client replays can use different line endings.
+function summaryHashes(summary) {
+  const text = redactRefs(summary.trim())
+  const lf = text.replaceAll("\r\n", "\n")
+  return Array.from(new Set([lf, text, lf.replaceAll("\n", "\r\n")]), sessionHash)
 }
 
 function matchingCompaction(input, summaryHash) {
   if (!summaryHash) return null
   const prefix = compactionPrefix(input)
-  if (!prefix || handoffSummaryHash(prefix.summary) !== summaryHash) return null
+  if (!prefix || !summaryHashes(prefix.summary).includes(summaryHash)) return null
   return compactionInput(input, prefix)
 }
 
@@ -615,11 +618,13 @@ function summaryHandoff(input, summaryHash, options) {
   const request = items.at(-1)
   if (!isRealUserMessage(request) || !completeToolPairs(items.slice(0, -1))) return null
   const prefix = compactionPrefix(input)
-  if (!prefix || handoffSummaryHash(prefix.summary) !== summaryHash) return null
+  if (!prefix) return null
+  const hashes = summaryHashes(prefix.summary)
+  if (!hashes.includes(summaryHash)) return null
   const prepared = compactionInput(input, prefix)
   // A deferred handoff can have new work after the summary. Archive it with the old segment.
   if (prepared.filter(item => !isSessionInstruction(item)).length > 2) return prepareHandoff(input, options)
-  return summarySegment(prepared, prefix.summary, summaryHash, request)
+  return summarySegment(prepared, prefix.summary, hashes[0], request)
 }
 
 function summarySegment(input, summary, summaryHash, request) {
@@ -1227,8 +1232,9 @@ export function createLoader({
     return { input: completeToolPairs(restored) ? restored : matched, turns }
   }
 
-  function rememberHistory(original, scope, session, summary, summaryHash = handoffSummaryHash(summary)) {
+  function rememberHistory(original, scope, session, summary) {
     if (!session || !Array.isArray(original.input)) return
+    const [summaryHash] = summaryHashes(summary)
     const history = compactionHistoryInput(stripMediaBlocks(stripCompactionContext(original).input), compaction.prompt)
     const current = handoffInput(history, session.handoff, redactOptions, pluginOptions.allowLegacyHandoffRecovery)
     const clean = redactResponsesBody({ input: current ?? history }, redactOptions).body
@@ -1358,8 +1364,7 @@ export function createLoader({
       const summary = generated
         ? hybridCompactionSummary(generated, original.input, redactOptions)
         : buildCompactionSummary(original.input, redactOptions)
-      const summaryHash = handoffSummaryHash(summary)
-      rememberHistory(original, scope, session, summary, summaryHash)
+      rememberHistory(original, scope, session, summary)
       return compactionSummaryResponse(original, summary, { source: generated ? "model" : "local" })
     }
 
@@ -1388,6 +1393,10 @@ export function createLoader({
     // The incoming request only counts in the session that receives it.
     const previousTurns = { ...turns, userTurns: turns.userTurns - Number(newRequest) }
     const boundary = { scope, accountKey, source, input, ...(currentInput && previousTurns) }
+    const mismatch = (reason, alias = session.alias) => {
+      logHandoff({ ...boundary, action: "handoff_mismatch", reason, alias, requestCount: session?.count ?? 0 })
+      return boundaryResponse("handoff_mismatch")
+    }
     const requestCount = (session?.count ?? 0) + 1
     const stageCheck = !pinnedSession && requestCount >= STAGE_CHECK_START && requestCount <= STAGE_CHECK_END
       && !session.stageChecked && turns.userTurns < 2 && turns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
@@ -1397,7 +1406,7 @@ export function createLoader({
       const previous = store.current(scope)
       // A summary inside a user/tool boundary is already spent, not a substitute for that boundary.
       const archived = handoff && !handoff.summaryHash && compactionPrefix(items)
-      if (archived) handoff = { ...handoff, archivedSummaryHash: handoffSummaryHash(archived.summary) }
+      if (archived) handoff = { ...handoff, archivedSummaryHash: summaryHashes(archived.summary)[0] }
       const next = store.reserve(scope, {
         force: pinnedSession ? false : Boolean(reason), previousAlias,
         pinnedAlias: pinnedSession?.alias, handoff, requestHash, stageCheck, reason,
@@ -1423,17 +1432,19 @@ export function createLoader({
     const toolBoundary = session && isPairedToolOutput(request)
     const restored = recoverPrefix(input, session?.alias)
     original.input = restored.input
-    if (!currentInput && (pinnedSession || source.guardian)) return boundaryResponse("handoff_mismatch")
+    if (!currentInput && (pinnedSession || source.guardian)) return mismatch("fixed_session")
     const external = !currentInput && compactionPrefix(items)
     if (external) {
       // Magpie can route compaction away from this plugin. Never attach an unseen summary to the old alias.
       const item = items[external.index]
-      const summaryHash = handoffSummaryHash(external.summary)
-      if (session.pendingHandoff || !isExternalCodexSummary(item) || (!newRequest && request !== item)
-        || session.nodes?.some(({ handoff }) => handoff?.summaryHash === summaryHash || handoff?.archivedSummaryHash === summaryHash)) {
-        return boundaryResponse("handoff_mismatch")
+      if (session.pendingHandoff) return mismatch("pending_summary")
+      if (!isExternalCodexSummary(item)) return mismatch("unrecognized_summary")
+      if (!newRequest && request !== item) return mismatch("incomplete_boundary")
+      const hashes = summaryHashes(external.summary)
+      if (session.nodes?.some(({ handoff }) => hashes.includes(handoff?.summaryHash) || hashes.includes(handoff?.archivedSummaryHash))) {
+        return mismatch("archived_summary")
       }
-      initial = summarySegment(compactionInput(items, external), external.summary, summaryHash, request)
+      initial = summarySegment(compactionInput(items, external), external.summary, hashes[0], request)
       reason = "external_compaction"
     } else if (!currentInput) {
       // An unverified replay can only start a separate segment at a fresh user request.
@@ -1441,13 +1452,13 @@ export function createLoader({
       const history = items.filter(item => !isSessionInstruction(item) && replayItem(item))
       const legacyHistory = items.filter(item => !isLegacySessionInstruction(item) && replayItem(item))
       const taskMatches = !replay || replay.taskHash === taskHash(history) || replay.taskHash === taskHash(legacyHistory)
+      if (history.some(item => compactedSummary(item) !== null)) return mismatch("invalid_summary_prefix")
       if (!newRequest || previousTurns.userTurns < 1 || !history.some(isPairedToolOutput)
-        || history.length - 1 <= (replay?.index ?? index) || !taskMatches
-        || history.some(item => compactedSummary(item) !== null)) {
-        return boundaryResponse("handoff_mismatch")
+        || history.length - 1 <= (replay?.index ?? index) || !taskMatches) {
+        return mismatch("history_changed")
       }
       initial = prepareHandoff(items, redactOptions)
-      if (!initial) return boundaryResponse("handoff_mismatch")
+      if (!initial) return mismatch("incomplete_boundary")
       reason = "history_changed"
     } else if (!session && compactionPrefix(items)) {
       initial = newRequest && prepareHandoff(items, redactOptions)
@@ -1473,7 +1484,7 @@ export function createLoader({
     }
     let handedOff = Boolean(session && initial)
     const reservation = reserve(session?.alias, initial?.boundary, handedOff ? reason : undefined)
-    if (initial && reservation.handoff?.hash !== initial.boundary.hash) return boundaryResponse("handoff_mismatch")
+    if (initial && reservation.handoff?.hash !== initial.boundary.hash) return mismatch("reservation_changed", reservation.alias)
     let activeHandoff = reservation.handoff
     let alias = reservation.alias
     let clearTurnState = reservation.rotated
@@ -1633,7 +1644,7 @@ export function createLoader({
         const handoff = prepareHandoff(items, handoffOptions)
         if (!handoff) return boundaryResponse(kind)
         const next = reserve(alias, handoff.boundary, kind)
-        if (next.handoff?.hash !== handoff.boundary.hash) return boundaryResponse("handoff_mismatch")
+        if (next.handoff?.hash !== handoff.boundary.hash) return mismatch("reservation_changed", next.alias)
         original.input = Array.isArray(transcript) ? handoff.input : transcript
         recovery.omitBefore = 0
         recovery.stagePrompt = ""

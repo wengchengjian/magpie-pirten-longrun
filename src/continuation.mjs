@@ -480,7 +480,7 @@ export function compactedSummary(item) {
 export function isExternalCodexSummary(item) {
   var text = messageText(item);
   if (!text) return false;
-  var normalized = text.replace(/\r\n/g, '\n').trim();
+  var normalized = parseUserContext(text).text.replace(/\r\n/g, '\n');
   return normalized.startsWith(CODEX_SUMMARY_PREFIX + '\n')
     && !normalized.slice(CODEX_SUMMARY_PREFIX.length).trimStart().startsWith(LOCAL_HANDOFF_INTRO.trim());
 }
