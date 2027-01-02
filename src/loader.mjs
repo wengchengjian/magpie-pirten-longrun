@@ -991,6 +991,7 @@ export function createLoader({
       maxTokens,
       maxTailTurns: folded ? forceTurns ?? retainedTurns : undefined,
     })
+    recovery.budgetExceeded = budgeted.changed || budgeted.tokens > maxTokens
     recovery.rewriteReason = folded ? "folded" : (budgeted.changed ? "budget_trimmed" : "")
     recovery.pendingPrefix = undefined
     if (cacheable && budgeted.tokens <= maxTokens && (folded || budgeted.changed)) {
@@ -1413,10 +1414,15 @@ export function createLoader({
       return next
     }
 
+    let prepared
     let initial
     let reason
     const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
     const atLimit = session?.count >= maxRequests || turns.assistantTurns >= maxTurns
+    const userBoundary = newRequest && (atLimit || requestHash !== session?.lastRequestHash)
+    const toolBoundary = session && isPairedToolOutput(request)
+    const restored = recoverPrefix(input, session?.alias)
+    original.input = restored.input
     if (!currentInput && (pinnedSession || source.guardian)) return boundaryResponse("handoff_mismatch")
     const external = !currentInput && compactionPrefix(items)
     if (external) {
@@ -1446,28 +1452,23 @@ export function createLoader({
     } else if (!session && compactionPrefix(items)) {
       initial = newRequest && prepareHandoff(items, redactOptions)
       if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
-    } else if (!pinnedSession && !source.guardian && newRequest && (atLimit || requestHash !== session?.lastRequestHash)) {
-      const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
+    } else if (!pinnedSession && !source.guardian && (userBoundary || toolBoundary)) {
+      const pending = userBoundary && summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
       if (pending) reason = "compaction"
-      else if (session?.count >= handoffAfterRequests) reason = "request_limit"
+      else if (session?.count >= handoffAfterRequests) reason = toolBoundary ? "tool_limit" : "request_limit"
       else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
-      if (reason && session && !ready && !atLimit) {
+      else if (session && ready) {
+        // Check the actual outbound prefix before charging this request to either session.
+        prepared = prepareBody(original, recovery)
+        if (recovery.budgetExceeded) reason = "input_budget"
+      }
+      if (reason && userBoundary && session && !ready && !atLimit) {
         recovery.skipFold = true
         logHandoff({
           ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
         })
       } else if (reason) {
-        initial = pending ?? prepareHandoff(items, redactOptions)
-      }
-    } else if (!pinnedSession && !source.guardian && session && isPairedToolOutput(request)) {
-      // Long tool loops hand off at the next complete tool group once visible turns reach
-      // triggerTurns; the request deadline is only the fallback when turns lag behind requests.
-      if (session.count >= handoffAfterRequests) {
-        reason = "tool_limit"
-        initial = prepareHandoff(items, redactOptions)
-      } else if (turns.assistantTurns >= triggerTurns) {
-        reason = "turn_limit"
-        initial = prepareHandoff(items, redactOptions)
+        initial = pending || prepareHandoff(items, redactOptions)
       }
     }
     let handedOff = Boolean(session && initial)
@@ -1477,20 +1478,18 @@ export function createLoader({
     let alias = reservation.alias
     let clearTurnState = reservation.rotated
     let reusedSession = !clearTurnState
-    original.input = initial?.input ?? input
+    const rawInput = initial?.input ?? input
+    if (initial) original.input = initial.input
     if (!pinnedSession && !initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
       logHandoff({
         ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount: WARN_AFTER_REQUESTS,
       })
     }
-    const rawInput = original.input
-    const restored = recoverPrefix(rawInput, alias)
-    original.input = restored.input
     if (stageCheck) {
       recovery.stagePrompt = STAGE_CHECK + (source.goal ? GOAL_CHECK : "按原计划继续当前任务。")
       logHandoff({ ...boundary, ...turns, action: "stage_check", reason: source.goal ? "goal" : "progress", alias, requestCount })
     }
-    let prepared = prepareBody(original, recovery)
+    if (!prepared || initial) prepared = prepareBody(original, recovery)
     let contextRetries = 0
     let vaultRetries = 0
     let compactionRetries = 0
