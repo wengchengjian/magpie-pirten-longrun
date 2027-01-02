@@ -27,7 +27,6 @@ export const CODEX_UA = "codex_cli_rs/0.178.0"
 const MIN_CODEX_VERSION = [0, 178, 0]
 const STAGE_CHECK_START = 50
 const STAGE_CHECK_END = 60
-const WARN_AFTER_REQUESTS = 70
 const MIN_HANDOFF_ASSISTANTS = 15
 const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
@@ -196,6 +195,59 @@ export function stripGeminiSubagentTools(tools) {
     out.push(tool)
   }
   return changed ? out : tools
+}
+
+function geminiUser(content) {
+  return (content.role ?? "user") === "user" && !content.parts.some(part => part?.functionResponse)
+    && isRealUserMessage({ role: "user", content: content.parts })
+}
+
+// Keep the signed native tool group intact. Only archived parts enter the local summary.
+function geminiHandoff(body, options, previous) {
+  const { contents } = body
+  const index = previous?.index ?? contents.length - 1
+  if (index >= contents.length) return null
+  const prefix = contents.slice(0, index + 1)
+  const hash = stableHash(prefix)
+  if (previous && previous.hash !== hash) return null
+  const request = contents[index]
+  const tool = request.parts.some(part => part?.functionResponse)
+  const start = tool ? prefix.findLastIndex(item => item.role === "model") : index
+  if (start < 1 || (!tool && !geminiUser(request))) return null
+
+  const history = []
+  const pending = new Map()
+  for (const [i, item] of prefix.entries()) {
+    if (i === start && pending.size) return null
+    const model = item.role === "model"
+    for (const part of item.parts) {
+      const call = part?.functionCall
+      const result = part?.functionResponse
+      if (call || result) {
+        const { id, name } = call ?? result
+        if (!name || Boolean(call) !== model || (call && result)) return null
+        const key = JSON.stringify([name, id])
+        const count = pending.get(key) ?? 0
+        if (call) pending.set(key, count + 1)
+        else if (!count) return null
+        else if (count === 1) pending.delete(key)
+        else pending.set(key, count - 1)
+        if (i < start) history.push(call
+          ? { type: "function_call", name, arguments: call.args }
+          : { type: "function_call_output", output: JSON.stringify(result.response) })
+      } else if (i < start && part?.text && !part.thought) {
+        history.push({ role: model ? "assistant" : "user", content: part.text })
+      }
+    }
+  }
+  if (pending.size || !history.some(isRealUserMessage)) return null
+  const intro = { text: tool ? "" : "\n\n## Current request\n\n" }
+  const kept = tool ? [{ role: "user", parts: [intro] }, ...prefix.slice(start)]
+    : [{ ...request, parts: [intro, ...request.parts] }]
+  // Budget only the original boundary so appending turns cannot shrink a replayed summary.
+  const remaining = options.geminiMaxInputTokens - estimateTokens({ ...body, contents: kept })
+  intro.text = buildCompactionSummary(history, options, remaining / 1.5) + intro.text
+  return { boundary: { index, hash }, start, contents: [...kept, ...contents.slice(index + 1)] }
 }
 
 const BACKGROUND_HEADERS = ["x-openai-memgen-request", "x-openai-codex-luna-reserve"]
@@ -521,6 +573,10 @@ function toolReplayHash(prefix) {
     const { id, ...stable } = item
     return stable
   })
+  return stableHash(items)
+}
+
+function stableHash(items) {
   return sessionHash(JSON.stringify(items, (_, value) => {
     if (!isObject(value)) return value
     return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
@@ -1161,6 +1217,7 @@ export function createLoader({
     })
     const session = headers.get("x-magpie-session") || headers.get("x-opencode-session-id")
       || headers.get("x-opencode-session") || headers.get("x-session-id")
+    const redactedNeonBody = redactResponsesBody(body, redactOptions).body
     let neonAlias = ""
     if (session && !counting) {
       const sessionIdentity = `gemini\0${session}`
@@ -1169,13 +1226,55 @@ export function createLoader({
       const conflict = checkSessionOwner([sessionIdentity], accountKey, keyHint)
       if (conflict) return conflict
       const scope = `${accountKey}\0${sessionIdentity}\0${source.threadId || ""}`
-      const { alias } = store.reserve(scope, { sessionIdentity, accountKey, keyHint })
+      const previous = store.current(scope)
+      const { contents } = redactedNeonBody
+      const active = previous?.handoff && geminiHandoff(redactedNeonBody, pluginOptions, previous.handoff)
+      const newRequest = geminiUser(contents.at(-1))
+      const tool = contents.at(-1).parts.some(part => part?.functionResponse)
+      const current = contents.slice(active?.start ?? 0)
+      const assistantTurns = current.filter(item => item.role === "model").length
+      const userTurns = current.filter(geminiUser).length - Number(newRequest)
+      const requestCount = previous?.count ?? 0
+      const fields = { scope, accountKey, source, assistantTurns, userTurns, requestCount }
+      const atLimit = assistantTurns >= pluginOptions.geminiMaxTurns || requestCount >= pluginOptions.geminiMaxRequests
+      const sameBoundary = active?.boundary.index === contents.length - 1
+      const historyChanged = previous?.handoff && !active
+      const outbound = active ? { ...redactedNeonBody, contents: active.contents } : redactedNeonBody
+      let reason
+      if (historyChanged) reason = "history_changed"
+      else if (estimateTokens(outbound) > pluginOptions.geminiMaxInputTokens) reason = "input_budget"
+      else if (requestCount >= pluginOptions.geminiHandoffAfterRequests) reason = tool ? "tool_limit" : "request_limit"
+      else if (assistantTurns >= pluginOptions.geminiTriggerTurns) reason = "turn_limit"
+
+      let next
+      if (reason && !source.guardian && (newRequest || tool)) {
+        if (sameBoundary && atLimit) {
+          next = active
+        } else if (newRequest && contents.length === 1 && (historyChanged || atLimit)) {
+          next = { contents }
+        } else if (newRequest && previous && !atLimit && (userTurns < 2 || assistantTurns < MIN_HANDOFF_ASSISTANTS)
+          && reason !== "input_budget" && !historyChanged) {
+          logHandoff({ ...fields, action: "handoff_deferred", reason, alias: previous.alias })
+        } else if (!sameBoundary) {
+          next = geminiHandoff(redactedNeonBody, pluginOptions)
+        }
+      }
+      if (historyChanged && !next) return boundaryResponse("handoff_mismatch")
+      const { alias } = store.reserve(scope, {
+        sessionIdentity, accountKey, keyHint, force: Boolean(next), previousAlias: previous?.alias,
+        handoff: next?.boundary, reason: next && reason,
+      })
+      redactedNeonBody.contents = next?.contents ?? outbound.contents
+      if (next && previous) {
+        logHandoff({ ...fields, action: "handoff", reason, previousAlias: previous.alias, alias })
+      } else if (requestCount + 1 === pluginOptions.geminiHandoffAfterRequests && userTurns + Number(newRequest) === 1) {
+        logHandoff({ ...fields, action: "handoff_warning", reason: "single_user", alias, requestCount: requestCount + 1 })
+      }
       neonAlias = alias
       outgoing.set("x-session-id", alias)
       if (geminiUA.toLowerCase().startsWith("opencode/")) outgoing.set("x-opencode-session", alias)
     }
     url.searchParams.delete("key")
-    const redactedNeonBody = redactResponsesBody(body, redactOptions).body
     shape.body = JSON.stringify(redactedNeonBody)
     const neonTurn = !counting
       ? cacheMetrics.beginTurn({ alias: neonAlias, model: NEON_ID, body: redactedNeonBody })
@@ -1491,9 +1590,9 @@ export function createLoader({
     let reusedSession = !clearTurnState
     const rawInput = initial?.input ?? input
     if (initial) original.input = initial.input
-    if (!pinnedSession && !initial && session?.count === WARN_AFTER_REQUESTS - 1 && turns.userTurns === 1) {
+    if (!pinnedSession && !initial && requestCount === handoffAfterRequests && turns.userTurns === 1) {
       logHandoff({
-        ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount: WARN_AFTER_REQUESTS,
+        ...boundary, ...turns, action: "handoff_warning", reason: "single_user", alias, requestCount,
       })
     }
     if (stageCheck) {

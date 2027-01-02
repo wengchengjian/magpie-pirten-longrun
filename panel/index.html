@@ -171,14 +171,23 @@
     <details id="limitSettings">
       <summary>上下文与交接阈值<span id="limitSummary"></span></summary>
       <div class="fields">
-        <label>GPT 窗口<input type="number" name="gptContextTokens" value="400000" min="4000" required></label>
+        <p>窗口和输入预算以 token 为单位。下方修改请点击「保存 LongRun 设置」。</p>
+        <h2>GPT</h2>
+        <p>黄金区间 75–100 轮（含两端），每场加分 10%，仅一次。</p>
+        <label>GPT 窗口<input type="number" name="gptContextTokens" value="250000" min="4000" required></label>
+        <label>输入预算<input type="number" name="maxInputTokens" value="212500" min="4000" required></label>
+        <label>轮数上限<input type="number" name="maxTurns" value="100" min="3" required></label>
+        <label>请求次数上限<input type="number" name="maxRequests" value="100" min="2" required></label>
+        <label>交接轮数<input type="number" name="triggerTurns" value="85" min="2" required></label>
+        <label>交接请求次数<input type="number" name="handoffAfterRequests" value="85" min="1" required></label>
+        <h2>Gemini</h2>
+        <p>黄金区间 85–140 轮（含两端）。</p>
         <label>Gemini 窗口<input type="number" name="geminiContextTokens" value="1000000" min="1" required></label>
-        <p>窗口和输入预算以 token 为单位。以下设置仅用于 GPT 会话。</p>
-        <label>输入预算<input type="number" name="maxInputTokens" value="320000" min="4000" required></label>
-        <label>轮数上限<input type="number" name="maxTurns" value="130" min="3" required></label>
-        <label>请求次数上限<input type="number" name="maxRequests" value="140" min="2" required></label>
-        <label>交接轮数<input type="number" name="triggerTurns" value="80" min="2" required></label>
-        <label>交接请求次数<input type="number" name="handoffAfterRequests" value="90" min="1" required></label>
+        <label>输入预算<input type="number" name="geminiMaxInputTokens" value="850000" min="1" required></label>
+        <label>轮数上限<input type="number" name="geminiMaxTurns" value="140" min="3" required></label>
+        <label>请求次数上限<input type="number" name="geminiMaxRequests" value="140" min="2" required></label>
+        <label>交接轮数<input type="number" name="geminiTriggerTurns" value="130" min="2" required></label>
+        <label>交接请求次数<input type="number" name="geminiHandoffAfterRequests" value="130" min="1" required></label>
         <p>达到任一交接阈值后，下一组完整工具结果会触发交接。用户续问提前交接要求旧会话已有 2 条真实用户消息和 15 轮模型输出。达到任一会话上限后，下一条真实续问直接交接。</p>
       </div>
     </details>

@@ -25,6 +25,9 @@ const limitRules = {
   maxInputTokens: ["gptContextTokens", 0, "输入预算不能超过 GPT 窗口。"],
   triggerTurns: ["maxTurns", 1, "交接轮数必须小于轮数上限。"],
   handoffAfterRequests: ["maxRequests", 1, "交接请求次数必须小于请求次数上限。"],
+  geminiMaxInputTokens: ["geminiContextTokens", 0, "输入预算不能超过 Gemini 窗口。"],
+  geminiTriggerTurns: ["geminiMaxTurns", 1, "Gemini 交接轮数必须小于轮数上限。"],
+  geminiHandoffAfterRequests: ["geminiMaxRequests", 1, "Gemini 交接请求次数必须小于请求次数上限。"],
 }
 const modelReference = /^[^/\s]+(?:\/[^/\s]+)+$/
 const routingReference = /^(?:group\/[^/\s]+|auto\/[^/\s]+(?:\/[^/\s]+)*)$/
@@ -170,7 +173,7 @@ function update() {
   if (sol && fields.qualityRepairEffort.value === "persistent") fields.qualityRepairEffort.value = "low"
   const model = fields.qualityRepairModel.selectedOptions[0]
   repairSummary.textContent = model ? model.text + " · " + fields.qualityRepairEffort.value : "请选择模型"
-  if (limitSummary) limitSummary.textContent = fields.triggerTurns.value + " 轮或 " + fields.handoffAfterRequests.value + " 次请求"
+  if (limitSummary) limitSummary.textContent = "GPT " + fields.triggerTurns.value + " 轮 · Gemini " + fields.geminiTriggerTurns.value + " 轮"
   if (fields.strictAccountBinding) {
     bindingSummary.textContent = fields.strictAccountBinding.value === "true" ? "固定账号" : "允许切换"
   }
@@ -191,7 +194,18 @@ function update() {
   feedback.textContent = save.disabled ? "" : "有未保存的改动"
 }
 
-function display(options) {
+function effectiveLimits(options) {
+  const current = { ...options }
+  for (const [key, [cap, gap]] of Object.entries(limitRules)) {
+    if (current[cap] === undefined && Number.isSafeInteger(current[key]) && current[key] > defaults[cap] - gap) {
+      delete current[key]
+    }
+  }
+  return current
+}
+
+function display(saved) {
+  const options = effectiveLimits(saved)
   fields.customModel.value = ""
   fields.routingModel.value = ""
   resetRoutingChoices()
@@ -534,7 +548,7 @@ function scheduleCompression(modeChanged = false) {
 }
 
 async function writeOptions(patch) {
-  const next = { ...await magpie.options.get(), ...patch }
+  const next = { ...effectiveLimits(await magpie.options.get()), ...patch }
   for (const [key, [cap, gap, message]] of Object.entries(limitRules)) {
     if (next[key] > (next[cap] ?? defaults[cap]) - gap) throw new Error(message)
   }

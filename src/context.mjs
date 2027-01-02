@@ -41,9 +41,9 @@ export const ICON =
 
 // ── 模型表 ────────────────────────────────────────────────────────────
 //
-export const GPT_CONTEXT = 400_000
+export const GPT_CONTEXT = 250_000
 export const GEMINI_CONTEXT = 1_000_000
-export const DEFAULT_INPUT_BUDGET = GPT_CONTEXT * 0.8
+export const DEFAULT_INPUT_BUDGET = GPT_CONTEXT * 0.85
 
 /** [id, 显示名, 上下文窗口, 最大输出, reasoning 档位] */
 export const RESPONSES_MODELS = [
