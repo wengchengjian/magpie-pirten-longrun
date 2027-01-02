@@ -3073,6 +3073,56 @@ test("Magpie 路由前仅改派 Pirten 编码子代理，保留各协议的工�
   assert.deepEqual(route(inherited, "subagent", options, t3), inherited)
 })
 
+test("T3 委派子代理在创建线程前使用 LongRun 的外部模型", async () => {
+  const middleware = await import("../src/subagent-routing.mjs")
+  const ctx = {
+    protocol: "responses", agent: "codex", state: {}, options: { allowSubagents: true },
+    provider: { id: "pirten-longrun" },
+  }
+  const args = { role: "review", mode: "async", isolation: "shared", title: "检查改动", task: "核对行为" }
+  const item = {
+    type: "function_call", namespace: "mcp__t3_code_direct", name: "delegate_task",
+    call_id: "call_review", arguments: JSON.stringify(args),
+  }
+  const event = { type: "response.output_item.done", item }
+  middleware.onProvider({ model: MODEL }, ctx)
+  const sent = middleware.onEvent(structuredClone(event), ctx) ?? event
+  assert.deepEqual(JSON.parse(sent.item.arguments), { ...args, target: { model: "auto/deepseek-v4.1-flash" } })
+  for (const inherited of [{ model: "" }, { model: "t3-thread" }]) {
+    const itemWithTarget = { ...item, arguments: JSON.stringify({ ...args, target: inherited }) }
+    const routed = middleware.onEvent(structuredClone({ ...event, item: itemWithTarget }), ctx) ?? event
+    assert.deepEqual(JSON.parse(routed.item.arguments), { ...args, target: { model: "auto/deepseek-v4.1-flash" } })
+  }
+
+  ctx.options = { allowSubagents: true, subagentModel: "group/workers", subagentEffort: "high" }
+  middleware.onProvider({ model: MODEL }, ctx)
+  const target = { model: "pirten-longrun/" + MODEL, options: { fastMode: false } }
+  const explicit = { ...item, call_id: "call_custom", arguments: JSON.stringify({ ...args, target }) }
+  const external = { ...args, target: { model: "other/model", options: { reasoningEffort: "low" } } }
+  const untouched = [
+    { ...item, arguments: JSON.stringify(external) },
+    { ...item, arguments: JSON.stringify({ ...args, target: { providerInstanceId: "other" } }) },
+    { ...item, namespace: "another_mcp" },
+    { ...item, name: "spawn_agent" },
+    { ...item, arguments: "{" },
+  ]
+  const response = { output: [explicit, ...untouched] }
+  const completed = { type: "response.completed", response }
+  const stream = middleware.onEvent(structuredClone(completed), ctx) ?? completed
+  const json = middleware.onResponse(structuredClone(response), ctx) ?? response
+  assert.deepEqual(JSON.parse(json.output[0].arguments), {
+    ...args, target: { model: "group/workers", options: { fastMode: false, reasoningEffort: "high" } },
+  })
+  assert.deepEqual(json.output.slice(1), untouched)
+  assert.deepEqual(stream.response, json)
+
+  for (const [options, provider] of [[{ allowSubagents: true }, "external"], [{ allowSubagents: false }, "pirten-longrun"]]) {
+    const state = {}
+    middleware.onProvider({ model: MODEL }, { ...ctx, state, options, provider: { id: provider } })
+    assert.equal(middleware.onEvent(structuredClone(event), { options, state }), undefined)
+  }
+})
+
 test("子代理投递前检查 Magpie 分组、直连 API 与回落，失败时拒绝且不泄露任务", async () => {
   const hooks = await import("../src/subagent-hooks.mjs")
   const middleware = await import("../src/subagent-routing.mjs")

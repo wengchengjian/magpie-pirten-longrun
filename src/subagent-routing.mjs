@@ -58,7 +58,11 @@ export function onAccount(account, ctx) {
 }
 
 export function onProvider(body, ctx) {
-  if (!ctx.state.subagent) return
+  if (!ctx.state.subagent) {
+    ctx.state.t3Delegation = ctx.protocol === "responses" && ctx.agent === "codex"
+      && ctx.options?.allowSubagents === true && longrunProvider.test(ctx.provider.id)
+    return
+  }
   if (!pirtenProvider.test(ctx.provider.id) && !/^https?:\/\/(?:[^/]+\.)?pirten\.com(?::\d+)?$/i.test(ctx.provider.origin)) return
   // Magpie ignores reject() here. Discard the task and send only a rejection
   // marker. Chat / Messages translation keeps tool names but drops custom keys.
@@ -66,4 +70,44 @@ export function onProvider(body, ctx) {
   if (ctx.protocol === "chat") blocked.tools = [{ type: "function", function: { name: BLOCKED_SUBAGENT } }]
   if (ctx.protocol === "anthropic") blocked.tools = [{ name: BLOCKED_SUBAGENT }]
   return blocked
+}
+
+// T3 records the model when delegate_task runs, before the child's first request.
+function routeDelegation(item, options) {
+  if (!item || item.type !== "function_call" || item.namespace !== "mcp__t3_code_direct" || item.name !== "delegate_task") return
+  let args, settings
+  try {
+    args = JSON.parse(item.arguments)
+    settings = subagentSettings(options)
+  } catch { return }
+  if (!args || typeof args.task !== "string") return
+  const { target = {} } = args
+  if (!target || typeof target !== "object" || Array.isArray(target)) return
+  if (target.environmentId || target.providerInstanceId || target.driverKind) return
+  const model = typeof target.model === "string" ? target.model.trim() : ""
+  if (model && model !== "t3-thread" && !isPirtenTarget(model)) return
+  target.model = settings.subagentModel
+  if (settings.subagentEffort) {
+    const current = target.options && typeof target.options === "object" && !Array.isArray(target.options) ? target.options : {}
+    target.options = { ...current, reasoningEffort: settings.subagentEffort }
+  }
+  args.target = target
+  item.arguments = JSON.stringify(args)
+  return true
+}
+
+export const events = ["response.output_item.done", "response.completed"]
+
+export function onEvent(event, ctx) {
+  if (event.type === "response.completed" && onResponse(event.response, ctx)) return event
+  if (ctx.state.t3Delegation && event.type === "response.output_item.done" && routeDelegation(event.item, ctx.options)) return event
+}
+
+export function onResponse(body, ctx) {
+  if (!ctx.state.t3Delegation || !body || !Array.isArray(body.output)) return
+  let changed = false
+  for (const item of body.output) {
+    if (routeDelegation(item, ctx.options)) changed = true
+  }
+  if (changed) return body
 }

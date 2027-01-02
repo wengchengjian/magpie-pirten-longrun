@@ -126,7 +126,7 @@ GPT 模型声明 `multiAgentVersion: "v1"`。当领队使用 Astra 或 Sol 时�
 
 LongRun 根据 Magpie 的子代理标记和请求体元数据识别来源。Codex 可发送 `x-openai-subagent: collab_spawn`、`thread_spawn` 或 `agent_job`，Claude Code 使用 `x-claude-code-agent-id`。请求体中的 `thread_source: "subagent"` 也能识别。Magpie 会删除客户端自填的 `x-magpie-subagent`，仅由宿主向插件补发。仅在请求头中写 `thread_source: "subagent"` 或只传线程 ID 时，宿主可能按主请求处理。
 
-发往 Pirten 的编码子代理改用 `subagentModel`（默认 `auto/deepseek-v4.1-flash`），可选外部的 `供应商/模型` 或纯外部分组。`subagentEffort` 只影响改派请求。显式选择其他外部模型时保留原模型和推理强度。T3 Code 的 `t3-thread` 根据同一网关键和会话最近的主模型判断，插件重启后需先有一次主请求。
+发往 Pirten 的编码子代理改用 `subagentModel`（默认 `auto/deepseek-v4.1-flash`），可选外部的 `供应商/模型` 或纯外部分组。`subagentEffort` 只影响改派请求。显式选择其他外部模型时保留原模型和推理强度。T3 Code 的 `t3-thread` 根据同一网关键和会话最近的主模型判断，插件重启后需先有一次主请求。T3 Code 的 `delegate_task` 会在子线程创建前由 LongRun 补写 `target.model`：省略、空值、`t3-thread` 或指向 Pirten 时使用 `subagentModel` 并写入 `subagentEffort`，显式选择其他外部模型或其他供应商时保留原参数。
 
 投递前，插件读取本机 Magpie 的供应商、回落及适用的子代理设置，按需查询本机模型目录和 `/v1/magpie/plan`。发现 Pirten 候选、目标不存在、分组计划不可用或达到 64 行截断上限时返回 400。Codex 强制跟随领队（`lead`）时，插件无法核实父线程，需将 Magpie 的子代理设置改为由客户端指定或固定外部模型。已投递的外部服务错误由 Magpie 返回原状态码。回落到 LongRun 的编码子代理会在本地返回 400。
 
