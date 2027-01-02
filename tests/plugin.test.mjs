@@ -450,7 +450,7 @@ test("第二次提问落在保留尾部附近时仍保留两次问答及最近�
       const tools = heavyHistory(count, length).slice(1, -1)
       const questions = conversation(2)
       const input = [...questions.slice(0, 2), ...tools.slice(0, split * 2), ...questions.slice(2), ...tools.slice(split * 2)]
-      await send(loader, input)
+      await send(loader, input, { "x-magpie-session": "tail-" + count })
       assert.deepEqual(sent.filter(item => typeof item.content === "string"), questions)
       assert.deepEqual(sent.filter(item => item.type === "function_call").slice(-15), tools.filter(item => item.type === "function_call").slice(-15))
       assertToolPairs(sent)
@@ -2745,7 +2745,7 @@ test("预算裁剪保留 15 轮后，连续追加的可复用前缀占输入至�
   }, { maxInputTokens: 50_000 })
 })
 
-test("重建检查点后按出站预览大小判断预算，真正超限才再次裁剪", async () => {
+test("重建检查点后按出站预览大小判断预算，达标段真正超限才交接", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []
     globalThis.fetch = async (_url, init) => {
@@ -2775,18 +2775,20 @@ test("重建检查点后按出站预览大小判断预算，真正超限才再�
     assert.ok(compareOutboundPrefix(...[first, sent[3]].map(input => fingerprintOutboundPrefix({ input }))).prefixStable)
     assert.ok(estimateTokens(first.concat(extra)) > 170_000)
     await send(loader, input.concat(extra))
-    assert.notEqual(sent[4][1].content[0].text, first[1].content[0].text)
+    assert.equal(countModelTurns(sent[4]), 1)
+    assert.deepEqual(sent[4].slice(-3, -1), extra.slice(-2))
     assert.ok(estimateTokens(sent[4]) <= 170_000)
     assertToolPairs(sent[4])
-    await send(loader, input)
+    const headers = { "x-magpie-session": "preview-edits" }
+    await send(loader, input, headers)
     const edited = input.map(item => item.call_id === result.call_id && item.output
       ? { ...item, output: item.output.replace("code 0", "code 1") } : item)
-    await send(loader, edited)
+    await send(loader, edited, headers)
     assert.ok(sent[5].some(item => item.call_id === result.call_id && item.output?.includes("excerpted")))
     assert.ok(sent[6].some(item => item.call_id === result.call_id && item.output === edited.find(e => e.call_id === result.call_id && e.output).output))
     const sameLength = input.map(item => item.call_id === result.call_id && item.output
       ? { ...item, output: item.output.replace("OUT-", "EDT-") } : item)
-    await send(loader, sameLength)
+    await send(loader, sameLength, headers)
     const sameResult = sent.at(-1).find(item => item.type === "function_call_output")
     assert.equal(sameResult.output.includes("excerpted"), true)
     assert.equal(sameResult.call_id, "c_14")
@@ -3453,6 +3455,62 @@ test("工具调用与结果按类型和 ID 一一匹配，并行结果允许乱�
     assert.equal((await send(loader, input)).status, 200)
     assert.deepEqual(sent, [input])
   })
+})
+
+test("输入超预算时在完整工具组交接，冻结已有 2+43 轮的旧段并在重启后复用新段", async () => {
+  const events = []
+  const options = { maxInputTokens: 220_000, handoffLog: event => events.push(event) }
+  const key = "budget-handoff-test"
+  await withPlugin(async ({ dir, loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const input = [...conversation(1), ...heavyHistory(43, 11_800).slice(0, -1)]
+    for (const item of input.filter(item => item.output).slice(0, 6)) item.output = "x".repeat(33_000)
+    input.at(-1).output = "x".repeat(43_000)
+    assert.equal((await send(loader, input.slice(0, -2))).status, 200)
+    assert.equal(countModelTurns(sent[0].input), 43)
+    assert.ok(estimateTokens(input) > options.maxInputTokens)
+    assert.equal((await send(loader, input)).status, 200)
+    assert.notEqual(sent[1].prompt_cache_key, sent[0].prompt_cache_key)
+    assert.deepEqual(sent[1].input.slice(-3, -1), input.slice(-2))
+    assert.equal(countModelTurns(sent[1].input), 1)
+    assertToolPairs(sent[1].input)
+    assert.deepEqual(events.map(e => [e.action, e.reason, e.requestCount]), [["handoff", "input_budget", 1]])
+
+    const restarted = await MagpiePirtenLongRunPlugin({}, { ...options, stateDir: dir })
+    const resumed = await restarted.auth.loader(async () => ({ type: "api", key }))
+    const next = { role: "user", content: "Check the result" }
+    assert.equal((await send(resumed, input.concat(next))).status, 200)
+    assert.equal(sent[2].prompt_cache_key, sent[1].prompt_cache_key)
+    assert.deepEqual(sent[2].input, sent[1].input.concat(next))
+    const { sessions } = JSON.parse(await readFile(join(dir, "sessions.json"), "utf8"))
+    assert.deepEqual(Object.values(sessions)[0].nodes.map(node => node.count), [1, 2])
+  }, options, key)
+})
+
+test("输入超预算时续问只按旧段 2+15 交接，预算计入指令", async () => {
+  const events = []
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return Response.json({ status: "completed", output: [] })
+    }
+    for (const [users, turns] of [[1, 15], [2, 14], [2, 15]]) {
+      const input = [...conversation(users - 1), ...heavyHistory(turns - users + 1, 3000)]
+      const headers = { "x-magpie-session": `budget-${users}-${turns}` }
+      assert.equal((await send(loader, input.slice(0, -1), headers)).status, 200)
+      assert.ok(estimateTokens(input) < 20_000)
+      assert.equal((await send(loader, input, headers, { instructions: "x".repeat(24_000) })).status, 200)
+      const [before, after] = sent.slice(-2)
+      assert.equal(before.prompt_cache_key !== after.prompt_cache_key, users === 2 && turns === 15)
+      assert.match(JSON.stringify(after.input), /LATEST continue/)
+    }
+    assert.deepEqual(events.map(e => [e.reason, e.userTurns, e.assistantTurns]), [["input_budget", 2, 15]])
+  }, { maxInputTokens: 20_000, handoffLog: event => events.push(event) })
 })
 
 test("接近 100 轮且超出 token 预算时，干净用户边界直接交接为更小的新 alias 首包", async () => {
