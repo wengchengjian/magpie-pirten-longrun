@@ -198,6 +198,7 @@ test("离线模拟 1: 主会话遭遇 429/503 故障转移时，网关层 400 �
     assert.equal(turn2.attempts[1].status, 400)
     assert.equal(turn2.attempts[1].code, "invalid_request")
     assert.match(turn2.attempts[1].message, /拒绝跨 key 路由/)
+    assert.match(turn2.attempts[1].message, /多账号会话.*同一会话固定 API Key/)
     // Key B MUST receive zero upstream requests!
     assert.equal(upstreamCountFor(keyB), 0)
 

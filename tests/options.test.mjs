@@ -18,7 +18,7 @@ test("默认压缩为本地模式，质量补全仅使用 Pirten 模型", () => 
   assert.equal(DEFAULT_OPTIONS.compactionMode, "local")
   assert.equal(DEFAULT_OPTIONS.compactionModel, "openkodo/deepseek-v4.1-flash-1214")
   assert.equal(DEFAULT_OPTIONS.compactionEffort, "")
-  assert.equal(DEFAULT_OPTIONS.maxInputTokens, 200_000)
+  assert.equal(DEFAULT_OPTIONS.maxInputTokens, 320_000)
   assert.equal(DEFAULT_OPTIONS.qualityRepairModel, "pirten-longrun/gpt-6.3-astra")
   assert.equal(DEFAULT_OPTIONS.compactionPrompt, DEFAULT_OPTIONS.compactionPrompt.trim())
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_OPTIONS.qualityRepairPrompt.trim())
@@ -165,6 +165,17 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
   assert.equal(isAccountKeyPaused("3552", ["182b"]), null)
 })
 
+test("窗口、会话上限和交接阈值为整数，提前交接必须早于上限", () => {
+  for (const options of [
+    { gptContextTokens: 0 }, { geminiContextTokens: 1.5 }, { maxInputTokens: 400_001 },
+    { maxTurns: 2 }, { maxRequests: "140" }, { triggerTurns: 130 }, { handoffAfterRequests: 140 },
+  ]) assert.throws(() => normalizeOptions(options), new RegExp(Object.keys(options)[0]))
+  const small = normalizeOptions({ gptContextTokens: 128_000, maxTurns: 60, maxRequests: 70 })
+  assert.equal(small.maxInputTokens, 128_000)
+  assert.equal(small.triggerTurns, 59)
+  assert.equal(small.handoffAfterRequests, 69)
+})
+
 test("package.json 的 magpie.options 与代码默认值一致", async () => {
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
   assert.deepEqual(pkg.magpie.options, DEFAULT_OPTIONS)
@@ -207,7 +218,13 @@ test("LongRun 供应商面板随插件打包，选项默认值和可选模型符
 
 async function mountSettings(options, catalog, { withKeyToggles = false } = {}) {
   const source = await readFile(new URL("../panel/settings.js", import.meta.url), "utf8")
+  const html = await readFile(new URL("../panel/index.html", import.meta.url), "utf8")
   const fields = []
+  for (const [, name, value] of html.matchAll(/<input type="number" name="(\w+)" value="(\d+)"/g)) {
+    assert.equal(Number(value), DEFAULT_OPTIONS[name])
+    fields[name] = { name, value, type: "number", reportValidity: () => true, focus() {} }
+    fields.push(fields[name])
+  }
   for (const name of ["compactionMode", "compactionModel", "customModel", "routingModel", "routingChoice",
     "allowSubagents", "subagentModel", "subagentEffort", "qualityRepairModel", "qualityRepairEffort", "strictAccountBinding", "pausedKeys"]) {
     const value = name === "pausedKeys" ? "" : DEFAULT_OPTIONS[name] ?? ""
@@ -281,6 +298,43 @@ async function mountSettings(options, catalog, { withKeyToggles = false } = {}) 
     blur: name => fields[name].dispatchEvent(new Event("blur")),
   }
 }
+
+test("面板校验窗口和交接阈值，保存数字后重开回显且保留其他选项", async () => {
+  let stored = { strictAccountBinding: false }
+  const options = {
+    get: async () => ({ ...stored }),
+    set: async next => { normalizeOptions(next); stored = { ...next } },
+  }
+  const editor = await mountSettings(options)
+  const limits = { gptContextTokens: 500000, geminiContextTokens: 800000, maxInputTokens: 380000,
+    maxTurns: 160, maxRequests: 180, triggerTurns: 125, handoffAfterRequests: 145 }
+  for (const [key, value] of Object.entries(limits)) editor.input(key, String(value))
+  for (const [key, value] of [["maxInputTokens", "500001"], ["triggerTurns", "160"], ["handoffAfterRequests", "180"]]) {
+    editor.input(key, value)
+    editor.button.dispatchEvent(new Event("click"))
+    await new Promise(setImmediate)
+    assert.match(editor.output.textContent, /上限|窗口/)
+    assert.deepEqual(stored, { strictAccountBinding: false })
+    editor.input(key, String(limits[key]))
+  }
+  editor.button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.deepEqual(stored, { ...limits, strictAccountBinding: false })
+  const reopened = await mountSettings(options)
+  for (const [key, value] of Object.entries(limits)) assert.equal(reopened.fields[key].value, String(value))
+  stored = { gptContextTokens: 96000, maxTurns: 60, maxRequests: 70 }
+  const small = await mountSettings(options)
+  assert.equal(small.fields.maxInputTokens.value, "96000")
+  assert.equal(small.fields.triggerTurns.value, "59")
+  assert.equal(small.fields.handoffAfterRequests.value, "69")
+  assert.equal(small.button.disabled, true)
+  small.input("maxInputTokens", "80000")
+  stored.gptContextTokens = 64000
+  small.button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.match(small.output.textContent, /输入预算不能超过 GPT 窗口/)
+  assert.equal(stored.maxInputTokens, undefined)
+})
 
 test("开启仅外部子代理后校验、保存并回读目标模型与推理强度", async () => {
   let stored = { strictAccountBinding: false }
@@ -521,6 +575,7 @@ test("压缩下拉框自动保存，重开仍选中 OpenCode Go，保留其他�
   }
   const editor = await mountSettings(options)
   editor.change("qualityRepairEffort", "high")
+  editor.input("triggerTurns", "95")
   editor.change("compactionMode", "model")
   editor.change("compactionModel", "opencode-go/deepseek-v4.1-flash")
   await new Promise(setImmediate)
@@ -530,6 +585,7 @@ test("压缩下拉框自动保存，重开仍选中 OpenCode Go，保留其他�
   }])
   assert.match(editor.status.textContent, /已保存/)
   assert.equal(editor.fields.qualityRepairEffort.value, "high")
+  assert.equal(editor.fields.triggerTurns.value, "95")
   assert.equal(editor.button.disabled, false)
   const reopened = await mountSettings(options)
   assert.equal(reopened.fields.compactionMode.value, "model")

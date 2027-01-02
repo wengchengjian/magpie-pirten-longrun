@@ -34,7 +34,7 @@ test("初始 SSE 失败帧在零输出时可识别并可取消旧流", async () 
     cancel() { cancelled = true },
   }), { status: 200, headers: { "content-type": "text/event-stream" } })
   const result = await inspectStream(response)
-  assert.equal(result.limit, "turn_100")
+  assert.equal(result.limit, "upstream_turn_limit")
   await result.response.body.cancel()
   assert.equal(cancelled, true)
 })
@@ -49,7 +49,7 @@ test("空的 output_item/content_part 前置帧不会误判为已输出，失败
     status: 200,
     headers: { "content-type": "text/event-stream" },
   }))
-  assert.equal(result.limit, "turn_100")
+  assert.equal(result.limit, "upstream_turn_limit")
   assert.equal(await result.response.text(), raw)
 })
 
@@ -79,7 +79,7 @@ test("reasoning 密文前置帧视为已输出，空 reasoning 摘要前置帧�
   assert.equal((await inspectStream(new Response(empty, {
     status: 200,
     headers: { "content-type": "text/event-stream" },
-  }))).limit, "turn_100")
+  }))).limit, "upstream_turn_limit")
 })
 
 test("已产生正文后不重试，SSE 字节与顺序完整透传", async () => {
@@ -107,13 +107,13 @@ test("分块 UTF-8、CRLF 与多行 data 解析时不改字节", async () => {
     },
   }), { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } })
   const result = await inspectStream(response)
-  assert.equal(result.limit, "context_250k")
+  assert.equal(result.limit, "context_limit")
   assert.ok(await result.response.text() === raw)
 })
 
 test("非 SSE 上限错误返回可重试类型，普通错误保留状态与正文", async () => {
   const limited = Response.json({ error: { message: "本会话累计调用已达 100 次上限" } }, { status: 400 })
-  assert.equal((await probeNonStream(limited)).limit, "call_100")
+  assert.equal((await probeNonStream(limited)).limit, "upstream_call_limit")
 
   const ordinary = Response.json({ error: { code: "bad_request", message: "invalid arguments" } }, {
     status: 400,
@@ -129,8 +129,11 @@ test("非 SSE 上限错误返回可重试类型，普通错误保留状态与正
 
 test("非 SSE 已输出工具调用时遇到上限也不重放", async () => {
   const output = [{ type: "function_call", call_id: "a", name: "write", arguments: "{}" }]
-  for (const payload of [{ output }, { response: { output } }]) {
-    const body = { ...payload, error: { message: "本会话累计调用已达 100 次上限" } }
+  const message = "GPT 本会话累计调用已达 140 次上限"
+  for (const body of [
+    { output, error: { message } }, { response: { output }, error: { message } },
+    { output, error: message }, { response: { output, error: { message } } },
+  ]) {
     const result = await probeNonStream(Response.json(body, { status: 400 }))
     assert.equal(result.limit, null)
     assert.deepEqual(await result.response.json(), body)

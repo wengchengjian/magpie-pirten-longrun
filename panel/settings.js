@@ -9,6 +9,7 @@ const subagentModels = document.querySelector("#subagentModels")
 const routingCatalogStatus = document.querySelector("#routingCatalogStatus")
 const routingRefresh = document.querySelector("#routingRefresh")
 const repairSummary = document.querySelector("#repairSummary")
+const limitSummary = document.querySelector("#limitSummary")
 const bindingSummary = document.querySelector("#bindingSummary")
 const pauseSummary = document.querySelector("#pauseSummary")
 const pauseSettings = document.querySelector("#pauseSettings")
@@ -19,6 +20,12 @@ const cacheSavedTokens = document.querySelector("#cacheSavedTokens")
 const cacheMetricsDetail = document.querySelector("#cacheMetricsDetail")
 const cacheRefresh = document.querySelector("#cacheRefresh")
 const compressionFields = [fields.compactionMode, fields.compactionModel, fields.customModel, fields.routingModel]
+const limitFields = Array.from(fields).filter(field => field.type === "number")
+const limitRules = {
+  maxInputTokens: ["gptContextTokens", 0, "输入预算不能超过 GPT 窗口。"],
+  triggerTurns: ["maxTurns", 1, "交接轮数必须小于轮数上限。"],
+  handoffAfterRequests: ["maxRequests", 1, "交接请求次数必须小于请求次数上限。"],
+}
 const modelReference = /^[^/\s]+(?:\/[^/\s]+)+$/
 const routingReference = /^(?:group\/[^/\s]+|auto\/[^/\s]+(?:\/[^/\s]+)*)$/
 const routingGroupOption = "routing-group"
@@ -125,6 +132,7 @@ function values() {
     qualityRepairModel: fields.qualityRepairModel.value,
     qualityRepairEffort: fields.qualityRepairEffort.value,
   }
+  for (const field of limitFields) out[field.name] = Number(field.value)
   if (fields.strictAccountBinding) {
     out.strictAccountBinding = fields.strictAccountBinding.value !== "false"
   }
@@ -162,6 +170,7 @@ function update() {
   if (sol && fields.qualityRepairEffort.value === "persistent") fields.qualityRepairEffort.value = "low"
   const model = fields.qualityRepairModel.selectedOptions[0]
   repairSummary.textContent = model ? model.text + " · " + fields.qualityRepairEffort.value : "请选择模型"
+  if (limitSummary) limitSummary.textContent = fields.triggerTurns.value + " 轮或 " + fields.handoffAfterRequests.value + " 次请求"
   if (fields.strictAccountBinding) {
     bindingSummary.textContent = fields.strictAccountBinding.value === "true" ? "固定账号" : "允许切换"
   }
@@ -194,7 +203,11 @@ function display(options) {
   for (const key of Object.keys(defaults)) {
     const field = fields[key]
     if (!field) continue
-    const rawValue = options[key] ?? defaults[key]
+    let rawValue = options[key] ?? defaults[key]
+    if (limitRules[key] && options[key] === undefined) {
+      const [cap, gap] = limitRules[key]
+      rawValue = Math.min(rawValue, (options[cap] ?? defaults[cap]) - gap)
+    }
     if (key === "pausedKeys") {
       field.value = formatPausedKeysText(rawValue)
       continue
@@ -521,14 +534,22 @@ function scheduleCompression(modeChanged = false) {
 }
 
 async function writeOptions(patch) {
-  const latest = await magpie.options.get()
-  await magpie.options.set({ ...latest, ...patch })
+  const next = { ...await magpie.options.get(), ...patch }
+  for (const [key, [cap, gap, message]] of Object.entries(limitRules)) {
+    if (next[key] > (next[cap] ?? defaults[cap]) - gap) throw new Error(message)
+  }
+  await magpie.options.set(next)
 }
 
 async function persist(compressionOnly) {
   if (compressionOnly && !fields.routingModel.disabled && fields.routingModel.value.trim() !== confirmedRoutingModel) return
   const status = compressionOnly ? compressionStatus : feedback
   for (const field of compressionOnly ? compressionFields : fields) {
+    if (field.type === "number" && !Number.isSafeInteger(Number(field.value))) {
+      status.textContent = "窗口、预算和会话阈值请填写有效整数。"
+      field.focus()
+      return
+    }
     if (!field.reportValidity()) {
       status.textContent = field.validationMessage
       return

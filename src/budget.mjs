@@ -1,4 +1,5 @@
 import { CHECKPOINT_FOOTER, CHECKPOINT_HEADER, checkpointText, historyRanges, isModelItem, isPairedToolCall, recentExchanges, redactRefs, safeFoldCut } from "./continuation.mjs"
+import { DEFAULT_INPUT_BUDGET } from "./context.mjs"
 
 const MAX_ARCHIVE_DEPTH = 6
 const TOOL_HEAD = 250
@@ -341,13 +342,13 @@ function flatten(items) {
 
 export function enforceTokenBudget(input, {
   overheadTokens = 0,
-  maxTokens = 200_000,
+  maxTokens = DEFAULT_INPUT_BUDGET,
   targetTokens,
   maxTailTurns = 40,
   minTailTurns = 15,
 } = {}) {
   if (!Array.isArray(input)) return { input, changed: false, tokens: overheadTokens + estimateTokens(input), protectedRanges: [] }
-  const max = Math.max(4000, Math.floor(Number(maxTokens) || 200_000))
+  const max = Math.max(4000, Math.floor(Number(maxTokens) || DEFAULT_INPUT_BUDGET))
   const total = overheadTokens + estimateTokens(input)
   const protectedRanges = crossInstructionRanges(input)
   if (total <= max) return { input, changed: false, tokens: total, protectedRanges }

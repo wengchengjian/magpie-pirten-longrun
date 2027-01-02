@@ -196,7 +196,7 @@ var DEFAULT_PROVIDER_IDS = ['pirten', 'pirten-2', 'pirten-longrun'];
 
 export function normalizeConfig(raw) {
   var source = object(raw) ? raw : {};
-  var trigger = integer(source.triggerTurns, 80, 2, 99);
+  var trigger = integer(source.triggerTurns, 80, 2, Number.MAX_SAFE_INTEGER);
   var retained = integer(source.maxRetainedTurns, 15, 1, trigger - 1);
   retained = Math.min(retained, trigger - 1);
   var providerIds = normalizeStringList(source.providerIds, 16, 64);
@@ -578,6 +578,34 @@ function validToolResult(item) {
     return item.status === 'completed' || item.status === 'failed';
   }
   return typeof item.output === 'string' || Array.isArray(item.output);
+}
+
+// Codex can emit several results for one custom call, interleaved with parallel results.
+export function mergeCustomToolOutputs(input) {
+  if (!Array.isArray(input)) return input;
+  var batch = new Map();
+  var merged = [];
+  var out = [];
+  for (var item of input) {
+    if (!isPairedToolOutput(item)) batch.clear();
+    else if (item.type === 'custom_tool_call_output' && callId(item) && validToolResult(item)) {
+      var id = callId(item);
+      var group = batch.get(id);
+      if (group) {
+        if (group.parts.length === 1) merged.push(group);
+        group.parts.push(item.output);
+        continue;
+      }
+      batch.set(id, { index: out.length, parts: [item.output] });
+    }
+    out.push(item);
+  }
+  for (var { index, parts } of merged) {
+    var output = parts.every(part => typeof part === 'string') ? parts.join('\n')
+      : parts.flatMap(part => typeof part === 'string' ? [{ type: 'input_text', text: part }] : part);
+    out[index] = { ...out[index], output };
+  }
+  return merged.length ? out : input;
 }
 
 function validItem(item) {

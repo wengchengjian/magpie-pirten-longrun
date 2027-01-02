@@ -836,9 +836,9 @@ export function classifyLimit(message, code) {
   if (codeText === "sensitive_blocked" || codeText === "sensitive_session_blocked" || SENSITIVE_BLOCKED_RE.test(text)) {
     return "sensitive_blocked"
   }
-  if (CALL_LIMIT_RE.test(text)) return "call_100"
-  if (TURN_LIMIT_RE.test(text)) return "turn_100"
-  if (CONTEXT_LIMIT_RE.test(text)) return "context_250k"
+  if (CALL_LIMIT_RE.test(text)) return "upstream_call_limit"
+  if (TURN_LIMIT_RE.test(text)) return "upstream_turn_limit"
+  if (CONTEXT_LIMIT_RE.test(text)) return "context_limit"
   return null
 }
 
@@ -879,9 +879,11 @@ function extractErrorCandidates(buffer, { status } = {}) {
           message: hasMessage ? value.message : undefined,
         })
       }
-      if (isObject(value.error)) collect(value.error, depth + 1)
+      if (typeof value.error === "string") candidates.push({ message: value.error })
+      else if (isObject(value.error)) collect(value.error, depth + 1)
     }
     collect(parsed, 0)
+    if (parsed.response?.error) collect({ error: parsed.response.error }, 0)
     return candidates
   } catch {
     return []

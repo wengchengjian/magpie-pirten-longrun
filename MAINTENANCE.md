@@ -9,23 +9,23 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-pirten-longrun` |
 | 发布渠道 | GitHub tag + Release + npm（`publish:npm`） |
-| 当前版本 | `0.1.67` |
-| 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与跨 100 次调用 / 100 轮 / 250K 上下文上限续跑 |
+| 当前版本 | `0.1.69` |
+| 定位 | Pirten Responses 长程运行时：独立本地服务 + Magpie 供应商适配，支持每 Worker 独立 key 与按可配置的调用次数、轮数与上下文预算续跑 |
 | 本批来源 | GitHub 全自动开源仓库发现、隔离克隆、DeepSeek/Pirten 低档会话、本地 + Pirten 远程双质量门 |
 
 ## 二、当前状态（2027-01-02）
 
 ```text
 分支        main
-版本        0.1.67
+版本        0.1.69
 发布流程    合并 main 后 release.yml 自动校验、打 tag、建 Release 并发布 npm；本地无需打包或推 tag。
 脚本门禁    合规/文档/评分卡拒绝非对象与损坏清单，保留 Git 原始文件名以检出中文路径断链。
 运行器      取消/超时互斥并在 close 后收尾，拒绝隐式布尔/数值转换；生成、分发与恢复清单保留布尔覆盖、零值和阈值，冲突远端判定统一 unknown。
 平台适配    Windows、Linux 共用状态和任务清单规则，容器引擎按平台初始化。macOS 仅覆盖模拟分支。
-本批改动    子代理投递前检查 Magpie 分组、回落和宿主强制改派，拒绝未知 provider，按 T3 线程识别继承目标，补齐协议转换后的拦截。
+本批改动    允许配置模型窗口、输入预算、会话上限和交接阈值，合并分段工具回传，补齐触限错误识别及多账号切换指引。
 节点链修复  sessions.json 保存历史 alias 节点；quality-repair 在临时 CODEX_HOME fork 并以原 alias 续接旧会话。
 缓存复用    工具摘录按出站大小计算，临时阶段提示只计入当次预算，裁剪时为后续追加预留空间。
-预算恢复    250K 重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。
+预算恢复    上下文超限重试后只复用最新成功请求的归档前缀，后续追加恢复正常预算。
 ```
 
 | 资产 | 数量 |
@@ -68,7 +68,7 @@
 
 - 改动压缩路由时按 AGENTS-REFERENCE 第 65 项回归插件内压缩和 Magpie 单独指定压缩模型两条路径。
 - 改动门禁脚本时运行 `node --test tests/script-gates.test.mjs`，核对异常清单、中文路径断链和评分诊断。
-- 调整缓存策略后，运行 `node --test --test-name-pattern="可复用前缀占输入|阶段检查恰逢|重建检查点后按出站|250K" tests/plugin.test.mjs` 验证本地回放。用 `node scripts/cache-metrics.mjs --live` 查看正常使用产生的实际命中率。
+- 调整缓存策略后，运行 `node --test --test-name-pattern="可复用前缀占输入|阶段检查恰逢|重建检查点后按出站|400K" tests/plugin.test.mjs` 验证本地回放。用 `node scripts/cache-metrics.mjs --live` 查看正常使用产生的实际命中率。
 - 改动沙箱时在 Windows 和 Linux 运行 `node --test tests/container-sandbox.test.mjs`，macOS 仅模拟验证 Podman 虚拟机选择。
 - 用 `session_handoff` 的 `stage_check` 和 `handoff` 核对每段交接，收尾时按 README 预览 `quality-repair` 候选。
 - 调整并发调度时，使用本地模拟时钟复测 #39 的跨午夜暂停、同账号多槽位和恢复首批并发。

@@ -12,9 +12,9 @@ import { sessionHash } from "../src/continuity.mjs"
 
 const BASE = "https://free.pirten.com/v1"
 const MODEL = "gpt-6.3-astra"
-const CALL_LIMIT = "Pirten: 本会话累计调用已达 100 次上限，请新开会话继续"
-const TURN_LIMIT = "Pirten: 当前会话已达 100 轮上限，请新开会话继续"
-const CONTEXT_LIMIT = "Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"
+const CALL_LIMIT = "Pirten: GPT 本会话累计调用已达 140 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。"
+const TURN_LIMIT = "Pirten: GPT 当前会话已达 130 轮上限，请新开会话继续"
+const CONTEXT_LIMIT = "Pirten: GPT 当前会话上下文已接近 400K 上限，请直接新开一个会话继续"
 const SENSITIVE_BLOCK = "Magpie Pirten 长程 LongRun: 检测到请求包含疑似真实密钥/私钥/凭据，已拦截未转发，请移除或脱敏后重试或新开会话"
 const SENSITIVE_SESSION_BLOCK = "Magpie Pirten 长程 LongRun: 本会话已检测到疑似密钥或登录凭据，后续请求已自动中止；请清理后新开会话继续（账号未受影响）"
 const RESTRICTED_CONTENT_BLOCK = "Magpie Pirten 长程 LongRun: 本会话已检测到企业内部项目或版权限制内容，会话已中止。若判为未通过，可能影响通过率和并发档位。请清理后在独立个人项目中新开会话继续。"
@@ -425,7 +425,7 @@ test("工具密集会话按预算或轮数压缩时保留两次真实问答、�
       return Response.json({ status: "completed", output: [] })
     }
     const requests = conversation(2)
-    for (const [turns, chars] of [[22, 29_000], [90, 100], [100, 40_000]]) {
+    for (const [turns, chars] of [[22, 50_000], [90, 100], [100, 40_000]]) {
       const tools = heavyHistory(turns, chars).slice(1, -1)
       const input = [...requests, { role: "user", content: "<environment_context>now</environment_context>" }, ...tools]
       await send(loader, input, { "x-magpie-session": "tools-" + turns })
@@ -433,7 +433,7 @@ test("工具密集会话按预算或轮数压缩时保留两次真实问答、�
       assert.equal(countRealUserTurns(last.input), 2)
       assert.deepEqual(last.input.slice(0, 4), requests)
       assert.deepEqual(last.input.filter(item => item.type === "function_call").slice(-15), tools.filter(item => item.type === "function_call").slice(-15))
-      assert.ok(estimateTokens(last.input) <= 200_000)
+      assert.ok(estimateTokens(last.input) <= 320_000)
       assertToolPairs(last.input)
     }
   })
@@ -454,7 +454,7 @@ test("第二次提问落在保留尾部附近时仍保留两次问答及最近�
       assert.deepEqual(sent.filter(item => typeof item.content === "string"), questions)
       assert.deepEqual(sent.filter(item => item.type === "function_call").slice(-15), tools.filter(item => item.type === "function_call").slice(-15))
       assertToolPairs(sent)
-      assert.ok(estimateTokens(sent) <= 200_000)
+      assert.ok(estimateTokens(sent) <= 320_000)
     }
   })
 })
@@ -811,7 +811,7 @@ test("模型压缩优先摘录大成功输出，保留失败诊断供模型分�
     assert.equal(seen.length, 1)
     const summary = (await response.json()).output[0].content[0].text
     const modelInput = JSON.stringify(seen[0].input)
-    assert.ok(estimateTokens(seen[0].instructions) + estimateTokens(seen[0].input) <= 200_000)
+    assert.ok(estimateTokens(seen[0].instructions) + estimateTokens(seen[0].input) <= 320_000)
     assert.match(modelInput, /FUNC_FAILURE_P17_TIMEOUT/)
     assert.match(modelInput, /END_FAILURE/)
     assert.match(modelInput, /excerpted/)
@@ -916,7 +916,25 @@ test("连续压缩时每段独立达标后再轮换 alias，只发送最新摘�
   })
 })
 
-test("100 次上限在新请求交接，后续完整历史沿用同一摘要和新会话", async () => {
+test("140 次调用和 130 轮上限支持字符串和嵌套错误，仅在零输出时交接一次", async () => {
+  for (const payload of [{ error: CALL_LIMIT }, { response: { error: { message: TURN_LIMIT } } }]) {
+    await withPlugin(async ({ loader }) => {
+      const sent = []
+      globalThis.fetch = async (_url, init) => {
+        sent.push(parseBody(init))
+        return Response.json(payload, { status: 400 })
+      }
+      const history = heavyHistory(1, 10).slice(0, -1)
+      const response = await send(loader, history)
+      assert.equal(response.status, 400)
+      assert.equal(sent.length, 2)
+      assert.notEqual(sent[1].prompt_cache_key, sent[0].prompt_cache_key)
+      assert.deepEqual(sent[1].input.slice(1, -1), history.slice(1))
+    })
+  }
+})
+
+test("140 次上限在新请求交接，后续完整历史沿用同一摘要和新会话", async () => {
   await withPlugin(async ({ loader }) => {
     const seen = []
     globalThis.fetch = async (_url, init) => {
@@ -1371,6 +1389,47 @@ test("压缩请求历史形态变化后仍登记本次摘要并允许原会话�
   }, {}, key)
 })
 
+test("自定义轮数与请求阈值分别触发工具交接，支持超过 99 轮", async () => {
+  for (const [options, before, after] of [
+    [{ triggerTurns: 150, maxTurns: 160 }, 149, 150],
+    [{ handoffAfterRequests: 2 }, 1, 1],
+  ]) {
+    await withPlugin(async ({ loader }) => {
+      const sent = []
+      globalThis.fetch = async (_url, init) => {
+        sent.push(parseBody(init))
+        return Response.json({ output: [] })
+      }
+      for (const turns of [1, before, after]) {
+        assert.equal((await send(loader, heavyHistory(turns, 8).slice(0, -1))).status, 200)
+      }
+      assert.equal(sent[0].prompt_cache_key, sent[1].prompt_cache_key)
+      assert.equal(countModelTurns(sent[1].input), before)
+      assert.notEqual(sent[1].prompt_cache_key, sent[2].prompt_cache_key)
+      assertToolPairs(sent[2].input)
+    }, options)
+  }
+})
+
+test("用户续问在提前交接条件不足时延后，到达配置的轮数或请求上限后交接", async () => {
+  for (const options of [{ maxTurns: 3, triggerTurns: 2 }, { maxRequests: 2, handoffAfterRequests: 1 }]) {
+    await withPlugin(async ({ loader }) => {
+      const sent = []
+      globalThis.fetch = async (_url, init) => {
+        sent.push(parseBody(init))
+        return Response.json({ output: [] })
+      }
+      for (const turns of [1, 2, 3]) {
+        const input = [...conversation(turns), { role: "user", content: "继续 " + turns }]
+        assert.equal((await send(loader, input)).status, 200)
+      }
+      assert.equal(sent[0].prompt_cache_key, sent[1].prompt_cache_key)
+      assert.notEqual(sent[1].prompt_cache_key, sent[2].prompt_cache_key)
+      assert.match(JSON.stringify(sent[2].input), /answer 2.*继续 3/)
+    }, options)
+  }
+})
+
 test("连续工具回传在 90 次请求时兜底交接，旧会话冻结且新会话复用交接前缀", async () => {
   const events = []
   await withPlugin(async ({ loader }) => {
@@ -1576,7 +1635,7 @@ test("合并前导环境标签的用户消息仍在工具截止前触发交接",
   })
 })
 
-test("AGENTS 指令、环境和提问合并后，工具回传遇到 call_100 仍能交接一次", async () => {
+test("AGENTS 指令、环境和提问合并后，工具回传遇到累计调用上限 仍能交接一次", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []
     globalThis.fetch = async (_url, init) => {
@@ -2500,7 +2559,7 @@ test("长工具历史后追加固定指令和新任务，首次和 100 轮重试
     assert.equal(seen.length, 2)
     for (const [index, input] of seen.entries()) {
       assert.ok(countModelTurns(input) <= (index === 0 ? 16 : 0))
-      assert.ok(estimateTokens(input) <= 200_000)
+      assert.ok(estimateTokens(input) <= 320_000)
       assert.deepEqual(input.filter(item => item.role === "developer"), tail.filter(item => item.role === "developer"))
       assert.match(JSON.stringify(input), /Continue the task/)
       assert.match(JSON.stringify(input), /RULE keep/)
@@ -2520,7 +2579,7 @@ test("固定指令两侧分别不足 90 轮时，整体仍按轮数和预算折�
     const recent = conversation(48)
     await send(loader, [...heavyHistory(82), divider, ...recent])
     assert.ok(countModelTurns(sent) < 90)
-    assert.ok(estimateTokens(sent) <= 200_000)
+    assert.ok(estimateTokens(sent) <= 320_000)
     assert.deepEqual(sent.slice(-30), recent.slice(-30))
     assert.ok(sent.findIndex(item => item.content === divider.content) > 0)
     assert.ok(JSON.stringify(sent[0]).includes("RULE keep"))
@@ -2545,7 +2604,7 @@ test("固定指令插入调用和结果之间时，折叠与裁剪保留完整�
     assert.ok(start >= 0)
     assert.deepEqual(sent.slice(start, start + pair.length), pair)
     assert.ok(countModelTurns(sent) < 90)
-    assert.ok(estimateTokens(sent) <= 200_000)
+    assert.ok(estimateTokens(sent) <= 320_000)
     assertToolPairs(sent)
   })
 })
@@ -2591,7 +2650,7 @@ test("追加历史复用折叠或预算裁剪后的前缀，修改旧消息或�
     }
     for (const original of [
       conversation(100),
-      [...heavyHistory(46, 20000), { role: "assistant", content: "still folding" }],
+      [...heavyHistory(46, 30000), { role: "assistant", content: "still folding" }],
       [...heavyHistory(105), { role: "assistant", content: "still folding" }],
     ]) {
       await send(loader, original)
@@ -2605,7 +2664,7 @@ test("追加历史复用折叠或预算裁剪后的前缀，修改旧消息或�
       assert.ok(JSON.stringify(sent).includes("REVISED_TASK"))
       await send(loader, edited.concat(extra, conversation(100)))
       assert.ok(countModelTurns(sent) < 90)
-      assert.ok(estimateTokens(sent) <= 200_000)
+      assert.ok(estimateTokens(sent) <= 320_000)
       assertToolPairs(sent)
     }
   })
@@ -3343,6 +3402,32 @@ test("缺少编码指令、可用工具或有效输入时在本地停止，允�
   })
 })
 
+test("同一批自定义工具的分段结果按调用合并，交接和重放保留所有片段", async () => {
+  await withPlugin(async ({ loader }) => {
+    const sent = []
+    globalThis.fetch = async (_url, init) => {
+      sent.push(parseBody(init))
+      return sent.length === 1 ? jsonError(CALL_LIMIT) : Response.json({ output: [] })
+    }
+    const call = id => ({ type: "custom_tool_call", name: "exec", call_id: id, input: "check" })
+    const result = (id, output) => ({ type: "custom_tool_call_output", call_id: id, output })
+    const block = { type: "input_text", text: "B2" }
+    const input = [{ role: "user", content: "检查项目" }, call("a"), call("b"),
+      result("a", "A1"), result("a", "A2"), result("b", "B1"), result("a", "A3"), result("b", [block])]
+    assert.equal((await send(loader, input)).status, 200)
+    const pair = [call("a"), call("b"), result("a", "A1\nA2\nA3"), result("b", [{ type: "input_text", text: "B1" }, block])]
+    assert.deepEqual(sent[0].input.slice(1), pair)
+    assert.deepEqual(sent[1].input.slice(1, -1), pair)
+    const more = [call("c"), result("c", "C1")]
+    assert.equal((await send(loader, [...input, ...more])).status, 200)
+    assert.deepEqual(sent[2].input, [...sent[1].input, ...more])
+    for (const extra of [[result("a", null)], [{ role: "user", content: "继续" }, result("a", "late")]]) {
+      assert.equal((await send(loader, [...input, ...extra])).status, 400)
+    }
+    assert.equal(sent.length, 3)
+  })
+})
+
 test("工具调用与结果按类型和 ID 一一匹配，并行结果允许乱序和空输出", async () => {
   await withPlugin(async ({ loader }) => {
     const sent = []
@@ -3396,7 +3481,7 @@ test("接近 100 轮且超出 token 预算时，干净用户边界直接交接�
   })
 })
 
-test("250K 上下文错误收紧预算重试；耗尽返回不含配额关键词的 400", async () => {
+test("400K 上下文错误收紧预算重试；耗尽返回不含配额关键词的 400", async () => {
   await withPlugin(async ({ loader }) => {
     const headers = { "x-magpie-session": "context-session" }
     const bodies = []
@@ -3450,7 +3535,7 @@ test("250K 上下文错误收紧预算重试；耗尽返回不含配额关键词
   }, { maxInputTokens: 170_000 })
 })
 
-test("250K 重试只复用收到 response.completed 的流式前缀", async () => {
+test("400K 重试只复用收到 response.completed 的流式前缀", async () => {
   await withPlugin(async ({ loader }) => {
     const history = heavyHistory()
     for (const terminal of ["response.failed", "response.completed"]) {
@@ -3473,7 +3558,7 @@ test("250K 重试只复用收到 response.completed 的流式前缀", async () =
   })
 })
 
-test("250K 重试晚于同一会话的新请求完成时，旧前缀不会覆盖新历史", async () => {
+test("400K 重试晚于同一会话的新请求完成时，旧前缀不会覆盖新历史", async () => {
   await withPlugin(async ({ loader }) => {
     const initial = heavyHistory(20).slice(0, -1)
     const newer = heavyHistory(28).slice(0, -1)
@@ -4470,13 +4555,13 @@ test("单条超长中文消息和字符串输入按预算保留任务首尾", as
       sent.push(parseBody(init).input)
       return Response.json({ status: "completed", output: [] })
     }
-    const content = "开始" + "文".repeat(150_000) + "结束"
+    const content = "开始" + "文".repeat(240_000) + "结束"
     await send(loader, [{ role: "user", content }])
     await send(loader, content)
     await send(loader, "短消息")
     for (const text of [sent[0][0].content, sent[1]]) {
       assert.ok(text.startsWith("开始") && text.endsWith("结束"))
-      assert.ok(text.length > 50_000 && text.length * 1.5 < 170_000)
+      assert.ok(text.length > 80_000 && text.length * 1.5 < 270_000)
     }
     assert.equal(sent[2], "短消息")
   })
