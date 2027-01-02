@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.74 — 2027-01-02
+
+- 新增敏感中止诊断工具 `scripts/diagnose-sensitive.mjs`（`npm run diagnose-sensitive`）：读取 Codex rollout、`sessions.json` 与 Magpie `routing/*.jsonl`，定位触发节点、alias 节点与最近可回退的 `task_complete`，并输出 `quality-repair --direct --rewind-at ...` 命令；支持 T3 线程 ID 与 `--json`。
+- 修复敏感会话中止文案“本会话因疑似含密钥或登录凭据已中止”未被 `sensitive_blocked` 识别的问题，恢复强脱敏、省略旧工具输出与有上限的 alias 轮换流程。
+
 ## 0.1.73 — 2027-01-02
 
 - 修复 T3 Code 委派子代理继承并显示 Pirten 模型的问题：开启子代理支持后，LongRun 在 `delegate_task` 调用返回前为省略、空值、`t3-thread` 或 Pirten 的 `target.model` 写入外部子代理模型与配置的推理强度，流式与非流式响应同时生效；显式外部模型和其他供应商调用保持原样。
@@ -168,7 +173,7 @@
 - 新增 `allowSubagents` 选项（默认 `false`）及设置面板「会话与质量守卫 → 子代理支持」开关：默认拦截子代理与 Guardian 请求（返回 400、零上游出站、不污染账号状态），并确定性保序剥离主会话 `tools`、`namespace`、`additional_tools`（及 Gemini `functionDeclarations`）中的子代理工具，让任务留在单一主会话连续完成并最大化 Prompt Cache 命中率。
 - 加固长会话压缩防失忆：`buildCompactionSummary` 自动从 `apply_patch` / `edit_file` / `write_file` / `exec_command` / `shell` 调用中抽取脱敏工作区文件与命令锚点（`## Workspace anchors`）；模型交接压缩自动附加精准保留文件路径、改动符号、测试结果与用户约束指令；提升归档与紧预算尾部中助手结论及补丁/命令参数的保留上限。
 - 新增三层 Prompt Cache 命中率量化体系：`src/cache-metrics.mjs` 在运行期通过无损 SSE/JSON 旁路统计上游真实 `cached_tokens` 命中率、出站前缀零抖动率与漂移归因（落盘 `cache-stats.json` 与 `panel/cache-stats.js`）；设置面板直显近 50 次续聊命中率、前缀零抖动率与累计命中缓存 Token；新增 `scripts/cache-metrics.mjs`（`npm run cache-metrics`）只读扫描本机 Codex / Claude 会话日志量化全量/续聊命中率与子代理损耗对比。
-- 全面升级单仓深度 `track` 模式用户体验并将通用技能重命名为 `skills/oss-autopilot`：新增 `track --plan --json --compact` 体检卡片、`track status` / `track watch --until-done --compact` / `track stop` / `track queue` / `track skip` / `track retry` / `track summary` 全套子命令、运行期阶段心跳（`livePhase`）与自动生成的 `<campaign>/SUMMARY.md` 战报；同步在 `AGENTS.md` 置顶明确本项目禁止使用子代理硬约束。
+- 全面升级单仓深度 `track` 模式用户体验并将通用技能重命名为 `skills/oss-autopilot`：新增 `track --plan --json --compact` 体检卡片、`track status` / `track watch --until-done --compact` / `track stop` / `track queue` / `track skip` / `track retry` / `track summary` 全套子命令、运行期阶段心跳（`livePhase`）与自动生成的 `<campaign>/SUMMARY.md` 战报。
 
 ## 0.1.42 — 2026-12-31
 

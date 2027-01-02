@@ -131,6 +131,23 @@ test("上游敏感内容拦截可识别，区分请求级与会话级冻结，�
   }), { status: 500 }), false)
 })
 
+test("疑似含密钥或登录凭据文案识别为会话级敏感拦截", () => {
+  const message = "Pirten: 本会话因疑似含密钥或登录凭据已中止。按未通过处理，实耗可能影响按金额通过率和并发档位。此次中止不代表封号。请清理后新开会话。"
+  assert.equal(classifyLimit(message), "sensitive_blocked")
+  assert.equal(isSensitiveSessionBlock(message), true)
+  assert.equal(classifyLimit("Pirten: 本会话因疑似含有真实密钥已中止"), "sensitive_blocked")
+  assert.equal(isSensitiveSessionBlock("Pirten: 本会话因疑似含有真实密钥已中止"), true)
+  assert.equal(classifyLimit("检测到请求疑似含密钥或登录凭据，已拦截未转发"), "sensitive_blocked")
+  assert.equal(isSensitiveSessionBlock("检测到请求疑似含密钥或登录凭据，已拦截未转发"), false)
+  assert.equal(classifyErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message },
+  }), { status: 400 }), "sensitive_blocked")
+  assert.equal(isSensitiveSessionErrorBody(JSON.stringify({
+    error: { type: "invalid_request_error", message },
+  }), { status: 400 }), true)
+  assert.equal(classifyLimit("本会话没有包含疑似密钥"), null)
+})
+
 test("上游企业或版权限制内容拦截单独分类为 restricted_content，不走敏感会话轮换", () => {
   const restricted = "Magpie Pirten 长程 LongRun: 本会话已检测到企业内部项目或版权限制内容，会话已中止。若判为未通过，可能影响通过率和并发档位。请清理后在独立个人项目中新开会话继续。"
   assert.equal(classifyLimit(restricted), "restricted_content")

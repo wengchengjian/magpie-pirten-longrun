@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-longrun",
-  "version": "0.1.73",
+  "version": "0.1.74",
   "description": "Pirten Responses continuation runtime for Codex and Magpie, keeping long conversations past call, turn, and context limits, with a standalone local server.",
   "type": "module",
   "main": "./index.mjs",
@@ -20,6 +20,7 @@
     "skills/oss-autopilot",
     "README.md",
     "scripts/quality-repair.mjs",
+    "scripts/diagnose-sensitive.mjs",
     "scripts/quality-slices.mjs",
     "scripts/pirten-quality.mjs",
     "scripts/quality-orchestrator.mjs",
@@ -118,6 +119,7 @@
     "check:errors": "node scripts/check-error-codes.mjs .",
     "check:ua": "node scripts/check-ua.mjs .",
     "quality-repair": "node scripts/quality-repair.mjs",
+    "diagnose-sensitive": "node scripts/diagnose-sensitive.mjs",
     "score": "node scripts/score.mjs",
     "publish:npm": "node scripts/publish-npm.mjs",
     "quality-slices": "node scripts/quality-slices.mjs",
