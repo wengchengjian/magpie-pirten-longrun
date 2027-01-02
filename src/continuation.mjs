@@ -196,7 +196,7 @@ var DEFAULT_PROVIDER_IDS = ['pirten', 'pirten-2', 'pirten-longrun'];
 
 export function normalizeConfig(raw) {
   var source = object(raw) ? raw : {};
-  var trigger = integer(source.triggerTurns, 80, 2, Number.MAX_SAFE_INTEGER);
+  var trigger = integer(source.triggerTurns, 85, 2, Number.MAX_SAFE_INTEGER);
   var retained = integer(source.maxRetainedTurns, 15, 1, trigger - 1);
   retained = Math.min(retained, trigger - 1);
   var providerIds = normalizeStringList(source.providerIds, 16, 64);

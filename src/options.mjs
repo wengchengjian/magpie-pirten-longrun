@@ -26,12 +26,17 @@ export const DEFAULT_OPTIONS = Object.freeze({
   compactionEffort: "",
   compactionPrompt: DEFAULT_COMPACTION_PROMPT,
   gptContextTokens: GPT_CONTEXT,
-  geminiContextTokens: GEMINI_CONTEXT,
   maxInputTokens: DEFAULT_INPUT_BUDGET,
-  maxTurns: 130,
-  maxRequests: 140,
-  triggerTurns: 80,
-  handoffAfterRequests: 90,
+  maxTurns: 100,
+  maxRequests: 100,
+  triggerTurns: 85,
+  handoffAfterRequests: 85,
+  geminiContextTokens: GEMINI_CONTEXT,
+  geminiMaxInputTokens: GEMINI_CONTEXT * 0.85,
+  geminiMaxTurns: 140,
+  geminiMaxRequests: 140,
+  geminiTriggerTurns: 130,
+  geminiHandoffAfterRequests: 130,
   qualityRepairModel: `${PROVIDER}/gpt-6.3-astra`,
   qualityRepairEffort: "low",
   qualityRepairPrompt: DEFAULT_QUALITY_REPAIR_PROMPT,
@@ -270,11 +275,13 @@ export function normalizePirtenEffort(value, modelRef, field = "effort") {
 
 export function normalizeOptions(raw = {}) {
   const source = object(raw) ? raw : {}
-  const limit = (key, min, max = Number.MAX_SAFE_INTEGER) =>
-    positiveInteger(source[key], key, Math.min(DEFAULT_OPTIONS[key], max), min, max)
-  const gptContextTokens = limit("gptContextTokens", 4000)
-  const maxTurns = limit("maxTurns", 3)
-  const maxRequests = limit("maxRequests", 2)
+  function limit(key, min, cap, gap = 0) {
+    const max = cap ? (source[cap] ?? DEFAULT_OPTIONS[cap]) - gap : Number.MAX_SAFE_INTEGER
+    const value = source[key]
+    // A saved threshold can outgrow an inherited cap when the provider lowers its limits.
+    if (cap && source[cap] === undefined && Number.isSafeInteger(value) && value > max) return DEFAULT_OPTIONS[key]
+    return positiveInteger(value, key, Math.min(DEFAULT_OPTIONS[key], max), min, max)
+  }
   const compactionMode = source.compactionMode === undefined
     ? DEFAULT_OPTIONS.compactionMode
     : String(source.compactionMode).trim()
@@ -360,13 +367,18 @@ export function normalizeOptions(raw = {}) {
     compactionModel: compactionModel.ref,
     compactionEffort: compactionEffort.trim(),
     compactionPrompt,
-    gptContextTokens,
+    gptContextTokens: limit("gptContextTokens", 4000),
+    maxInputTokens: limit("maxInputTokens", 4000, "gptContextTokens"),
+    maxTurns: limit("maxTurns", 3),
+    maxRequests: limit("maxRequests", 2),
+    triggerTurns: limit("triggerTurns", 2, "maxTurns", 1),
+    handoffAfterRequests: limit("handoffAfterRequests", 1, "maxRequests", 1),
     geminiContextTokens: limit("geminiContextTokens", 1),
-    maxInputTokens: limit("maxInputTokens", 4000, gptContextTokens),
-    maxTurns,
-    maxRequests,
-    triggerTurns: limit("triggerTurns", 2, maxTurns - 1),
-    handoffAfterRequests: limit("handoffAfterRequests", 1, maxRequests - 1),
+    geminiMaxInputTokens: limit("geminiMaxInputTokens", 1, "geminiContextTokens"),
+    geminiMaxTurns: limit("geminiMaxTurns", 3),
+    geminiMaxRequests: limit("geminiMaxRequests", 2),
+    geminiTriggerTurns: limit("geminiTriggerTurns", 2, "geminiMaxTurns", 1),
+    geminiHandoffAfterRequests: limit("geminiHandoffAfterRequests", 1, "geminiMaxRequests", 1),
     qualityRepairModel: qualityRepairModel.ref,
     qualityRepairEffort: normalizePirtenEffort(
       source.qualityRepairEffort ?? DEFAULT_OPTIONS.qualityRepairEffort,

@@ -18,7 +18,7 @@ test("默认压缩为本地模式，质量补全仅使用 Pirten 模型", () => 
   assert.equal(DEFAULT_OPTIONS.compactionMode, "local")
   assert.equal(DEFAULT_OPTIONS.compactionModel, "openkodo/deepseek-v4.1-flash-1214")
   assert.equal(DEFAULT_OPTIONS.compactionEffort, "")
-  assert.equal(DEFAULT_OPTIONS.maxInputTokens, 320_000)
+  assert.equal(DEFAULT_OPTIONS.maxInputTokens, 212_500)
   assert.equal(DEFAULT_OPTIONS.qualityRepairModel, "pirten-longrun/gpt-6.3-astra")
   assert.equal(DEFAULT_OPTIONS.compactionPrompt, DEFAULT_OPTIONS.compactionPrompt.trim())
   assert.equal(DEFAULT_OPTIONS.qualityRepairPrompt, DEFAULT_OPTIONS.qualityRepairPrompt.trim())
@@ -166,14 +166,28 @@ test("压缩模型接受非 Pirten 的 Magpie provider/model，质量补全模�
 })
 
 test("窗口、会话上限和交接阈值为整数，提前交接必须早于上限", () => {
+  const defaults = normalizeOptions()
+  assert.deepEqual([defaults.gptContextTokens, defaults.maxTurns, defaults.maxRequests,
+    defaults.triggerTurns, defaults.handoffAfterRequests], [250000, 100, 100, 85, 85])
+  assert.deepEqual([defaults.geminiContextTokens, defaults.geminiMaxTurns, defaults.geminiMaxRequests,
+    defaults.geminiTriggerTurns, defaults.geminiHandoffAfterRequests, defaults.geminiMaxInputTokens],
+    [1000000, 140, 140, 130, 130, 850000])
   for (const options of [
-    { gptContextTokens: 0 }, { geminiContextTokens: 1.5 }, { maxInputTokens: 400_001 },
-    { maxTurns: 2 }, { maxRequests: "140" }, { triggerTurns: 130 }, { handoffAfterRequests: 140 },
+    { gptContextTokens: 0 }, { geminiContextTokens: 1.5 }, { maxInputTokens: 250_001, gptContextTokens: 250_000 },
+    { maxTurns: 2 }, { maxRequests: "100" }, { triggerTurns: 100, maxTurns: 100 },
+    { handoffAfterRequests: 100, maxRequests: 100 }, { triggerTurns: 120.5 },
+    { geminiMaxTurns: 2 }, { geminiMaxRequests: 1 }, { geminiTriggerTurns: 140, geminiMaxTurns: 140 },
+    { geminiHandoffAfterRequests: 140, geminiMaxRequests: 140 },
+    { geminiMaxInputTokens: 1000001, geminiContextTokens: 1000000 },
   ]) assert.throws(() => normalizeOptions(options), new RegExp(Object.keys(options)[0]))
-  const small = normalizeOptions({ gptContextTokens: 128_000, maxTurns: 60, maxRequests: 70 })
+  const small = normalizeOptions({ gptContextTokens: 128_000, maxTurns: 60, maxRequests: 70,
+    geminiContextTokens: 500_000, geminiMaxTurns: 90, geminiMaxRequests: 110 })
   assert.equal(small.maxInputTokens, 128_000)
   assert.equal(small.triggerTurns, 59)
   assert.equal(small.handoffAfterRequests, 69)
+  assert.equal(small.geminiMaxInputTokens, 500_000)
+  assert.equal(small.geminiTriggerTurns, 89)
+  assert.equal(small.geminiHandoffAfterRequests, 109)
 })
 
 test("package.json 的 magpie.options 与代码默认值一致", async () => {
@@ -307,9 +321,12 @@ test("面板校验窗口和交接阈值，保存数字后重开回显且保留�
   }
   const editor = await mountSettings(options)
   const limits = { gptContextTokens: 500000, geminiContextTokens: 800000, maxInputTokens: 380000,
-    maxTurns: 160, maxRequests: 180, triggerTurns: 125, handoffAfterRequests: 145 }
+    maxTurns: 160, maxRequests: 180, triggerTurns: 125, handoffAfterRequests: 145,
+    geminiMaxInputTokens: 700000, geminiMaxTurns: 105, geminiMaxRequests: 110,
+    geminiTriggerTurns: 88, geminiHandoffAfterRequests: 94 }
   for (const [key, value] of Object.entries(limits)) editor.input(key, String(value))
-  for (const [key, value] of [["maxInputTokens", "500001"], ["triggerTurns", "160"], ["handoffAfterRequests", "180"]]) {
+  for (const [key, value] of [["maxInputTokens", "500001"], ["triggerTurns", "160"], ["handoffAfterRequests", "180"],
+    ["geminiMaxInputTokens", "800001"], ["geminiTriggerTurns", "105"], ["geminiHandoffAfterRequests", "110"]]) {
     editor.input(key, value)
     editor.button.dispatchEvent(new Event("click"))
     await new Promise(setImmediate)
@@ -334,6 +351,22 @@ test("面板校验窗口和交接阈值，保存数字后重开回显且保留�
   await new Promise(setImmediate)
   assert.match(small.output.textContent, /输入预算不能超过 GPT 窗口/)
   assert.equal(stored.maxInputTokens, undefined)
+
+  stored = { maxInputTokens: 320000, triggerTurns: 120, handoffAfterRequests: 115 }
+  const partial = await mountSettings(options)
+  const effective = normalizeOptions(stored)
+  for (const key of Object.keys(stored)) {
+    assert.equal(effective[key], DEFAULT_OPTIONS[key])
+    assert.equal(partial.fields[key].value, String(effective[key]))
+  }
+  partial.input("maxInputTokens", "320000")
+  partial.button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.match(partial.output.textContent, /输入预算不能超过 GPT 窗口/)
+  partial.input("maxInputTokens", "220000")
+  partial.button.dispatchEvent(new Event("click"))
+  await new Promise(setImmediate)
+  assert.equal(stored.maxInputTokens, 220000)
 })
 
 test("开启仅外部子代理后校验、保存并回读目标模型与推理强度", async () => {

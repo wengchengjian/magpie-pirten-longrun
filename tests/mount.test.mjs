@@ -28,8 +28,8 @@ test("config 声明 Responses 和 Gemini 原生模型，按密钥分组提供目
   for (const model of Object.values(gpt)) {
     assert.equal(model.api.npm, "@ai-sdk/openai")
     assert.equal(model.provider.npm, "@ai-sdk/openai")
-    assert.equal(model.limit.context, 400_000)
-    assert.equal(model.limit.input, 400_000)
+    assert.equal(model.limit.context, 250_000)
+    assert.equal(model.limit.input, 250_000)
     assert.equal(model.limit.output, 128_000)
     assert.equal(model.reasoning, true)
     assert.equal(model.tool_call, true)
@@ -95,8 +95,8 @@ test("登录只有 API key，loader 按账号返回 Responses 基址与 fetch", 
     const listed = await plugin.provider.models({}, { auth: { type: "api", key: "sk-key" } })
     assert.deepEqual(Object.keys(listed), ["gpt-6.3-astra", "gpt-6.2-sol"])
     for (const model of Object.values(listed)) {
-      assert.equal(model.limit.context, 400_000)
-      assert.equal(model.limit.input, 400_000)
+      assert.equal(model.limit.context, 250_000)
+      assert.equal(model.limit.input, 250_000)
       assert.equal(model.multiAgentVersion, "v1")
     }
 

@@ -307,7 +307,7 @@ test("最后一次工具输出超大时保留首末任务、推理与原生配�
   const original = input[3].output + "END_OF_OUTPUT"
   input[3].output = original
   const result = enforceTokenBudget(input)
-  assert.ok(result.tokens <= 320_000, `tokens ${result.tokens}`)
+  assert.ok(result.tokens <= 212_500, `tokens ${result.tokens}`)
   assert.ok(JSON.stringify(result.input).includes(input[0].content))
   assert.equal(result.input.at(-1), input.at(-1))
   assert.equal(result.input.find((item) => item.type === "reasoning"), reasoning)
@@ -447,10 +447,10 @@ test("预算裁剪原样保留 Codex AGENTS.md 指令消息，不将其揉入检
   assertPairs(result.input)
 })
 
-test("默认 320K 预算不提前裁剪 300K 会话，超预算时优先保住最近 15 轮", () => {
-  const medium = heavy(30, 30_000)
+test("默认 212.5K 预算不提前裁剪 200K 会话，超预算时优先保住最近 15 轮", () => {
+  const medium = heavy(20, 30_000)
   const mediumTokens = estimateTokens(medium)
-  assert.ok(mediumTokens > 290_000 && mediumTokens < 320_000, `expected 290K-320K, got ${mediumTokens}`)
+  assert.ok(mediumTokens > 190_000 && mediumTokens < 212_500, `expected 190K-212.5K, got ${mediumTokens}`)
   const untouched = enforceTokenBudget(medium)
   assert.equal(untouched.changed, false)
   assert.equal(untouched.input, medium)
@@ -458,7 +458,7 @@ test("默认 320K 预算不提前裁剪 300K 会话，超预算时优先保住�
   const huge46 = heavy(46, 48_000)
   const result = enforceTokenBudget(huge46)
   assert.equal(result.changed, true)
-  assert.ok(result.tokens <= 320_000, `tokens ${result.tokens}`)
+  assert.ok(result.tokens <= 212_500, `tokens ${result.tokens}`)
   assert.ok(countModelTurns(result.input) >= 15)
   assertPairs(result.input)
 })
