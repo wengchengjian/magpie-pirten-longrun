@@ -1285,6 +1285,8 @@ test("Magpie 单独指定 Codex 压缩模型后，自动续跑或手动追问可
     content: [{ type: "input_text", text: "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n" + text }],
   })
   for (const followUp of [[], [{ role: "user", content: "finish verification" }]]) {
+    const events = []
+    const options = { handoffLog: event => events.push(event) }
     await withPlugin(async ({ dir, loader }) => {
       const sent = []
       globalThis.fetch = async (_url, init) => {
@@ -1295,7 +1297,11 @@ test("Magpie 单独指定 Codex 压缩模型后，自动续跑或手动追问可
       assert.equal((await send(loader, history)).status, 200)
       const oldAlias = sent[1].prompt_cache_key
       const rules = { role: "developer", content: "Keep project instructions" }
-      const compact = summary("EXTERNAL_RESULT: build passed")
+      const body = "EXTERNAL_RESULT:\nbuild passed"
+      const windowsBody = body.replace("\n", "\r\n")
+      const compact = summary(followUp.length ? windowsBody : body)
+      const context = { type: "input_text", text: "<environment_context>project</environment_context>" }
+      if (followUp.length) compact.content.unshift(context)
       const input = [history[0], rules, compact, ...followUp]
       const question = { role: "user", content: "continue" }
       const tools = heavyHistory(1, 8).slice(1, -1)
@@ -1316,7 +1322,14 @@ test("Magpie 单独指定 Codex 压缩模型后，自动续跑或手动追问可
       assert.deepEqual(first.input, [rules, compact, ...followUp])
       assert.equal(countRealUserTurns(first.input), followUp.length)
 
-      const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir })
+      if (followUp.length) {
+        // Reopen a session that stored the CRLF digest before the client normalized its history.
+        const file = join(dir, "sessions.json")
+        const saved = await readFile(file, "utf8")
+        assert.ok(saved.includes(sessionHash(body)))
+        await writeFile(file, saved.replaceAll(sessionHash(body), sessionHash(windowsBody)))
+      }
+      const plugin = await MagpiePirtenLongRunPlugin({}, { stateDir: dir, ...options })
       const restarted = await plugin.auth.loader(async () => ({ type: "api", key }))
       assert.equal((await send(restarted, [...input, ...tools])).status, 200)
       assert.equal(sent[3].prompt_cache_key, first.prompt_cache_key)
@@ -1324,14 +1337,20 @@ test("Magpie 单独指定 Codex 压缩模型后，自动续跑或手动追问可
       assert.equal((await send(restarted, [summary("second compaction"), question])).status, 200)
       assert.notEqual(sent[4].prompt_cache_key, first.prompt_cache_key)
       assert.equal((await send(restarted, input)).status, 400)
+      const replay = summary(followUp.length ? body : windowsBody)
+      assert.equal((await send(restarted, [replay, question])).status, 400)
+      assert.equal(events.at(-1).action, "handoff_mismatch")
+      assert.equal(events.at(-1).reason, "archived_summary")
       assert.equal((await send(restarted, [summary("second compaction"), compact, question])).status, 400)
+      assert.equal(events.at(-1).reason, "invalid_summary_prefix")
       assert.equal(sent.length, 5)
       const imported = { "x-magpie-session": "already-compacted" }
       assert.equal((await send(restarted, [compact, question], imported)).status, 200)
       assert.equal((await send(restarted, [compact, { role: "user", content: "changed" }], imported)).status, 400)
       assert.equal(sent.length, 6)
+      assert.doesNotMatch(JSON.stringify(events), /EXTERNAL_RESULT|finish verification|build passed/)
       assert.doesNotMatch(await readFile(join(dir, "sessions.json"), "utf8"), /EXTERNAL_RESULT|finish verification/)
-    }, {}, key)
+    }, options, key)
   }
 })
 
@@ -1353,7 +1372,7 @@ test("压缩请求历史形态变化后仍登记本次摘要并允许原会话�
     const recent = [
       { role: "user", content: "CURRENT_TASK finish verification" },
       { type: "function_call", call_id: "recent-call", name: "read_file", arguments: "{}" },
-      { type: "function_call_output", call_id: "recent-call", output: "RECENT_RESULT" },
+      { type: "function_call_output", call_id: "recent-call", output: "RECENT_RESULT\r\nverified" },
     ]
     const compact = await send(loader, [...recent, { type: "compaction_trigger" }], headers, {
       tools: [],
@@ -1365,7 +1384,7 @@ test("压缩请求历史形态变化后仍登记本次摘要并允许原会话�
 
     const next = [
       task,
-      { type: "compaction_summary", summary },
+      { type: "compaction_summary", summary: summary.replaceAll("\r\n", "\n") },
       { role: "user", content: "continue after compact" },
     ]
     const response = await send(loader, next, headers)
