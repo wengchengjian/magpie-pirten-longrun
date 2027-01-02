@@ -370,6 +370,8 @@ npm run quality-repair -- --plugin-options-file /path/to/magpie/plugins.json --a
 npm run quality-repair -- --session 01a2bbd6-1da6-7d73-b79a-e13b64a12ae5 --recorded-at 2026-12-28T09:13:55Z --apply
 ```
 
+敏感中止诊断：`npm run diagnose-sensitive -- --session <Codex 会话 ID 或 T3 线程 ID> --magpie-data <Magpie Data 目录>` 会读取本地 Codex rollout、`sessions.json` 与 Magpie `routing/*.jsonl`，定位触发节点（消息/工具调用/工具输出）、alias 节点和最近可回退的 `task_complete` 边界，并直接输出 `quality-repair --direct --rewind-at ...` 命令；`--json` 输出机器可读结果。
+
 - **仅支持 Codex / Claude**：`--client` 默认为 `codex,claude`，也可传 `codex` 或 `claude`；`all` / `resumable` 仅作为二者别名，其他客户端会直接报错。路径通过 `--codex-home` / `--claude-home` 覆盖，续跑只使用 `codex exec resume` 或 `claude -p --resume`。
 - **事前本地精准模式（推荐，零模糊匹配）**：`--scan-local` 不访问质量接口也不需要令牌，默认扫描 Codex / Claude 中使用过 Pirten 模型的 `user` 主会话（自动排除子代理、`isSidechain`、`guardian_review`、续写页与分叉会话）。脚本会按每轮生效模型逐段统计 `pirtenUsers` / `pirtenAssistants`——**即使会话中途切换到了其他模型（例如先用 Pirten 跑 1 轮用户 + 20 轮助手，后续切去 OpenKodo/DeepSeek 发第 2 轮）也能精准检出并标出 `switched=yes`**。本地解析使用工作线程池、`mtime` 预剪枝、模型预筛、大块推理/工具输出快速跳过与 `scan-cache.json` 增量缓存。按最近活跃时间列出风险会话（支持 `--since-hours <H>`、`--min-assistants <N>`、`--max-assistants <N>`、`--min-users <N>`、`--max-users <N>`），并在 `--apply` 时按来源自动调用 `codex exec resume` 或 `claude -p --resume` 补只读追问。
 - **跨模型历史候选扫描（`--any-model`）**：配合 `--scan-local --any-model` 可放开历史模型限制，在 Codex / Claude 历史会话中筛选默认 `1..8` 轮有意义用户、`1..99` 轮助手的候选会话。
