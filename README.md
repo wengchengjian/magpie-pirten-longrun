@@ -323,7 +323,7 @@ npm run pirten-quality -- --locate --status 不计入 --judged-at "2026-12-30 00
 
 ## 质量补轮次脚本
 
-长任务结束后可用 `node scripts/quality-repair.mjs --scan-local --client codex --since-hours 24` 预览。脚本按本地线程统计，跨多次交接的线程可能掩盖末段轮次不足。质量接口修复默认直接自动匹配唯一 `task_complete` / `token_usage_record` 时间点，无需先逐条 `--locate`；一次扫描同时完成匹配、预检和补轮。`sessions.json` 保存 alias 节点链：默认 `fork` 会把当前或历史节点 lineage 复制到临时 `CODEX_HOME`，通过 `x-pirten-longrun-node` 固定原节点 alias，原 rollout 和当前节点头保持不变；仅当当前节点在失败记录之后已有后续完成的助手轮次，或显式传 `--rewind-at <ISO>` 时，才自动选择 `rewind`，在最近 `task_complete` 处截断快照后续接。分页长会话按 meta 会话 ID 聚合主会话 lineage，子代理页不会混入，截断时只保留目标页及其前置页。
+长任务结束后可用 `node scripts/quality-repair.mjs --scan-local --client codex --since-hours 24` 预览。脚本按本地线程统计，跨多次交接的线程可能掩盖末段轮次不足。质量接口修复默认直接自动匹配唯一 `task_complete` / `token_usage_record` 时间点，无需先逐条 `--locate`；一次扫描同时完成匹配、预检和补轮。`sessions.json` 保存 alias 节点链：默认 `fork` 会把当前或历史节点 lineage 复制到临时 `CODEX_HOME`，通过 `x-pirten-longrun-node` 固定原节点 alias，原 rollout 和当前节点头保持不变；仅当当前节点在失败记录之后已有后续完成的助手轮次，或显式传 `--rewind-at <ISO>` 时，才自动选择 `rewind`，在最近 `task_complete` 处截断快照后续接。历史 handoff 节点（80 轮 / 90 次请求交接）若节点内没有 `task_complete`，按节点链在节点结束边界截断快照并固定原 alias 续接；节点修复的未配对工具调用、孤儿输出与活跃任务只按目标节点段检查，同一会话不同节点的记录按「会话 + 节点 alias」去重。分页长会话按 meta 会话 ID 聚合主会话 lineage，子代理页不会混入，截断时只保留目标页及其前置页。
 
 `scripts/quality-repair.mjs` 用于把 Pirten 质量页里 `few_user_turns` / `short_trajectory` 的失败会话（以及传 `--include-pending` 时原因相同的判定中会话）补到至少一条新的真实用户轮次。脚本默认干跑，只有 `--apply` 才会调用对应的本地 CLI（仅 Codex / Claude）：
 

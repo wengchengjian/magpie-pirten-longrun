@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.68 — 2027-01-02
+
+- 修复 `quality-repair` 对长会话交接节点的修复：历史 handoff 节点没有 `task_complete` 时，按 `sessions.json` 节点链与 `computeNodeSplits` 在节点结束边界截断快照并固定原 alias 续接；节点修复只按目标节点作用域检查未配对工具调用、孤儿输出与活跃任务；同一长会话不同节点的记录按「会话 + 节点 alias」去重，不再互相以 `state=applied` 或「session already scheduled」阻挡。
+- 补充长会话节点修复回归测试（无 `task_complete` 的历史节点边界截断、节点作用域工具配对、同会话不同节点去重）。
+
 ## 0.1.67 — 2027-01-02
 
 - 修复子代理路由组返回未知 provider 时被当作外部 provider 放行的问题。未知成员现在与不存在、混合 Pirten、空计划和截断计划一样在投递前返回 400。

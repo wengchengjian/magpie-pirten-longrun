@@ -28,6 +28,7 @@ import {
   isSafetyPolicyBlock,
   selectSessionNode,
   sessionHash,
+  sessionNodes,
 } from "../src/continuity.mjs"
 import {
   DEFAULT_OPTIONS,
@@ -958,6 +959,9 @@ function attachPlanNode(plan, opts, store, accountProfiles) {
     : (plan.record?.recorded_at || opts.rewindAt || plan.summary.lastActivityAt || "")
   const node = selectSessionNode(aliasSession.row, at)
   if (!node) return
+  plan.nodeChain = sessionNodes(aliasSession.row)
+    .slice()
+    .sort((left, right) => Number(left?.index || 0) - Number(right?.index || 0))
   plan.node = {
     alias: node.alias,
     index: node.index,
@@ -974,6 +978,7 @@ function nodeRepairGuard(plan) {
   if (!plan.node) return ""
   if (!plan.node.current && !plan.rewind) return "historical node repair requires --rewind-at <ISO>"
   if (!plan.rewind || !plan.node.createdAt) return ""
+  if (plan.rewind.kind === "node_boundary") return ""
   const taskAt = Date.parse(plan.rewind.taskCompleteAt || plan.rewind.at || "")
   if (!Number.isFinite(taskAt)) return ""
   if (taskAt < plan.node.createdAt) return "rewind boundary is before the selected node"
@@ -1014,6 +1019,19 @@ function applyPlanRewind(plan, cutoffMs, mode) {
   return ""
 }
 
+function applyPlanNodeCut(plan) {
+  const cut = cutRolloutAtNodeBoundary(plan.summary, plan.nodeChain, plan.node.index)
+  if (!cut) return false
+  plan.summary = cut.summary
+  plan.rewind = {
+    at: cut.boundaryAt || cut.summary.lastActivityAt || "",
+    kind: "node_boundary",
+    sourceFile: cut.sourceFile,
+    bytes: cut.bytes,
+  }
+  return true
+}
+
 function prepareRepairStrategy(plan, opts) {
   if ((plan.summary?.client || "codex") !== "codex") {
     plan.repairMode = "fork"
@@ -1030,7 +1048,17 @@ function prepareRepairStrategy(plan, opts) {
   }
   const cutoffMs = autoBoundaryForRecord(plan.summary, recordedMs)
   if (!plan.node.current) {
-    return applyPlanRewind(plan, cutoffMs, "fork")
+    const block = applyPlanRewind(plan, cutoffMs, "fork")
+    if (!block) {
+      const taskAt = Date.parse(plan.rewind?.taskCompleteAt || plan.rewind?.at || "")
+      if (Number.isFinite(taskAt) && taskAt >= Number(plan.node.createdAt || 0)
+          && (!plan.node.endedAt || taskAt < plan.node.endedAt)) return ""
+    }
+    if (applyPlanNodeCut(plan)) {
+      plan.repairMode = "fork"
+      return ""
+    }
+    return block || "no completed boundary inside the selected node"
   }
   const events = Array.isArray(plan.summary?.events) ? plan.summary.events : []
   const completedLater = (plan.summary?.taskCompletes || []).some((item) => Number(item.time) > recordedMs)
@@ -1419,6 +1447,142 @@ function rewindRolloutLineage(summary, cutoffMs) {
     taskCompleteAt: selected.taskCompleteAt,
     files,
   }
+}
+
+function cutRolloutFileRows(file, rowCount) {
+  if (!Number.isSafeInteger(rowCount) || rowCount <= 0) return null
+  let buffer
+  try {
+    buffer = readFileSync(file)
+  } catch {
+    return null
+  }
+  let start = 0
+  let seen = 0
+  let boundary = 0
+  while (start < buffer.length) {
+    const newline = buffer.indexOf(0x0a, start)
+    const end = newline < 0 ? buffer.length : newline
+    const next = newline < 0 ? buffer.length : newline + 1
+    const text = buffer.subarray(start, end).toString("utf8").trim()
+    if (text) {
+      let row = null
+      try { row = JSON.parse(text) } catch {}
+      if (row && typeof row === "object" && !Array.isArray(row)) {
+        seen++
+        if (seen >= rowCount) {
+          boundary = next
+          break
+        }
+      }
+    }
+    start = next
+  }
+  if (!boundary) return null
+  return buffer.subarray(0, boundary)
+}
+
+function nodeBoundaryMs(nodes, nodeIndex) {
+  const node = nodes?.[nodeIndex]
+  const next = nodes?.[nodeIndex + 1]
+  const ms = Number(node?.endedAt || next?.createdAt || 0)
+  return Number.isFinite(ms) && ms > 0 ? ms : 0
+}
+
+function cutRolloutAtNodeBoundary(summary, nodes, nodeIndex) {
+  if (!Array.isArray(nodes) || !nodes.length || !Number.isSafeInteger(nodeIndex) || nodeIndex < 0) return null
+  const pages = Array.isArray(summary?.matchPages) && summary.matchPages.length
+    ? summary.matchPages
+    : (summary?.file ? [summary] : [])
+  if (!pages.length) return null
+  const ordered = orderLineagePages(pages)
+  const pageRows = []
+  for (const page of ordered) {
+    if (!page?.file || !existsSync(page.file)) return null
+    pageRows.push(inspectCodexSessionFile(page.file).rows)
+  }
+  const allRows = pageRows.flat()
+  if (!allRows.length) return null
+  const boundaries = computeNodeSplits(allRows, nodes)
+  const end = boundaries[nodeIndex + 1]
+  if (!Number.isSafeInteger(end) || end <= 0 || end >= allRows.length) return null
+  let offset = 0
+  let cutPageIndex = -1
+  let localRows = 0
+  for (let index = 0; index < pageRows.length; index++) {
+    const count = pageRows[index].length
+    if (end <= offset + count) {
+      cutPageIndex = index
+      localRows = end - offset
+      break
+    }
+    offset += count
+  }
+  if (cutPageIndex < 0 || localRows <= 0) return null
+  const cutPage = ordered[cutPageIndex]
+  const raw = cutRolloutFileRows(cutPage.file, localRows)
+  if (!raw) return null
+  const cutSummary = summarizeRollout(cutPage.file, { rawText: raw.toString("latin1") })
+  if (!cutSummary) return null
+  const effectivePages = []
+  const files = []
+  let totalBytes = 0
+  for (let index = 0; index < cutPageIndex; index++) {
+    const page = ordered[index]
+    const fresh = summarizeRollout(page.file)
+    if (!fresh) return null
+    effectivePages.push(fresh)
+    files.push(page.file)
+    try { totalBytes += lstatSync(page.file).size } catch {}
+  }
+  const truncated = { ...cutSummary, file: cutPage.file }
+  effectivePages.push(truncated)
+  files.push(cutPage.file)
+  totalBytes += raw.length
+  const merged = effectivePages.length > 1
+    ? mergeRolloutLineage(effectivePages)
+    : {
+        ...truncated,
+        files: [cutPage.file],
+        pageIds: [truncated.pageId || truncated.sessionId].filter(Boolean),
+        pageCount: 1,
+        matchPages: [truncated],
+      }
+  merged.files = files
+  const boundaryMs = nodeBoundaryMs(nodes, nodeIndex)
+  return {
+    summary: merged,
+    raw,
+    bytes: totalBytes,
+    sourceFile: cutPage.file,
+    files,
+    boundaryAt: boundaryMs > 0 ? new Date(boundaryMs).toISOString() : "",
+  }
+}
+
+function summaryRolloutRows(summary) {
+  const files = Array.isArray(summary?.files) && summary.files.length
+    ? summary.files
+    : (summary?.file ? [summary.file] : [])
+  const rows = []
+  for (const file of files) {
+    if (!file || !existsSync(file)) continue
+    rows.push(...inspectCodexSessionFile(file).rows)
+  }
+  return rows
+}
+
+function nodeScopeMetrics(summary, node, nodeChain) {
+  if (!node || !Array.isArray(nodeChain) || !nodeChain.length) return null
+  const index = Number(node.index)
+  if (!Number.isSafeInteger(index) || index < 0 || index >= nodeChain.length) return null
+  const rows = summaryRolloutRows(summary)
+  if (!rows.length) return null
+  const boundaries = computeNodeSplits(rows, nodeChain)
+  const start = boundaries[index] ?? 0
+  const end = boundaries[index + 1] ?? rows.length
+  if (end <= start) return null
+  return segmentMetrics(rows.slice(start, end))
 }
 
 export function summarizeClaudeRollout(file) {
@@ -2920,13 +3084,17 @@ function preflight(match, opts) {
       return "rollout file missing"
     }
     if (!info.isFile() || info.isSymbolicLink()) return "rollout is not a regular file"
-    if (Date.now() - info.mtimeMs < STALE_ACTIVE_TASK_MS) return "session still has an active task"
+    const closedNode = Boolean(match.node && !match.node.current)
+    if (!closedNode && Date.now() - info.mtimeMs < STALE_ACTIVE_TASK_MS) return "session still has an active task"
   }
-  if (summary.unmatchedToolCalls > 0) {
-    return `session has ${summary.unmatchedToolCalls} unmatched tool call(s) (Missing tool result risk)`
+  const nodeScope = nodeScopeMetrics(summary, match.node, match.nodeChain)
+  const unmatchedToolCalls = nodeScope ? nodeScope.unmatchedToolCalls : summary.unmatchedToolCalls
+  const orphanToolOutputs = nodeScope ? nodeScope.orphanToolOutputs : summary.orphanToolOutputs
+  if (unmatchedToolCalls > 0) {
+    return `session has ${unmatchedToolCalls} unmatched tool call(s) (Missing tool result risk)`
   }
-  if (summary.orphanToolOutputs > 0) {
-    return `session has ${summary.orphanToolOutputs} orphan tool output(s)`
+  if (orphanToolOutputs > 0) {
+    return `session has ${orphanToolOutputs} orphan tool output(s)`
   }
   if (summary.blocked) return "session is blocked by cyber policy"
   if (!existsSync(summary.file)) return "rollout file missing"
@@ -3185,8 +3353,10 @@ function verifyRepair(plan, after, opts) {
     return "expected exactly the submitted follow-up"
   }
   const completion = after.taskCompletes.at(-1)
+  const newUnmatched = Number(after.unmatchedToolCalls || 0) > Number(before.unmatchedToolCalls || 0)
+  const newOrphans = Number(after.orphanToolOutputs || 0) > Number(before.orphanToolOutputs || 0)
   if (!replies.at(-1)?.text?.trim() || !after.lastAssistantAt || after.taskOpen || after.blocked
-      || after.unmatchedToolCalls || after.orphanToolOutputs || after.taskCompletes.length <= before.taskCompletes.length
+      || newUnmatched || newOrphans || after.taskCompletes.length <= before.taskCompletes.length
       || !completion.lastAgentLength || completion.time < replies.at(-1).time || replies[0].time < user.time) {
     return "no completed assistant response to the follow-up"
   }
@@ -3421,7 +3591,20 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
       if (!entry.session_id) continue
       const id = sessionIdentity(entry.client, entry.session_id)
       if (isSafetyPolicyBlock(entry.detail)) blockedSessions.add(id)
-      if (!priorBySession.has(id) || entry.outcome !== "failed") priorBySession.set(id, entry)
+      const priorId = entry.node_alias ? `${id}|${entry.node_alias}` : id
+      if (!priorBySession.has(priorId) || entry.outcome !== "failed") priorBySession.set(priorId, entry)
+    }
+    const nodeAliasFor = (plan) => {
+      if (!plan?.summary || (plan.summary.client || "codex") !== "codex") return ""
+      const aliasSession = findAliasSession(aliasStore(), plan.summary.sessionId, {
+        accountProfiles,
+        accountKey: plan.accountKey || opts.accountKey || "",
+      })
+      if (!aliasSession) return ""
+      const at = opts.direct
+        ? (opts.rewindAt || plan.record?.recorded_at || plan.summary.lastActivityAt || "")
+        : (plan.record?.recorded_at || opts.rewindAt || plan.summary.lastActivityAt || "")
+      return selectSessionNode(aliasSession.row, at)?.alias || ""
     }
 
     const auditFields = (plan) => {
@@ -3458,7 +3641,10 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         results[resultIndex] = { key, status: "skipped", reason: "session_blocked_by_cyber_policy", sessionId: plan.summary.sessionId, ...auditFields(plan) }
         continue
       }
-      const prior = priorBySession.get(identity) || state.records[key]
+      const nodeAlias = plan.status === "matched" ? nodeAliasFor(plan) : ""
+      const prior = (nodeAlias ? priorBySession.get(`${identity}|${nodeAlias}`) : undefined)
+        || priorBySession.get(identity)
+        || state.records[key]
       if (prior?.outcome === "running" && opts.retryFailed && plan.summary) {
         const since = Date.parse(prior.updated_at)
         const written = plan.summary.events.some(event => event.role === "user" && event.time >= since)
@@ -3543,12 +3729,13 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
         results[resultIndex] = { key, status: plan.status === "matched" ? "skipped" : plan.status, reason: block, sessionId: plan.summary?.sessionId || "", ...auditFields(plan) }
         continue
       }
-      if (queuedSessions.has(identity) || jobs.length >= opts.limit) {
-        const reason = queuedSessions.has(identity) ? "session already scheduled in this run" : `limit=${opts.limit}`
+      const queuedKey = plan.node?.alias ? `${identity}|${plan.node.alias}` : identity
+      if (queuedSessions.has(queuedKey) || jobs.length >= opts.limit) {
+        const reason = queuedSessions.has(queuedKey) ? "session already scheduled in this run" : `limit=${opts.limit}`
         results[resultIndex] = { key, status: "deferred", reason, sessionId: plan.summary.sessionId, ...auditFields(plan) }
         continue
       }
-      queuedSessions.add(identity)
+      queuedSessions.add(queuedKey)
       if (!opts.apply) {
         results[resultIndex] = { key, status: "would_apply", sessionId: plan.summary.sessionId, ...auditFields(plan) }
         continue
@@ -3599,7 +3786,9 @@ export async function run(argv = process.argv.slice(2), io = {}, deps = {}) {
           }
         }
         if (plan.rewind) {
-          const fresh = rewindRolloutLineage(plan.summary, Date.parse(plan.rewind.at))
+          const fresh = plan.rewind.kind === "node_boundary"
+            ? cutRolloutAtNodeBoundary(plan.summary, plan.nodeChain, plan.node.index)
+            : rewindRolloutLineage(plan.summary, Date.parse(plan.rewind.at))
           if (!fresh || fresh.summary.sessionId !== plan.summary.sessionId
               || fresh.summary.lastActivityAt !== plan.summary.lastActivityAt
               || fresh.summary.taskOpen !== plan.summary.taskOpen

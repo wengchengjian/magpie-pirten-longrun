@@ -3336,3 +3336,334 @@ test("自动匹配后按节点选择 fork，当前节点有后续完成点才选
   assert.equal(fork.summary.results[0].nodeAlias, historicalAlias)
   assert.equal(fork.summary.results[0].rewindTaskCompleteAt, record.recorded_at)
 })
+
+async function handoffNodeFixture({
+  nodeZeroAssistants = 16,
+  nodeZeroTaskComplete = false,
+  unmatchedIn = "",
+  nodeOneUser = false,
+  nodeOneAssistants = 1,
+  nodeOneTaskCompleteAt = Date.parse("2026-12-31T10:20:00.000Z"),
+} = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "quality-repair-handoff-"))
+  const codexHome = join(dir, "codex")
+  const sessions = join(codexHome, "sessions", "2026", "12", "31")
+  await mkdir(sessions, { recursive: true })
+  const sid = "12121212-1111-4111-8111-111111111111"
+  const file = join(sessions, `rollout-2026-12-31T18-00-00-${sid}.jsonl`)
+  const base = Date.parse("2026-12-31T10:00:00.000Z")
+  const at = (ms) => new Date(ms).toISOString()
+  const message = (role, type, text, ms) => ({
+    timestamp: at(ms),
+    type: "response_item",
+    payload: { type: "message", role, content: [{ type, text }] },
+  })
+  const user = (text, ms) => message("user", "input_text", text, ms)
+  const assistant = (text, ms) => message("assistant", "output_text", text, ms)
+  const missingCall = (callId, ms) => ({
+    timestamp: at(ms),
+    type: "response_item",
+    payload: { type: "custom_tool_call", call_id: callId, name: "exec", input: "{}" },
+  })
+  const assistantResponses = (label, count, prefix, startMs, lastMs) => Array.from({ length: count }, (_, index) => {
+    const last = index === count - 1
+    const ms = last ? lastMs : startMs + index * 1000
+    return [
+      assistant(`${label} ${index}`, ms),
+      { timestamp: at(ms + (last ? 1500 : 500)), type: "token_usage_record", payload: { response_id: `${prefix}-${index}` } },
+    ]
+  }).flat()
+  const rows = [
+    { timestamp: at(base), type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture", model: "pirten/gpt-6.3-astra" } },
+    { timestamp: at(base + 1000), type: "turn_context", payload: { model: "pirten/gpt-6.3-astra" } },
+    user("第一轮问题", base + 2000),
+    ...assistantResponses("节点零回复", nodeZeroAssistants, "resp-node-0", base + 10_000, base + 298_000),
+    ...(unmatchedIn === "node0" ? [missingCall("call-node0-missing", base + 290_000)] : []),
+    ...(nodeZeroTaskComplete
+      ? [{ timestamp: at(base + 299_000), type: "event_msg", payload: { type: "task_complete", last_agent_message: "节点零完成" } }]
+      : []),
+    ...(nodeOneUser ? [user("第二轮问题", base + 301_000)] : []),
+    ...assistantResponses(
+      "节点一回复",
+      nodeOneAssistants,
+      "resp-node-1",
+      base + 310_000,
+      base + 310_000 + Math.max(0, nodeOneAssistants - 1) * 1000,
+    ),
+    ...(unmatchedIn === "node1" ? [missingCall("call-node1-missing", base + 500_000)] : []),
+    { timestamp: at(nodeOneTaskCompleteAt), type: "event_msg", payload: { type: "task_complete", last_agent_message: "节点一完成" } },
+  ]
+  await writeFile(file, jsonl(rows))
+  await writeFile(join(codexHome, "config.toml"), 'model_provider = "magpie"\n[model_providers.magpie]\nhttp_headers = { "x-openai-actor-authorization" = "magpie" }\n')
+  await writeFile(join(codexHome, "auth.json"), "{\"OPENAI_API_KEY\":\"test\"}\n")
+  await writeFile(join(codexHome, "magpie-models.json"), "[]\n")
+  return { dir, codexHome, file, sid }
+}
+
+test("历史 handoff 节点没有 task_complete 时按节点边界截断快照并固定原 alias 修复", async t => {
+  clearScanCaches()
+  const fixture = await handoffNodeFixture()
+  t.after(async () => {
+    clearScanCaches()
+    await rm(fixture.dir, { recursive: true, force: true })
+  })
+  const pluginStateDir = join(fixture.dir, "plugin-state")
+  const accountKey = "f".repeat(64)
+  const historicalAlias = "88888888-8888-4888-8888-888888888888"
+  const currentAlias = "99999999-9999-4999-8999-999999999999"
+  await writeNodeState(pluginStateDir, {
+    accountKey,
+    sessionId: fixture.sid,
+    nodeAlias: currentAlias,
+    ownerKey: "node",
+    createdAt: Date.parse("2026-12-31T10:05:00.000Z"),
+    count: 1,
+    previousNode: {
+      alias: historicalAlias,
+      createdAt: Date.parse("2026-12-31T10:00:00.000Z"),
+      count: 16,
+    },
+  })
+  const record = {
+    recorded_at: "2026-12-31T10:04:59.500Z",
+    judged_at: "",
+    user_turns: 1,
+    assistant_turns: 16,
+    reason_code: "few_user_turns",
+    verdict: "fail",
+  }
+  const original = readFileSync(fixture.file)
+  const statePath = join(fixture.dir, "state.json")
+  let captured
+  const deps = {
+    loadPluginOptions: () => ({}),
+    env: { MAGPIE_PIRTEN_LONGRUN_DIR: pluginStateDir },
+    accountProfiles: { node: "Chrome/Profile Test" },
+    resolveSessionOwner: () => ({ sessionId: fixture.sid, key: "node", keyHint: "…node" }),
+    fetchQuality: () => [record],
+    ensureUnarchived: () => "",
+    executeResume: (match) => {
+      captured = {
+        node: match.node,
+        content: readFileSync(match.summary.file, "utf8"),
+        config: readFileSync(join(match.codexHome, "config.toml"), "utf8"),
+        codexHome: match.codexHome,
+      }
+      appendFileSync(match.summary.file, jsonl(repairRows(match.prompt, 13, Date.parse("2026-12-31T10:30:00.000Z"))))
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 5 }
+    },
+  }
+  const args = [
+    "--recorded-at", record.recorded_at, "--prompt", "节点边界复核",
+    "--codex-home", fixture.codexHome, "--state", statePath,
+  ]
+  const dry = await run(args, { stdout: () => {} }, deps)
+  assert.equal(dry.exitCode, 0)
+  assert.equal(dry.summary.wouldApply, 1, JSON.stringify(dry.summary.results))
+  assert.equal(dry.summary.results[0].nodeAlias, historicalAlias)
+  assert.equal(dry.summary.results[0].nodeIndex, 0)
+  assert.equal(dry.summary.results[0].repairMode, "fork")
+  assert.equal(dry.summary.results[0].rewindAt, "2026-12-31T10:05:00.000Z")
+  assert.equal(deps.captured, undefined)
+
+  const applied = await run([...args, "--apply"], { stdout: () => {} }, deps)
+  assert.equal(applied.exitCode, 0)
+  assert.equal(applied.summary.applied, 1, JSON.stringify(applied.summary.results))
+  assert.equal(captured.node.alias, historicalAlias)
+  assert.match(captured.config, new RegExp(`"x-pirten-longrun-node" = "${historicalAlias}"`))
+  assert.match(captured.content, /节点零回复 15/)
+  assert.doesNotMatch(captured.content, /节点一回复 0/)
+  assert.doesNotMatch(captured.content, /节点一完成/)
+  assert.deepEqual(readFileSync(fixture.file), original)
+  assert.equal(existsSync(captured.codexHome), false)
+  const entry = loadState(statePath).records[qualityRecordKey(record)]
+  assert.equal(entry.outcome, "applied")
+  assert.equal(entry.node_alias, historicalAlias)
+  assert.equal(entry.node_index, 0)
+  assert.equal(entry.repair_mode, "fork")
+  assert.equal(entry.rewind_at, "2026-12-31T10:05:00.000Z")
+  assert.equal(entry.final_user_turns, 2)
+  assert.equal(entry.final_assistant_turns, 29)
+})
+
+test("节点修复只按目标节点作用域检查未配对工具调用，节点内残留仍拦截", async t => {
+  clearScanCaches()
+  const fixture = await handoffNodeFixture({
+    nodeZeroAssistants: 90,
+    nodeZeroTaskComplete: true,
+    unmatchedIn: "node0",
+    nodeOneUser: true,
+    nodeOneAssistants: 16,
+  })
+  t.after(async () => {
+    clearScanCaches()
+    await rm(fixture.dir, { recursive: true, force: true })
+  })
+  const pluginStateDir = join(fixture.dir, "plugin-state")
+  const accountKey = "a".repeat(63) + "b"
+  const historicalAlias = "aaaaaaaa-1111-4111-8111-111111111111"
+  const currentAlias = "bbbbbbbb-2222-4222-8222-222222222222"
+  const writeState = () => writeNodeState(pluginStateDir, {
+    accountKey,
+    sessionId: fixture.sid,
+    nodeAlias: currentAlias,
+    ownerKey: "node",
+    createdAt: Date.parse("2026-12-31T10:05:00.000Z"),
+    count: 16,
+    previousNode: {
+      alias: historicalAlias,
+      createdAt: Date.parse("2026-12-31T10:00:00.000Z"),
+      count: 90,
+    },
+  })
+  await writeState()
+  const record = {
+    recorded_at: "2026-12-31T10:20:00.000Z",
+    judged_at: "",
+    user_turns: 1,
+    assistant_turns: 16,
+    reason_code: "few_user_turns",
+    verdict: "fail",
+  }
+  const statePath = join(fixture.dir, "state.json")
+  let captured
+  const deps = {
+    loadPluginOptions: () => ({}),
+    env: { MAGPIE_PIRTEN_LONGRUN_DIR: pluginStateDir },
+    accountProfiles: { node: "Chrome/Profile Test" },
+    resolveSessionOwner: () => ({ sessionId: fixture.sid, key: "node", keyHint: "…node" }),
+    fetchQuality: () => [record],
+    ensureUnarchived: () => "",
+    executeResume: (match) => {
+      captured = { node: match.node, file: match.summary.file }
+      appendFileSync(match.summary.file, jsonl(repairRows(match.prompt, 13, Date.parse("2026-12-31T10:30:00.000Z"))))
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 5 }
+    },
+  }
+  const args = [
+    "--recorded-at", record.recorded_at, "--prompt", "节点作用域复核",
+    "--codex-home", fixture.codexHome, "--state", statePath,
+  ]
+  const dry = await run(args, { stdout: () => {} }, deps)
+  assert.equal(dry.exitCode, 0)
+  assert.equal(dry.summary.wouldApply, 1, JSON.stringify(dry.summary.results))
+  assert.equal(dry.summary.results[0].nodeAlias, currentAlias)
+  assert.equal(dry.summary.results[0].repairMode, "fork")
+  const applied = await run([...args, "--apply"], { stdout: () => {} }, deps)
+  assert.equal(applied.exitCode, 0)
+  assert.equal(applied.summary.applied, 1, JSON.stringify(applied.summary.results))
+  assert.equal(captured.node.alias, currentAlias)
+  const entry = loadState(statePath).records[qualityRecordKey(record)]
+  assert.equal(entry.final_user_turns, 2)
+  assert.equal(entry.final_assistant_turns, 29)
+
+  const blocked = await handoffNodeFixture({
+    nodeZeroAssistants: 90,
+    nodeZeroTaskComplete: true,
+    unmatchedIn: "node1",
+    nodeOneUser: true,
+    nodeOneAssistants: 16,
+  })
+  t.after(async () => {
+    clearScanCaches()
+    await rm(blocked.dir, { recursive: true, force: true })
+  })
+  await writeNodeState(join(blocked.dir, "plugin-state"), {
+    accountKey,
+    sessionId: blocked.sid,
+    nodeAlias: currentAlias,
+    ownerKey: "node",
+    createdAt: Date.parse("2026-12-31T10:05:00.000Z"),
+    count: 16,
+    previousNode: {
+      alias: historicalAlias,
+      createdAt: Date.parse("2026-12-31T10:00:00.000Z"),
+      count: 90,
+    },
+  })
+  const blockedRun = await run(
+    [
+      "--recorded-at", record.recorded_at,
+      "--codex-home", blocked.codexHome, "--state", join(blocked.dir, "state.json"),
+    ],
+    { stdout: () => {} },
+    {
+      ...deps,
+      env: { MAGPIE_PIRTEN_LONGRUN_DIR: join(blocked.dir, "plugin-state") },
+      resolveSessionOwner: () => ({ sessionId: blocked.sid, key: "node", keyHint: "…node" }),
+      executeResume: () => { throw new Error("blocked candidate must not resume") },
+    },
+  )
+  assert.equal(blockedRun.summary.wouldApply, 0)
+  assert.match(blockedRun.summary.results[0].reason, /unmatched tool call/i)
+})
+
+test("同一长会话不同节点的记录按节点去重，已修复节点不阻挡其它节点", async t => {
+  clearScanCaches()
+  const fixture = await handoffNodeFixture()
+  t.after(async () => {
+    clearScanCaches()
+    await rm(fixture.dir, { recursive: true, force: true })
+  })
+  const pluginStateDir = join(fixture.dir, "plugin-state")
+  const accountKey = "c".repeat(64)
+  const historicalAlias = "cccccccc-1111-4111-8111-111111111111"
+  const currentAlias = "dddddddd-2222-4222-8222-222222222222"
+  await writeNodeState(pluginStateDir, {
+    accountKey,
+    sessionId: fixture.sid,
+    nodeAlias: currentAlias,
+    ownerKey: "node",
+    createdAt: Date.parse("2026-12-31T10:05:00.000Z"),
+    count: 1,
+    previousNode: {
+      alias: historicalAlias,
+      createdAt: Date.parse("2026-12-31T10:00:00.000Z"),
+      count: 16,
+    },
+  })
+  const nodeZeroRecord = {
+    recorded_at: "2026-12-31T10:04:59.500Z",
+    judged_at: "",
+    user_turns: 1,
+    assistant_turns: 16,
+    reason_code: "few_user_turns",
+    verdict: "fail",
+  }
+  const nodeOneRecord = {
+    recorded_at: "2026-12-31T10:20:00.000Z",
+    judged_at: "",
+    user_turns: 1,
+    assistant_turns: 1,
+    reason_code: "few_user_turns",
+    verdict: "fail",
+  }
+  const statePath = join(fixture.dir, "state.json")
+  const resumed = []
+  const deps = {
+    loadPluginOptions: () => ({}),
+    env: { MAGPIE_PIRTEN_LONGRUN_DIR: pluginStateDir },
+    accountProfiles: { node: "Chrome/Profile Test" },
+    resolveSessionOwner: () => ({ sessionId: fixture.sid, key: "node", keyHint: "…node" }),
+    fetchQuality: () => [nodeZeroRecord, nodeOneRecord],
+    ensureUnarchived: () => "",
+    executeResume: (match) => {
+      resumed.push(match.node?.alias)
+      appendFileSync(match.summary.file, jsonl(repairRows(match.prompt, 13, Date.parse("2026-12-31T10:30:00.000Z"))))
+      return { result: { status: 0, stdout: "", stderr: "" }, elapsedMs: 5 }
+    },
+  }
+  const baseArgs = ["--prompt", "节点去重复核", "--codex-home", fixture.codexHome, "--state", statePath]
+  const dry = await run([...baseArgs, "--limit", "2"], { stdout: () => {} }, deps)
+  assert.equal(dry.exitCode, 0)
+  assert.equal(dry.summary.wouldApply, 2, JSON.stringify(dry.summary.results))
+
+  const first = await run([...baseArgs, "--recorded-at", nodeZeroRecord.recorded_at, "--apply"], { stdout: () => {} }, deps)
+  assert.equal(first.summary.applied, 1, JSON.stringify(first.summary.results))
+  const second = await run([...baseArgs, "--recorded-at", nodeOneRecord.recorded_at, "--apply"], { stdout: () => {} }, deps)
+  assert.equal(second.summary.applied, 1, JSON.stringify(second.summary.results))
+  assert.deepEqual(resumed, [historicalAlias, currentAlias])
+  const records = loadState(statePath).records
+  assert.equal(records[qualityRecordKey(nodeZeroRecord)].outcome, "applied")
+  assert.equal(records[qualityRecordKey(nodeOneRecord)].outcome, "applied")
+})
