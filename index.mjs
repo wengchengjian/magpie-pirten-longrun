@@ -33,7 +33,16 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
       current.npm = SDK
       current.api ??= BASE
       current.passthrough = true
-      if (!current.models || Object.keys(current.models).length === 0) current.models = staticModels()
+      const catalog = staticModels(null, pluginOptions)
+      if (!current.models || Object.keys(current.models).length === 0) {
+        current.models = catalog
+      } else {
+        current.models = { ...current.models }
+        for (const [id, { limit }] of Object.entries(catalog)) {
+          const model = current.models[id]
+          if (model) current.models[id] = { ...model, limit: { ...model.limit, ...limit } }
+        }
+      }
       cfg.provider[PROVIDER] = current
     },
 
@@ -87,7 +96,7 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
         if (host.magpie && !context?.local && String(process.env.MAGPIE_ADDR ?? "").trim()) {
           await routingGroups.refresh()
         }
-        return staticModels(context?.auth)
+        return staticModels(context?.auth, pluginOptions)
       },
     },
   }

@@ -6,7 +6,7 @@ import { errorResponse } from "./http.mjs"
 import {
   alignSharedPrefix, buildCompactionSummary, checkpoint as buildCheckpoint, completeToolPairs, countModelTurns, countRealUserTurns, foldResponsesInput, hasInstructions,
   compactedSummary, expandCompactionItems, inspectResponsesBody, isAgentsInstruction, isCompactionPrompt, isCompactionRequest, isPairedToolOutput, isRealUserMessage, isSubagentLike, metadataObject,
-  isExternalCodexSummary, recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
+  isExternalCodexSummary, mergeCustomToolOutputs, recentExchanges, redactRefs, safeFoldCut, stripCompactionContext,
   normalizeConfig, redactResponsesBody, sanitizeCheckpoints, stripMediaBlocks, stripVaultReferences,
 } from "./continuation.mjs"
 import { compactModelToolOutputs, enforceTokenBudget, estimateTokens, planToolPreviews } from "./budget.mjs"
@@ -28,8 +28,6 @@ const MIN_CODEX_VERSION = [0, 178, 0]
 const STAGE_CHECK_START = 50
 const STAGE_CHECK_END = 60
 const WARN_AFTER_REQUESTS = 70
-const HANDOFF_AFTER_REQUESTS = 90
-const TOOL_HANDOFF_DEADLINE = 90
 const MIN_HANDOFF_ASSISTANTS = 15
 const MAX_CONTEXT_RETRIES = 2
 const MAX_VAULT_RETRIES = 1
@@ -70,10 +68,10 @@ const HOP_HEADERS = new Set([
   "cookie", "set-cookie", "origin", "referer", "forwarded", "dnt", "proxy-connection", "x-real-ip",
 ])
 const BOUNDARY_MESSAGES = {
-  call_100: "Pirten 已结束本会话的调用。请保留工作进度，在新会话中用任务摘要和下一步请求继续。",
-  turn_100: "Pirten 已结束本会话的对话。请保留工作进度，在新会话中用任务摘要和下一步请求继续。",
+  upstream_call_limit: "Pirten 已结束本会话的调用。请保留工作进度，在新会话中用任务摘要和下一步请求继续。",
+  upstream_turn_limit: "Pirten 已结束本会话的对话。请保留工作进度，在新会话中用任务摘要和下一步请求继续。",
   handoff_mismatch: "LongRun 无法核对本次历史与已保存的交接点。请在原会话中发送下一步请求，或用任务摘要开启新会话。",
-  context_250k: "压缩后 Pirten 仍无法容纳本次输入。请缩短工具输出或在新会话中用任务摘要继续。",
+  context_limit: "压缩后 Pirten 仍无法容纳本次输入。请缩短工具输出或在新会话中用任务摘要继续。",
   vault_invalid: "Pirten rejected the historical context references after local cleanup; start a new session to continue.",
   compaction_unsupported: "Pirten rejected the compaction handoff after local conversion; start a new session to continue.",
   reasoning_incomplete: "Pirten rejected the reasoning settings after local cleanup; retry with reasoning enabled or start a new session.",
@@ -809,7 +807,7 @@ export function createLoader({
   const redactOptions = normalizeConfig(pluginOptions)
   const strongOptions = { ...redactOptions, redactPatterns: [SENSITIVE_RETRY_PATTERN, ...redactOptions.redactPatterns] }
   const { triggerTurns, maxRetainedTurns: retainedTurns } = redactOptions
-  const maxInputTokens = pluginOptions.maxInputTokens
+  const { maxInputTokens, maxTurns, maxRequests, handoffAfterRequests } = pluginOptions
   const streamStartupTimeoutMs = Number(pluginOptions.streamStartupTimeoutMs) > 0
     ? Number(pluginOptions.streamStartupTimeoutMs)
     : 1000
@@ -1104,7 +1102,7 @@ export function createLoader({
         const ownerPaused = isAccountKeyPaused(owner.keyHint || "", pluginOptions.pausedKeys, owner.accountKey)
         const pausedNote = ownerPaused
           ? `原账号 ${ownerLabel} 当前已暂停使用（pausedKeys: ${ownerPaused}），请在 LongRun 设置取消暂停后再继续，或新开会话使用其他可用 key。`
-          : `请保持原账号继续，或新开会话后再使用其他 key。`
+          : `请等原账号恢复后重试，或新开会话。若要允许自动切号，可在 LongRun 设置 → 多账号会话关闭「同一会话固定 API Key」。`
         return errorResponse(
           `LongRun 会话严格绑定已拦截：该会话已绑定到账号 ${ownerLabel}，拒绝跨 key 路由到 ${keyHint}（防止切碎会话造成低质量记录）。${pausedNote}`,
           400,
@@ -1318,6 +1316,7 @@ export function createLoader({
     let original = metadataObject(text)
     if (!original) return errorResponse("Responses 请求需要有效的 JSON 对象。", 400, "invalid_request")
     if (original.model === NEON_ID) return errorResponse("请使用 Neon 分组密钥和 Gemini 原生接口。", 404, "model_not_found")
+    original.input = mergeCustomToolOutputs(original.input)
 
     if (isInternalSummaryRequest(shape.headers, original, internalSummaryToken)) {
       return compactionSummaryResponse(original, buildCompactionSummary(original.input, redactOptions))
@@ -1417,6 +1416,7 @@ export function createLoader({
     let initial
     let reason
     const ready = previousTurns.userTurns >= 2 && previousTurns.assistantTurns >= MIN_HANDOFF_ASSISTANTS
+    const atLimit = session?.count >= maxRequests || turns.assistantTurns >= maxTurns
     if (!currentInput && (pinnedSession || source.guardian)) return boundaryResponse("handoff_mismatch")
     const external = !currentInput && compactionPrefix(items)
     if (external) {
@@ -1446,12 +1446,12 @@ export function createLoader({
     } else if (!session && compactionPrefix(items)) {
       initial = newRequest && prepareHandoff(items, redactOptions)
       if (!initial) return errorResponse("首次接入 Pirten 时缺少压缩后的新请求。请在新会话中用任务摘要和下一步请求继续。", 400, "invalid_request")
-    } else if (!pinnedSession && !source.guardian && newRequest && requestHash !== session?.lastRequestHash) {
+    } else if (!pinnedSession && !source.guardian && newRequest && (atLimit || requestHash !== session?.lastRequestHash)) {
       const pending = summaryHandoff(transcript, session?.pendingHandoff, redactOptions)
       if (pending) reason = "compaction"
-      else if (session?.count >= HANDOFF_AFTER_REQUESTS) reason = "request_limit"
+      else if (session?.count >= handoffAfterRequests) reason = "request_limit"
       else if (turns.assistantTurns >= triggerTurns) reason = "turn_limit"
-      if (reason && session && !ready) {
+      if (reason && session && !ready && !atLimit) {
         recovery.skipFold = true
         logHandoff({
           ...boundary, action: "handoff_deferred", reason, alias: session.alias, requestCount: session.count,
@@ -1462,7 +1462,7 @@ export function createLoader({
     } else if (!pinnedSession && !source.guardian && session && isPairedToolOutput(request)) {
       // Long tool loops hand off at the next complete tool group once visible turns reach
       // triggerTurns; the request deadline is only the fallback when turns lag behind requests.
-      if (session.count >= TOOL_HANDOFF_DEADLINE) {
+      if (session.count >= handoffAfterRequests) {
         reason = "tool_limit"
         initial = prepareHandoff(items, redactOptions)
       } else if (turns.assistantTurns >= triggerTurns) {
@@ -1629,7 +1629,7 @@ export function createLoader({
             })
           }
         }
-      } else if (kind === "call_100" || kind === "turn_100") {
+      } else if (kind === "upstream_call_limit" || kind === "upstream_turn_limit") {
         if (handedOff || pinnedSession) return boundaryResponse(kind)
         const handoff = prepareHandoff(items, handoffOptions)
         if (!handoff) return boundaryResponse(kind)
@@ -1643,7 +1643,7 @@ export function createLoader({
         clearTurnState = true
         reusedSession = false
         handedOff = true
-      } else if (kind === "context_250k") {
+      } else if (kind === "context_limit") {
         if (contextRetries >= MAX_CONTEXT_RETRIES) return boundaryResponse(kind)
         contextRetries++
         const target = Math.max(48_000, Math.floor(estimateTokens(prepared) * 0.78))

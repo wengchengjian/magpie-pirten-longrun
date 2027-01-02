@@ -168,6 +168,20 @@
       </div>
       <p id="cacheMetricsDetail" role="status" aria-live="polite">尚无续聊缓存统计；发起对话后自动记录。</p>
     </section>
+    <details id="limitSettings">
+      <summary>上下文与交接阈值<span id="limitSummary"></span></summary>
+      <div class="fields">
+        <label>GPT 窗口<input type="number" name="gptContextTokens" value="400000" min="4000" required></label>
+        <label>Gemini 窗口<input type="number" name="geminiContextTokens" value="1000000" min="1" required></label>
+        <p>窗口和输入预算以 token 为单位。以下设置仅用于 GPT 会话。</p>
+        <label>输入预算<input type="number" name="maxInputTokens" value="320000" min="4000" required></label>
+        <label>轮数上限<input type="number" name="maxTurns" value="130" min="3" required></label>
+        <label>请求次数上限<input type="number" name="maxRequests" value="140" min="2" required></label>
+        <label>交接轮数<input type="number" name="triggerTurns" value="80" min="2" required></label>
+        <label>交接请求次数<input type="number" name="handoffAfterRequests" value="90" min="1" required></label>
+        <p>达到任一交接阈值后，下一组完整工具结果会触发交接。用户续问提前交接要求旧会话已有 2 条真实用户消息和 15 轮模型输出。达到任一会话上限后，下一条真实续问直接交接。</p>
+      </div>
+    </details>
     <details>
       <summary>质量补全<span id="repairSummary"></span></summary>
       <div class="fields">
@@ -203,7 +217,7 @@
             <option value="false">关闭</option>
           </select>
         </label>
-        <p>开启后，同一会话及其分支始终使用首次选中的 API key，故障转移不会切到其他账号。</p>
+        <p>开启后，会话及分支绑定首次选中的 key。原账号限流或不可用时，Magpie 自动切号会被拦截。请等原账号恢复后重试，或新开会话。关闭后允许切号，同一任务可能分散到多个账号。</p>
       </div>
     </details>
     <details id="pauseSettings">

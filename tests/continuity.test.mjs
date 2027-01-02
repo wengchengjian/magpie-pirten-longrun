@@ -21,11 +21,11 @@ test("插件和工具按操作系统选择状态根目录，显式覆盖优先",
 })
 
 test("三类 Pirten 限制识别准确", () => {
-  assert.equal(classifyLimit("Pirten: 本会话累计调用已达 100 次上限，请新开会话继续"), "call_100")
-  assert.equal(classifyLimit("Pirten: 当前会话已达 100 轮上限，请新开会话继续"), "turn_100")
-  assert.equal(classifyLimit("Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"), "context_250k")
+  assert.equal(classifyLimit("Pirten: 本会话累计调用已达 100 次上限，请新开会话继续"), "upstream_call_limit")
+  assert.equal(classifyLimit("Pirten: 当前会话已达 100 轮上限，请新开会话继续"), "upstream_turn_limit")
+  assert.equal(classifyLimit("Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"), "context_limit")
   assert.equal(classifyLimit("Pirten: 今日免费额度已用完"), null)
-  assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } })), "turn_100")
+  assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } })), "upstream_turn_limit")
 })
 
 test("每日额度 429 指向下一次北京时间零点，且不误伤普通限流", () => {
@@ -94,7 +94,7 @@ test("上游敏感内容拦截可识别，区分请求级与会话级冻结，�
     assert.equal(classifyLimit(benign), null, benign)
     assert.equal(isSensitiveSessionBlock(benign), false, benign)
   }
-  assert.equal(classifyLimit("本会话累计调用已达 100 次上限，后续请求请新开会话继续"), "call_100")
+  assert.equal(classifyLimit("本会话累计调用已达 100 次上限，后续请求请新开会话继续"), "upstream_call_limit")
   assert.equal(isSensitiveSessionBlock("本会话累计调用已达 100 次上限，后续请求请新开会话继续"), false)
 
   assert.equal(classifyErrorBody(JSON.stringify({
@@ -175,7 +175,7 @@ test("无效历史引用、上下文压缩和推理完整性错误可识别", ()
 })
 
 test("classifyErrorBody 只在结构化 error.message 与允许状态码上识别限制", () => {
-  assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } }), { status: 400 }), "turn_100")
+  assert.equal(classifyErrorBody(JSON.stringify({ error: { message: "当前会话已达 100 轮上限" } }), { status: 400 }), "upstream_turn_limit")
   assert.equal(classifyErrorBody(JSON.stringify({
     error: { message: "invalid field" },
     echoed_prompt: "当前会话已达 100 轮上限，请新开会话继续",

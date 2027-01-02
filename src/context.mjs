@@ -41,26 +41,28 @@ export const ICON =
 
 // ── 模型表 ────────────────────────────────────────────────────────────
 //
-// Pirten 返回过“接近 250K 上限”。客户端窗口沿用 Magpie 目录的 256,000，
-// 实际出站输入另由 loader 按 200K 估算预算裁剪。
+export const GPT_CONTEXT = 400_000
+export const GEMINI_CONTEXT = 1_000_000
+export const DEFAULT_INPUT_BUDGET = GPT_CONTEXT * 0.8
 
 /** [id, 显示名, 上下文窗口, 最大输出, reasoning 档位] */
 export const RESPONSES_MODELS = [
-  ["gpt-6.3-astra", "GPT-6.3 Astra", 256_000, 128_000, ["low", "medium", "high", "xhigh", "max", "persistent"]],
-  ["gpt-6.2-sol", "GPT-6.2 Sol", 256_000, 128_000, ["low", "medium", "high", "xhigh", "max"]],
+  ["gpt-6.3-astra", "GPT-6.3 Astra", GPT_CONTEXT, 128_000, ["low", "medium", "high", "xhigh", "max", "persistent"]],
+  ["gpt-6.2-sol", "GPT-6.2 Sol", GPT_CONTEXT, 128_000, ["low", "medium", "high", "xhigh", "max"]],
 ]
 
 export const MODELS = [
   ...RESPONSES_MODELS,
-  [NEON_ID, "Gemini 4 Neon High", 1_000_000, 65_536, []],
+  [NEON_ID, "Gemini 4 Neon High", GEMINI_CONTEXT, 65_536, []],
 ]
 
 /** 未登录时展示完整目录，登录后只列当前密钥分组。 */
-export function staticModels(auth) {
+export function staticModels(auth, options = {}) {
   const out = {}
-  for (const [id, name, context, output, efforts] of MODELS) {
+  for (const [id, name, defaultContext, output, efforts] of MODELS) {
     const neon = id === NEON_ID
     if (auth && neon !== isNeonAuth(auth)) continue
+    const context = (neon ? options.geminiContextTokens : options.gptContextTokens) ?? defaultContext
     const url = neon ? NEON_BASE : BASE
     const npm = neon ? "@ai-sdk/google" : SDK
     out[id] = {
@@ -70,7 +72,7 @@ export function staticModels(auth) {
       provider: { npm, api: url },
       status: "active",
       cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-      limit: { context, input: context, output },
+      limit: { context, input: context, output: Math.min(context, output) },
       reasoning: true,
       attachment: false,
       tool_call: true,

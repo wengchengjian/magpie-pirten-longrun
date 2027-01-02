@@ -28,8 +28,8 @@ test("config 声明 Responses 和 Gemini 原生模型，按密钥分组提供目
   for (const model of Object.values(gpt)) {
     assert.equal(model.api.npm, "@ai-sdk/openai")
     assert.equal(model.provider.npm, "@ai-sdk/openai")
-    assert.equal(model.limit.context, 256_000)
-    assert.equal(model.limit.input, 256_000)
+    assert.equal(model.limit.context, 400_000)
+    assert.equal(model.limit.input, 400_000)
     assert.equal(model.limit.output, 128_000)
     assert.equal(model.reasoning, true)
     assert.equal(model.tool_call, true)
@@ -53,6 +53,32 @@ test("config 声明 Responses 和 Gemini 原生模型，按密钥分组提供目
   assert.equal((await plugin.auth.loader(async () => auth)).baseURL, neon.api.url)
 })
 
+test("配置的 GPT 与 Gemini 窗口同时用于静态和按账号模型目录", async () => {
+  const plugin = await MagpiePirtenLongRunPlugin({}, { gptContextTokens: 512_000, geminiContextTokens: 900_000 })
+  const cfg = {}
+  await plugin.config(cfg)
+  const { models } = cfg.provider[_internal.PROVIDER]
+  const { metadata } = await plugin.auth.methods[1].authorize()
+  for (const auth of [{ type: "api", key: "gpt" }, { type: "api", key: "neon", metadata }]) {
+    const listed = await plugin.provider.models({}, { auth, local: true })
+    for (const model of Object.values(listed)) {
+      const expected = auth.metadata ? 900_000 : 512_000
+      assert.equal(model.limit.context, expected)
+      assert.equal(model.limit.input, expected)
+      assert.deepEqual(model.limit, models[model.id].limit)
+    }
+  }
+  models["gpt-6.2-sol"].name = "自定义名称"
+  models.extra = { name: "其他模型" }
+  const reloaded = await MagpiePirtenLongRunPlugin({}, { gptContextTokens: 96_000 })
+  await reloaded.config(cfg)
+  const refreshed = cfg.provider[_internal.PROVIDER].models
+  assert.deepEqual(refreshed["gpt-6.2-sol"].limit, { context: 96_000, input: 96_000, output: 96_000 })
+  assert.equal(refreshed["gpt-6.2-sol"].name, "自定义名称")
+  assert.equal(refreshed["gemini-4-neon-high"].limit.context, 1_000_000)
+  assert.deepEqual(refreshed.extra, models.extra)
+})
+
 test("登录只有 API key，loader 按账号返回 Responses 基址与 fetch", async () => {
   const dir = await mkdtemp(join(tmpdir(), "magpie-pirten-mount-"))
   try {
@@ -69,8 +95,8 @@ test("登录只有 API key，loader 按账号返回 Responses 基址与 fetch", 
     const listed = await plugin.provider.models({}, { auth: { type: "api", key: "sk-key" } })
     assert.deepEqual(Object.keys(listed), ["gpt-6.3-astra", "gpt-6.2-sol"])
     for (const model of Object.values(listed)) {
-      assert.equal(model.limit.context, 256_000)
-      assert.equal(model.limit.input, 256_000)
+      assert.equal(model.limit.context, 400_000)
+      assert.equal(model.limit.input, 400_000)
       assert.equal(model.multiAgentVersion, "v1")
     }
 

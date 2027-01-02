@@ -1,4 +1,4 @@
-import { PROVIDER, RESPONSES_MODELS } from "./context.mjs"
+import { DEFAULT_INPUT_BUDGET, GEMINI_CONTEXT, GPT_CONTEXT, PROVIDER, RESPONSES_MODELS } from "./context.mjs"
 import { COMPACT_PROMPT } from "./continuation.mjs"
 import { DEFAULT_SUBAGENT_MODEL, subagentSettings } from "./subagent-routing.mjs"
 
@@ -25,7 +25,13 @@ export const DEFAULT_OPTIONS = Object.freeze({
   compactionModel: "openkodo/deepseek-v4.1-flash-1214",
   compactionEffort: "",
   compactionPrompt: DEFAULT_COMPACTION_PROMPT,
-  maxInputTokens: 200_000,
+  gptContextTokens: GPT_CONTEXT,
+  geminiContextTokens: GEMINI_CONTEXT,
+  maxInputTokens: DEFAULT_INPUT_BUDGET,
+  maxTurns: 130,
+  maxRequests: 140,
+  triggerTurns: 80,
+  handoffAfterRequests: 90,
   qualityRepairModel: `${PROVIDER}/gpt-6.3-astra`,
   qualityRepairEffort: "low",
   qualityRepairPrompt: DEFAULT_QUALITY_REPAIR_PROMPT,
@@ -264,6 +270,11 @@ export function normalizePirtenEffort(value, modelRef, field = "effort") {
 
 export function normalizeOptions(raw = {}) {
   const source = object(raw) ? raw : {}
+  const limit = (key, min, max = Number.MAX_SAFE_INTEGER) =>
+    positiveInteger(source[key], key, Math.min(DEFAULT_OPTIONS[key], max), min, max)
+  const gptContextTokens = limit("gptContextTokens", 4000)
+  const maxTurns = limit("maxTurns", 3)
+  const maxRequests = limit("maxRequests", 2)
   const compactionMode = source.compactionMode === undefined
     ? DEFAULT_OPTIONS.compactionMode
     : String(source.compactionMode).trim()
@@ -349,13 +360,13 @@ export function normalizeOptions(raw = {}) {
     compactionModel: compactionModel.ref,
     compactionEffort: compactionEffort.trim(),
     compactionPrompt,
-    maxInputTokens: positiveInteger(
-      source.maxInputTokens,
-      "maxInputTokens",
-      DEFAULT_OPTIONS.maxInputTokens,
-      1,
-      Number.MAX_SAFE_INTEGER,
-    ),
+    gptContextTokens,
+    geminiContextTokens: limit("geminiContextTokens", 1),
+    maxInputTokens: limit("maxInputTokens", 4000, gptContextTokens),
+    maxTurns,
+    maxRequests,
+    triggerTurns: limit("triggerTurns", 2, maxTurns - 1),
+    handoffAfterRequests: limit("handoffAfterRequests", 1, maxRequests - 1),
     qualityRepairModel: qualityRepairModel.ref,
     qualityRepairEffort: normalizePirtenEffort(
       source.qualityRepairEffort ?? DEFAULT_OPTIONS.qualityRepairEffort,
