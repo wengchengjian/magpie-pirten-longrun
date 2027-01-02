@@ -112,6 +112,11 @@ const SCAN_CACHE_MAX_ENTRIES = 8192
 const PLUGIN_OPTION_KEYS = new Set(Object.keys(DEFAULT_OPTIONS))
 const SNAPSHOT_TEMPLATE_FILES = ["config.toml", "auth.json", "magpie-models.json"]
 const NODE_HEADER = "x-pirten-longrun-node"
+const WARMUP_PROMPTS = [
+  "请基于当前上下文，用不超过 50 字中文概括刚才的结论。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+  "请基于当前上下文，用不超过 50 字中文指出一个最值得优先验证的风险。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+  "请基于当前上下文，用不超过 50 字中文列出下一步最省成本的检查。不要调用工具，不要读写文件，不要提交，也不要访问网络。",
+]
 export const REPAIRABLE_REASON_CODES = Object.freeze(new Set(["few_user_turns", "short_trajectory"]))
 const CODEX_HAS_MODEL_RE = /"type"\s*:\s*"turn_context"|"model"\s*:/
 const CODEX_PIRTEN_MODEL_RE = /(?:pirten|gpt-6(?:[.-]3[.-]astra|[.-]2[.-]sol))/i
@@ -483,6 +488,8 @@ export function parseArgs(argv, configured = DEFAULT_OPTIONS, env = process.env)
     promptPrefix: env.QUALITY_REPAIR_PROMPT_PREFIX !== undefined
       ? env.QUALITY_REPAIR_PROMPT_PREFIX
       : config.qualityRepairPromptPrefix,
+    subagentModel: config.subagentModel,
+    subagentEffort: config.subagentEffort,
     timeoutMs: envTimeout,
     matchToleranceMs: DEFAULT_MATCH_TOLERANCE_MS,
     exactOnly: false,
@@ -2462,6 +2469,11 @@ function meetsQualityThreshold({ users, assistants }) {
   return users >= 2 && assistants >= SHORT_TRAJECTORY_THRESHOLD && assistants <= MAX_ASSISTANT_TURNS
 }
 
+export function warmupTurnsNeeded(summary) {
+  const turns = qualityTurns(summary, true)
+  return Math.max(0, SHORT_TRAJECTORY_THRESHOLD - turns.assistants, 1 - turns.users)
+}
+
 function recordQualityTurns(record) {
   if (!record) return null
   const users = Number(record.user_turns)
@@ -2473,18 +2485,25 @@ function recordQualityTurns(record) {
 
 function repairFinalTurns(plan, before, after, opts) {
   const localTurns = qualityTurns(before, opts.anyModel)
+  const anyTurns = qualityTurns(before, true)
   const recordTurns = recordQualityTurns(plan.record)
   const aggregated = Number(before?.pageCount) > 1
-  const baseline = recordTurns && (aggregated || localTurns.assistants > MAX_ASSISTANT_TURNS)
-    ? recordTurns
-    : localTurns
+  const recordBaseline = Boolean(recordTurns && (aggregated || localTurns.assistants > MAX_ASSISTANT_TURNS))
+  const baseline = recordBaseline ? recordTurns : localTurns
   const added = after.events.slice(before.events.length)
   const addedUsers = added.filter((event) => event.role === "user").length
   const addedAssistants = added.filter((event) => event.role === "assistant").length
+  const users = baseline.users + addedUsers
+  const assistants = baseline.assistants + addedAssistants
+  if (!plan.warmup?.beforeFinal) return { baseline, users, assistants }
+  if (recordBaseline) {
+    const warmupAssistants = Math.max(0, plan.warmup.beforeFinal.assistants - anyTurns.assistants)
+    return { baseline, users, assistants: baseline.assistants + warmupAssistants }
+  }
   return {
-    baseline,
-    users: baseline.users + addedUsers,
-    assistants: baseline.assistants + addedAssistants,
+    baseline: anyTurns,
+    users: qualityTurns(after, true).users,
+    assistants: plan.warmup.beforeFinal.assistants,
   }
 }
 
@@ -2771,6 +2790,20 @@ export function buildResumeArgs({ provider, model, effort, prompt, sessionId, st
   ]
 }
 
+export function buildWarmupResumeArgs({ model, effort = "", prompt, sessionId }) {
+  const ref = String(model || "").trim()
+  if (!ref) throw new Error("warm-up model must not be empty")
+  return [
+    "exec", "resume",
+    "-m", ref,
+    ...(effort ? ["--effort", effort] : []),
+    "-c", 'approval_policy="never"',
+    "--skip-git-repo-check",
+    sessionId,
+    prompt,
+  ]
+}
+
 export function buildClaudeResumeArgs({ provider, model, effort, prompt, sessionId }) {
   return [
     "-p",
@@ -2807,6 +2840,9 @@ function repairEvent(plan, outcome, detail = "") {
     repair_mode: plan.repairMode || undefined,
     rewind_at: plan.rewind?.at || undefined,
     rewind_task_complete_at: plan.rewind?.taskCompleteAt || undefined,
+    warmup_rounds: plan.warmup?.rounds || undefined,
+    final_history_user_turns: plan.warmup?.beforeFinal?.users ?? undefined,
+    final_history_assistant_turns: plan.warmup?.beforeFinal?.assistants ?? undefined,
     outcome,
     detail: String(detail || "").slice(0, 240),
     updated_at: new Date().toISOString(),
@@ -3295,39 +3331,100 @@ function createRepairSnapshot(plan, opts, raw, sourceFile, lineageFiles = null) 
 async function executeResume(match, opts, onStderr) {
   const { prompt } = match
   const client = match.summary.client || "codex"
-  let bin = opts.codex
-  let args
-  if (client === "claude") {
-    bin = opts.claude
-    args = buildClaudeResumeArgs({
-      provider: opts.provider,
-      model: opts.model,
-      effort: opts.effort,
-      prompt,
-      sessionId: match.summary.sessionId,
+  const cwd = match.summary.cwd && existsSync(match.summary.cwd) ? match.summary.cwd : undefined
+  const spawnResume = async (bin, args, runPrompt) => {
+    const started = Date.now()
+    const result = await spawnCliAsync(bin, args, {
+      onStderr,
+      encoding: "utf8",
+      timeout: opts.timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+      cwd,
+      env: cliEnvFor(client, opts, match),
     })
-  } else if (client === "codex") {
-    args = buildResumeArgs({
-      provider: opts.provider,
-      model: opts.model,
-      effort: opts.effort,
-      prompt,
-      sessionId: match.summary.sessionId,
-      standalone: Boolean(match.standaloneRuntime),
-    })
-  } else {
-    throw new Error(`client "${client}" is unsupported`)
+    return { result, args, bin, prompt: runPrompt, elapsedMs: Date.now() - started }
   }
-  const started = Date.now()
-  const result = await spawnCliAsync(bin, args, {
-    onStderr,
-    encoding: "utf8",
-    timeout: opts.timeoutMs,
-    maxBuffer: 16 * 1024 * 1024,
-    cwd: match.summary.cwd && existsSync(match.summary.cwd) ? match.summary.cwd : undefined,
-    env: cliEnvFor(client, opts, match),
+  if (client === "claude") {
+    const args = buildClaudeResumeArgs({
+      provider: opts.provider,
+      model: opts.model,
+      effort: opts.effort,
+      prompt,
+      sessionId: match.summary.sessionId,
+    })
+    return spawnResume(opts.claude, args, prompt)
+  }
+  if (client !== "codex") throw new Error(`client "${client}" is unsupported`)
+  let current = match.summary
+  let warmupRounds = 0
+  let elapsedMs = 0
+  let lastRun = null
+  const warmupModel = String(opts.subagentModel || "").trim()
+  if (!match.standaloneRuntime) {
+    let gap = warmupTurnsNeeded(current)
+    while (gap > 0 && warmupRounds < SHORT_TRAJECTORY_THRESHOLD) {
+      if (!warmupModel) {
+        return {
+          result: { status: 1, stderr: "warm-up requires a non-Pirten model (subagentModel is empty)" },
+          args: [], bin: opts.codex, prompt, elapsedMs, warmupRounds,
+        }
+      }
+      const warmupPrompt = WARMUP_PROMPTS[warmupRounds % WARMUP_PROMPTS.length]
+      const args = buildWarmupResumeArgs({
+        model: warmupModel,
+        effort: opts.subagentEffort || "low",
+        prompt: warmupPrompt,
+        sessionId: match.summary.sessionId,
+      })
+      lastRun = await spawnResume(opts.codex, args, warmupPrompt)
+      elapsedMs += lastRun.elapsedMs
+      warmupRounds++
+      const failed = lastRun.result.error || lastRun.result.status !== 0 || lastRun.result.signal === "SIGTERM"
+      if (failed) return { ...lastRun, elapsedMs, warmupRounds }
+      const next = currentRollout(match, opts, scanRollouts)
+      if (!next || next.sessionId !== match.summary.sessionId) {
+        return {
+          result: { status: 1, stderr: "cannot reload rollout after warm-up" },
+          args, bin: opts.codex, prompt: warmupPrompt, elapsedMs, warmupRounds,
+        }
+      }
+      const nextGap = warmupTurnsNeeded(next)
+      if (nextGap >= gap) {
+        const turns = qualityTurns(next, true)
+        return {
+          result: { status: 1, stderr: `warm-up did not advance assistant history (users=${turns.users}, assistants=${turns.assistants})` },
+          args, bin: opts.codex, prompt: warmupPrompt, elapsedMs, warmupRounds,
+        }
+      }
+      current = next
+      gap = nextGap
+    }
+    if (gap > 0) {
+      return {
+        result: { status: 1, stderr: `warm-up did not reach the required history (gap=${gap})` },
+        args: lastRun?.args || [], bin: opts.codex, prompt, elapsedMs, warmupRounds,
+      }
+    }
+  } else if (warmupTurnsNeeded(current) > 0) {
+    const turns = qualityTurns(current, true)
+    return {
+      result: { status: 1, stderr: `standalone runtime cannot warm up history (users=${turns.users}, assistants=${turns.assistants})` },
+      args: [], bin: opts.codex, prompt, elapsedMs, warmupRounds,
+    }
+  }
+  const beforeFinal = qualityTurns(current, true)
+  const args = buildResumeArgs({
+    provider: opts.provider,
+    model: opts.model,
+    effort: opts.effort,
+    prompt,
+    sessionId: match.summary.sessionId,
+    standalone: Boolean(match.standaloneRuntime),
   })
-  return { result, args, bin, prompt, elapsedMs: Date.now() - started }
+  const finalRun = await spawnResume(opts.codex, args, prompt)
+  elapsedMs += finalRun.elapsedMs
+  match.warmup = { rounds: warmupRounds, beforeFinal }
+  return { ...finalRun, elapsedMs, warmupRounds, warmupBeforeFinal: beforeFinal }
 }
 
 function currentRollout(plan, opts, scan) {
@@ -3348,16 +3445,39 @@ function verifyRepair(plan, after, opts) {
   if (!after || after.sessionId !== before.sessionId || !isDeepStrictEqual(after.events.slice(0, before.events.length), before.events)) {
     return "cannot verify the original rollout"
   }
-  const [user, ...replies] = after.events.slice(before.events.length)
-  if (user?.role !== "user" || user.text !== plan.prompt || replies.some(event => event.role !== "assistant")) {
-    return "expected exactly the submitted follow-up"
+  const added = after.events.slice(before.events.length)
+  if (!added.length) return "expected the submitted follow-up"
+  const groups = []
+  for (const event of added) {
+    if (event.role === "user") {
+      groups.push({ user: event, replies: [] })
+    } else if (event.role === "assistant") {
+      if (!groups.length) return "expected a user message before assistant reply"
+      groups.at(-1).replies.push(event)
+    } else {
+      return "expected only user and assistant events"
+    }
+  }
+  if (!groups.length || groups.some((group) => !group.replies.length)) {
+    return "expected a completed assistant response to the follow-up"
+  }
+  const finalGroup = groups.at(-1)
+  if (finalGroup.user.text !== plan.prompt) return "expected exactly the submitted follow-up"
+  if (plan.warmup) {
+    if (groups.length !== plan.warmup.rounds + 1) return "warm-up history does not match the submitted turns"
+    const history = plan.warmup.beforeFinal
+    if (!history || history.users < 1 || history.assistants < SHORT_TRAJECTORY_THRESHOLD) {
+      return `final request history below quality threshold (users=${history?.users ?? 0}, assistants=${history?.assistants ?? 0})`
+    }
   }
   const completion = after.taskCompletes.at(-1)
   const newUnmatched = Number(after.unmatchedToolCalls || 0) > Number(before.unmatchedToolCalls || 0)
   const newOrphans = Number(after.orphanToolOutputs || 0) > Number(before.orphanToolOutputs || 0)
-  if (!replies.at(-1)?.text?.trim() || !after.lastAssistantAt || after.taskOpen || after.blocked
+  const finalReplies = finalGroup.replies
+  if (!finalReplies.at(-1)?.text?.trim() || !after.lastAssistantAt || after.taskOpen || after.blocked
       || newUnmatched || newOrphans || after.taskCompletes.length <= before.taskCompletes.length
-      || !completion.lastAgentLength || completion.time < replies.at(-1).time || replies[0].time < user.time) {
+      || !completion.lastAgentLength || completion.time < finalReplies.at(-1).time
+      || groups.some((group) => group.replies[0].time < group.user.time)) {
     return "no completed assistant response to the follow-up"
   }
   const turns = repairFinalTurns(plan, before, after, opts)

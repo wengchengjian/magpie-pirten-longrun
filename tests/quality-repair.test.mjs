@@ -11,6 +11,7 @@ import {
   buildClaudeResumeArgs,
   buildPrompt,
   buildResumeArgs,
+  buildWarmupResumeArgs,
   clearScanCaches,
   dedupeQualityRecords,
   discoverStandaloneRepairContext,
@@ -33,6 +34,7 @@ import {
   selectRepairRecords,
   summarizeClaudeRollout,
   summarizeRollout,
+  warmupTurnsNeeded,
   withCodexNodeHeader,
 } from "../scripts/quality-repair.mjs"
 import { sessionHash } from "../src/continuity.mjs"
@@ -2088,12 +2090,15 @@ test("默认续跑路径通过异步子进程执行并验证新增用户轮次",
       { timestamp: new Date(base - 1_000).toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "完成" }] } },
       { timestamp: new Date(base).toISOString(), type: "event_msg", payload: { type: "task_complete", last_agent_message: "完成" } },
     ]))
+    const callsPath = join(dir, "calls.jsonl")
     const fakeScript = join(dir, "fake-codex.mjs")
     await writeFile(fakeScript, `
 import { appendFileSync } from "node:fs"
 const args = process.argv.slice(2)
 if (args[0] !== "exec" || args[1] !== "resume") process.exit(2)
 if (process.env.CODEX_HOME !== ${JSON.stringify(dir)}) process.exit(3)
+const model = args[args.indexOf("-m") + 1] || ""
+appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify({ model, prompt: args.at(-1) }) + "\\n")
 const rows = ${JSON.stringify(repairRows("", 14))}
 rows[0].payload.content = [{ type: "input_text", text: args.at(-1) }]
 appendFileSync(${JSON.stringify(file)}, rows.map(row => JSON.stringify(row)).join("\\n") + "\\n")
@@ -2126,10 +2131,154 @@ process.stdout.write("ok")
     })
     assert.equal(result.exitCode, 0)
     assert.equal(result.summary.applied, 1)
+    const calls = readFileSync(callsPath, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line))
+    assert.equal(calls.length, 2)
+    assert.equal(calls[0].model, "auto/deepseek-v4.1-flash")
+    assert.notEqual(calls[0].prompt, "子进程复核")
+    assert.equal(calls[1].model, "pirten-longrun/gpt-6.3-astra")
+    assert.equal(calls[1].prompt, "子进程复核")
     const users = readFileSync(file, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line))
       .filter((row) => row.payload?.role === "user")
-    assert.equal(users.length, 2)
-    assert.equal(users[1].payload.content[0].text, "子进程复核")
+    assert.equal(users.length, 3)
+    assert.equal(users[2].payload.content[0].text, "子进程复核")
+    const after = summarizeRollout(file)
+    assert.equal(after.realUserTurns, 3)
+    assert.equal(after.assistantTurns, 29)
+    const entry = loadState(statePath).records[qualityRecordKey(record)]
+    assert.equal(entry.outcome, "applied")
+    assert.equal(entry.warmup_rounds, 1)
+    assert.equal(entry.final_history_assistant_turns, 15)
+    assert.equal(entry.final_user_turns, 3)
+    assert.equal(entry.final_assistant_turns, 15)
+  } finally {
+    clearScanCaches()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("quality-repair 暖场补足历史到 15 轮后再发最终 Pirten 请求", async () => {
+  assert.equal(warmupTurnsNeeded({ meaningfulUserTurns: 2, assistantTurns: 14 }), 1)
+  assert.equal(warmupTurnsNeeded({ meaningfulUserTurns: 2, assistantTurns: 12 }), 3)
+  assert.equal(warmupTurnsNeeded({ meaningfulUserTurns: 0, assistantTurns: 15 }), 1)
+  assert.equal(warmupTurnsNeeded({ meaningfulUserTurns: 2, assistantTurns: 15 }), 0)
+  const warmupArgs = buildWarmupResumeArgs({ model: "auto/deepseek-v4.1-flash", effort: "low", prompt: "暖场", sessionId: "sid" })
+  assert.equal(warmupArgs[warmupArgs.indexOf("-m") + 1], "auto/deepseek-v4.1-flash")
+  assert.equal(warmupArgs.at(-1), "暖场")
+
+  clearScanCaches()
+  const dir = await mkdtemp(join(tmpdir(), "qr-warmup-"))
+  const sessions = join(dir, "sessions", "2026", "12", "31")
+  const statePath = join(dir, "state.json")
+  await mkdir(sessions, { recursive: true })
+  const sid = "cccccccc-dddd-7eee-8fff-000000000002"
+  const base = Date.parse("2026-12-31T05:00:00Z")
+  try {
+    const file = join(sessions, `rollout-2026-12-31T05-00-00-${sid}.jsonl`)
+    const initial = [
+      { timestamp: new Date(base - 60_000).toISOString(), type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture" } },
+      { timestamp: new Date(base - 59_000).toISOString(), type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: new Date(base - 50_000).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "第一轮" }] } },
+      ...Array.from({ length: 12 }, (_, index) => ({
+        timestamp: new Date(base - 40_000 + index * 1000).toISOString(),
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `历史回复 ${index}` }] },
+      })),
+      { timestamp: new Date(base - 20_000).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "第二轮" }] } },
+      { timestamp: new Date(base).toISOString(), type: "event_msg", payload: { type: "task_complete", last_agent_message: "历史回复 11" } },
+    ]
+    await writeFile(file, jsonl(initial))
+    const callsPath = join(dir, "calls.jsonl")
+    const fakeScript = join(dir, "fake-codex.mjs")
+    await writeFile(fakeScript, `
+import { appendFileSync } from "node:fs"
+const args = process.argv.slice(2)
+if (args[0] !== "exec" || args[1] !== "resume") process.exit(2)
+const model = args[args.indexOf("-m") + 1] || ""
+const prompt = args.at(-1)
+appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify({ model, prompt }) + "\\n")
+const now = Date.now()
+const rows = [
+  { timestamp: new Date(now - 2).toISOString(), type: "turn_context", payload: { model } },
+  { timestamp: new Date(now - 1).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] } },
+  { timestamp: new Date(now).toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "回复：" + prompt.slice(0, 12) }] } },
+  { timestamp: new Date(now + 1).toISOString(), type: "event_msg", payload: { type: "task_complete", last_agent_message: "回复" } },
+]
+appendFileSync(${JSON.stringify(file)}, rows.map(row => JSON.stringify(row)).join("\\n") + "\\n")
+`)
+    let codexBin = fakeScript
+    if (process.platform === "win32") {
+      codexBin = join(dir, "fake-codex.cmd")
+      await writeFile(codexBin, `@ECHO off\r\n"%~dp0\\${basename(fakeScript)}" %*\r\n`)
+    } else {
+      codexBin = join(dir, "fake-codex")
+      await writeFile(codexBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeScript)} "$@"\n`)
+      chmodSync(codexBin, 0o755)
+    }
+    const result = await run([
+      "--direct", "--session", sid, "--apply", "--concurrency", "1",
+      "--codex-home", dir, "--state", statePath, "--codex", codexBin, "--prompt", "最终复核",
+    ], { stdout: () => {} }, { loadPluginOptions: () => ({}), env: {} })
+    assert.equal(result.exitCode, 0, JSON.stringify(result.summary))
+    assert.equal(result.summary.applied, 1)
+    const calls = readFileSync(callsPath, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line))
+    assert.equal(calls.length, 4)
+    assert.deepEqual(calls.slice(0, 3).map((call) => call.model), Array(3).fill("auto/deepseek-v4.1-flash"))
+    assert.equal(calls[3].model, "pirten-longrun/gpt-6.3-astra")
+    assert.equal(calls[3].prompt, "最终复核")
+    assert.ok(calls.slice(0, 3).every((call) => call.prompt !== "最终复核"))
+    const after = summarizeRollout(file)
+    assert.equal(after.realUserTurns, 6)
+    assert.equal(after.assistantTurns, 16)
+    const entry = loadState(statePath).records[`codex|${sid}`]
+    assert.equal(entry.outcome, "applied")
+    assert.equal(entry.warmup_rounds, 3)
+    assert.equal(entry.final_history_assistant_turns, 15)
+    assert.equal(entry.final_user_turns, 6)
+    assert.equal(entry.final_assistant_turns, 15)
+  } finally {
+    clearScanCaches()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("quality-repair 暖场没有新增助手轮次时不虚报通过", async () => {
+  clearScanCaches()
+  const dir = await mkdtemp(join(tmpdir(), "qr-warmup-stall-"))
+  const sessions = join(dir, "sessions", "2026", "12", "31")
+  const statePath = join(dir, "state.json")
+  await mkdir(sessions, { recursive: true })
+  const sid = "cccccccc-dddd-7eee-8fff-000000000003"
+  const base = Date.parse("2026-12-31T05:00:00Z")
+  try {
+    const file = join(sessions, `rollout-2026-12-31T05-00-00-${sid}.jsonl`)
+    await writeFile(file, jsonl([
+      { timestamp: new Date(base - 60_000).toISOString(), type: "session_meta", payload: { id: sid, session_id: sid, thread_source: "user", cwd: "fixture" } },
+      { timestamp: new Date(base - 59_000).toISOString(), type: "turn_context", payload: { model: "pirten-longrun/gpt-6.3-astra" } },
+      { timestamp: new Date(base - 50_000).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "第一轮" }] } },
+      { timestamp: new Date(base - 1_000).toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "只有一轮" }] } },
+      { timestamp: new Date(base).toISOString(), type: "event_msg", payload: { type: "task_complete", last_agent_message: "只有一轮" } },
+    ]))
+    const fakeScript = join(dir, "fake-codex.mjs")
+    await writeFile(fakeScript, `
+const args = process.argv.slice(2)
+if (args[0] !== "exec" || args[1] !== "resume") process.exit(2)
+`)
+    let codexBin = fakeScript
+    if (process.platform === "win32") {
+      codexBin = join(dir, "fake-codex.cmd")
+      await writeFile(codexBin, `@ECHO off\r\n"%~dp0\\${basename(fakeScript)}" %*\r\n`)
+    } else {
+      codexBin = join(dir, "fake-codex")
+      await writeFile(codexBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeScript)} "$@"\n`)
+      chmodSync(codexBin, 0o755)
+    }
+    const result = await run([
+      "--direct", "--session", sid, "--apply", "--concurrency", "1",
+      "--codex-home", dir, "--state", statePath, "--codex", codexBin, "--prompt", "最终复核",
+    ], { stdout: () => {} }, { loadPluginOptions: () => ({}), env: {} })
+    assert.equal(result.summary.applied, 0)
+    assert.equal(result.summary.failed, 1)
+    assert.match(result.summary.results[0].reason, /warm-up did not advance assistant history/)
   } finally {
     clearScanCaches()
     await rm(dir, { recursive: true, force: true })

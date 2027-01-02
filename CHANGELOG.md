@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.75 — 2027-01-03
+
+- 修复 `quality-repair` 补轮后远端仍停在 14 轮的问题：在最终 Pirten 请求前用非 Pirten 模型（默认 `auto/deepseek-v4.1-flash`）自动暖场，直到最终请求历史达到至少 15 轮助手和 1 轮有效用户；暖场无进展直接判失败，状态记录暖场轮数与最终请求历史轮次，不再把未通过远端卡片的会话标成 `applied`。独立运行时历史不足 15 轮时明确失败。
+- 增强 `pirten-quality --locate`：支持定位子代理 rollout，输出 `threadSource` 与 `parentSessionId`，按质量卡片的用户/助手轮次计算匹配分并排除同时段主会话干扰；缺少 `token_usage_record` 或 `task_complete` 的子代理回退到 assistant 消息，同时按文件 mtime 剪枝加速定位。
+
 ## 0.1.74 — 2027-01-02
 
 - 新增敏感中止诊断工具 `scripts/diagnose-sensitive.mjs`（`npm run diagnose-sensitive`）：读取 Codex rollout、`sessions.json` 与 Magpie `routing/*.jsonl`，定位触发节点、alias 节点与最近可回退的 `task_complete`，并输出 `quality-repair --direct --rewind-at ...` 命令；支持 T3 线程 ID 与 `--json`。
