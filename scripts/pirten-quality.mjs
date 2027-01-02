@@ -11,7 +11,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -24,7 +24,7 @@ import {
   canonicalProfileCompareKey, matchAccountProfile, normalizeAccountKeyId, normalizeAccountProfiles, normalizePausedKeys,
 } from "../src/options.mjs"
 import { resolveProxyEnv } from "../src/proxy.mjs"
-import { codexRolloutFiles, findCodexSessionFiles, inspectSessionRows, parseJsonLines, rolloutEventType, sessionIdFor } from "./quality-slices.mjs"
+import { assistantTurnRows, codexRolloutFiles, findCodexSessionFiles, inspectSessionRows, parseJsonLines, rolloutEventType, sessionIdFor } from "./quality-slices.mjs"
 
 export const DEFAULT_QUALITY_API = "https://free.pirten.com/contribute/quality"
 export const PIRTEN_QUALITY_ORIGIN = "https://free.pirten.com"
@@ -1371,6 +1371,75 @@ function turnCount(value, flag) {
   return Number(value)
 }
 
+function sessionThreadMeta(rows) {
+  let threadSource = ""
+  let parentSessionId = ""
+  for (const row of rows) {
+    if (row.type !== "session_meta" || !object(row.payload)) continue
+    const payload = row.payload
+    const subagent = object(payload.source) && object(payload.source.subagent) ? payload.source.subagent : null
+    const spawn = subagent && object(subagent.thread_spawn) ? subagent.thread_spawn : null
+    const parent = String(
+      spawn?.parent_thread_id
+      || payload.parent_thread_id
+      || (payload.session_id && payload.id && payload.session_id !== payload.id ? payload.session_id : "")
+      || "",
+    ).trim()
+    if (!parentSessionId && parent) parentSessionId = parent
+    if (!threadSource && payload.thread_source) threadSource = String(payload.thread_source).trim()
+    if (subagent || payload.thread_source === "subagent") threadSource = "subagent"
+  }
+  return { threadSource: threadSource || "user", parentSessionId }
+}
+
+function countAtOrBefore(sorted, time) {
+  let low = 0
+  let high = sorted.length
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (sorted[mid] <= time) low = mid + 1
+    else high = mid
+  }
+  return low
+}
+
+function countBefore(sorted, time) {
+  let low = 0
+  let high = sorted.length
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (sorted[mid] < time) low = mid + 1
+    else high = mid
+  }
+  return low
+}
+
+function turnTimeline(rows, turns) {
+  const userTimes = []
+  const assistantTimes = []
+  for (const row of rows) {
+    const time = Date.parse(row.timestamp || "")
+    if (!Number.isFinite(time)) continue
+    const payload = row.payload
+    if (row.type === "response_item" && object(payload) && payload.type === "message" && payload.role === "user"
+        && isRealUser(contentText(payload.content))) {
+      userTimes.push(time)
+    }
+    if (turns.has(row)) assistantTimes.push(time)
+  }
+  userTimes.sort((a, b) => a - b)
+  assistantTimes.sort((a, b) => a - b)
+  return { userTimes, assistantTimes }
+}
+
+function historyCountsAt(timeline, time, kind) {
+  const userTurns = countAtOrBefore(timeline.userTimes, time)
+  const assistantTurns = kind === "assistant_message"
+    ? countAtOrBefore(timeline.assistantTimes, time)
+    : Math.max(0, countBefore(timeline.assistantTimes, time) - 1)
+  return { userTurns, assistantTurns }
+}
+
 function sessionCandidates(codexHome, record, opts) {
   const recordedMs = Date.parse(record?.recordedAt)
   if (record && !Number.isFinite(recordedMs)) return []
@@ -1380,46 +1449,98 @@ function sessionCandidates(codexHome, record, opts) {
   const end = record ? recordedMs + DEFAULT_REMOTE_MATCH_TOLERANCE_MS + 1 : opts.time.end - offset
   const bySession = new Map()
   for (const file of codexRolloutFiles(codexHome)) {
+    try {
+      if (statSync(file).mtimeMs < start) continue
+    } catch {
+      continue
+    }
     const rows = parseJsonLines(file)
     const sessionId = sessionIdFor(rows, file)
     if (!sessionId) continue
+    const meta = sessionThreadMeta(rows)
     let model = ""
     let userTurns = 0
     let calls = 0
     const responses = new Set()
+    const primaryEvents = []
+    const assistantEvents = []
     for (const row of rows) {
       const { type, payload, timestamp } = row
       const event = rolloutEventType(row)
-      if (!record && type === "response_item" && payload?.type === "message" && payload.role === "user" && isRealUser(contentText(payload.content))) userTurns++
+      const time = Date.parse(timestamp)
+      if (type === "response_item" && object(payload) && payload.type === "message" && payload.role === "user" && isRealUser(contentText(payload.content))) {
+        userTurns++
+      }
       if (type === "session_meta" || type === "turn_context" || event === "token_usage_record") {
         model = payload?.model || model
       }
-      // A pending tool step has usage, but no task_complete yet. Check historical events as the thread may have continued.
-      if (event !== "task_complete" && event !== "turn_aborted" && event !== "token_usage_record") continue
-      if (model && !isPirtenModelRef(model)) continue
       if (!record && event === "token_usage_record") {
         const id = payload?.response_id
         if (!id || !responses.has(id)) calls++
         if (id) responses.add(id)
       }
-      const time = Date.parse(timestamp)
       if (!Number.isFinite(time) || time < start || time >= end) continue
+      const primary = event === "task_complete" || event === "turn_aborted" || event === "token_usage_record"
+      const assistantMessage = type === "response_item" && object(payload)
+        && payload.type === "message" && payload.role === "assistant" && Boolean(contentText(payload.content))
+      if (!primary && !assistantMessage) continue
+      if (model && !isPirtenModelRef(model)) continue
+      if (primary) primaryEvents.push({ event, timestamp, time, kind: "primary", userTurns, calls })
+      else assistantEvents.push({ event: "assistant_message", timestamp, time, kind: "assistant_message", row, userTurns, calls })
+    }
+    if (!primaryEvents.length && !assistantEvents.length) continue
+    if (!record) {
+      const turns = assistantTurnRows(rows)
+      const first = primaryEvents[0] || assistantEvents.find((item) => turns.has(item.row))
+      if (!first) continue
+      const countsMatch = (opts.userTurns == null || first.userTurns === opts.userTurns)
+        && (opts.assistantTurns == null || turns.size === opts.assistantTurns || first.calls === opts.assistantTurns)
       const previous = bySession.get(sessionId)
-      const hit = { sessionId, file, event, timestamp }
-      if (!record) {
-        if (!isPirtenModelRef(model)) continue
-        const countsMatch = (opts.userTurns == null || userTurns === opts.userTurns)
-          && (opts.assistantTurns == null || calls === opts.assistantTurns)
-        if (!previous?.countsMatch || countsMatch) bySession.set(sessionId, { ...hit, userTurns, calls, countsMatch })
-        continue
+      if (!previous?.countsMatch || countsMatch) {
+        bySession.set(sessionId, {
+          sessionId, file, event: first.event, timestamp: first.timestamp,
+          threadSource: meta.threadSource, parentSessionId: meta.parentSessionId,
+          userTurns: first.userTurns, assistantTurns: turns.size, calls: first.calls, countsMatch,
+        })
       }
-      const deltaMs = Math.abs(time - recordedMs)
-      if (!previous || deltaMs < previous.deltaMs) {
-        bySession.set(sessionId, { ...hit, deltaMs, offsetMs: time - recordedMs })
-      }
+      continue
+    }
+    const turns = assistantTurnRows(rows)
+    const timeline = turnTimeline(rows, turns)
+    const validAssistantEvents = assistantEvents.filter((item) => turns.has(item.row))
+    const pickBest = (items) => items.reduce((best, item) => {
+      const deltaMs = Math.abs(item.time - recordedMs)
+      if (!best || deltaMs < best.deltaMs) return { ...item, deltaMs, offsetMs: item.time - recordedMs }
+      return best
+    }, null)
+    const best = pickBest(primaryEvents) || pickBest(validAssistantEvents)
+    if (!best) continue
+    const history = historyCountsAt(timeline, best.time, best.kind)
+    const wantUsers = Number.isInteger(record.userTurns) ? record.userTurns : null
+    const wantAssistants = Number.isInteger(record.assistantTurns) ? record.assistantTurns : null
+    const userMatch = wantUsers === null || history.userTurns === wantUsers
+    const assistantMatch = wantAssistants === null || history.assistantTurns === wantAssistants
+    const matchScore = (assistantMatch ? 2 : 0) + (userMatch ? 1 : 0)
+    const previous = bySession.get(sessionId)
+    if (!previous || best.deltaMs < previous.deltaMs) {
+      bySession.set(sessionId, {
+        sessionId, file, event: best.event, timestamp: best.timestamp,
+        deltaMs: best.deltaMs, offsetMs: best.offsetMs,
+        threadSource: meta.threadSource, parentSessionId: meta.parentSessionId,
+        userTurns: history.userTurns, assistantTurns: history.assistantTurns,
+        requestUserTurns: history.userTurns, historyAssistantTurns: history.assistantTurns,
+        finalUserTurns: userTurns, finalAssistantTurns: turns.size,
+        userMatch, assistantMatch, matchScore,
+      })
     }
   }
-  return [...bySession.values()].sort((a, b) => record ? a.deltaMs - b.deltaMs : Number(b.countsMatch) - Number(a.countsMatch))
+  return [...bySession.values()].sort((a, b) => {
+    if (record) {
+      if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore
+      return a.deltaMs - b.deltaMs
+    }
+    return Number(b.countsMatch) - Number(a.countsMatch)
+  })
 }
 
 function locateSession(report, opts, codexHome) {
@@ -1431,7 +1552,14 @@ function locateSession(report, opts, codexHome) {
       && (opts.userTurns === undefined || record.userTurns === opts.userTurns)
       && (opts.assistantTurns === undefined || record.assistantTurns === opts.assistantTurns)
   })
-  const candidates = records.length > 1 ? [] : sessionCandidates(codexHome, records[0], opts)
+  let candidates = records.length > 1 ? [] : sessionCandidates(codexHome, records[0], opts)
+  if (records.length === 1 && candidates.length > 1) {
+    const topScore = Math.max(...candidates.map((item) => item.matchScore ?? 0))
+    if (topScore > 0) {
+      const narrowed = candidates.filter((item) => (item.matchScore ?? 0) === topScore)
+      if (narrowed.length < candidates.length) candidates = narrowed
+    }
+  }
   const result = { status: "missing", sessionId: null, records, candidates }
   if (!records.length) return result
   if (records.length > 1 || records[0].verdict === "pending" || candidates.length > 1) result.status = "ambiguous"
@@ -1697,13 +1825,17 @@ export async function runCli(argv = process.argv.slice(2), {
       }
       for (const hit of result.candidates) {
         let detail
+        const subagent = hit.threadSource === "subagent"
+          ? ` 子代理${hit.parentSessionId ? `(主会话=${hit.parentSessionId})` : ""}`
+          : ""
         if (!result.records.length) {
-          detail = `仅本地候选 用户${hit.userTurns}轮 调用${hit.calls}次`
+          detail = `仅本地候选 用户${hit.userTurns}轮 助手${hit.assistantTurns}轮 调用${hit.calls}次`
         } else {
           const direction = hit.offsetMs < 0 ? "早于" : "晚于"
           detail = hit.offsetMs === 0 ? "与录制同时" : `${direction}录制${hit.deltaMs}ms`
+          detail += ` 用户${hit.requestUserTurns ?? hit.userTurns}轮/历史助手${hit.historyAssistantTurns ?? hit.assistantTurns}轮`
         }
-        stdout(`- ${hit.sessionId} ${hit.event}=${hit.timestamp} ${detail} ${hit.file}\n`)
+        stdout(`- ${hit.sessionId} ${hit.event}=${hit.timestamp} ${detail}${subagent} ${hit.file}\n`)
       }
     }
     return { exitCode: result.status === "matched" ? 0 : 1, result }

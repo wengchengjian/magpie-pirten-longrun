@@ -1041,6 +1041,75 @@ test("--locate 旧卡已消失时只列出截止前 24 小时的本地快照，�
   assert.match(output, /用户1轮.*调用2次/)
 })
 
+test("--locate 定位子代理会话并用卡片轮次排除主会话干扰", async t => {
+  const home = await mkdtemp(join(tmpdir(), "pirten-subagent-"))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const dir = join(home, "sessions", "2027", "01", "02")
+  await mkdir(dir, { recursive: true })
+  const report = join(home, "quality.json")
+  const T = Date.parse("2027-01-02T17:18:34Z")
+  const parentId = "11111111-1111-4111-8111-111111111111"
+  const subId = "22222222-2222-4222-8222-222222222222"
+  const pirten = "pirten-longrun/gpt-6.3-astra"
+  const mainRows = [
+    { timestamp: new Date(T - 10_000).toISOString(), type: "session_meta", payload: { id: parentId, session_id: parentId, thread_source: "user" } },
+    { timestamp: new Date(T - 9_000).toISOString(), type: "turn_context", payload: { model: pirten } },
+    { timestamp: new Date(T - 8_000).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "主会话" }] } },
+    ...Array.from({ length: 40 }, (_, index) => ({
+      timestamp: new Date(T - 7_000 + index * 100).toISOString(),
+      type: "response_item",
+      payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `主会话回复 ${index}` }] },
+    })),
+    { timestamp: new Date(T + 100).toISOString(), type: "token_usage_record", payload: { model: pirten, response_id: "main" } },
+  ]
+  const subRows = [
+    {
+      timestamp: new Date(T - 20_000).toISOString(),
+      type: "session_meta",
+      payload: {
+        id: subId,
+        session_id: parentId,
+        thread_source: "subagent",
+        source: { subagent: { thread_spawn: { parent_thread_id: parentId, depth: 1 } } },
+      },
+    },
+    { timestamp: new Date(T - 19_000).toISOString(), type: "turn_context", payload: { model: pirten } },
+    { timestamp: new Date(T - 8_000).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "审查 Blood Wasm 合规与交付" }] } },
+    ...Array.from({ length: 14 }, (_, index) => ({
+      timestamp: new Date(T - 7_000 + index * 500).toISOString(),
+      type: "response_item",
+      payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `子代理回复 ${index}` }] },
+    })),
+  ]
+  await writeFile(join(dir, "main.jsonl"), mainRows.map((row) => JSON.stringify(row)).join("\n") + "\n")
+  await writeFile(join(dir, "sub.jsonl"), subRows.map((row) => JSON.stringify(row)).join("\n") + "\n")
+  await writeFile(report, JSON.stringify({ records: [{
+    recorded_at: "2027-01-02T17:18:34Z",
+    verdict: "fail",
+    reason_code: "short_trajectory",
+    user_turns: 1,
+    assistant_turns: 14,
+  }] }))
+  const args = ["--locate", "--status", "fail", "--recorded-at", "2027-01-02T17:18:34Z",
+    "--user-turns", "1", "--assistant-turns", "14", "--quality-file", report, "--codex-home", home]
+  let output = ""
+  const json = await runCli([...args, "--json"], { stdout: text => { output += text } })
+  assert.equal(json.exitCode, 0)
+  assert.equal(json.result.status, "matched")
+  assert.equal(json.result.sessionId, subId)
+  assert.equal(json.result.candidates.length, 1)
+  assert.equal(json.result.candidates[0].threadSource, "subagent")
+  assert.equal(json.result.candidates[0].parentSessionId, parentId)
+  assert.equal(json.result.candidates[0].requestUserTurns, 1)
+  assert.equal(json.result.candidates[0].historyAssistantTurns, 14)
+  assert.equal(json.result.candidates[0].event, "assistant_message")
+  let textOutput = ""
+  const textResult = await runCli(args, { stdout: text => { textOutput += text } })
+  assert.equal(textResult.exitCode, 0)
+  assert.match(textOutput, /子代理\(主会话=11111111-1111-4111-8111-111111111111\)/)
+  assert.match(textOutput, /历史助手14轮/)
+})
+
 test("--locate 拒绝无效时间、轮数及与正向核对混用", () => {
   const args = ["--locate", "--status", "pending", "--user-turns", "6", "--assistant-turns", "15"]
   assert.throws(() => parseCliArgs([...args, "--deadline", "2026-02-30 00:30"]), /--deadline/)
